@@ -26,7 +26,7 @@ final class ChatWorkspaceController: ObservableObject {
         layout.panes.first { if case .browser(let id) = $0.assignment { return id == chat }; return false }?.id
     }
     func focus(_ pane: UUID, model: ChatModel) {
-        layout.focus(paneID: pane)
+        if pane != layout.focusedPaneID { layout.focus(paneID: pane) }
         let assignment = layout.panes.first { $0.id == pane }?.assignment
         let chat: String?
         switch assignment { case .chat(let id), .browser(let id): chat = id; case nil: chat = nil }
@@ -81,23 +81,11 @@ final class ChatWorkspaceController: ObservableObject {
         model.observe(chats: chatIDs)
     }
 
-    func paneSize(_ pane: UUID, node: ChatWorkspaceNode? = nil, size: CGSize? = nil) -> CGSize? {
-        let size = size ?? area
-        switch node ?? layout.root {
-        case .leaf(let value): return value.id == pane ? size : nil
-        case .split(let split):
-            let ratio = CGFloat(ChatWorkspaceSplit.clampRatio(split.ratio))
-            let available = max(0, (split.axis == .horizontal ? size.width : size.height) - 8)
-            let first = split.axis == .horizontal ? CGSize(width: available * ratio, height: size.height) : CGSize(width: size.width, height: available * ratio)
-            let second = split.axis == .horizontal ? CGSize(width: available * (1-ratio), height: size.height) : CGSize(width: size.width, height: available * (1-ratio))
-            return paneSize(pane, node: split.first, size: first) ?? paneSize(pane, node: split.second, size: second)
-        }
-    }
-    func canSplit(_ zone: ChatPaneDropZone, pane: UUID) -> Bool {
-        guard !focusedOnly, let size = paneSize(pane) else { return false }
+    func canSplit(_ zone: ChatPaneDropZone, pane: UUID, in size: CGSize? = nil) -> Bool {
+        guard !focusedOnly else { return false }
         switch zone {
-        case .left, .right: return size.width >= 2 * 420 + 8
-        case .top, .bottom: return size.height >= 2 * 300 + 8
+        case .left, .right: return layout.canSplit(pane, along: .horizontal, in: size ?? area)
+        case .top, .bottom: return layout.canSplit(pane, along: .vertical, in: size ?? area)
         case .center: return true
         }
     }
@@ -162,20 +150,21 @@ struct ChatWorkspaceContent: View {
     var toggleRail: () -> Void
 
     var body: some View {
-        GeometryReader { proxy in
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+            GeometryReader { proxy in
+                let area = proxy.size
                 ChatSplitWorkspace(layout: $workspace.layout,
                     focusedPaneID: Binding(get: { workspace.layout.focusedPaneID }, set: { if let id = $0 { workspace.focus(id, model: model) } }),
-                    leafContent: { id, assignment in leaf(id, assignment) },
+                    leafContent: { id, assignment in leaf(id, assignment, area: area) },
                     onFocus: { workspace.focus($0, model: model) },
                     onDropChat: { pane, zone, chat in workspace.drop(chat: chat, pane: pane, zone: zone, model: model) },
                     focusedOnly: workspace.focusedOnly, keyboardFocusRequest: workspace.keyboardFocusRequest)
-                if !workspace.notice.isEmpty {
-                    Text(workspace.notice).font(.caption).foregroundStyle(.secondary).padding(5)
-                }
+                    .onAppear { workspace.area = area; registerCommands() }
+                    .onChange(of: area) { _, size in workspace.area = size }
             }
-            .onAppear { workspace.area = proxy.size; registerCommands() }
-            .onChange(of: proxy.size) { _, size in workspace.area = size }
+            if !workspace.notice.isEmpty {
+                Text(workspace.notice).font(.caption).foregroundStyle(.secondary).padding(5)
+            }
         }
         .onChange(of: workspace.chatIDs) { _, ids in model.observe(chats: ids) }
         .onChange(of: model.selectedID) { _, id in workspace.selected(id, model: model) }
@@ -183,9 +172,9 @@ struct ChatWorkspaceContent: View {
         .onChange(of: model.connected) { _, connected in if connected { workspace.reconcile(model) } }
     }
 
-    @ViewBuilder private func leaf(_ id: UUID, _ assignment: ChatPaneAssignment?) -> some View {
+    @ViewBuilder private func leaf(_ id: UUID, _ assignment: ChatPaneAssignment?, area: CGSize) -> some View {
         VStack(spacing: 0) {
-            if workspace.layout.panes.count > 1 || workspace.focusedOnly { paneHeader(id, assignment) }
+            if workspace.layout.panes.count > 1 || workspace.focusedOnly { paneHeader(id, assignment, area: area) }
             switch assignment {
             case .chat(let chat):
                 GeometryReader { size in
@@ -203,16 +192,16 @@ struct ChatWorkspaceContent: View {
     }
     /// Each pane names what it shows, with a menu of what can be done to the
     /// pane itself; the focused pane's name is in full ink, the others recede.
-    private func paneHeader(_ id: UUID, _ assignment: ChatPaneAssignment?) -> some View {
+    private func paneHeader(_ id: UUID, _ assignment: ChatPaneAssignment?, area: CGSize) -> some View {
         let focused = id == workspace.layout.focusedPaneID
         let chat: ChatSummary? = { if case .chat(let chat) = assignment { return model.chats.first { $0.id == chat } }; return nil }()
         let route = chat.flatMap { chat in model.models.first { $0.route == chat.route && $0.account == chat.account } }
         return HStack(spacing: 6) {
             Menu {
                 Button("Split Right") { workspace.focus(id, model: model); workspace.split(.right, pane: id); model.setPaneFocus(nil) }
-                    .disabled(!workspace.canSplit(.right, pane: id))
+                    .disabled(!workspace.canSplit(.right, pane: id, in: area))
                 Button("Split Below") { workspace.focus(id, model: model); workspace.split(.bottom, pane: id); model.setPaneFocus(nil) }
-                    .disabled(!workspace.canSplit(.bottom, pane: id))
+                    .disabled(!workspace.canSplit(.bottom, pane: id, in: area))
                 Divider()
                 Button(workspace.focusedOnly ? "Show All Panes" : "Maximize Pane") {
                     workspace.focus(id, model: model); workspace.focusedOnly.toggle()

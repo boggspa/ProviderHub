@@ -98,7 +98,8 @@ class MultiviewTests(unittest.TestCase):
             cases = root / "Renderer.swift"
             cases.write_text(RENDERER)
             binary = root / "renderer"
-            result = subprocess.run(["xcrun", "swiftc", "-parse-as-library", str(source / "ChatWorkspaceLayout.swift"), str(source / "ChatSplitWorkspace.swift"), str(cases), "-o", str(binary)], capture_output=True,text=True,timeout=120)
+            sources = [source / name for name in ("ChatWorkspaceLayout.swift", "ChatSplitWorkspace.swift", "ChatPaneSizing.swift", "ChatPaneDivider.swift")]
+            result = subprocess.run(["xcrun", "swiftc", "-parse-as-library", *map(str, sources), str(cases), "-o", str(binary)], capture_output=True,text=True,timeout=120)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             result = subprocess.run([str(binary)],capture_output=True,text=True,timeout=30)
             print(result.stdout)
@@ -160,9 +161,12 @@ import UniformTypeIdentifiers
   let a = layout.focusedPaneID
   func check(_ ok:Bool,_ label:String) { if !ok { print("FAIL "+label);exit(1) }; print("PASS "+label) }
   var changed:[UUID:Double] = [:]
+  var writes:[UUID] = []
   func update(_ focus:Bool=false) {
    controller.update(layout:layout,focused:layout.focusedPaneID,focusedOnly:focus,
-    content:{ id,_ in AnyView(Text(id.uuidString)) },onFocus:{_ in},onDrop:{_,_,_ in},onResize:{changed[$0]=$1})
+    content:{ id,_ in AnyView(Text(id.uuidString)) },onFocus:{_ in},onDrop:{_,_,_ in},onResize:{ id,ratio in
+      writes.append(id); changed[id]=ratio; layout.setRatio(splitID:id,ratio:ratio)
+    })
    window.setContentSize(NSSize(width:1400,height:1000))
    controller.view.layoutSubtreeIfNeeded()
    window.displayIfNeeded()
@@ -198,11 +202,70 @@ import UniformTypeIdentifiers
   update(true);check(controller.leafController(a) === original,"identity in focused mode")
   update(false);check(controller.leafController(a) === original,"identity restored after focus")
   check(controller.leafController(a)?.children.first === originalHosting,"same NSHostingController after reparenting")
+  // AppKit routes divider tracking only for an ordered window. Keep the fixture offscreen.
+  window.setFrameOrigin(NSPoint(x:-4000,y:200)); window.orderBack(nil)
+  let restoredOuter = controller.splitController(horizontal.id)!.splitView
+  let restoredInner = controller.splitController(vertical.id)!.splitView
+  func pump() { controller.view.layoutSubtreeIfNeeded(); RunLoop.current.run(until:Date().addingTimeInterval(0.02)) }
+  // The sidebar takes space from the workspace from outside its native split tree.
+  let shell = NSViewController(); shell.view = NSView()
+  window.contentViewController = shell
+  shell.addChild(controller); shell.view.addSubview(controller.view)
+  controller.view.translatesAutoresizingMaskIntoConstraints = false
+  let railWidth = controller.view.leadingAnchor.constraint(equalTo:shell.view.leadingAnchor,constant:190)
+  NSLayoutConstraint.activate([railWidth,controller.view.trailingAnchor.constraint(equalTo:shell.view.trailingAnchor),
+   controller.view.topAnchor.constraint(equalTo:shell.view.topAnchor),controller.view.bottomAnchor.constraint(equalTo:shell.view.bottomAnchor)])
+  let sidebar = ChatPaneDivider.DividerView(); sidebar.width = 190
+  shell.view.addSubview(sidebar); sidebar.frame = CGRect(x:182,y:0,width:8,height:1000)
+  sidebar.resize = { width in railWidth.constant=width; shell.view.layoutSubtreeIfNeeded() }
+  func sidebarEvent(_ type:NSEvent.EventType, _ x:CGFloat) -> NSEvent {
+   NSEvent.mouseEvent(with:type,location:CGPoint(x:x,y:400),modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+    windowNumber:window.windowNumber,context:nil,eventNumber:2,clickCount:1,pressure:1)!
+  }
+  shell.view.layoutSubtreeIfNeeded()
+  NSApp.sendEvent(sidebarEvent(.leftMouseDown,186))
+  for x in stride(from:190,through:310,by:10) { NSApp.sendEvent(sidebarEvent(.leftMouseDragged,CGFloat(x))); pump() }
+  NSApp.sendEvent(sidebarEvent(.leftMouseUp,310)); pump()
+  check(railWidth.constant == 314 && writes.isEmpty,"sidebar drag moves rail without publishing either pane ratio")
+  railWidth.constant=0; shell.view.layoutSubtreeIfNeeded(); pump()
+  for width in [1300,1180,1050,1240,1400] {
+   window.setContentSize(NSSize(width:width,height:1000)); pump()
+  }
+  check(writes.isEmpty,"changing available width never persists either divider")
+  func drag(_ split:NSSplitView, delta:CGFloat) {
+   let first=split.arrangedSubviews[0].frame
+   let point=split.isVertical ? CGPoint(x:first.maxX+split.dividerThickness/2,y:first.midY)
+    : CGPoint(x:first.midX,y:(split.isFlipped ? first.maxY+split.dividerThickness/2 : first.minY-split.dividerThickness/2))
+   let origin=split.convert(point,to:nil)
+   func event(_ type:NSEvent.EventType,_ distance:CGFloat)->NSEvent {
+    let location=CGPoint(x:origin.x+(split.isVertical ? distance : 0),y:origin.y+(split.isVertical ? 0 : distance))
+    return NSEvent.mouseEvent(with:type,location:location,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+     windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+   }
+   NSApp.postEvent(event(.leftMouseUp,delta),atStart:true)
+   NSApp.postEvent(event(.leftMouseDragged,delta),atStart:true)
+   NSApp.postEvent(event(.leftMouseDragged,delta/2),atStart:true)
+   NSApp.sendEvent(event(.leftMouseDown,0)); pump()
+  }
+  drag(restoredOuter,delta:-60)
+  check(writes == [horizontal.id],"outer drag saves only its own divider, once")
+  drag(restoredInner,delta:70)
+  check(writes == [horizontal.id,vertical.id],"nested drag saves only its own divider, once")
+  let saved=layout
+  for _ in 0..<3 { update() }
+  check(saved == layout && writes.count == 2,"ordinary SwiftUI refresh preserves both drag results")
+  check(abs(restoredOuter.arrangedSubviews[0].frame.width/(restoredOuter.bounds.width-restoredOuter.dividerThickness)-changed[horizontal.id]!)<0.01,"outer position matches saved ratio")
+  check(abs(restoredInner.arrangedSubviews[0].frame.height/(restoredInner.bounds.height-restoredInner.dividerThickness)-changed[vertical.id]!)<0.01,"inner position matches saved ratio")
+  check(layout.canSplit(a,along:.horizontal,in:CGSize(width:1400,height:1000)),"new split can borrow space from a sibling")
+  check(!layout.canSplit(a,along:.horizontal,in:CGSize(width:1200,height:1000)),"new split still respects subtree minimum widths")
   layout.splitRight(a,assignment:.chat(id:"d"));update()
   check(controller.splitController(horizontal.id)!.splitViewItems[0].minimumThickness==848,"recursive subtree width minimum")
   check(ChatPaneDropGeometry.preview(.left,bounds:CGRect(x:0,y:0,width:1000,height:600)).width==500,"half pane preview")
   check(!ChatPaneDropGeometry.allowed(.right,size:CGSize(width:700,height:700)),"invalid horizontal split suppressed")
   check(!ChatPaneDropGeometry.allowed(.bottom,size:CGSize(width:900,height:500)),"invalid vertical split suppressed")
+  check(ChatPaneDropGeometry.zone(at:CGPoint(x:80,y:300),in:CGSize(width:1000,height:700)) == .left,"wide accessible edge target")
+  check(ChatPaneDropGeometry.zone(at:CGPoint(x:5,y:8),in:CGSize(width:550,height:800)) == .top,"corner selects the feasible edge")
+  check(ChatPaneDropGeometry.zone(at:CGPoint(x:500,y:350),in:CGSize(width:1000,height:700)) == .center,"center still replaces pane")
   let provider=NSItemProvider(item:Data("chat-fixture".utf8) as NSData,typeIdentifier:UTType.chatPaneChatID.identifier)
   var received:String?
   provider.loadDataRepresentation(forTypeIdentifier:UTType.chatPaneChatID.identifier){data,_ in received=data.flatMap{String(data:$0,encoding:.utf8)}}

@@ -16,12 +16,19 @@ struct ChatWorkspaceGroup: Identifiable {
     static func rail(chats: [ChatSummary], folders: [String], projects: [String: [String]] = [:]) -> ChatRailGroups {
         var order: [String] = []
         var grouped: [String: [ChatSummary]] = [:]
-        for path in folders + chats.map(\.workspace) {
+        var resolvedPaths: [String: String] = [:]
+        func resolved(_ path: String) -> String {
+            if let cached = resolvedPaths[path] { return cached }
             let key = identity(path)
+            resolvedPaths[path] = key
+            return key
+        }
+        for path in folders + chats.map(\.workspace) {
+            let key = resolved(path)
             if grouped[key] == nil { order.append(key); grouped[key] = [] }
         }
-        for chat in chats { grouped[identity(chat.workspace), default: []].append(chat) }
-        let attached = Dictionary(uniqueKeysWithValues: projects.map { (identity($0.key), $0.value.map(identity)) })
+        for chat in chats { grouped[resolved(chat.workspace), default: []].append(chat) }
+        let attached = Dictionary(uniqueKeysWithValues: projects.map { (resolved($0.key), $0.value.map(resolved)) })
         let all = order.map { path -> ChatWorkspaceGroup in
             ChatWorkspaceGroup(id: path, chats: (grouped[path] ?? []).sorted {
                 $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated
@@ -86,11 +93,9 @@ struct ChatWorkspaceRail: View {
 
     private static let recentsKey = "chat-rail-recents"
 
-    private var rail: ChatRailGroups {
-        ChatWorkspaceGroup.rail(chats: model.chats, folders: model.recentFolders, projects: model.workspaceProjects)
-    }
-
     var body: some View {
+        let rail = ChatWorkspaceGroup.rail(chats: model.chats, folders: model.recentFolders, projects: model.workspaceProjects)
+        let names = Dictionary(grouping: rail.projects + rail.workspaces) { ($0.id as NSString).lastPathComponent }
         VStack(alignment: .leading, spacing: 0) {
             if searching {
                 HStack {
@@ -121,7 +126,7 @@ struct ChatWorkspaceRail: View {
                     if !rail.projects.isEmpty {
                         sectionHeader("Projects")
                         ForEach(rail.projects) { group in
-                            workspaceHeader(group)
+                            workspaceHeader(group, duplicate: (names[(group.id as NSString).lastPathComponent]?.count ?? 0) > 1)
                             if !collapsed.contains(group.id) {
                                 ForEach(group.secondaries, id: \.self) { folder in
                                     secondaryRow(folder, primary: group.id)
@@ -142,7 +147,7 @@ struct ChatWorkspaceRail: View {
                     }
                     sectionHeader("Workspaces")
                     ForEach(rail.workspaces) { group in
-                        workspaceHeader(group)
+                        workspaceHeader(group, duplicate: (names[(group.id as NSString).lastPathComponent]?.count ?? 0) > 1)
                         if !collapsed.contains(group.id) {
                             ForEach(group.chats) { chat in chatRow(chat).id("workspace:\(group.id):\(chat.id)") }
                             if group.chats.isEmpty {
@@ -198,11 +203,9 @@ struct ChatWorkspaceRail: View {
         .accessibilityLabel("Recents").accessibilityValue(collapsed.contains(Self.recentsKey) ? "Collapsed" : "Expanded")
     }
 
-    private func workspaceHeader(_ group: ChatWorkspaceGroup) -> some View {
+    private func workspaceHeader(_ group: ChatWorkspaceGroup, duplicate: Bool) -> some View {
         let name = (group.id as NSString).lastPathComponent
         let label = group.id == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
-        let allGroups = rail.projects + rail.workspaces
-        let duplicate = allGroups.filter { ($0.id as NSString).lastPathComponent == name }.count > 1
         return HStack(spacing: 5) {
             Button {
                 if !collapsed.insert(group.id).inserted { collapsed.remove(group.id) }
@@ -310,20 +313,27 @@ struct ChatWorkspaceRail: View {
         }
     }
 
+    private static let timestamp = ISO8601DateFormatter()
+    private static let fractionalTimestamp: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let relativeTime: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        return formatter
+    }()
+
     private func subtitle(_ chat: ChatSummary, route: ChatRoute?, showWorkspace: Bool = false) -> String {
         var label = route?.label ?? chat.route
         if showWorkspace { label = workspaceLabel(chat.workspace) + " · " + label }
-        let iso = ISO8601DateFormatter()
-        let date = iso.date(from: chat.updated) ?? {
-            iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            return iso.date(from: chat.updated)
-        }()
+        let date = Self.timestamp.date(from: chat.updated) ?? Self.fractionalTimestamp.date(from: chat.updated)
         guard let date else { return label }
         // A working chat saves every few seconds; a ticking "13 sec ago", or
         // "in 0 sec" when the save lands a moment ahead, only jitters.
         if date.timeIntervalSinceNow > -60 { return label + " · now" }
-        let formatter = RelativeDateTimeFormatter(); formatter.unitsStyle = .short
-        return label + " · " + formatter.localizedString(for: date, relativeTo: Date())
+        return label + " · " + Self.relativeTime.localizedString(for: date, relativeTo: Date())
     }
 
     private func workspaceLabel(_ path: String) -> String {

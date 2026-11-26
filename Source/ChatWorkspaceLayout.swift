@@ -53,6 +53,24 @@ public struct ChatWorkspaceSplit: Codable, Hashable, Equatable, Identifiable {
 public indirect enum ChatWorkspaceNode: Codable, Hashable, Equatable {
     case leaf(ChatWorkspacePane)
     case split(ChatWorkspaceSplit)
+
+    /// AppKit can give a new split room by moving any of its ancestor dividers.
+    func minimumSize(splitting paneID: UUID? = nil, along axis: ChatWorkspaceAxis = .horizontal) -> CGSize {
+        func combined(_ a: CGSize, _ b: CGSize, _ axis: ChatWorkspaceAxis) -> CGSize {
+            let gap = ChatWorkspaceLayout.dividerSize
+            return axis == .horizontal
+                ? CGSize(width: a.width + b.width + gap, height: max(a.height, b.height))
+                : CGSize(width: max(a.width, b.width), height: a.height + b.height + gap)
+        }
+        switch self {
+        case .leaf(let pane):
+            let size = CGSize(width: 420, height: 300)
+            return pane.id == paneID ? combined(size, size, axis) : size
+        case .split(let split):
+            return combined(split.first.minimumSize(splitting: paneID, along: axis),
+                            split.second.minimumSize(splitting: paneID, along: axis), split.axis)
+        }
+    }
     enum CodingKeys: String, CodingKey { case kind, leaf, split }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -72,6 +90,10 @@ public indirect enum ChatWorkspaceNode: Codable, Hashable, Equatable {
 }
 
 public struct ChatWorkspaceLayout: Codable, Equatable {
+    func canSplit(_ pane: UUID, along axis: ChatWorkspaceAxis, in area: CGSize) -> Bool {
+        let needed = root.minimumSize(splitting: pane, along: axis)
+        return contains(paneID: pane) && area.width >= needed.width && area.height >= needed.height
+    }
     public var root: ChatWorkspaceNode
     public var focusedPaneID: UUID
     public static let minimumPaneSize: Double = 300

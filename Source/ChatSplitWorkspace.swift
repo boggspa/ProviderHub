@@ -10,11 +10,15 @@ extension UTType {
 public enum ChatPaneDropZone: Equatable, Sendable { case left, right, top, bottom, center }
 
 public enum ChatPaneDropGeometry {
-    public static func zone(at point: CGPoint, in size: CGSize) -> ChatPaneDropZone {
-        let x = min(28, size.width / 4), y = min(28, size.height / 4)
-        if point.x < x { return .left }; if point.x > size.width - x { return .right }
-        if point.y < y { return .top }; if point.y > size.height - y { return .bottom }
-        return .center
+    public static func zone(at point: CGPoint, in size: CGSize, canDrop: ((ChatPaneDropZone) -> Bool)? = nil) -> ChatPaneDropZone {
+        guard size.width > 0, size.height > 0 else { return .center }
+        let x = min(120, size.width / 4), y = min(120, size.height / 4)
+        let edges: [(zone: ChatPaneDropZone, distance: CGFloat)] = [
+            (.left, point.x / x), (.right, (size.width - point.x) / x),
+            (.top, point.y / y), (.bottom, (size.height - point.y) / y)
+        ]
+        let nearby = edges.filter { $0.distance < 1 }.sorted { $0.distance < $1.distance }
+        return nearby.first(where: { canDrop?($0.zone) ?? allowed($0.zone, size: size) })?.zone ?? nearby.first?.zone ?? .center
     }
     public static func allowed(_ zone: ChatPaneDropZone, size: CGSize) -> Bool {
         switch zone {
@@ -105,6 +109,11 @@ public final class ChatNativeWorkspaceController: NSViewController {
             hosts[pane.id] = host
             host.host.rootView = content(pane.id, pane.assignment)
             host.focus = { onFocus(pane.id) }; host.drop = { zone, chat in onDrop(pane.id, zone, chat) }
+            host.surface.canDrop = { [weak self] zone in
+                if zone == .center { return true }
+                guard !focusedOnly, let self else { return false }
+                return layout.canSplit(pane.id, along: zone == .left || zone == .right ? .horizontal : .vertical, in: self.view.bounds.size)
+            }
             host.surface.focused = layout.panes.count > 1 && pane.id == focused
             host.surface.card = layout.panes.count > 1 && !focusedOnly
         }
@@ -125,7 +134,7 @@ public final class ChatNativeWorkspaceController: NSViewController {
                 case .leaf(let pane): return hosts[pane.id]!
                 case .split(let split):
                     let controller = ChatNativeSplitController(id: split.id, axis: split.axis)
-                    controller.firstMinimum = minimum(split.first); controller.secondMinimum = minimum(split.second)
+                    controller.firstMinimum = split.first.minimumSize(); controller.secondMinimum = split.second.minimumSize()
                     controller.ratio = split.ratio; controller.changed = onResize
                     for (node,size) in [(split.first,controller.firstMinimum),(split.second,controller.secondMinimum)] {
                         let item = NSSplitViewItem(viewController:build(node))
@@ -145,8 +154,6 @@ public final class ChatNativeWorkspaceController: NSViewController {
         func refresh(_ node: ChatWorkspaceNode) {
             if case .split(let split) = node {
                 splits[split.id]?.ratio = split.ratio; splits[split.id]?.changed = onResize
-                splits[split.id]?.firstMinimum = minimum(split.first); splits[split.id]?.secondMinimum = minimum(split.second)
-                splits[split.id]?.applyRatio()
                 refresh(split.first); refresh(split.second)
             }
         }
@@ -180,16 +187,6 @@ public final class ChatNativeWorkspaceController: NSViewController {
             $0.identifier?.rawValue == "ProviderHubChatComposer" && ($0 as? NSTextView)?.isEditable == true
         }) { return composer }
         return find(root, matching: { $0 is WKWebView && $0.acceptsFirstResponder })
-    }
-
-    private func minimum(_ node: ChatWorkspaceNode) -> CGSize {
-        switch node {
-        case .leaf: return CGSize(width: 420, height: 300)
-        case .split(let split):
-            let a = minimum(split.first), b = minimum(split.second)
-            if split.axis == .horizontal { return CGSize(width:a.width+b.width+8, height:max(a.height,b.height)) }
-            return CGSize(width:max(a.width,b.width), height:a.height+b.height+8)
-        }
     }
 }
 
@@ -231,7 +228,8 @@ private final class ChatDropSurface: NSView {
     private let previewLayer = CALayer()
     private let overlay = ChatPaneOverlay()
     var drop: (ChatPaneDropZone,String) -> Void = { _,_ in }
-    var focused = false { didSet { updatePreview() } }
+    var canDrop: (ChatPaneDropZone) -> Bool = { _ in false }
+    var focused = false { didSet { if focused != oldValue { updatePreview() } } }
     /// Side by side, each pane is a rounded card, as in Claude Desktop, and
     /// the focused card is ringed in the accent colour.
     var card = false {
@@ -241,7 +239,7 @@ private final class ChatDropSurface: NSView {
         }
     }
     static let radius: CGFloat = 10
-    var zone: ChatPaneDropZone? { didSet { updatePreview() } }
+    var zone: ChatPaneDropZone? { didSet { if zone != oldValue { updatePreview() } } }
     override init(frame: NSRect) {
         super.init(frame:frame); wantsLayer = true
         overlay.wantsLayer = true; overlay.layer?.addSublayer(previewLayer); addSubview(overlay)
@@ -251,8 +249,8 @@ private final class ChatDropSurface: NSView {
     required init?(coder:NSCoder) { fatalError("init(coder:)") }
     private func updateZone(_ sender:NSDraggingInfo) -> NSDragOperation {
         guard sender.draggingPasteboard.availableType(from:[NSPasteboard.PasteboardType(UTType.chatPaneChatID.identifier)]) != nil else { zone = nil; return [] }
-        let candidate = ChatPaneDropGeometry.zone(at:convert(sender.draggingLocation,from:nil),in:bounds.size)
-        zone = ChatPaneDropGeometry.allowed(candidate,size:bounds.size) ? candidate : nil
+        let candidate = ChatPaneDropGeometry.zone(at:convert(sender.draggingLocation,from:nil),in:bounds.size,canDrop:canDrop)
+        zone = canDrop(candidate) ? candidate : nil
         return zone == nil ? [] : .copy
     }
     override func draggingEntered(_ sender:NSDraggingInfo) -> NSDragOperation { updateZone(sender) }
@@ -262,14 +260,8 @@ private final class ChatDropSurface: NSView {
         guard updateZone(sender) == .copy, let zone,
               let data = sender.draggingPasteboard.data(forType:NSPasteboard.PasteboardType(UTType.chatPaneChatID.identifier)), data.count <= 4096 else { self.zone = nil; return false }
         self.zone = nil
-        let provider = NSItemProvider(item:data as NSData,typeIdentifier:UTType.chatPaneChatID.identifier)
-        provider.loadDataRepresentation(forTypeIdentifier:UTType.chatPaneChatID.identifier) { [weak self] payload,_ in
-            guard let payload, payload.count <= 4096, let chat = String(data:payload,encoding:.utf8), !chat.isEmpty else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.window != nil, ChatPaneDropGeometry.allowed(zone,size:self.bounds.size) else { return }
-                self.drop(zone,chat)
-            }
-        }
+        guard let chat = String(data: data, encoding: .utf8), !chat.isEmpty else { return false }
+        drop(zone, chat)
         return true
     }
     /// Keep the overlay above content added after it.
@@ -287,50 +279,78 @@ private final class ChatDropSurface: NSView {
 }
 
 @MainActor
+private final class ChatDividerSplitView: NSSplitView {
+    override var dividerThickness: CGFloat { ChatWorkspaceLayout.dividerSize }
+    private(set) var trackingDivider = false
+    var dividerMoved: () -> Void = {}
+
+    override func mouseDown(with event: NSEvent) {
+        let before = arrangedSubviews.first?.frame.size
+        trackingDivider = true
+        super.mouseDown(with: event) // AppKit tracks the divider through mouse-up.
+        trackingDivider = false
+        if before != arrangedSubviews.first?.frame.size { dividerMoved() }
+    }
+}
+
+@MainActor
 private final class ChatNativeSplitController: NSSplitViewController {
     let id: UUID
     let axis: ChatWorkspaceAxis
     var firstMinimum = CGSize.zero, secondMinimum = CGSize.zero
-    var ratio = 0.5
+    var ratio = 0.5 { didSet { if ratio != oldValue { scheduleRatio() } } }
     var changed: (UUID,Double) -> Void = { _,_ in }
-    private var applying = false
-    private var lastSize = CGSize.zero
+    private var ratioScheduled = false
+    private var lastExtent: CGFloat = 0
     init(id:UUID,axis:ChatWorkspaceAxis) { self.id=id; self.axis=axis;super.init(nibName:nil,bundle:nil) }
     required init?(coder:NSCoder) { fatalError("init(coder:)") }
-    override func loadView() { super.loadView();splitView.isVertical = axis == .horizontal;splitView.dividerStyle = .thick }
+    override func loadView() {
+        let divider = ChatDividerSplitView()
+        divider.isVertical = axis == .horizontal
+        divider.dividerStyle = .thick
+        divider.dividerMoved = { [weak self] in self?.saveDividerPosition() }
+        splitView = divider
+        super.loadView()
+    }
+    private var extent: CGFloat { axis == .horizontal ? splitView.bounds.width : splitView.bounds.height }
     override func viewDidLayout() {
         super.viewDidLayout()
-        if splitView.bounds.size != lastSize {
-            lastSize = splitView.bounds.size
-            DispatchQueue.main.async { [weak self] in self?.applyRatio() }
+        if extent != lastExtent {
+            lastExtent = extent
+            scheduleRatio()
         }
     }
-    func applyRatio() {
-        guard !applying,splitViewItems.count == 2 else { return }
-        let total = (axis == .horizontal ? splitView.bounds.width : splitView.bounds.height)-splitView.dividerThickness
+    private func scheduleRatio() {
+        guard !ratioScheduled else { return }
+        ratioScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.ratioScheduled = false
+            self.applyRatio()
+        }
+    }
+    private func applyRatio() {
+        guard splitViewItems.count == 2, (splitView as? ChatDividerSplitView)?.trackingDivider == false else { return }
+        let total = extent - splitView.dividerThickness
         guard total > 0 else { return }
         let a = axis == .horizontal ? firstMinimum.width : firstMinimum.height
         let b = axis == .horizontal ? secondMinimum.width : secondMinimum.height
-        if splitViewItems[0].minimumThickness != a { splitViewItems[0].minimumThickness = a }
-        if splitViewItems[1].minimumThickness != b { splitViewItems[1].minimumThickness = b }
         let position = total >= a+b ? min(max(total*CGFloat(ratio),a),total-b) : total*CGFloat(ratio)
         let frame = splitViewItems[0].viewController.view.frame
         let current = axis == .horizontal ? frame.width : frame.height
-        if abs(current-position) > 0.5 { applying=true;splitView.setPosition(position,ofDividerAt:0);applying=false }
+        if abs(current-position) > 0.5 { splitView.setPosition(position,ofDividerAt:0) }
     }
-    override func splitViewDidResizeSubviews(_ notification:Notification) {
-        super.splitViewDidResizeSubviews(notification)
-        guard !applying,splitViewItems.count == 2 else { return }
-        if splitView.bounds.size != lastSize {
-            lastSize = splitView.bounds.size
-            DispatchQueue.main.async { [weak self] in self?.applyRatio() }
-            return
-        }
-        guard [.leftMouseDown,.leftMouseDragged,.leftMouseUp].contains(NSApp.currentEvent?.type) else { return }
-        let total = (axis == .horizontal ? splitView.bounds.width : splitView.bounds.height)-splitView.dividerThickness
-        guard total > 0 else { return }
+    private func saveDividerPosition() {
+        let total = extent - splitView.dividerThickness
+        guard splitViewItems.count == 2, total > 0 else { return }
         let frame = splitViewItems[0].viewController.view.frame
         let first = axis == .horizontal ? frame.width : frame.height
-        ratio=Double(first/total); changed(id,ratio)
+        let preferred = ChatWorkspaceSplit.clampRatio(Double(first/total))
+        if preferred != ratio {
+            ratio = preferred
+            changed(id, preferred)
+        } else {
+            scheduleRatio()
+        }
     }
 }
