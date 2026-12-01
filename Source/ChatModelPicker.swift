@@ -2,51 +2,40 @@ import SwiftUI
 
 extension ChatRoute: ChatPickerChoice {
     var speedOptions: [ChatPickerSpeed] { (speeds ?? []).map { ChatPickerSpeed(id: $0.id, label: $0.label, detail: $0.detail) } }
+
+    /// A row's mark in a picker; the provider rail shows its connection's.
+    @ViewBuilder func pickerMark(connection: Bool, size: CGFloat) -> some View {
+        if let presentation = connection ? connectionPresentation ?? presentation : presentation {
+            ProviderMark(presentation: presentation, size: size)
+        } else { Image(systemName: "sparkle").font(.system(size: size - 2)).foregroundStyle(.secondary) }
+    }
 }
 
-/// The speed handed over just before commit, read synchronously by it.
-private final class ChatPendingSpeed { var value: String? }
-
-/// Desktop adapter to the canonical Mac/iOS provider-rail model picker.
+/// The Side Chat's model picker: the shared provider-rail picker over the
+/// chat's catalogue. The chat's own model and its Team are chosen in the
+/// composer's roster picker (ChatRoster.swift).
 struct ChatModelPicker: View {
-    /// One height for every Mac picker (main chat, Team, Side Chat): tall
-    /// enough for about eight model rows and a full Reasoning + Speed column.
+    /// One height for every Mac picker: tall enough for about eight model
+    /// rows and a full Reasoning + Speed column. The roster picker adds its
+    /// seat strip above it.
     static let height: CGFloat = 500
     @ObservedObject var model: ChatModel
     var dismiss: () -> Void
-    var initialChoiceID: String? = nil
-    var initialEffort: String? = nil
-    var onSelect: ((String, String) -> Void)? = nil
-    /// A host-owned speed (a Team member's). Supplying the handler shows the
-    /// Speed section; it is called with the chosen speed just before onSelect.
-    var initialSpeed: String? = nil
-    var onSelectSpeed: ((String) -> Void)? = nil
+    var initialChoiceID: String?
+    var initialEffort: String
+    var onSelect: (String, String) -> Void
     @State private var ownerID: String?
-    @State private var pending = ChatPendingSpeed()
     var body: some View {
-        ChatSharedModelPicker(choices: model.models, initialChoiceID: initialChoiceID ?? model.selectedRoute?.id,
-            initialEffort: initialEffort ?? model.selected?.effort ?? "",
-            disabled: onSelect == nil && (model.busy || model.branchBusy),
-            // The main chat and Team members own a speed; Side Chats keep Standard.
-            initialSpeed: onSelect == nil ? model.selected?.speed ?? "" : initialSpeed ?? "",
-            chooseSpeed: onSelect == nil || onSelectSpeed != nil ? { [pending] in pending.value = $0 } : nil,
-            refresh: model.refresh, choose: commit) { row, connection, size in
-                if let presentation = connection ? row.connectionPresentation ?? row.presentation : row.presentation {
-                    ProviderMark(presentation: presentation, size: size)
-                } else { Image(systemName: "sparkle").font(.system(size: size - 2)).foregroundStyle(.secondary) }
-            }
-            .frame(width: 520, height: ChatModelPicker.height)
-            .onAppear { ownerID = model.selectedID; model.refresh() }
-            .onExitCommand(perform: dismiss)
+        ChatSharedModelPicker(choices: model.models, initialChoiceID: initialChoiceID, initialEffort: initialEffort,
+                              refresh: model.refresh, choose: commit) { row, connection, size in
+            row.pickerMark(connection: connection, size: size)
+        }
+        .frame(width: 520, height: Self.height)
+        .onAppear { ownerID = model.selectedID; model.refresh() }
+        .onExitCommand(perform: dismiss)
     }
     private func commit(_ id: String, _ effort: String) {
-        guard ownerID == model.selectedID, let choice = model.models.first(where: { $0.id == id }) else { dismiss(); return }
-        if let onSelect {
-            if let onSelectSpeed { onSelectSpeed(pending.value ?? "") }
-            onSelect(choice.id, effort)
-        }
-        else if choice.id == model.selectedRoute?.id && choice.scope == model.selected?.scope { model.setEffort(effort, speed: pending.value) }
-        else { model.setSelection(choice.id, effort: effort, speed: pending.value) }
+        if ownerID == model.selectedID, model.models.contains(where: { $0.id == id }) { onSelect(id, effort) }
         dismiss()
     }
 }

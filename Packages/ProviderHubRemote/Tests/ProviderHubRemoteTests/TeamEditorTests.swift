@@ -9,42 +9,6 @@ final class TeamEditorTests: XCTestCase {
         .object(["id": .string("opus"), "name": .string("Opus"), "choice": .string("claude/opus|model"), "effort": .string("xhigh")])
     ]
 
-    func testApplyAcceptsEveryHostProcessAllowanceIncludingSavedSixteen() {
-        for processes in 1...16 {
-            XCTAssertNil(CompanionTeamValidation.message(rows: members, context: "200000", processes: String(processes), minutes: "", tokens: ""),
-                         "A saved Team with \(processes) processes must remain editable")
-        }
-        for processes in ["0", "17", "eight", ""] {
-            XCTAssertEqual(CompanionTeamValidation.message(rows: members, context: "200000", processes: processes, minutes: "", tokens: ""),
-                           "Concurrent processes must be between 1 and 16.")
-        }
-    }
-
-    func testTwelveMembersAndNewContextPresetsAreAccepted() {
-        let roster: [RemoteValue] = (1...12).map { number in
-            .object(["name": .string("Member \(number)"), "choice": .string("codex/sol|model")])
-        }
-        for context in [120000, 325000, 650000] {
-            XCTAssertTrue(CompanionTeamValidation.contextPresets.contains(context))
-            XCTAssertNil(CompanionTeamValidation.message(rows: roster, context: String(context), processes: "8", minutes: "", tokens: ""))
-        }
-        XCTAssertEqual(CompanionTeamValidation.message(rows: roster + [members[0]], context: "200000", processes: "8", minutes: "", tokens: ""),
-                       "A Team can have at most 12 members.")
-    }
-
-    func testInvalidFieldsExplainWhyApplyIsDisabled() {
-        XCTAssertEqual(CompanionTeamValidation.message(rows: members, context: "15999", processes: "16", minutes: "", tokens: ""),
-                       "Context tokens must be between 16,000 and 2,000,000.")
-        XCTAssertEqual(CompanionTeamValidation.message(rows: members, context: "200000", processes: "16", minutes: "0", tokens: ""),
-                       "Minutes must be between 1 and 10,080, or left empty.")
-        XCTAssertEqual(CompanionTeamValidation.message(rows: members, context: "200000", processes: "16", minutes: "", tokens: "invalid"),
-                       "Token limit must be between 1 and 2,000,000,000, or left empty.")
-        var duplicate = members[1].object
-        duplicate["name"] = .string(" SOL ")
-        XCTAssertEqual(CompanionTeamValidation.message(rows: [members[0], .object(duplicate)], context: "200000", processes: "16", minutes: "", tokens: ""),
-                       "Use a different name for each member.")
-    }
-
     @MainActor
     func testMemberEditDuringRunPreservesSixteenProcessesAndMemberIdentity() throws {
         final class Transport: CompanionTransport {

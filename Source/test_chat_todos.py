@@ -569,7 +569,7 @@ class SourceTests(unittest.TestCase):
     def test_mac_inspector_shows_lanes_with_progress_and_the_tool_row_a_checklist(self):
         inspector = (self.ROOT / "ChatInspector.swift").read_text()
         self.assertIn("ChatTodosSection(model: model)", inspector)
-        self.assertLess(inspector.index("ChatTeamControls(model: model, openEditor: openTeamEditor)"), inspector.index("ChatTodosSection(model: model)"))
+        self.assertLess(inspector.index("ChatTeamControls(model: model)"), inspector.index("ChatTodosSection(model: model)"))
         self.assertLess(inspector.index("ChatTodosSection(model: model)"), inspector.index("ChatBlackboardSection(model: model, chat: chat)"))
         section = (self.ROOT / "ChatTodos.swift").read_text()
         for needle in ("ChatSharedTodoLane(", "todos.shared", "lane.done", "lane.total", "ChatProviderIcon", "HubTheme.Semantic"):

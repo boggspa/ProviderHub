@@ -217,13 +217,10 @@ struct ChatTeamMember: Decodable, Identifiable {
         let text = status.replacingOccurrences(of: "_", with: " ")
         return text.prefix(1).uppercased() + text.dropFirst()
     }
-    var configuration: [String: Any] {
-        ["id": id, "name": name, "choice": choice, "effort": effort, "responsibility": responsibility]
-    }
 }
 extension ChatTeamMember {
     private enum CodingKeys: String, CodingKey {
-        case id, name, label, choice, route, account, effort, responsibility, status, nextStep, contributions
+        case id, name, label, choice, route, account, effort, speed, responsibility, status, nextStep, contributions
         case contributionID, usage, context, failureReason, waitReason, modelContext, checkpoints, pendingChange
         case memberStoppedByUser
     }
@@ -236,6 +233,9 @@ extension ChatTeamMember {
         status = try row.decode(String.self, forKey: .status); nextStep = try row.decode(String.self, forKey: .nextStep)
         contributions = try row.decode(Int.self, forKey: .contributions)
         // Optional diagnostics must not hide an otherwise valid roster/status update.
+        // Speed is the member's own request tier ("" is Standard); the roster
+        // picker sends it back with every edit.
+        speed = try? row.decodeIfPresent(String.self, forKey: .speed)
         contributionID = try? row.decodeIfPresent(String.self, forKey: .contributionID)
         usage = try? row.decodeIfPresent(Int.self, forKey: .usage)
         context = try? row.decodeIfPresent(Int.self, forKey: .context)

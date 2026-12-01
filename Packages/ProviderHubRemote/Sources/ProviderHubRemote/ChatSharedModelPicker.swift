@@ -18,35 +18,90 @@ protocol ChatPickerChoice: Identifiable where ID == String {
     var accent: Color { get }
     var connectionAccent: Color { get }
     var speedOptions: [ChatPickerSpeed] { get }
+    /// A Team seat needs a model that can call tools.
+    var supportsTools: Bool { get }
 }
 
 extension ChatPickerChoice {
     var speedOptions: [ChatPickerSpeed] { [] }
 }
 
-/// The desktop's combined model picker, shared without host/model dependencies.
-/// Only presentation adapts: the reasoning sidecar becomes a bottom rail below
-/// 460 points, retaining the same choice/effort selection and commit semantics.
+/// The desktop's combined model picker, shared without host/model dependencies:
+/// the browser below and one button. The Side Chat and a new chat use it; the
+/// composer's roster picker draws the same browser for each of its seats
+/// (ChatSharedRosterPicker.swift).
 struct ChatSharedModelPicker<Choice: ChatPickerChoice, Mark: View>: View {
     var choices: [Choice]
     var initialChoiceID: String?
     var initialEffort: String
     var disabled = false
-    /// Speed ("" is Standard). The Speed section appears only with a handler.
-    var initialSpeed = ""
-    var chooseSpeed: ((String) -> Void)? = nil
     var refresh: () -> Void
     var choose: (String, String) -> Void
     @ViewBuilder var mark: (Choice, Bool, CGFloat) -> Mark
-    @State private var provider = ""
     @State private var choiceID = ""
     @State private var effort = ""
-    @State private var speed = ""
+
+    private var choice: Choice? { choices.first { $0.id == choiceID } }
+    var body: some View {
+        VStack(spacing: 0) {
+            ChatSharedModelBrowser(choices: choices, choiceID: $choiceID, effort: $effort, disabled: disabled, refresh: refresh, mark: mark)
+            Divider()
+            ChatSharedPickerFooter(status: "Enabled in Provider Hub", title: "Use model", accent: choice?.accent ?? .accentColor,
+                                   enabled: choice != nil && !disabled) { choose(choiceID, effort) }
+        }.padding(8)
+        .onAppear { selectInitial() }
+        .onChange(of: choices.map(\.id)) { _, ids in if !ids.contains(choiceID) { selectInitial() } }
+    }
+    private func selectInitial() {
+        let row = choices.first { $0.id == initialChoiceID } ?? choices.first
+        choiceID = row?.id ?? ""
+        effort = row?.efforts.contains(initialEffort) == true ? initialEffort : ""
+    }
+}
+
+/// A picker's last line: what the choice means on the left, and the one
+/// button that commits it on the right.
+struct ChatSharedPickerFooter: View {
+    var status: String
+    /// The status's colour when it says what is wrong.
+    var warning: Color? = nil
+    var title: String
+    var accent: Color
+    var enabled: Bool
+    /// The commit is on its way; the button waits for the answer.
+    var pending = false
+    var commit: () -> Void
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(status).font(.system(size: 10.5)).foregroundStyle(warning ?? .secondary)
+                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if pending { ProgressView().controlSize(.small).accessibilityLabel("Saving") }
+            Button(title, action: commit).controlSize(.small)
+                .buttonStyle(.borderedProminent).tint(accent)
+                .disabled(!enabled || pending).keyboardShortcut(.defaultAction)
+        }.padding(.horizontal, 14).padding(.vertical, 12)
+    }
+}
+
+/// What both pickers browse: search and refresh, the provider rail, the model
+/// list, then Reasoning (and Speed, where a speed is given to edit) beside it,
+/// or as a bottom rail below 460 points. It edits the selection it is handed,
+/// so the roster picker can hand it one seat after another.
+struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
+    var choices: [Choice]
+    @Binding var choiceID: String
+    @Binding var effort: String
+    var speed: Binding<String>? = nil
+    var disabled = false
+    var refresh: () -> Void
+    @ViewBuilder var mark: (Choice, Bool, CGFloat) -> Mark
+    @State private var provider = ""
     @State private var search = ""
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var choice: Choice? { choices.first { $0.id == choiceID } }
-    private var speeds: [ChatPickerSpeed] { chooseSpeed == nil ? [] : choice?.speedOptions ?? [] }
+    private var speeds: [ChatPickerSpeed] { speed == nil ? [] : choice?.speedOptions ?? [] }
     private var groups: [String] {
         var seen = Set<String>()
         return choices.compactMap { seen.insert($0.connectionID).inserted ? $0.connectionID : nil }
@@ -89,24 +144,13 @@ struct ChatSharedModelPicker<Choice: ChatPickerChoice, Mark: View>: View {
                         }
                     }.padding(.horizontal, 14).padding(.vertical, 8)
                 }
-                Divider()
-                HStack {
-                    Text("Enabled in Provider Hub").font(.system(size: 10.5)).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Use model") { if let choice { chooseSpeed?(speed); choose(choice.id, effort) } }.controlSize(.small)
-                        .buttonStyle(.borderedProminent).tint(choice?.accent ?? .accentColor)
-                        .disabled(choice == nil || disabled).keyboardShortcut(.defaultAction)
-                }.padding(.horizontal, 14).padding(.vertical, 12)
-            }.padding(8)
+            }
         }
-        .onAppear { selectInitial() }
-        .onChange(of: choices.map(\.id)) { _, ids in if !ids.contains(choiceID) { selectInitial() } }
-    }
-    private func selectInitial() {
-        let row = choices.first { $0.id == initialChoiceID } ?? choices.first
-        choiceID = row?.id ?? ""; provider = row?.connectionID ?? ""
-        effort = row?.efforts.contains(initialEffort) == true ? initialEffort : ""
-        speed = row?.speedOptions.contains { $0.id == initialSpeed } == true ? initialSpeed : ""
+        // The rail opens on the selection's provider, and follows it when the
+        // roster picker hands over another seat.
+        .onChange(of: choiceID, initial: true) { _, _ in
+            if let choice { provider = choice.connectionID } else if provider.isEmpty { provider = groups.first ?? "" }
+        }
     }
     private var providerRail: some View {
         ScrollView(showsIndicators: false) {
@@ -134,7 +178,7 @@ struct ChatSharedModelPicker<Choice: ChatPickerChoice, Mark: View>: View {
                         Button {
                             choiceID = row.id
                             if !row.efforts.contains(effort) { effort = "" }
-                            if !row.speedOptions.contains(where: { $0.id == speed }) { speed = "" }
+                            if let speed, !row.speedOptions.contains(where: { $0.id == speed.wrappedValue }) { speed.wrappedValue = "" }
                         } label: {
                             HStack(spacing: 7) {
                                 mark(row, false, 14)
@@ -143,7 +187,7 @@ struct ChatSharedModelPicker<Choice: ChatPickerChoice, Mark: View>: View {
                                     Text(row.accountLabel + (row.context.map { " · \($0 / 1000)K" } ?? "")).font(.system(size: 10)).foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 2)
-                                if chooseSpeed != nil, !row.speedOptions.isEmpty {
+                                if speed != nil, !row.speedOptions.isEmpty {
                                     Image(systemName: "bolt.fill").font(.system(size: 8)).foregroundStyle(.secondary.opacity(0.7))
                                         .help("Offers " + row.speedOptions.map(\.label).joined(separator: " and "))
                                 }
@@ -175,8 +219,8 @@ struct ChatSharedModelPicker<Choice: ChatPickerChoice, Mark: View>: View {
     private func speedRow(_ value: String, accent: Color) -> some View {
         let option = speeds.first { $0.id == value }
         let title = option?.label ?? "Standard"
-        let selected = speed == value
-        return Button { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) { speed = value } } label: {
+        let selected = speed?.wrappedValue == value
+        return Button { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) { speed?.wrappedValue = value } } label: {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 ChatSpeedGlyph(speed: value).foregroundStyle(selected ? accent : Color.secondary.opacity(0.55)).frame(width: 14, alignment: .leading)
                 VStack(alignment: .leading, spacing: 1) {

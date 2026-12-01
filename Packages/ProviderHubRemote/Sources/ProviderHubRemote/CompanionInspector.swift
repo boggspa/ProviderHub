@@ -9,7 +9,6 @@ import AppKit
 struct CompanionInspector: View {
     @ObservedObject var model: CompanionModel
     @Binding var tab: RemoteInspectorTab
-    @State private var editingTeam = false
     @State private var sideDraft = ""
     @State private var sideChoice = ""
     @State private var sideEffort = ""
@@ -53,9 +52,8 @@ struct CompanionInspector: View {
                     Button { blackboard = true } label: { headerGlyph("pin") }
                         .buttonStyle(.plain).companionHover().accessibilityLabel("Open Blackboard")
                 }
-                if tab == .agents {
-                    Button(model.members.isEmpty ? "Set up" : "Edit") { editingTeam = true }.controlSize(.small).disabled(!connected)
-                } else {
+                // The Team's panel arrives live; its roster is edited from the composer's chip.
+                if tab != .agents {
                     Button { if tab == .browser { refreshBrowserTabs() } else { model.refreshInspector(tab) } } label: { headerGlyph("arrow.clockwise") }
                         .buttonStyle(.plain).companionHover().accessibilityLabel("Refresh \(tab.title)")
                 }
@@ -125,7 +123,6 @@ struct CompanionInspector: View {
                   value["tab_id"].text == browserTab, browserTool == "browser_remote_preview" else { return }
             browserImage = value["image"].text
         }
-        .sheet(isPresented: $editingTeam) { CompanionTeamEditor(model: model) }
         .sheet(isPresented: $blackboard) { CompanionBlackboard(model: model) }
         .sheet(isPresented: $sidePicker) {
             CompanionRoutePicker(model: model, initialChoiceID: sideChoice, initialEffort: sideEffort) { row, effort in
@@ -141,10 +138,16 @@ struct CompanionInspector: View {
 
     private var teamPane: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(model.team["execution"]["mode"].text == "contribution" ? "One contribution each. Members can continue when more work is needed." : "Up to twelve members working independently on the same task.")
-                .font(.system(size: 11.5)).foregroundStyle(CompanionTheme.secondary)
-            if !model.members.isEmpty {
-                if !model.team["enabled"].flag { Text("Team is off").font(.system(size: 11.5)).foregroundStyle(CompanionTheme.secondary) }
+            if model.members.isEmpty {
+                Text("Add a member from the model chip in the composer.").font(.system(size: 11.5)).foregroundStyle(CompanionTheme.secondary)
+            } else {
+                Text(model.team["execution"]["mode"].text == "contribution" ? "One contribution each. Members can continue when more work is needed." : "Up to twelve members working independently on the same task.")
+                    .font(.system(size: 11.5)).foregroundStyle(CompanionTheme.secondary)
+                if !model.team["enabled"].flag {
+                    // The roster picker offers a roster of two or more back.
+                    Text(model.members.count > 1 ? "Team is off. The model chip in the composer restores it." : "Team is off.")
+                        .font(.system(size: 11.5)).foregroundStyle(CompanionTheme.secondary)
+                }
                 ForEach(model.members, id: \.self) { member in
                     ChatSharedMemberRow(name: member["name"].text, model: member["label"].text,
                         status: member["status"].text, responsibility: member["responsibility"].text, nextStep: member["nextStep"].text,
@@ -161,9 +164,6 @@ struct CompanionInspector: View {
                 if ["stopped", "interrupted", "error", "limit_reached"].contains(model.team["status"].text) {
                     Button("Resume Team") { model.control("team_resume") }.buttonStyle(.bordered)
                 }
-            } else {
-                Text("Add up to twelve named models. The same Team runs on your Mac and appears in this inspector.")
-                    .font(.callout).foregroundStyle(CompanionTheme.secondary)
             }
             if let todos = CompanionTodoLists(model.store.controls["todos"]) { CompanionTodos(model: model, lists: todos) }
             ForEach(model.store.controls["agents"]?.rows ?? [], id: \.self) { agent in
@@ -418,110 +418,5 @@ struct CompanionInspector: View {
         let commits = changes["commits"].rows.count
         if commits > 0 { text += " · \(commits) \(commits == 1 ? "commit" : "commits") this turn" }
         return text
-    }
-}
-
-private struct CompanionTeamEditor: View {
-    @ObservedObject var model: CompanionModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var rows: [RemoteValue] = []
-    @State private var enabled = true
-    @State private var mode = "task"
-    @State private var context = "200000"
-    @State private var processes = "8"
-    @State private var minutes = ""
-    @State private var tokens = ""
-    @State private var pickingMember: Int?
-    @State private var memberSpeed = CompanionSpeedBox()
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Team") {
-                    Toggle("Enable Team", isOn: $enabled).disabled(model.configuration["busy"].flag)
-                    Text("Edits to a working member apply at its next safe boundary.").font(.caption)
-                }
-                ForEach(rows.indices, id: \.self) { index in
-                    Section("Member \(index + 1)") {
-                        TextField("Name", text: field(index, "name"))
-                        Button { pickingMember = index } label: {
-                            HStack {
-                                Text("Model and reasoning")
-                                Spacer()
-                                Text((model.models.first { $0["id"] == rows[index]["choice"] })?["label"].text ?? "Choose model")
-                                Text(rows[index]["effort"].text).foregroundStyle(.secondary)
-                                Image(systemName: "chevron.right").font(.caption)
-                            }
-                        }.buttonStyle(.plain)
-                        TextField("Responsibility", text: field(index, "responsibility"), axis: .vertical)
-                        if rows.count > 1 { Button("Remove member", role: .destructive) { rows.remove(at: index) } }
-                    }
-                }
-                if rows.count < CompanionTeamValidation.maxMembers { Button("Add member") { addMember() } }
-                Section("Run settings") {
-                    Picker("Mode", selection: $mode) { Text("Task").tag("task"); Text("Contribution").tag("contribution") }
-                    Picker("Context per member", selection: $context) {
-                        ForEach(Array(Set(CompanionTeamValidation.contextPresets + [Int(context) ?? 200000])).sorted(), id: \.self) { value in
-                            Text(value.formatted() + " tokens").tag(String(value))
-                        }
-                    }.pickerStyle(.menu)
-                    TextField("Custom context tokens", text: $context)
-                    TextField("Concurrent processes", text: $processes)
-                    TextField("Minutes (optional)", text: $minutes)
-                    TextField("Token limit (optional)", text: $tokens)
-                }
-                if let validationMessage {
-                    Section { Text(validationMessage).foregroundStyle(.red) }
-                }
-            }
-            .navigationTitle("Edit Team")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Apply") {
-                        let execution: RemoteValue = .object(["mode": .string(mode), "contextTokens": .number(Double(context) ?? 200000),
-                            "processes": .number(Double(processes) ?? 8), "minutes": Double(minutes).map { .number($0) } ?? .null,
-                            "tokens": Double(tokens).map { .number($0) } ?? .null])
-                        model.configureMembers(rows, enabled: enabled, execution: execution)
-                        dismiss()
-                    }.disabled(validationMessage != nil)
-                }
-            }
-        }.sheet(isPresented: Binding(get: { pickingMember != nil }, set: { if !$0 { pickingMember = nil } })) {
-            if let index = pickingMember, rows.indices.contains(index) {
-                CompanionRoutePicker(model: model, initialChoiceID: rows[index]["choice"].text, initialEffort: rows[index]["effort"].text, toolsOnly: true,
-                                     initialSpeed: rows[index]["speed"].text, chooseSpeed: { [memberSpeed] in memberSpeed.value = $0 }) { row, effort in
-                    guard rows.indices.contains(index) else { return }
-                    var member = rows[index].object
-                    member["choice"] = row["id"]; member["effort"] = .string(effort); member["speed"] = .string(memberSpeed.value)
-                    rows[index] = .object(member); pickingMember = nil
-                }
-            }
-        }.onAppear {
-            rows = model.members
-            enabled = model.team["enabled"].flag || rows.isEmpty
-            if rows.isEmpty { addMember() }
-            let execution = model.team["execution"]
-            mode = execution["mode"].text.isEmpty ? "task" : execution["mode"].text
-            if execution["contextTokens"].int > 0 { context = String(execution["contextTokens"].int) }
-            if execution["processes"].int > 0 { processes = String(execution["processes"].int) }
-            if execution["minutes"].int > 0 { minutes = String(execution["minutes"].int) }
-            if execution["tokens"].int > 0 { tokens = String(execution["tokens"].int) }
-        }
-    }
-    private var validationMessage: String? {
-        CompanionTeamValidation.message(rows: rows, context: context, processes: processes, minutes: minutes, tokens: tokens)
-    }
-    private func field(_ index: Int, _ key: String) -> Binding<String> {
-        Binding(get: { rows.indices.contains(index) ? rows[index][key].text : "" }, set: { value in
-            guard rows.indices.contains(index) else { return }
-            var row = rows[index].object; row[key] = .string(value)
-            if key == "choice" { row["effort"] = .string("") }
-            rows[index] = .object(row)
-        })
-    }
-    private func addMember() {
-        let choice = rows.isEmpty ? model.configuration["choice"] : model.models.first(where: { $0["supportsTools"].flag })?["id"] ?? .string("")
-        rows.append(.object(["name": .string("Member \(rows.count + 1)"), "choice": choice, "effort": .string(""), "responsibility": .string("")]))
     }
 }

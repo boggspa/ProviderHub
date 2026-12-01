@@ -7,7 +7,6 @@ struct ChatInspector: View {
     @ObservedObject var model: ChatModel
     var browserStore: ChatBrowserStore? = nil
     var browserInPane = false
-    var openTeamEditor: () -> Void = {}
     var body: some View {
         VStack(spacing: 0) {
             // The inspector can be 260 pt wide; when every label will not fit,
@@ -20,7 +19,7 @@ struct ChatInspector: View {
             Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
             switch model.inspectorTab {
             case .changes: ChatChangesPane(model: model)
-            case .agents: ChatAgentsPane(model: model, openTeamEditor: openTeamEditor)
+            case .agents: ChatAgentsPane(model: model)
             case .side: ChatSidePane(model: model)
             case .processes: ChatProcessesPane(model: model)
             case .browser:
@@ -217,7 +216,6 @@ private struct ChatChangesPane: View {
 private struct ChatAgentsPane: View {
     @ObservedObject var model: ChatModel
     @State private var showEarlierTasks = false
-    var openTeamEditor: () -> Void
     private var selected: ChatAgent? { model.agents.first { $0.id == model.inspectedAgentID } }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -240,7 +238,7 @@ private struct ChatAgentsPane: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
-                        ChatTeamControls(model: model, openEditor: openTeamEditor)
+                        ChatTeamControls(model: model)
                         if let chat = model.selectedID {
                             Divider().padding(.horizontal, 14)
                             ChatTodosSection(model: model)

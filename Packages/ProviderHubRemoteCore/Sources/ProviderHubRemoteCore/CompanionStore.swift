@@ -13,6 +13,13 @@ public struct RemoteChat: Codable, Equatable, Identifiable {
     public var route: String?
     /// Busy in the Mac rail's sense: the run, a steer, a branch or a side chat.
     public var active: Bool?
+    /// When the chat last changed, in whole epoch seconds (the desktop wire's
+    /// field of the same name is ISO text; the companion's is a number).
+    public var updated: Double?
+    /// Messages banked to send later and when the next is due (nil when every
+    /// banked one failed); both absent when nothing is banked.
+    public var scheduledCount: Int?
+    public var scheduledNext: Double?
     public init(id: String, title: String, status: String, busy: Bool, pendingApproval: Bool) {
         self.id = id
         self.title = title
@@ -41,6 +48,8 @@ public struct RemoteEntry: Equatable, Identifiable {
     public var contributionID: String = ""
     public var attachments: [RemoteAttachment] = []
     public var mentions: [CompanionMentionChip] = []
+    /// When a message the Mac delivered at a set time was due; `time` is when it went.
+    public var scheduledFor: Double? = nil
 
     static func decode(_ row: [String: Any], fallback: String) -> RemoteEntry {
         let identifier = row["id"] as? String
@@ -57,6 +66,7 @@ public struct RemoteEntry: Equatable, Identifiable {
         decoded.contributionID = row["contributionID"] as? String ?? ""
         decoded.agentID = row["agentID"] as? String ?? ""
         decoded.time = row["time"] as? Double
+        decoded.scheduledFor = row["scheduledFor"] as? Double
         decoded.changedFiles = row["changedFiles"] as? [String] ?? []
         if let raw = row["attachments"], let data = try? JSONSerialization.data(withJSONObject: raw) {
             decoded.attachments = (try? JSONDecoder().decode([RemoteAttachment].self, from: data)) ?? []

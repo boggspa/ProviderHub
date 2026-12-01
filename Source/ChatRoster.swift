@@ -1,0 +1,157 @@
+import SwiftUI
+
+// The composer's roster on the Mac: the chip in the composer's right-hand
+// cluster and the roster picker it opens, bound to ChatModel. The picker is
+// shared with the iOS companion (ChatSharedRosterPicker.swift): one seat is a
+// solo chat on that model, two or more are a Team.
+
+private typealias Semantic = HubTheme.Semantic
+
+extension ChatModel {
+    /// The roster as the picker starts from it. A member's pending edit is
+    /// what the user last asked for, so a new commit starts from there; a
+    /// member on its way out is already gone.
+    var roster: ChatRosterState {
+        let members = (team?.members ?? []).filter { $0.pendingChange?.remove != true }.map { member in
+            let change = member.pendingChange
+            let choice = change?.choice ?? member.choice, name = change?.name ?? member.name
+            return ChatRosterSeat(id: member.id, member: member.id, name: name, choice: choice, effort: change?.effort ?? member.effort,
+                                  speed: change?.speed ?? member.speed ?? "", responsibility: change?.responsibility ?? member.responsibility,
+                                  defaultName: ChatRoster.isDefault(name, label: models.first { $0.id == choice }?.label ?? member.label))
+        }
+        let on = team?.enabled == true && !members.isEmpty
+        let solo = ChatRosterSeat(name: selectedRoute?.label ?? "", choice: selectedRoute?.id ?? "",
+                                  effort: selected?.effort ?? "", speed: selected?.speed ?? "")
+        // A Team saved before run settings existed keeps one contribution each.
+        let execution = team.map { $0.execution ?? ChatTeamExecution(mode: "contribution") } ?? ChatTeamExecution()
+        return ChatRosterState(seats: on ? members : [solo], stored: on ? [] : members, teamOn: on,
+                               working: on && (busy || team?.status == "working"), run: ChatRosterRun(execution))
+    }
+
+    /// One seat without a Team is the model selection the chat always had.
+    /// Anything else configures the Team, whose first member's model becomes
+    /// the chat's own whether or not it is on (chat_team.configure).
+    func commitRoster(_ commit: ChatRosterCommit) {
+        switch commit {
+        case let .model(choice, effort, speed):
+            guard let route = models.first(where: { $0.id == choice }) else { return }
+            // The same model and account keep their context; only the effort and speed change.
+            if route.id == selectedRoute?.id && route.scope == selected?.scope { setEffort(effort, speed: speed) }
+            else { setSelection(route.id, effort: effort, speed: speed) }
+        case let .team(enabled, seats, run):
+            configureTeam(enabled: enabled, members: seats.map { seat in
+                var member: [String: Any] = ["name": seat.name, "choice": seat.choice, "effort": seat.effort,
+                                             "speed": seat.speed, "responsibility": seat.responsibility]
+                if let id = seat.member { member["id"] = id }
+                return member
+            }, execution: ChatTeamExecution(mode: run.mode, contextTokens: run.contextTokens, processes: run.processes,
+                                            minutes: run.minuteLimit, tokens: run.tokenLimit))
+        }
+    }
+
+    func hasSeveralAccounts(_ provider: String) -> Bool {
+        Set(models.filter { $0.provider == provider }.map(\.account)).count > 1
+    }
+}
+
+extension ChatRosterRun {
+    init(_ execution: ChatTeamExecution) {
+        self.init(mode: execution.mode, minutes: execution.minutes.map(String.init) ?? "", tokens: execution.tokens.map(String.init) ?? "",
+                  contextTokens: execution.contextTokens, processes: execution.processes)
+    }
+}
+
+/// The roster chip. A solo chat shows its model: mark, name and effort (and
+/// the account where its provider has several) while the labelled toolbar
+/// fits, then speed and a chevron. A Team shows its seats as one row of marks.
+/// A click opens the roster picker. A solo chat mid-turn keeps the model it is
+/// using, so its chip is a plain label until the turn ends; a working Team's
+/// chip still opens, and its edits land at each member's next safe point.
+struct ChatRosterChip: View {
+    @ObservedObject var model: ChatModel
+    var labels: Bool
+    @State private var showing = false
+    @Environment(\.chatHues) private var hues
+
+    var body: some View {
+        let members = model.team?.enabled == true ? model.team?.members ?? [] : []
+        let route = model.selectedRoute
+        let name = route?.label ?? "Choose model"
+        // The account only where the provider has several; then the effort.
+        let details = [route.flatMap { model.hasSeveralAccounts($0.provider) && !$0.accountLabel.isEmpty ? $0.accountLabel : nil },
+                       model.selected.flatMap { $0.effort.isEmpty ? nil : ChatSharedEffort.title($0.effort) }].compactMap { $0 }
+        let identity = route.map { ($0.presentation?.displayProvider ?? $0.provider) + " · " + $0.accountLabel } ?? "Choose a model"
+        let locked = members.isEmpty && (model.busy || model.branchBusy)
+        let names = members.map(\.name).joined(separator: ", ")
+        let face = chatToolbarPill {
+            if members.isEmpty {
+                ChatProviderIcon(presentation: route?.presentation)
+                if labels {
+                    Text(name).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink)
+                    if !details.isEmpty {
+                        Text(details.joined(separator: " · ")).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                    }
+                }
+                if let speed = model.selected?.speed, !speed.isEmpty {
+                    ChatSpeedGlyph(speed: speed).foregroundStyle(route?.accent ?? Semantic.secondaryInk)
+                        .accessibilityLabel(speed == "ultrafast" ? "Ultrafast" : "Fast")
+                }
+            } else {
+                ChatSharedRosterStack(count: members.count, size: 20, fill: hues.composerFill ?? Semantic.composerFill,
+                                      rim: Semantic.composerRim, secondary: Semantic.secondaryInk,
+                                      working: { members[$0].status == "working" ? model.accent(for: members[$0].route) : nil }) { index in
+                    ChatProviderIcon(presentation: model.models.first { $0.id == members[index].choice }?.presentation, size: 13)
+                }
+            }
+            if !locked {
+                Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+            }
+        }
+        if locked {
+            face.accessibilityElement(children: .ignore)
+                .accessibilityLabel("Model: " + ([name] + details).joined(separator: ", "))
+                .help(identity + ". The model can change once the chat is idle.")
+        } else {
+            Button { showing = true; model.refresh() } label: { face }
+                .buttonStyle(.plain).modifier(ChatHoverFill())
+                .popover(isPresented: $showing, arrowEdge: .top) { ChatRosterPicker(model: model) { showing = false } }
+                .onChange(of: model.selectedID) { _, _ in showing = false }
+                .accessibilityLabel(members.isEmpty ? "Model" : "Team")
+                .accessibilityValue(members.isEmpty ? ([name] + details).joined(separator: ", ") : "\(members.count) members: " + names)
+                .help(members.isEmpty ? identity : "Team: " + names)
+        }
+    }
+}
+
+/// The roster picker in the chip's popover. A Team change stays open until
+/// the Host answers, so a refusal shows in its footer; anything else closes it.
+struct ChatRosterPicker: View {
+    @ObservedObject var model: ChatModel
+    var dismiss: () -> Void
+    @State private var ownerID: String?
+    /// The Team change on its way.
+    @State private var sent: String?
+
+    var body: some View {
+        ChatSharedRosterPicker(choices: model.models, roster: model.roster, disabled: !model.canEditTeam,
+                               pending: model.teamRequest != nil, notice: model.teamNotice, critical: Semantic.contextCritical,
+                               refresh: model.refresh, commit: commit) { row, connection, size in
+            row.pickerMark(connection: connection, size: size)
+        }
+        .frame(width: 540, height: ChatModelPicker.height + 92)
+        .onAppear { ownerID = model.selectedID }
+        .onExitCommand(perform: dismiss)
+        .onChange(of: model.teamRequest) { _, request in
+            guard let sent, request != sent else { return }
+            self.sent = nil
+            if model.teamNotice.isEmpty { dismiss() }
+        }
+    }
+
+    private func commit(_ commit: ChatRosterCommit) {
+        // The popover outlived its chat: nothing it drafted belongs to the one now shown.
+        guard ownerID == model.selectedID else { dismiss(); return }
+        model.commitRoster(commit)
+        if case .model = commit { dismiss() } else { sent = model.teamRequest }
+    }
+}

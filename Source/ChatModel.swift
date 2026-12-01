@@ -14,6 +14,10 @@ struct ChatSummary: Decodable, Identifiable {
     var speed: String?
     var approvalMode: String?
     var scope: String?
+    /// Messages banked for a set time, and when the next is due: absent while
+    /// none are, and no due time while every one has failed (chat_schedule.py).
+    var scheduledCount: Int?
+    var scheduledNext: Double?
 }
 
 struct ChatRoute: Decodable, Identifiable {
@@ -82,6 +86,19 @@ struct ChatEntry: Decodable, Identifiable {
     var mentions: [ChatMention]?
     /// Emoji left on this message by Team members or the user, one each.
     var reactions: [ChatReaction]?
+    /// When a scheduled message was due; `time` is when it arrived.
+    var scheduledFor: Double?
+}
+
+/// A message the Chat Host holds until a set time (docs/chat-host.md,
+/// "Scheduled messages"). Waiting and failed ones say why in `reason`.
+struct ChatScheduledMessage: Decodable, Identifiable {
+    var id: String
+    var text: String
+    var attachments: [ChatAttachment]
+    var due: Double
+    var state: String
+    var reason: String
 }
 
 /// One emoji a Team member or the user left on a message, iMessage tapback
@@ -175,6 +192,13 @@ private struct ChatSessionState {
     var processes: [ChatProcess] = []
     var processesNotice = ""
     var pendingSend: (chat: String, request: String, text: String, attachments: [ChatAttachment])?
+    /// The chat's banked messages, in delivery order, as the Host last sent them.
+    var scheduled: [ChatScheduledMessage] = []
+    /// A draft being banked: cleared from the composer like a send, and put
+    /// back if the Host refuses it.
+    var pendingSchedule: (request: String, text: String, attachments: [ChatAttachment])?
+    /// The newest command on the bank, whose refusal the composer shows.
+    var scheduleRequest: String?
     /// The newest reply or error as one line, kept for chats in no pane too,
     /// so a notification can say how a turn ended.
     var lastLine = ""
@@ -183,7 +207,7 @@ private struct ChatSessionState {
     }
     var unsent: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty ||
-        !sideDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingSend != nil || pendingSideText != nil
+        !sideDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingSend != nil || pendingSideText != nil || pendingSchedule != nil
     }
 }
 
@@ -374,6 +398,9 @@ final class ChatModel: ObservableObject {
     var processes: [ChatProcess] { get { value(\.processes) } set { update(\.processes, newValue, background: true) } }
     var processesNotice: String { get { value(\.processesNotice) } set { update(\.processesNotice, newValue) } }
     private var pendingSend: (chat: String, request: String, text: String, attachments: [ChatAttachment])? { get { value(\.pendingSend) } set { update(\.pendingSend, newValue) } }
+    var scheduled: [ChatScheduledMessage] { get { value(\.scheduled) } set { update(\.scheduled, newValue) } }
+    private var pendingSchedule: (request: String, text: String, attachments: [ChatAttachment])? { get { value(\.pendingSchedule) } set { update(\.pendingSchedule, newValue) } }
+    private var scheduleRequest: String? { get { value(\.scheduleRequest) } set { update(\.scheduleRequest, newValue) } }
     var sideRequests: [String: String] {
         get { storage.sideRequests } set { storage.sideRequests = newValue }
     }
@@ -732,6 +759,60 @@ final class ChatModel: ObservableObject {
         notice = ""; setBusy(true)
         if !write(["command": "retry", "id": selectedID, "chat": selectedID]) { setBusy(false) }
     }
+
+    // Scheduled messages: the Host banks a draft and sends it at its time
+    // exactly as Send would then (docs/chat-host.md, "Scheduled messages").
+
+    /// Banks the draft as Send would take it, for the Host to send at `due`.
+    /// The composer clears as after a send; a refusal puts the draft back.
+    func schedule(at due: Date) {
+        guard connected, let selectedID, pendingSchedule == nil,
+              !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
+        let text = draft, files = attachments, request = UUID().uuidString
+        draft = ""; attachments = []; notice = ""
+        pendingSchedule = (request, text, files); scheduleRequest = request
+        let mentions = ChatMentions.resolve(text, members: mentionTargets).map(\.wire)
+        if !write(["command": "schedule", "id": selectedID, "chat": selectedID, "request": request, "text": text,
+                   "attachments": files.map(\.request), "mentions": mentions, "due": due.timeIntervalSince1970]) { restorePendingSchedule() }
+    }
+    func reschedule(_ item: ChatScheduledMessage, at due: Date) { scheduleCommand("schedule_edit", item, due: due) }
+    func cancelScheduled(_ item: ChatScheduledMessage) { scheduleCommand("schedule_cancel", item) }
+    /// Sends a banked message now, as an ordinary Send.
+    func sendScheduledNow(_ item: ChatScheduledMessage) { scheduleCommand("schedule_send", item) }
+    /// Puts a banked message back in the empty composer and cancels it. The
+    /// cancel deletes the Host's copies of its files, so the composer attaches
+    /// copies of its own first.
+    func editScheduled(_ item: ChatScheduledMessage) {
+        guard draft.isEmpty, attachments.isEmpty else { return }
+        var copies: [URL] = []
+        do {
+            for file in item.attachments {
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ProviderHub-scheduled/" + file.id, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let copy = folder.appendingPathComponent(file.name)
+                try? FileManager.default.removeItem(at: copy)
+                try FileManager.default.copyItem(at: URL(fileURLWithPath: file.path), to: copy)
+                copies.append(copy)
+            }
+        } catch { notice = "Could not keep this message's attachments: " + error.localizedDescription; return }
+        draft = item.text
+        addAttachments(copies)
+        cancelScheduled(item)
+    }
+    private func scheduleCommand(_ command: String, _ item: ChatScheduledMessage, due: Date? = nil) {
+        guard connected, let owner = stateChatID else { return }
+        let request = UUID().uuidString
+        scheduleRequest = request; notice = ""
+        var message: [String: Any] = ["command": command, "id": owner, "chat": owner, "scheduled": item.id, "request": request]
+        if let due { message["due"] = due.timeIntervalSince1970 }
+        write(message)
+    }
+    private func restorePendingSchedule() {
+        guard let pendingSchedule else { return }
+        draft = draft.isEmpty ? pendingSchedule.text : pendingSchedule.text + "\n\n" + draft
+        attachments = pendingSchedule.attachments + attachments
+        self.pendingSchedule = nil
+    }
     func setRoute(_ choiceID: String) {
         guard !busy, teamRequest == nil, team?.enabled != true, let choice = models.first(where: { $0.id == choiceID }) else { return }
         configure(["choice": choice.id])
@@ -886,7 +967,7 @@ final class ChatModel: ObservableObject {
         for id in Array(sessions.keys) {
             withChat(id) {
                 let orphaned = runningProcessCount > 0
-                restorePendingSend(); setBusy(false); approval = nil
+                restorePendingSend(); restorePendingSchedule(); setBusy(false); approval = nil
                 resetInspector(clearSessions: true); notice = message
                 // Only an orderly worker shutdown is known to end them.
                 if orphaned { processesNotice = "Chat disconnected while background processes were running. They may still be running." }
@@ -1075,6 +1156,18 @@ final class ChatModel: ObservableObject {
             restorePendingSend(); notice = event["message"] as? String ?? "The update was not accepted."
             setBusy(event["busy"] as? Bool ?? false); interrupting = event["interrupting"] as? Bool ?? false
         case "notice": notice = event["message"] as? String ?? ""
+        case "scheduled":
+            // The chat's whole list replaces this copy. An answer to this
+            // window's own command settles it, and a refusal says why.
+            if let rows = try? payload([ChatScheduledMessage].self, "scheduled") { scheduled = rows }
+            let request = event["request"] as? String, refusal = event["notice"] as? String
+            if let pending = pendingSchedule, pending.request == request {
+                if refusal == nil { pendingSchedule = nil } else { restorePendingSchedule() }
+            }
+            if request != nil, request == scheduleRequest {
+                scheduleRequest = nil
+                if let refusal { notice = refusal }
+            }
         case "git_status":
             if (event["workspace"] as? String).map({ $0 == selected?.workspace }) ?? true { gitStatus = decode(ChatGitStatus.self, event["status"]) }
         case "git_overview", "git_pull_requests": consumeGitOverview(event)

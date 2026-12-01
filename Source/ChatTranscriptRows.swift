@@ -254,6 +254,15 @@ struct UserRow: View {
                     }
                 }
                 .modifier(ChatMessageCopy(text: entry.text, leading: true, inset: textStyle.scaled(9)))
+                if let due = entry.scheduledFor {
+                    HStack(spacing: textStyle.scaled(4)) {
+                        Image(systemName: "clock").font(textStyle.system(9.5, weight: .medium))
+                        Text(ChatScheduleTime.delivered(due, sent: entry.time)).font(textStyle.system(10.5))
+                    }
+                    .foregroundStyle(Semantic.secondaryInk).padding(.trailing, textStyle.scaled(4))
+                    .help(ChatSectionTime.help(due).map { "Scheduled for " + $0 } ?? "")
+                    .accessibilityElement(children: .combine)
+                }
             }
         }
         .accessibilityElement(children: .contain)

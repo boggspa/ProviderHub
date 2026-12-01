@@ -4,8 +4,15 @@ Choose **Chat with Model…** from the menu bar, or the chat button in the compa
 Hub window. Chat runs in its own native window alongside Claude and Codex, using
 the provider connections already configured in the Hub.
 
-The model button in the composer's toolbar selects the model/account and
-reasoning level; the header holds the workspace folder and branch. The compact
+The model chip in the composer's toolbar, beside the context ring and Send,
+selects the model/account and reasoning level; the header holds the workspace
+folder and branch. The chip shows the model's mark and name, its reasoning level
+while the toolbar has room, and a lightning glyph for a faster speed. Clicking it
+opens the roster picker: a strip of seats over the compact model picker, with one
+**Use model** button. One seat is the chat's own model; **+** adds a seat and
+makes the chat a [Team](chat-team.md), whose chip then shows each member's mark
+in one overlapping row. While a solo turn runs the chip is a plain label: the
+model changes once the chat is idle. The compact
 picker follows TaskWraith's provider rail, model list, and reasoning
 sidecar. It lists the union of models enabled in the launcher's Claude and
 Codex catalogues, deduplicated by route; it does not introduce another catalogue
@@ -120,6 +127,23 @@ Queued continuations keep their place, and members that already finished
 receive another contribution afterward. Running tools finish and record their
 real results. Use Stop to cancel the Team.
 
+To send a message later, type it, click the clock next to Send and pick a time:
+in 30 minutes, in an hour, this evening, tomorrow morning, or a date and time of
+your own. At that moment Provider Hub sends it exactly as if you had pressed Send
+then, starting a new turn if the chat is idle or arriving as an update if it is
+working (a Team picks it up at its next step). The composer clears as it does
+after Send, keeping the message's attachments and `@Name` tags with it. Scheduled
+messages wait in one slim line above the composer, with their count on the clock
+and a small clock on the chat in the sidebar; click either for the list, where
+each one can change time, be sent now or be cancelled, and **Edit** puts one back
+in an empty composer. Other messages, Stop, model changes and restarts leave them
+in place. One that cannot go yet says what it is waiting for; one that failed
+says why and waits until you change or send it. Provider Hub has to be running to
+send them: a message that falls due while it is quit or the Mac is asleep is sent
+as soon as it runs again, and quitting with messages waiting says so first. A
+delivered message carries **Scheduled 18:00** under it, with when it went if
+that was later. The iPhone and iPad companion has the same clock, line and list.
+
 **Turn time** in the composer's toolbar counts the active turn, including tool and
 approval waits. Steering and provider-request restarts keep the same clock;
 completion, failure or an acknowledged Stop resets it to `00:00`. Solo and Team
@@ -172,13 +196,15 @@ The right-hand **inspector** has four views, each using the whole pane:
   login; an Open GitHub link remains available if that CLI is absent or the
   lookup fails. Refresh reloads repository information without changing Git
   state or fetching a remote.
-- **Team** configures up to twelve persistent members, including the current
-  chat model. Each contributes once by default and may explicitly continue with
+- **Team** shows up to twelve persistent members, including the current
+  chat model; members are added, changed and removed from the model chip in
+  the composer, and a solo chat's Team view says so in one line. Each
+  contributes once by default and may explicitly continue with
   a next step. Members think and read in parallel through one attributed
   transcript, refreshed before every model round, with separate provider histories.
   Workspace changes and approvals queue one at a time. Stop, unfinished
   work and questions are visible in this pane. See [Team](chat-team.md).
-  **Edit** works while the Team runs. Each member changes at its next safe
+  The chip's roster picker works while the Team runs. Each member changes at its next safe
   boundary: a model request is cancelled, while a running tool finishes and
   records its result first. A replaced member keeps its place and resumes its
   work on the new model.
@@ -465,8 +491,8 @@ own processes does not. Each process runs in its own process group, so Stop
 sends SIGTERM to everything it started and SIGKILL three seconds later; when
 the command itself exits, anything it left in its group is ended too. A chat
 can have sixteen running at once, with 128 across all chats.
-Teams default to eight slots and can choose one to sixteen in **Team → Edit →
-Run settings → Background processes**. Saved Team settings retain their configured
+Teams default to eight slots and can choose one to sixteen in the model chip's
+**⋯ → Run settings… → Background processes**. Saved Team settings retain their configured
 process count; extra launches reserve capacity for
 active peers. Each member has an independent output cursor. Output is kept as a
 bounded tail in memory with no separate log file; output a tool call reports
@@ -596,7 +622,9 @@ schedules, connector catalogue or separate IDE.
 ## Implementation and verification
 
 `ChatWindow.swift`, `ChatComposerText.swift`, `ChatModelPicker.swift` and `ChatModel.swift` are the native window,
-composer text view, picker and local JSONL transport. `ChatTranscriptLayout.swift` decides what the transcript draws
+composer text view, Side Chat picker and local JSONL transport. `ChatRoster.swift` is the composer's model chip
+and the Mac side of the roster picker (`ChatSharedRosterPicker.swift`, shared with the iOS companion), and
+`ChatSchedule.swift` the scheduling clock, docked line and list. `ChatTranscriptLayout.swift` decides what the transcript draws
 (speaker blocks, folds, tool phrasing, source links and notices) without views,
 and `ChatTranscriptRows.swift` draws it. `chat_memory.py` provides transcript recall and source-linked decision
 notes. `ChatInspector.swift`, `ChatInspectorModel.swift` and
@@ -605,7 +633,7 @@ owns each conversation/tool loop and saved chats; `chat_sessions.py` hosts
 independent chat sessions in one process and routes events by chat identity.
 `chat_team.py` and
 `ChatTeam.swift` provide persistent membership, parallel contributions, queued
-workspace writes/approvals and roster UI.
+workspace writes/approvals and the Team's inspector view.
 `chat_agents.py` provides
 isolated delegates and memory-only Side Chats, and `chat_inspector.py` handles
 bounded Git inspection and explicit branch/worktree actions;

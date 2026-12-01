@@ -391,9 +391,27 @@ private struct ChatRailRow: View {
                     TimelineView(.everyMinute) { _ in
                         if let age = ChatRailTime.short(chat.updated) { Text(" · " + age).fixedSize() }
                     }
+                    scheduledMark
                 }.font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.padding(Self.insets).contentShape(Rectangle())
+    }
+
+    /// A small clock while the chat holds messages banked for later, with
+    /// their count once there are several. It never gives way, as the age does not.
+    @ViewBuilder private var scheduledMark: some View {
+        if let count = chat.scheduledCount, count > 0 {
+            // Without a next time, every one of them failed.
+            let next = chat.scheduledNext.map { " · next " + ChatScheduleTime.label(Date(timeIntervalSince1970: $0)) } ?? " · failed"
+            HStack(spacing: 2) {
+                Image(systemName: "clock").font(.system(size: 9.5, weight: .medium))
+                if count > 1 { Text("\(count)").monospacedDigit() }
+            }
+            .padding(.leading, 6).fixedSize()
+            .help("\(count) scheduled" + next)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(count) scheduled" + next)
+        }
     }
 
     @ViewBuilder private func mark(_ route: ChatRoute?) -> some View {
@@ -440,38 +458,5 @@ private struct ChatRailBacking: ViewModifier {
                 .fill(selected ? Semantic.selection : hovering ? Semantic.raisedSurface : Color.clear))
             .onHover { hovering = $0 }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
-    }
-}
-
-/// A chat's age as the rail writes it: now, 5m, 1h, 3d, 2w, then the day and
-/// month, and the month and year once the day alone would be ambiguous.
-enum ChatRailTime {
-    private static let timestamp = ISO8601DateFormatter()
-    private static let fractionalTimestamp: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
-    private static func calendar(_ template: String) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.setLocalizedDateFormatFromTemplate(template)
-        return formatter
-    }
-    private static let day = calendar("dMMM"), month = calendar("MMMyyyy")
-
-    static func short(_ stamp: String, now: Date = Date()) -> String? {
-        (timestamp.date(from: stamp) ?? fractionalTimestamp.date(from: stamp)).map { short($0, now: now) }
-    }
-    static func short(_ date: Date, now: Date = Date()) -> String {
-        // A working chat saves every few seconds, and a save can land a
-        // moment ahead of this clock; both read as now rather than jitter.
-        let minutes = Int(now.timeIntervalSince(date) / 60)
-        if minutes < 1 { return "now" }
-        if minutes < 60 { return "\(minutes)m" }
-        if minutes < 24 * 60 { return "\(minutes / 60)h" }
-        let days = minutes / (24 * 60)
-        if days < 7 { return "\(days)d" }
-        if days < 30 { return "\(days / 7)w" }
-        return (days < 335 ? day : month).string(from: date)
     }
 }

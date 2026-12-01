@@ -2,8 +2,15 @@
 
 Team lets up to twelve model/account choices contribute to one Chat transcript,
 including the current chat model.
-Open **Team** in the inspector, choose **Set up**, and pick names, models,
-reasoning efforts and optional responsibilities. The first member takes the
+To start one, click the model chip in the composer, beside Send, and press **+**
+in its roster picker. Each seat has a name, a model, a reasoning effort and an
+optional responsibility; a new seat is named after its model (numbered when that
+name is taken) until you type a name of your own, and only models that can use
+tools are offered. **Start Team** saves the roster. The picker's **⋯** menu holds
+**Run settings…**, **Team presets** (save, apply and delete, kept on the device
+that saved them) and **Turn Team off**. While a Team runs, its chip shows one
+overlapping provider mark per member, the working ones ringed in their accent.
+The iPhone and iPad companion opens the same picker from the same chip. The first member takes the
 place of the chat's current model. There is no separate coordinator model or
 extra inference request to manage the queue. Membership is saved with the chat.
 
@@ -187,8 +194,11 @@ Changing a member's model, account connection, effort, responsibility or
 workspace archives that member's prior private history and starts a fresh
 portable context. Rename-only changes retain it. If a connection or workspace
 changes underneath a saved roster, Team asks for reconfiguration before running.
-Turning Team off retains the visible transcript and resumes solo mode from its
-attributed public record. Normal model switching is available again in solo mode.
+Turning Team off (from the picker's **⋯** menu, or by removing every seat but
+one, which leaves the chat on that seat's model) retains the visible transcript
+and resumes solo mode from its attributed public record. Normal model switching
+is available again in solo mode, and the roster is kept: the solo picker offers
+**Restore Team · N** to bring it back.
 
 ## Blackboard
 
@@ -410,7 +420,8 @@ Team members cannot recursively delegate or add members.
 Background processes retain member attribution in the shared Processes tab.
 The Team's running-process ceiling is configurable from one to sixteen (default
 eight), within the host-wide maximum of 128 across all chats. Existing Teams keep
-their saved allowance until you change **Background processes** in the Team editor.
+their saved allowance until you change **Background processes** in the roster picker's
+**Run settings…**.
 Extra launches preserve a first
 slot for active peers where capacity permits. Each member has its own output
 cursor, so one member reading a process cannot consume another's unread output.
@@ -442,11 +453,13 @@ steering errors still surface normally.
 
 ## Editing a running Team
 
-**Edit** stays available while the Team works. You can change a member's
+The model chip still opens the roster picker while the Team works; its footer
+says that changes land at each member's next safe point, and **Save Team**
+applies them. You can change a member's
 model/account, effort, name and responsibility, remove a member, add one within
 the member cap, and change run settings. A finite running time or token limit
 can be reduced but cannot be increased or removed; measured usage and elapsed
-time are not reset. Team cannot be turned off mid-run;
+time are not reset. Team cannot be turned off, or cut to one seat, mid-run;
 Stop it first.
 
 The roster is accepted at once, and each member changes at its own safe

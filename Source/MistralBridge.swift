@@ -1875,6 +1875,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if model.activeRequests > 0 || model.busy || model.chatWorking || chatModel.hasActiveWork {
             model.tell("Wait for the current operation to finish before quitting.", error: true); showWindow(); return .terminateCancel
         }
+        // Chat's worker runs inside Provider Hub, so nothing banked for later
+        // is sent while it is quit. An update's restart comes straight back.
+        let banked = chatModel.chats.reduce(0) { $0 + ($1.scheduledCount ?? 0) }
+        if banked > 0, !HubUpdater.shared.restartRequested, !UserDefaults.standard.bool(forKey: "chatScheduledQuitNoteHidden") {
+            let alert = NSAlert()
+            alert.messageText = banked == 1 ? "A scheduled message is waiting" : "\(banked) scheduled messages are waiting"
+            alert.informativeText = "Provider Hub sends scheduled messages only while it is running. One that falls due while it is quit is sent as soon as it opens again."
+            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Keep Open")
+            alert.showsSuppressionButton = true
+            let answer = alert.runModal()
+            if alert.suppressionButton?.state == .on { UserDefaults.standard.set(true, forKey: "chatScheduledQuitNoteHidden") }
+            if answer != .alertFirstButtonReturn { return .terminateCancel }
+        }
         model.shuttingDown = true
         chatModel.shutdown()
         Task {
