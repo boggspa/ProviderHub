@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import XCTest
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 /// Colour codes as Codex Desktop finds them, and swatches that leave the
 /// text itself untouched.

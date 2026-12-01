@@ -55,6 +55,9 @@ public final class RemoteChannel {
     let bootstrap: RemoteBootstrap
     let identity: Curve25519.Signing.PrivateKey
     let deviceName: String
+    /// Wire role announced in clientHello. "mac-remote" is a Mac running
+    /// Provider Hub Remote; like the phone it executes nothing.
+    let role: String
     let ephemeral = Curve25519.KeyAgreement.PrivateKey()
     let nonce = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
     var transcript: Data?
@@ -66,14 +69,15 @@ public final class RemoteChannel {
     public private(set) var confirmCode: String?
     public var emit: (([String: Any]) throws -> Void)?
     public var onMessage: (([String: Any]) throws -> Void)?
-    public init(bootstrap: RemoteBootstrap, identity: Curve25519.Signing.PrivateKey, deviceName: String = "iPhone / iPad") {
+    public init(bootstrap: RemoteBootstrap, identity: Curve25519.Signing.PrivateKey, deviceName: String = "iPhone / iPad", role: String = "iphone") {
         self.bootstrap = bootstrap
         self.identity = identity
         self.deviceName = String(deviceName.prefix(60))
+        self.role = role == "mac-remote" ? "mac-remote" : "iphone"
     }
     public func start() throws {
         try emit?(["t": "clientHello", "protocol": RemoteE2EE.protocolName,
-                   "sessionId": bootstrap.sessionId, "role": "iphone",
+                   "sessionId": bootstrap.sessionId, "role": role,
                    "ephemeralPubKey": ephemeral.publicKey.rawRepresentation.base64EncodedString(),
                    "nonce": nonce.base64EncodedString()])
     }
@@ -139,6 +143,12 @@ public final class RemoteConnection: CompanionTransport {
     private var generation = UUID()
     public var onMessage: (([String: Any]) -> Void)?
     public var onStatus: ((String, String?) -> Void)?
+    /// Raw NWConnection state transitions, for diagnostics ("ready", "waiting", ...).
+    public var onState: ((String) -> Void)?
+    /// Wire role for the next connection; Provider Hub Remote sets "mac-remote".
+    public var deviceRole = "iphone"
+    /// Overrides the auto-detected device name sent during pairing.
+    public var deviceNameOverride: String?
     public init() {}
     private func identity() throws -> Curve25519.Signing.PrivateKey {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
@@ -152,7 +162,11 @@ public final class RemoteConnection: CompanionTransport {
         let key = Curve25519.Signing.PrivateKey()
         var write = query
         write[kSecValueData as String] = key.rawRepresentation
+        #if canImport(UIKit)
         write[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #else
+        write[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        #endif
         guard SecItemAdd(write as CFDictionary, nil) == errSecSuccess else { throw RemoteProtocolError.rejected }
         return key
     }
@@ -170,11 +184,11 @@ public final class RemoteConnection: CompanionTransport {
         let current = generation
         buffer.removeAll()
         #if canImport(UIKit)
-        let deviceName = UIDevice.current.model
+        let deviceName = deviceNameOverride ?? UIDevice.current.model
         #else
-        let deviceName = "Mac companion"
+        let deviceName = deviceNameOverride ?? Host.current().localizedName ?? "Mac companion"
         #endif
-        let channel = RemoteChannel(bootstrap: bootstrap, identity: identity, deviceName: deviceName)
+        let channel = RemoteChannel(bootstrap: bootstrap, identity: identity, deviceName: deviceName, role: deviceRole)
         self.channel = channel
         let tcp = NWProtocolTCP.Options()
         tcp.connectionTimeout = 15
@@ -196,6 +210,7 @@ public final class RemoteConnection: CompanionTransport {
         channel.onMessage = { [weak self] message in self?.onMessage?(message) }
         connection.stateUpdateHandler = { [weak self] state in
             guard let self, self.generation == current else { return }
+            self.onState?(String(describing: state))
             switch state {
             case .ready:
                 do { try channel.start(); self.read(connection, current: current) }

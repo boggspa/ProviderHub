@@ -1,1 +1,1 @@
-../Packages/ProviderHubRemote/Sources/ProviderHubRemote/ChatTranscriptLayout.swift
+../Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/ChatTranscriptLayout.swift

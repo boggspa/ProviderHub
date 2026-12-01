@@ -1,13 +1,13 @@
 import Foundation
 
 /// The Team editor and its Apply button use the same validation result.
-enum CompanionTeamValidation {
-    static let maxMembers = 12
-    static let contextPresets = [16000, 32000, 64000, 120000, 128000, 200000, 325000, 500000, 650000, 1000000, 2000000]
+public enum CompanionTeamValidation {
+    public static let maxMembers = 12
+    public static let contextPresets = [16000, 32000, 64000, 120000, 128000, 200000, 325000, 500000, 650000, 1000000, 2000000]
     // Match ChatTeamExecution.maxProcesses and the host's MAX_PROCESSES.
-    static let processRange = 1...16
+    public static let processRange = 1...16
 
-    static func message(rows: [RemoteValue], context: String, processes: String,
+    public static func message(rows: [RemoteValue], context: String, processes: String,
                         minutes: String, tokens: String) -> String? {
         guard !rows.isEmpty else { return "Add at least one Team member." }
         guard rows.count <= maxMembers else { return "A Team can have at most \(maxMembers) members." }

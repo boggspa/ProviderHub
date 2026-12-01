@@ -7,7 +7,7 @@ import Foundation
 
 /// What the outline needs from a recorded entry. ChatEntry conforms in the
 /// app; tests supply a small record of their own.
-protocol ChatTranscriptItem {
+public protocol ChatTranscriptItem {
     var id: String { get }
     var time: Double? { get }
     var kind: String { get }
@@ -26,30 +26,30 @@ protocol ChatTranscriptItem {
 }
 
 extension ChatTranscriptItem {
-    var isError: Bool { false }
-    var time: Double? { nil }
-    var changedFiles: [String] { [] }
-    var isHiddenReaction: Bool { kind == "tool" && tool == "react_to_message" && !isError }
+    public var isError: Bool { false }
+    public var time: Double? { nil }
+    public var changedFiles: [String] { [] }
+    public var isHiddenReaction: Bool { kind == "tool" && tool == "react_to_message" && !isError }
 }
 
 /// The visible attribution for one emoji, in the message's recorded arrival
 /// order. Keep the first reactor on the chip and everyone in its help text.
-struct ChatReactionCluster: Identifiable {
-    var emoji: String
-    var names: [String]
-    var mine: Bool
-    var id: String { emoji }
-    var label: String {
+public struct ChatReactionCluster: Identifiable {
+    public var emoji: String
+    public var names: [String]
+    public var mine: Bool
+    public var id: String { emoji }
+    public var label: String {
         let first = names.first ?? "Team member"
         return names.count > 1 ? first + " + \(names.count - 1) more" : first
     }
-    var caption: String {
+    public var caption: String {
         let who = names.count <= 2 ? names.joined(separator: " and ")
             : names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
         return who + " reacted " + emoji
     }
 
-    static func group(_ reactions: [(emoji: String, author: String, name: String)]) -> [Self] {
+    public static func group(_ reactions: [(emoji: String, author: String, name: String)]) -> [Self] {
         var result: [Self] = []
         for reaction in reactions {
             let recordedName = reaction.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -67,8 +67,8 @@ struct ChatReactionCluster: Identifiable {
 }
 
 /// Recorded wall-clock time only; legacy rows deliberately have no label.
-enum ChatSectionTime {
-    static func label(_ time: Double?, now: Date = Date(), calendar: Calendar = .current) -> String? {
+public enum ChatSectionTime {
+    public static func label(_ time: Double?, now: Date = Date(), calendar: Calendar = .current) -> String? {
         guard let time, time.isFinite else { return nil }
         let date = Date(timeIntervalSince1970: time)
         let format = DateFormatter()
@@ -77,7 +77,7 @@ enum ChatSectionTime {
         format.dateFormat = calendar.isDate(date, inSameDayAs: now) ? "HH:mm" : "d MMM yyyy HH:mm"
         return format.string(from: date)
     }
-    static func help(_ time: Double?) -> String? {
+    public static func help(_ time: Double?) -> String? {
         guard let time, time.isFinite else { return nil }
         let format = DateFormatter()
         format.dateStyle = .full; format.timeStyle = .long
@@ -92,8 +92,8 @@ enum ChatSectionTime {
 /// unless it is the live reply; a run of local tool rows folds into one
 /// "Worked" disclosure; and routine notices that only described housekeeping
 /// stay out of the way.
-struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
-    enum Content {
+public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
+    public enum Content {
         /// The header for a speaker block; the item is the block's first record.
         case speaker(Item)
         case entry(Item)
@@ -103,15 +103,15 @@ struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
         case changes([Item])
     }
     /// The space above a row: wide between speakers, tight inside a block.
-    enum Spacing: Equatable { case none, speaker, header, item }
+    public enum Spacing: Equatable { case none, speaker, header, item }
 
-    let content: Content
-    let spacing: Spacing
+    public let content: Content
+    public let spacing: Spacing
     /// The speaker block this row follows, so a notice can say whose
     /// checkpoint it records. Nil when no speaker came before it.
-    let previousSpeaker: Item?
+    public let previousSpeaker: Item?
 
-    var id: String {
+    public var id: String {
         switch content {
         case .speaker(let item): return "speaker-" + item.id
         case .entry(let item): return item.id
@@ -119,14 +119,14 @@ struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
         case .changes(let items): return "changes-" + (items.first?.id ?? "")
         }
     }
-    var isSpeaker: Bool { if case .speaker = content { return true }; return false }
+    public var isSpeaker: Bool { if case .speaker = content { return true }; return false }
 
-    static var minimumFold: Int { 3 }
-    static func foldID(_ items: [Item]) -> String { "fold-" + (items.first?.id ?? "") }
+    public static var minimumFold: Int { 3 }
+    public static func foldID(_ items: [Item]) -> String { "fold-" + (items.first?.id ?? "") }
 
     /// Paging may cut into a member section. Keep its header with the visible
     /// tail so the first message still has an author and its recorded time.
-    static func visibleTail(_ segments: [Self], limit: Int, liveEntryIDs: Set<String> = []) -> [Self] {
+    public static func visibleTail(_ segments: [Self], limit: Int, liveEntryIDs: Set<String> = []) -> [Self] {
         let start = max(0, segments.count - max(1, limit))
         // A member's new activity can join a section above the paged tail.
         // Include only its live segment and author header, not the entire
@@ -160,7 +160,7 @@ struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
     /// rather than paging everything below it in: `before` segments above
     /// the target and `after` below. A window that reaches the bottom is the
     /// tail, live rows included.
-    static func visibleWindow(_ segments: [Self], around anchor: Int, before: Int, after: Int,
+    public static func visibleWindow(_ segments: [Self], around anchor: Int, before: Int, after: Int,
                               liveEntryIDs: Set<String> = []) -> (segments: [Self], hasEarlier: Bool, hasLater: Bool) {
         let anchor = min(max(0, anchor), max(0, segments.count - 1))
         let start = max(0, anchor - max(0, before))
@@ -213,7 +213,7 @@ struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
     }
 
     /// `open` says the last turn is still being worked, so its close-out waits.
-    static func outline(_ items: [Item], open: Bool = false, isLive: (Item) -> Bool) -> [ChatTranscriptSegment] {
+    public static func outline(_ items: [Item], open: Bool = false, isLive: (Item) -> Bool) -> [ChatTranscriptSegment] {
         // Hide successful reactions before grouping, so a reaction
         // never creates a speaker header, reorders peers, or pads a tool fold.
         // Their records remain available to the runtime and saved history;
@@ -284,12 +284,45 @@ struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
     }
 }
 
-/// Added/removed counts from recorded patches; headers never count as edits.
-struct ChatPatchStats: Equatable {
-    var added = 0
-    var removed = 0
+/// The fixed patterns this file reads the host's own phrasing with. Swift's
+/// Regex needs macOS 13; the old-Mac remote runs on macOS 11, so these are
+/// NSRegularExpression, compiled once.
+struct ChatLayoutPattern {
+    static let read = ChatLayoutPattern(#"^Read (.+) \(line (\d+), limit (\d+)\)$"#)
+    static let search = ChatLayoutPattern(#"^Search (.+) for (.+) \(glob (.+)\)$"#)
+    static let todo = ChatLayoutPattern(#"^- \[(pending|in_progress|completed)(?: by (.+?))?\] ([A-Za-z0-9][A-Za-z0-9_.-]*): (.+)$"#)
+    static let sourceLink = ChatLayoutPattern(#"\[((?:\\.|[^\]\\])*)\]\(<([^<>\s]+)>\)"#)
 
-    static func count(_ text: String) -> ChatPatchStats? {
+    private let regex: NSRegularExpression
+    private init(_ pattern: String) { regex = try! NSRegularExpression(pattern: pattern) }
+
+    /// Capture groups of the first match; a group that took no part is "".
+    func groups(in text: String) -> [String]? {
+        match(text, from: text.startIndex, anchored: false)?.groups
+    }
+
+    /// A match that must begin exactly at `start`, and where it ends.
+    func prefix(of text: String, from start: String.Index) -> (groups: [String], end: String.Index)? {
+        match(text, from: start, anchored: true)
+    }
+
+    private func match(_ text: String, from start: String.Index, anchored: Bool) -> (groups: [String], end: String.Index)? {
+        guard let found = regex.firstMatch(in: text, options: anchored ? [.anchored] : [], range: NSRange(start..., in: text)),
+              let range = Range(found.range, in: text) else { return nil }
+        let groups = (1..<found.numberOfRanges).map { index in
+            Range(found.range(at: index), in: text).map { String(text[$0]) } ?? ""
+        }
+        return (groups, range.upperBound)
+    }
+}
+
+/// Added/removed counts from recorded patches; headers never count as edits.
+public struct ChatPatchStats: Equatable {
+    public init(added: Int = 0, removed: Int = 0) { self.added = added; self.removed = removed }
+    public var added = 0
+    public var removed = 0
+
+    public static func count(_ text: String) -> ChatPatchStats? {
         var stats = ChatPatchStats()
         var isPatch = false
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -299,22 +332,22 @@ struct ChatPatchStats: Equatable {
         return isPatch && stats.added + stats.removed > 0 ? stats : nil
     }
 
-    static func + (lhs: ChatPatchStats, rhs: ChatPatchStats) -> ChatPatchStats {
+    public static func + (lhs: ChatPatchStats, rhs: ChatPatchStats) -> ChatPatchStats {
         ChatPatchStats(added: lhs.added + rhs.added, removed: lhs.removed + rhs.removed)
     }
 }
 
 /// Shared summary of the exact records in a folded tool run. Keep glyph order,
 /// counts, failures and the latest step identical on both shells.
-struct ChatToolFoldSummary: Equatable {
-    var glyphs: [String]
-    var activity: String
-    var files: Int
-    var stats: ChatPatchStats?
-    var failed: Bool
-    var latest: String
+public struct ChatToolFoldSummary: Equatable {
+    public var glyphs: [String]
+    public var activity: String
+    public var files: Int
+    public var stats: ChatPatchStats?
+    public var failed: Bool
+    public var latest: String
 
-    static func collect<Item: ChatTranscriptItem>(_ items: [Item]) -> Self {
+    public static func collect<Item: ChatTranscriptItem>(_ items: [Item]) -> Self {
         var glyphs: [String] = []
         for item in items {
             let glyph = ChatToolDisplay.glyph(item.tool)
@@ -338,20 +371,23 @@ struct ChatToolFoldSummary: Equatable {
 /// one row per file, in first-touched order, with the members who changed it,
 /// its line counts and its diff sections. Edits made through shell commands
 /// are not seen here; the Changes tab reads the workspace itself.
-struct ChatTurnChanges: Equatable {
-    struct File: Equatable, Identifiable {
-        var path: String
-        var members: [String] = []
-        var added = 0
-        var removed = 0
-        var diff = ""
-        var id: String { path }
+public struct ChatTurnChanges: Equatable {
+    public struct File: Equatable, Identifiable {
+        public var path: String
+        public var members: [String] = []
+        public var added = 0
+        public var removed = 0
+        public var diff = ""
+        public var id: String { path }
+        public init(path: String, members: [String] = [], added: Int = 0, removed: Int = 0, diff: String = "") {
+            self.path = path; self.members = members; self.added = added; self.removed = removed; self.diff = diff
+        }
     }
-    var files: [File] = []
-    var added: Int { files.reduce(0) { $0 + $1.added } }
-    var removed: Int { files.reduce(0) { $0 + $1.removed } }
+    public var files: [File] = []
+    public var added: Int { files.reduce(0) { $0 + $1.added } }
+    public var removed: Int { files.reduce(0) { $0 + $1.removed } }
 
-    static func collect<Item: ChatTranscriptItem>(_ items: [Item]) -> ChatTurnChanges {
+    public static func collect<Item: ChatTranscriptItem>(_ items: [Item]) -> ChatTurnChanges {
         var result = ChatTurnChanges()
         func index(_ path: String) -> Int {
             if let found = result.files.firstIndex(where: { $0.path == path }) { return found }
@@ -375,7 +411,7 @@ struct ChatTurnChanges: Equatable {
 
     /// Splits apply_patch's unified diff ("--- a/x" then "+++ b/x" per file)
     /// into per-file sections. A deleted file is named by its "--- a/" line.
-    static func sections(_ diff: String) -> [(path: String, text: String, added: Int, removed: Int)] {
+    public static func sections(_ diff: String) -> [(path: String, text: String, added: Int, removed: Int)] {
         var result: [(path: String, text: String, added: Int, removed: Int)] = []
         let lines = diff.split(separator: "\n", omittingEmptySubsequences: false)
         func name(_ line: Substring, _ marker: String) -> String? {
@@ -406,16 +442,19 @@ struct ChatTurnChanges: Equatable {
 /// what it acted on, and any quieter context. The runtime's summaries are
 /// written for approval prompts ("Run in /path:\ncommand"), so the row
 /// leads with the command instead of the folder every call shares.
-struct ChatToolDisplay: Equatable {
-    var verb: String
-    var subject: String = ""
+public struct ChatToolDisplay: Equatable {
+    public var verb: String
+    public var subject: String = ""
     /// Commands and search patterns draw monospaced.
-    var code = false
-    var context: String = ""
+    public var code = false
+    public var context: String = ""
     /// The complete command for a shell row, shown above its output.
-    var command: String?
+    public var command: String?
+    public init(verb: String, subject: String = "", code: Bool = false, context: String = "", command: String? = nil) {
+        self.verb = verb; self.subject = subject; self.code = code; self.context = context; self.command = command
+    }
 
-    static func describe(tool: String?, summary: String?, live: Bool = false) -> ChatToolDisplay {
+    public static func describe(tool: String?, summary: String?, live: Bool = false) -> ChatToolDisplay {
         let name = tool ?? "tool"
         let summary = summary ?? ""
         func verb(_ done: String, _ doing: String) -> String { live ? doing : done }
@@ -447,19 +486,19 @@ struct ChatToolDisplay: Equatable {
             if kinds == ["Delete"] { return ChatToolDisplay(verb: verb("Deleted", "Deleting"), subject: shown) }
             return ChatToolDisplay(verb: verb("Edited", "Editing"), subject: shown)
         case "read_file":
-            if let match = summary.firstMatch(of: #/^Read (.+) \(line (\d+), limit (\d+)\)$/#),
-               let line = Int(match.2), let limit = Int(match.3) {
-                return ChatToolDisplay(verb: verb("Read", "Reading"), subject: String(match.1),
+            if let match = ChatLayoutPattern.read.groups(in: summary),
+               let line = Int(match[1]), let limit = Int(match[2]) {
+                return ChatToolDisplay(verb: verb("Read", "Reading"), subject: match[0],
                                        context: line > 1 ? "lines \(line)–\(line + max(0, limit - 1))" : "")
             }
             return fallback(verb("Read a file", "Reading a file"), name, summary)
         case "search_files":
-            if let match = summary.firstMatch(of: #/^Search (.+) for (.+) \(glob (.+)\)$/#) {
-                var pattern = String(match.2)
+            if let match = ChatLayoutPattern.search.groups(in: summary) {
+                var pattern = match[1]
                 if pattern.count >= 2, let quote = pattern.first, quote == "'" || quote == "\"", pattern.last == quote {
                     pattern = String(pattern.dropFirst().dropLast())
                 }
-                let path = String(match.1), glob = String(match.3)
+                let path = match[0], glob = match[2]
                 var context = path == "." ? "" : "in " + path
                 if glob != "*" { context += (context.isEmpty ? "" : " · ") + glob }
                 return ChatToolDisplay(verb: verb("Searched for", "Searching for"), subject: pattern, code: true, context: context)
@@ -504,7 +543,7 @@ struct ChatToolDisplay: Equatable {
     }
 
     /// The glyph a tool draws in its row and in a fold's header.
-    static func glyph(_ tool: String?) -> String {
+    public static func glyph(_ tool: String?) -> String {
         switch tool {
         case "run_shell": return "run_shell"
         case "apply_patch": return "apply_patch"
@@ -521,7 +560,7 @@ struct ChatToolDisplay: Equatable {
 
     /// "4 commands, 2 edits, 3 reads": what a folded run did, by kind, in the
     /// order kinds first appear.
-    static func activity(_ tools: [String?]) -> String {
+    public static func activity(_ tools: [String?]) -> String {
         let nouns: [String: (String, String)] = [
             "run_shell": ("command", "commands"), "apply_patch": ("edit", "edits"), "read_file": ("read", "reads"),
             "search_files": ("search", "searches"), "web_search": ("web search", "web searches"),
@@ -541,29 +580,32 @@ struct ChatToolDisplay: Equatable {
 }
 
 /// One to-do as the to-do tools and both inspectors show it.
-struct ChatTodoItem: Equatable, Identifiable {
-    enum Status: String { case pending, inProgress = "in_progress", completed }
-    var id: String
-    var content: String
-    var status: Status
+public struct ChatTodoItem: Equatable, Identifiable {
+    public enum Status: String { case pending, inProgress = "in_progress", completed }
+    public var id: String
+    public var content: String
+    public var status: Status
     /// Who claimed or finished a shared item; empty in a lane's own list.
-    var owner = ""
+    public var owner = ""
+    public init(id: String, content: String, status: Status, owner: String = "") {
+        self.id = id; self.content = content; self.status = status; self.owner = owner
+    }
 }
 
 /// The checklist a to-do tool result carries. The host writes one line per
 /// item, "- [status] id: content", or "- [status by Owner] …" in the shared
 /// list; the row draws those lines as a checklist instead of raw text.
-enum ChatTodoChecklist {
-    static func parse(_ text: String) -> [ChatTodoItem]? {
-        let pattern = #/^- \[(pending|in_progress|completed)(?: by (.+?))?\] ([A-Za-z0-9][A-Za-z0-9_.-]*): (.+)$/#
+public enum ChatTodoChecklist {
+    public static func parse(_ text: String) -> [ChatTodoItem]? {
         let items = text.split(separator: "\n").compactMap { line -> ChatTodoItem? in
-            guard let match = String(line).wholeMatch(of: pattern), let status = ChatTodoItem.Status(rawValue: String(match.1)) else { return nil }
-            return ChatTodoItem(id: String(match.3), content: String(match.4), status: status, owner: match.2.map(String.init) ?? "")
+            guard let match = ChatLayoutPattern.todo.groups(in: String(line)),
+                  let status = ChatTodoItem.Status(rawValue: match[0]) else { return nil }
+            return ChatTodoItem(id: match[2], content: match[3], status: status, owner: match[1])
         }
         return items.isEmpty ? nil : items
     }
 
-    static func progress(_ items: [ChatTodoItem]) -> (done: Int, total: Int) {
+    public static func progress(_ items: [ChatTodoItem]) -> (done: Int, total: Int) {
         (items.filter { $0.status == .completed }.count, items.count)
     }
 }
@@ -571,38 +613,38 @@ enum ChatTodoChecklist {
 /// Source links the runtime appends to a reply as a final "Sources:" line.
 /// The row draws them as a compact disclosure; the saved and copied text
 /// keeps the line exactly as written.
-enum ChatReplySources {
-    struct Link: Equatable, Identifiable {
-        var title: String
-        var url: String
-        var host: String
-        var id: String { url }
+public enum ChatReplySources {
+    public struct Link: Equatable, Identifiable {
+        public var title: String
+        public var url: String
+        public var host: String
+        public var id: String { url }
     }
 
-    static let marker = "Sources: "
+    public static let marker = "Sources: "
 
-    static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    public static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     /// The reply body and its links. Anything that is not exactly the
     /// runtime's link list stays in the body, so prose that happens to say
     /// "Sources:" is never hidden.
-    static func split(_ text: String) -> (body: String, links: [Link]) {
+    public static func split(_ text: String) -> (body: String, links: [Link]) {
         let range: Range<String.Index>
         if let found = text.range(of: "\n\n" + marker, options: .backwards) { range = found }
         else if text.hasPrefix(marker) { range = text.startIndex..<text.index(text.startIndex, offsetBy: marker.count) }
         else { return (text, []) }
-        let list = text[range.upperBound...]
+        let list = String(text[range.upperBound...])
         var links: [Link] = []
-        var rest = Substring(list)
-        let pattern = #/\[((?:\\.|[^\]\\])*)\]\(<([^<>\s]+)>\)/#
-        while !rest.isEmpty {
-            guard let match = rest.prefixMatch(of: pattern) else { return (text, []) }
-            let url = String(match.2)
+        var cursor = list.startIndex
+        while cursor < list.endIndex {
+            guard let found = ChatLayoutPattern.sourceLink.prefix(of: list, from: cursor) else { return (text, []) }
+            let url = found.groups[1]
             guard let parsed = URL(string: url), let host = parsed.host, ["http", "https"].contains(parsed.scheme ?? "") else { return (text, []) }
-            let title = String(match.1).replacingOccurrences(of: #"\\([\\\[\]])"#, with: "$1", options: .regularExpression)
+            let title = found.groups[0].replacingOccurrences(of: #"\\([\\\[\]])"#, with: "$1", options: .regularExpression)
             links.append(Link(title: title, url: url, host: host.hasPrefix("www.") ? String(host.dropFirst(4)) : host))
-            rest = rest[match.range.upperBound...]
-            if rest.hasPrefix(", ") { rest = rest.dropFirst(2) } else if !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return (text, []) } else { break }
+            cursor = found.end
+            let rest = list[cursor...]
+            if rest.hasPrefix(", ") { cursor = list.index(cursor, offsetBy: 2) } else if !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return (text, []) } else { break }
         }
         guard !links.isEmpty else { return (text, []) }
         return (String(text[..<range.lowerBound]), links)
@@ -615,18 +657,18 @@ enum ChatReplySources {
 /// or finished as planned. The member's sign-off says the same, and the
 /// turn's close-out table carries what changed. A member whose requests kept
 /// failing gets one red line that expands to the attempts.
-enum ChatNotice {
-    enum Style: Equatable { case hidden, checkpoint, divider, failure }
+public enum ChatNotice {
+    public enum Style: Equatable { case hidden, checkpoint, divider, failure }
 
     /// Saved by earlier builds on nearly every round of a long turn. The
     /// runtime no longer writes it; older chats still contain it.
-    static let contextTrimmed = "Older model context trimmed. The full visible transcript is kept."
-    static let checkpointPrefix = "Team contribution checkpoint reached."
-    static let turnCheckpointPrefix = "Turn checkpoint reached."
-    static let routineCheckpoints = ["resume after other members", "finished its contribution"]
-    static let failurePrefix = "Team member stopped after "
+    public static let contextTrimmed = "Older model context trimmed. The full visible transcript is kept."
+    public static let checkpointPrefix = "Team contribution checkpoint reached."
+    public static let turnCheckpointPrefix = "Turn checkpoint reached."
+    public static let routineCheckpoints = ["resume after other members", "finished its contribution"]
+    public static let failurePrefix = "Team member stopped after "
 
-    static func style(_ text: String) -> Style {
+    public static func style(_ text: String) -> Style {
         if text.hasPrefix(failurePrefix) { return .failure }
         if text == contextTrimmed { return .hidden }
         if text.hasPrefix(checkpointPrefix), routineCheckpoints.contains(where: text.contains) { return .hidden }
@@ -634,7 +676,7 @@ enum ChatNotice {
         return .divider
     }
 
-    static func failureLine(_ text: String, member: String?) -> String {
+    public static func failureLine(_ text: String, member: String?) -> String {
         guard text.hasPrefix(failurePrefix), let member else { return text }
         return member + " stopped after " + text.dropFirst(failurePrefix.count)
     }
@@ -642,7 +684,7 @@ enum ChatNotice {
     /// "Sol reached a checkpoint · round budget used · continues after the
     /// other members". Known runtime wording maps to short phrases; anything
     /// else is kept as written so a new outcome is never lost.
-    static func checkpointLine(_ text: String, member: String?) -> String {
+    public static func checkpointLine(_ text: String, member: String?) -> String {
         let prefix = [checkpointPrefix, turnCheckpointPrefix].first { text.hasPrefix($0) } ?? ""
         let rest = text.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
         var parts: [String] = []

@@ -1,48 +1,5 @@
 import Foundation
 
-/// JSON values for the versioned, presentation-only inspector protocol.
-public enum RemoteValue: Codable, Equatable, Hashable {
-    case object([String: RemoteValue]), array([RemoteValue]), string(String), number(Double), bool(Bool), null
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.singleValueContainer()
-        if c.decodeNil() { self = .null }
-        else if let v = try? c.decode(Bool.self) { self = .bool(v) }
-        else if let v = try? c.decode(String.self) { self = .string(v) }
-        else if let v = try? c.decode(Double.self) { self = .number(v) }
-        else if let v = try? c.decode([RemoteValue].self) { self = .array(v) }
-        else { self = .object(try c.decode([String: RemoteValue].self)) }
-    }
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.singleValueContainer()
-        switch self {
-        case .object(let v): try c.encode(v)
-        case .array(let v): try c.encode(v)
-        case .string(let v): try c.encode(v)
-        case .number(let v): try c.encode(v)
-        case .bool(let v): try c.encode(v)
-        case .null: try c.encodeNil()
-        }
-    }
-    public subscript(_ key: String) -> RemoteValue { object[key] ?? .null }
-    public var object: [String: RemoteValue] { if case .object(let v) = self { return v }; return [:] }
-    public var rows: [RemoteValue] { if case .array(let v) = self { return v }; return [] }
-    public var text: String { if case .string(let v) = self { return v }; return "" }
-    public var flag: Bool { if case .bool(let v) = self { return v }; return false }
-    public var int: Int { if case .number(let v) = self, v.isFinite, abs(v) < Double(Int.max) { return Int(v) }; return 0 }
-    var optionalInt: Int? { if case .number(let v) = self, v.isFinite, abs(v) < Double(Int.max) { return Int(v) }; return nil }
-}
-
-public enum RemoteInspectorTab: String, CaseIterable, Identifiable {
-    case changes, agents, side, processes, browser
-    public var id: String { rawValue }
-    public var title: String {
-        switch self { case .changes: return "Changes"; case .agents: return "Team"; case .side: return "Side Chat"; case .processes: return "Processes"; case .browser: return "Browser" }
-    }
-    public var icon: String {
-        switch self { case .changes: return "filemenu.and.selection"; case .agents: return "person.2"; case .side: return "bubble.left.and.bubble.right"; case .processes: return "terminal"; case .browser: return "globe" }
-    }
-}
-
 extension CompanionModel {
     public var configuration: RemoteValue { store.controls["configuration"] ?? .null }
     public var team: RemoteValue { store.controls["team"] ?? .null }

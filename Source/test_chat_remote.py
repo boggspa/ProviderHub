@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
 from chat_remote import (
-    E2EE_PROTOCOL, MacBridge, PhoneClient, RemoteError, LoopbackAdapter,
+    E2EE_PROTOCOL, DeviceRegistry, MacBridge, PhoneClient, RemoteError, LoopbackAdapter,
     b64d, b64e, confirm_code, derive_session_keys, ed25519_public, exchange,
     open_frame, seal, sign_transcript, transcript_hash, validate_bind_host,
     verify_transcript, x25519_public,
@@ -211,6 +211,41 @@ def pair(host=None, *, accept=True, session_id="pair-1"):
     phone.start()
     exchange(mac, phone)
     return host, mac, phone
+
+
+class MacRemoteRoleTests(unittest.TestCase):
+    """Provider Hub Remote on another Mac pairs as role "mac-remote"."""
+
+    def test_mac_remote_role_handshakes_and_sends(self):
+        host = FakeHost()
+        mac = MacBridge(host.handle, "remote-1", auto_accept=True)
+        remote = PhoneClient("remote-1", role="mac-remote")
+        remote.start()
+        self.assertEqual(remote.session.outbox[0]["role"], "mac-remote")
+        exchange(mac, remote)
+        self.assertTrue(mac.established and remote.established)
+        self.assertEqual(mac.session.client_role, "mac-remote")
+        self.assertEqual(mac.device_role, "mac-remote")
+        remote.send_text(CHAT, "hello from the 2008 MacBook", "req-remote")
+        exchange(mac, remote)
+        self.assertEqual(host.commands[0]["command"], "send")
+        self.assertEqual(host.commands[0]["text"], "hello from the 2008 MacBook")
+        self.assertTrue(remote.acks["req-remote"]["ok"])
+
+    def test_unknown_client_role_is_rejected(self):
+        mac = MacBridge(FakeHost().handle, "remote-2", auto_accept=True)
+        with self.assertRaises(RemoteError):
+            mac.feed({"t": "clientHello", "protocol": E2EE_PROTOCOL, "sessionId": "remote-2",
+                      "role": "android", "ephemeralPubKey": b64e(bytes(32)), "nonce": b64e(bytes(16))})
+        with self.assertRaises(RemoteError):
+            PhoneClient("remote-2", role="android")
+
+    def test_registry_records_device_kind(self):
+        registry = DeviceRegistry()
+        registry.pair("a" * 44, "MacBook Pro", kind="mac-remote")
+        registry.pair("b" * 44, "iPhone", kind="iphone")
+        self.assertEqual(registry._devices["a" * 44]["kind"], "mac-remote")
+        self.assertEqual(registry._devices["b" * 44]["kind"], "iphone")
 
 
 class GoldenVectorTests(unittest.TestCase):

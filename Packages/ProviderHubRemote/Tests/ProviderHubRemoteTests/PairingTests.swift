@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 final class PairingTests: XCTestCase {
     @MainActor

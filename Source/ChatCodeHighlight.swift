@@ -1,0 +1,1 @@
+../Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/ChatCodeHighlight.swift

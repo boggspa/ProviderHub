@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 final class TeamEditorTests: XCTestCase {
     private let members: [RemoteValue] = [

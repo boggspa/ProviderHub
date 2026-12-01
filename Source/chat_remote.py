@@ -51,6 +51,10 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 E2EE_PROTOCOL = "taskwraith-e2ee-v1"
 APP_PROTOCOL = "providerhub-remote-app-v1"
+# Roles that open a connection to the Mac. "mac-remote" is another Mac running
+# Provider Hub Remote; like the phone it executes nothing and holds no
+# provider credentials.
+CLIENT_ROLES = frozenset({"iphone", "mac-remote"})
 HKDF_INFO_MAC_TO_IPHONE = f"{E2EE_PROTOCOL} mac->iphone"
 HKDF_INFO_IPHONE_TO_MAC = f"{E2EE_PROTOCOL} iphone->mac"
 NONCE_PREFIX = {"mac->iphone": 0x00000001, "iphone->mac": 0x00000002}
@@ -191,11 +195,12 @@ class DeviceRegistry:
     def __init__(self):
         self._devices = {}
 
-    def pair(self, identity_b64: str, label="iPhone", *, reauthorize=False):
-        row = self._devices.get(identity_b64, {"label": label, "revoked": False})
+    def pair(self, identity_b64: str, label="iPhone", *, reauthorize=False, kind="iphone"):
+        row = self._devices.get(identity_b64, {"label": label, "revoked": False, "kind": kind})
         if row["revoked"] and not reauthorize:
             raise RemoteError("device revoked")
         row["label"] = label
+        row["kind"] = kind if kind in CLIENT_ROLES else "iphone"
         row["revoked"] = False
         self._devices[identity_b64] = row
 
@@ -216,9 +221,10 @@ class Session:
     """One E2EE role. Outbound frames stay in a queue; the caller moves bytes."""
 
     def __init__(self, role, identity: Ed25519PrivateKey, session_id, trust):
-        if role not in {"mac", "iphone"}:
+        if role != "mac" and role not in CLIENT_ROLES:
             raise RemoteError("bad role")
         self.role = role
+        self.client_role = None
         self.identity = identity
         self.session_id = _session_ok(session_id)
         self.trust = trust
@@ -253,8 +259,8 @@ class Session:
         self.outbox.append(frame)
 
     def start(self):
-        if self.role != "iphone":
-            raise RemoteError("only the phone opens")
+        if self.role not in CLIENT_ROLES:
+            raise RemoteError("only companion devices open")
         self._reset()
         self.ephemeral = X25519PrivateKey.generate()
         nonce = os.urandom(16)
@@ -262,7 +268,7 @@ class Session:
         self.client_nonce, self.client_nonce_b64 = nonce, b64e(nonce)
         self._send({
             "t": "clientHello", "protocol": E2EE_PROTOCOL, "sessionId": self.session_id,
-            "role": "iphone", "ephemeralPubKey": self.client_eph_b64, "nonce": self.client_nonce_b64,
+            "role": self.role, "ephemeralPubKey": self.client_eph_b64, "nonce": self.client_nonce_b64,
         })
 
     def close(self):
@@ -315,8 +321,9 @@ class Session:
         if self.role != "mac":
             raise RemoteError("unexpected hello")
         self._require_session(frame)
-        if frame.get("role") != "iphone":
+        if frame.get("role") not in CLIENT_ROLES:
             raise RemoteError("unexpected role")
+        self.client_role = frame.get("role")
         if self.awaiting_auth and not self.peer_raw:
             raise RemoteError("handshake already in flight")
         pinned = self.peer_raw
@@ -341,7 +348,7 @@ class Session:
         })
 
     def _server_hello(self, frame):
-        if self.role != "iphone" or not self.ephemeral:
+        if self.role not in CLIENT_ROLES or not self.ephemeral:
             raise RemoteError("unexpected server hello")
         self._require_session(frame)
         self.server_eph_b64 = frame.get("ephemeralPubKey")
@@ -402,7 +409,7 @@ class Session:
         self.established = True
 
     def _server_auth(self, frame):
-        if self.role != "iphone" or not self.transcript or not self.peer_raw:
+        if self.role not in CLIENT_ROLES or not self.transcript or not self.peer_raw:
             raise RemoteError("unexpected server auth")
         if frame.get("sessionId") != self.session_id:
             raise RemoteError("session mismatch")
@@ -618,6 +625,7 @@ class MacBridge:
         self._peer_msg = 0
         self.client_id = "remote"
         self.device_name = "iPhone / iPad"
+        self.device_role = "iphone"
 
     @property
     def established(self):
@@ -641,6 +649,8 @@ class MacBridge:
         if isinstance(frame, dict) and frame.get("t") == "clientHello":
             self._peer_msg = 0
             self.pending_pairing = None
+            if frame.get("role") in CLIENT_ROLES:
+                self.device_role = frame.get("role")
         if isinstance(frame, dict) and frame.get("t") == "clientAuth":
             label = frame.get("deviceName")
             if isinstance(label, str) and label.strip():
@@ -907,9 +917,11 @@ class MacBridge:
 class PhoneClient:
     """Thin companion state machine. It stores no provider credentials."""
 
-    def __init__(self, session_id, *, identity=None):
+    def __init__(self, session_id, *, identity=None, role="iphone"):
+        if role not in CLIENT_ROLES:
+            raise RemoteError("bad role")
         self.identity = identity or Ed25519PrivateKey.generate()
-        self.session = Session("iphone", self.identity, session_id, lambda *_: True)
+        self.session = Session(role, self.identity, session_id, lambda *_: True)
         self.session.on_app = self._on_app
         self.cursor = 0
         self.chats = []
@@ -1353,7 +1365,7 @@ class RemoteServer:
             if allow is not True:
                 self._disconnect(connection)
                 return
-            self.bridge.registry.pair(identity, bridge.device_name, reauthorize=True)
+            self.bridge.registry.pair(identity, bridge.device_name, reauthorize=True, kind=bridge.device_role)
             try:
                 self._save()
             except Exception:

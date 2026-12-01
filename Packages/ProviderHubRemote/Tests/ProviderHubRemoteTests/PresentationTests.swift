@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 final class PresentationTests: XCTestCase {
     private func snapshot(_ entries: [[String: Any]] = [], live: String = "", liveID: String? = nil) -> [String: Any] {

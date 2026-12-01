@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 final class LiveStateTests: XCTestCase {
     private let patch: [String: Any] = ["id": "patch", "role": "tool", "tool": "apply_patch", "memberID": "m1", "memberName": "Sol", "contributionID": "current", "route": "codex/sol", "summary": "Edit source", "changedFiles": ["File.swift"], "detail": "--- a/File.swift\n+++ b/File.swift\n@@ -1 +1 @@\n-old\n+new"]

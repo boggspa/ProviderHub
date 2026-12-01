@@ -1,5 +1,6 @@
 import XCTest
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 /// The companion transcript's block grammar. Each case checks what lands in
 /// every cell and code body, not only that a table or fence was found.

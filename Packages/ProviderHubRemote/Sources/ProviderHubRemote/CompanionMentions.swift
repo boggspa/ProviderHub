@@ -16,19 +16,6 @@ struct CompanionMentionTarget: Identifiable, Equatable {
     }
 }
 
-/// One tag the composer drew, in UTF-16 units of the sent text. Name and route
-/// stay as sent, so a later rename never recolours an earlier message.
-public struct CompanionMentionChip: Codable, Equatable, Hashable {
-    public var id: String
-    public var name: String
-    public var route: String
-    public var start: Int
-    public var length: Int
-    public init(id: String, name: String, route: String, start: Int, length: Int) {
-        self.id = id; self.name = name; self.route = route; self.start = start; self.length = length
-    }
-}
-
 /// `@Name` tags, matching ChatMentions.swift: the composer's tint, its list,
 /// and the chips each send carries. The phone is a resolver of the same rules.
 /// The worker never reads the text for tags; it keeps these chips or refuses them.

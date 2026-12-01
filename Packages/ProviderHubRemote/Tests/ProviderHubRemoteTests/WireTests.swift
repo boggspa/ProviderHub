@@ -3,6 +3,7 @@ import Foundation
 import XCTest
 import Network
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 final class WireTests: XCTestCase {
     func testRealTCPWithPythonServer() throws {

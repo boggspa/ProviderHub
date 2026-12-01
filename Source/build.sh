@@ -30,6 +30,7 @@ SWIFT_SOURCES=(
   "$SOURCE_DIR/ChatSharedModelPicker.swift"
   "$SOURCE_DIR/ChatSharedActivity.swift"
   "$SOURCE_DIR/ChatSharedHexColor.swift"
+  "$SOURCE_DIR/ChatCodeHighlight.swift"
 )
 xcrun swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-macosx14.0 \
   -module-cache-path "$BUILD_DIR/ModuleCache" \

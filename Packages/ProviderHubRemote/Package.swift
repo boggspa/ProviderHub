@@ -10,8 +10,13 @@ let package = Package(
     products: [
         .library(name: "ProviderHubRemote", targets: ["ProviderHubRemote"]),
     ],
+    dependencies: [
+        .package(path: "../ProviderHubRemoteCore"),
+    ],
     targets: [
-        .target(name: "ProviderHubRemote", resources: [.copy("Resources/provider-logos"), .copy("Resources/provider_branding.json")]),
+        .target(name: "ProviderHubRemote",
+                dependencies: [.product(name: "ProviderHubRemoteCore", package: "ProviderHubRemoteCore")],
+                resources: [.copy("Resources/provider-logos"), .copy("Resources/provider_branding.json")]),
         .testTarget(name: "ProviderHubRemoteTests", dependencies: ["ProviderHubRemote"]),
     ],
     swiftLanguageVersions: [.v5]

@@ -7,13 +7,6 @@ import PhotosUI
 import UIKit
 #endif
 
-public struct RemoteAttachment: Codable, Equatable, Identifiable {
-    public var id: String
-    public var name: String
-    public var kind: String
-    public var size: Int
-}
-
 public struct RemoteDraftAttachment: Equatable, Identifiable {
     public var id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     public var name: String

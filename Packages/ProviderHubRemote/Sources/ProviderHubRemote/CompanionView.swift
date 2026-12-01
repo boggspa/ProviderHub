@@ -4,17 +4,6 @@ import UniformTypeIdentifiers
 import PhotosUI
 #endif
 
-/// Commands the phone is allowed to ask the Mac to perform. The Mac owns execution.
-public protocol CompanionLink: AnyObject {
-    func send(_ command: RemoteCommand)
-}
-
-public protocol CompanionTransport: CompanionLink {
-    func connect(text: String)
-    func disconnect()
-    func snapshot()
-}
-
 public final class CompanionModel: ObservableObject {
     @Published public var store = CompanionStore()
     @Published public var draft = ""

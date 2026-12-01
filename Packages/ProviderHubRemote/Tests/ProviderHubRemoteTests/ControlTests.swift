@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 import SwiftUI
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 final class ControlTests: XCTestCase {
     func testTurnSummariesRetainPriorTurnAndClearOnChatChange() throws {

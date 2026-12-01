@@ -1,6 +1,7 @@
 import CryptoKit
 import XCTest
 @testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
 
 final class RemoteVectorTests: XCTestCase {
     func testGoldenTaskWraithVectors() throws {

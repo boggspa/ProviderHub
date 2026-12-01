@@ -1,15 +1,5 @@
 import SwiftUI
 
-public struct RemoteQuestion: Codable, Equatable, Identifiable {
-    public struct Option: Codable, Equatable, Identifiable { public var label: String; public var description: String; public var id: String { label } }
-    public struct Item: Codable, Equatable, Identifiable {
-        public var id: String; public var header: String; public var question: String
-        public var options: [Option]; public var multiSelect: Bool
-    }
-    public var id: String; public var status: String; public var mode: String; public var asker: String
-    public var questions: [Item]; public var answers: [String: [String]]
-}
-
 @MainActor private final class CompanionQuestionDrafts: ObservableObject {
     static let shared = CompanionQuestionDrafts()
     @Published var answers: [String: [String: [String]]] = [:]
