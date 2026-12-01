@@ -43,7 +43,7 @@ video: the Mac Chat window must be attached and Browser Use enabled.
 
 The matched Mac build 82 and iOS TestFlight build 4 contain the controls below.
 Older hosts keep basic chat working and show an update notice in the inspector.
-The extended protocol adds **New chat**, **Load earlier messages**,
+The extended protocol adds **New chat**, paging back through earlier messages,
 attachment uploads and **Blackboard**. Git overview/branch operations and
 message reactions are still not remote controls.
 
@@ -96,8 +96,9 @@ so a 30-entry phone window no longer reduces a 31-file change to two files.
 - **New chat** (compose icon or Command-N) lets you choose an enabled model/account
   and a registered Mac workspace. It starts with Manual approvals and selects
   only on the phone; desktop focus and running chats stay independent.
-- **Load earlier messages** pages backward through the saved transcript using
-  stable entry IDs. Each request is capped at 30 records and roughly 48 KB.
+- **Earlier messages** page in as you scroll up: the companion reads backward
+  through the saved transcript using stable entry IDs. Each request is capped
+  at 30 records and roughly 48 KB.
   Previously loaded pages stay visible while new messages arrive. A reconnect
   with an unknown gap refreshes history rather than inventing continuity.
 - The composer’s **+** opens Files or Photos. The host accepts up to eight

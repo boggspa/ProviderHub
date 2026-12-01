@@ -119,14 +119,12 @@ struct ChatTranscript: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chatTextStyle) private var textStyle
     @StateObject private var follow = ChatTranscriptFollow()
-    @State private var visibleSegmentLimit = 100
-    /// Set by a jump to a row far above the tail: the rows around it, so the
-    /// eager stack never lays out everything from there to the bottom.
-    @State private var jumpWindow: JumpWindow?
-    private struct JumpWindow: Equatable { var anchor: String; var before = 60; var after = 60 }
+    /// The run of the outline the eager stack holds: the latest page while
+    /// following, held still while the reader reads history and grown as they
+    /// near either end of it, or around a row they jumped to, so the stack
+    /// never lays out everything from there to the bottom.
+    @State private var window = ChatTranscriptWindow()
     private let bottomID = "chat-transcript-bottom"
-    /// How far back a jump may still page the tail rather than open a window.
-    private static let jumpPagingReach = 200
     /// The transcript as it stood when following paused, so Latest can say
     /// that more has arrived since.
     @State private var pausedVersion: UInt64 = 0
@@ -142,21 +140,21 @@ struct ChatTranscript: View {
                                       jump: { jump(to: $0, proxy: proxy) }, close: { searching = false })
             }
             ScrollView {
-                content(proxy).background(ChatTranscriptScrollObserver(follow: follow))
-                    .background(ChatScrollerInsetProbe())
+                content().background(ChatScrollerInsetProbe())
             }
             .coordinateSpace(.named(Self.viewport))
             .onChange(of: model.transcriptVersion) { _, _ in scrollToEnd(proxy) }
             // Back at the latest activity, history paged in for reading goes
             // again, so the eager stack stays one page tall while it streams.
-            .onChange(of: follow.followsLatest) { _, follows in if follows { visibleSegmentLimit = 100; jumpWindow = nil } }
+            // Away from it the window holds still: rows that arrive below
+            // never push one out of the top of what is being read.
+            .onChange(of: follow.followsLatest) { _, follows in window = follows ? ChatTranscriptWindow() : window.held(in: outline()) }
             .onChange(of: follow.followsLatest) { _, follows in if !follows { pausedVersion = model.transcriptVersion } }
-            .onChange(of: jumpWindow) { _, window in follow.holdsAboveLatest = window != nil }
             .onChange(of: model.jumpRequest) { _, request in
                 if let request { jump(to: request.id, proxy: proxy) }
             }
             .onChange(of: model.selectedID) { _, _ in
-                visibleSegmentLimit = 100; jumpWindow = nil; follow.resume()
+                window = ChatTranscriptWindow(); follow.resume()
                 scrollToEnd(proxy)
             }
             .onAppear {
@@ -190,7 +188,7 @@ struct ChatTranscript: View {
         return ZStack {
             if !follow.followsLatest {
                 Button {
-                    jumpWindow = nil; follow.resume(); scrollToEnd(proxy)
+                    follow.resume(); scrollToEnd(proxy)
                 } label: {
                     Image(systemName: "arrow.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Semantic.ink)
                         .frame(width: 30, height: 30)
@@ -210,12 +208,16 @@ struct ChatTranscript: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: follow.followsLatest)
     }
 
-    private func content(_ proxy: ScrollViewProxy) -> some View {
+    /// The chat's rows as the transcript draws them. While a turn runs its
+    /// close-out waits; it appears once the turn ends.
+    private func outline(_ liveEntryIDs: Set<String>? = nil) -> [ChatTranscriptSegment<ChatEntry>] {
+        let live = liveEntryIDs ?? model.streamingEntryIDs()
+        return ChatTranscriptSegment<ChatEntry>.outline(model.entries, open: model.busy) { live.contains($0.id) }
+    }
+
+    private func content() -> some View {
         let liveEntryIDs = model.streamingEntryIDs()
-        // While a turn runs its close-out waits; it appears once the turn ends.
-        let segments = ChatTranscriptSegment<ChatEntry>.outline(model.entries, open: model.busy) {
-            liveEntryIDs.contains($0.id)
-        }
+        let segments = outline(liveEntryIDs)
         // Streaming belongs to a member's current section, which can sit
         // above sections opened by peers. Do not assume the bottom row is live.
         var liveSpeakers: Set<String> = []
@@ -233,61 +235,49 @@ struct ChatTranscript: View {
         if model.team?.enabled != true, model.busy, let speaker = segments.last(where: \.isSpeaker) {
             liveSpeakers.insert(speaker.id)
         }
-        let anchor = jumpWindow.flatMap { window in segments.firstIndex { $0.id == window.anchor } }
-        let visible: [ChatTranscriptSegment<ChatEntry>], hasEarlier: Bool, hasLater: Bool
-        if let jumpWindow, let anchor {
-            (visible, hasEarlier, hasLater) = ChatTranscriptSegment<ChatEntry>.visibleWindow(
-                segments, around: anchor, before: jumpWindow.before, after: jumpWindow.after, liveEntryIDs: liveEntryIDs)
-        } else {
-            visible = ChatTranscriptSegment<ChatEntry>.visibleTail(segments, limit: visibleSegmentLimit, liveEntryIDs: liveEntryIDs)
-            (hasEarlier, hasLater) = (segments.count > visibleSegmentLimit, false)
-        }
+        let shown = window.visible(segments, liveEntryIDs: liveEntryIDs)
+        // Grown only once held; the probe asks while the reader is away from
+        // the latest and nears either end.
+        let earlier: (() -> Void)? = shown.hasEarlier && window.start != .tail
+            ? { if let grown = window.earlier(in: segments) { window = grown } } : nil
+        let later: (() -> Void)? = shown.hasLater ? { if let grown = window.later(in: segments) { window = grown } } : nil
         // Eager, not lazy: a lazy stack only estimates the height of rows it
         // has not drawn, so when a Team member's section above the viewport
         // shrinks or leaves the tail, the viewport can land past the rows it
         // drew and show nothing until a scroll makes it measure again, and a
-        // follow aimed at the estimated end stops short of it. The tail is
+        // follow aimed at the estimated end stops short of it. The window is
         // paged, so every row it holds is measured exactly.
+        let lastEntryID = model.entries.last?.id
         return VStack(alignment: .leading, spacing: 0) {
-            if hasEarlier {
-                Button("Load earlier messages") {
-                    follow.pause()
-                    if jumpWindow != nil { jumpWindow?.before += 100 } else { visibleSegmentLimit += 100 }
-                    // Rows arrive above the one being read; keep it in place.
-                    if let first = visible.first?.id { DispatchQueue.main.async { proxy.scrollTo(first, anchor: .top) } }
-                }
-                .frame(maxWidth: .infinity).padding(.bottom, 16)
-            }
-            ForEach(visible) { segment in
+            ForEach(shown.segments) { segment in
                 Group {
                     switch segment.content {
                     case .speaker(let entry):
+                        // Values only, so SwiftUI passes over it while they hold.
                         ChatSpeakerHeader(member: entry.memberName, time: entry.time, label: model.label(for: entry.route),
                                           presentation: model.route(named: entry.route)?.presentation,
                                           accent: model.accent(for: entry.route), live: liveSpeakers.contains(segment.id))
-                    case .entry(let entry): row(entry, after: segment.previousSpeaker, liveEntryIDs: liveEntryIDs)
+                    case .entry(let entry):
+                        ChatTranscriptRowBox(key: rowKey([entry], after: segment.previousSpeaker, liveEntryIDs: liveEntryIDs, last: lastEntryID)) {
+                            row(entry, after: segment.previousSpeaker, liveEntryIDs: liveEntryIDs)
+                        }.equatable()
                     case .fold(let entries):
-                        fold(entries, live: model.team?.enabled == true
-                             ? entries.contains { liveEntryIDs.contains($0.id) }
-                             : model.busy && segment.id == segments.last?.id, liveEntryIDs: liveEntryIDs)
+                        let live = model.team?.enabled == true
+                            ? entries.contains { liveEntryIDs.contains($0.id) }
+                            : model.busy && segment.id == segments.last?.id
+                        ChatTranscriptRowBox(key: rowKey(entries, liveEntryIDs: liveEntryIDs, last: lastEntryID, fold: segment.id, live: live)) {
+                            fold(entries, live: live, liveEntryIDs: liveEntryIDs)
+                        }.equatable()
                     case .changes(let entries):
-                        ChatTurnChangesRow(entries: entries, workspace: model.selected?.workspace) { expandedBinding($0) }
+                        ChatTranscriptRowBox(key: rowKey(entries, liveEntryIDs: liveEntryIDs, last: lastEntryID)) {
+                            ChatTurnChangesRow(entries: entries, workspace: model.selected?.workspace) { expandedBinding($0) }
+                        }.equatable()
                     }
                 }
                 .padding(.top, gap(segment.spacing))
-            }
-            if hasLater {
-                // Rows arrive below the one being read, so nothing moves. A
-                // window that would reach the bottom becomes the tail again,
-                // so scrolling to the end can resume following.
-                Button("Load later messages") {
-                    guard let window = jumpWindow, let anchor else { return }
-                    if anchor + window.after + 101 >= segments.count {
-                        visibleSegmentLimit = segments.count - max(0, anchor - window.before)
-                        jumpWindow = nil
-                    } else { jumpWindow?.after += 100 }
+                .background(alignment: .top) {
+                    ChatTranscriptRowMark(follow: follow, holds: !shown.borrowed.contains(segment.id)).frame(height: 0)
                 }
-                    .frame(maxWidth: .infinity).padding(.top, 16)
             }
             // Headroom: the follow target is this spacer's bottom edge, so the
             // newest row sits a little above the composer instead of against
@@ -299,6 +289,37 @@ struct ChatTranscript: View {
         .frame(maxWidth: textStyle.scaled(760)).frame(maxWidth: .infinity)
         .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
         .environment(\.chatLabelsUser, labelsUser)
+        .background(ChatTranscriptScrollObserver(follow: follow, earlier: earlier, later: later))
+    }
+
+    /// What a segment's rows draw from the model and from this view, beside
+    /// their entries: ChatTranscriptRowBox redraws them only when it changes.
+    private func rowKey(_ entries: [ChatEntry], after speaker: ChatEntry? = nil, liveEntryIDs: Set<String>, last: String?,
+                        fold: String? = nil, live: Bool = false) -> ChatTranscriptRowKey {
+        var shown = ChatTranscriptRowKey.Shown()
+        shown.speaker = speaker?.memberName
+        for entry in entries {
+            // Its own route's colour, then those of routes its @mentions and reactions name.
+            shown.accents.append(model.accent(for: entry.route))
+            for route in (entry.mentions ?? []).map(\.route) + (entry.reactions ?? []).compactMap(\.route) {
+                shown.accents.append(model.accent(for: route))
+            }
+            if liveEntryIDs.contains(entry.id) { shown.streaming.insert(entry.id) }
+            if expanded.contains(entry.id) { shown.expanded.insert(entry.id) }
+            if let ids = entry.agentIDs, !ids.isEmpty {
+                shown.running.append(model.agents.contains { ids.contains($0.id) && $0.busy })
+            } else if let agentID = entry.agentID {
+                shown.running.append(model.agents.first { $0.id == agentID }?.busy == true)
+            }
+        }
+        shown.last = entries.contains { $0.id == last }
+        shown.foldChoice = fold.flatMap { foldChoice[$0] }
+        shown.live = live
+        shown.busy = model.busy; shown.connected = model.connected; shown.team = model.team?.enabled == true
+        shown.workspace = model.selected?.workspace
+        shown.style = [textStyle.size, textStyle.zoom]; shown.font = textStyle.selection + "\u{1F}" + textStyle.customName
+        shown.reduceMotion = reduceMotion
+        return ChatTranscriptRowKey(entries: entries, shown: shown)
     }
 
     /// The user's bubble names its speaker wherever members' words interleave
@@ -325,11 +346,11 @@ struct ChatTranscript: View {
     /// Show the segment holding an entry: its own row, or the fold it sits
     /// in, which opens so the row is visible. A row within reach of the tail
     /// pages the tail out to it; one further back gets a window of its own
-    /// rather than everything below it. The user asked for this position, so
-    /// following pauses as it does for a manual scroll; Latest resumes it.
+    /// rather than everything below it, which grows as the reader moves. The
+    /// user asked for this position, so following pauses as it does for a
+    /// manual scroll; Latest resumes it.
     private func jump(to entryID: String, proxy: ScrollViewProxy) {
-        let liveEntryIDs = model.streamingEntryIDs()
-        let segments = ChatTranscriptSegment<ChatEntry>.outline(model.entries, open: model.busy) { liveEntryIDs.contains($0.id) }
+        let segments = outline()
         guard let index = segments.firstIndex(where: { segment in
             switch segment.content {
             case .entry(let entry): return entry.id == entryID
@@ -343,15 +364,7 @@ struct ChatTranscript: View {
         follow.pause()
         expanded.insert(entryID)
         if case .fold = segments[index].content { foldChoice[target] = true; inFold = true }
-        if let window = jumpWindow, let anchor = segments.firstIndex(where: { $0.id == window.anchor }),
-           (anchor - window.before)...(anchor + window.after) ~= index {
-            // Already on screen in the current window.
-        } else if segments.count - index <= max(visibleSegmentLimit, Self.jumpPagingReach) {
-            jumpWindow = nil
-            visibleSegmentLimit = max(visibleSegmentLimit, segments.count - index + 20)
-        } else {
-            jumpWindow = JumpWindow(anchor: target)
-        }
+        window = window.around(index, in: segments)
         func scroll(to id: String) {
             if reduceMotion { proxy.scrollTo(id, anchor: .center) }
             else { withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) } }
@@ -488,6 +501,77 @@ private struct ChatScrollerInsetProbe: View {
             Color.clear.onChange(of: max(0, (viewport - proxy.size.width).rounded()), initial: true) { _, value in
                 inset.wrappedValue = value
             }
+        }
+    }
+}
+
+/// One segment's rows, redrawn only when what they show changes. The rows
+/// take closures, which never compare equal, so without this every update of
+/// the transcript (each streamed word, each step the window grows) rebuilt
+/// every row the window holds and updated every text view in them: four
+/// times the work of a streamed word on the latest page, and more the more
+/// the window held (docs/transcript-scroll-profiling.md).
+private struct ChatTranscriptRowBox<Content: View>: View, Equatable {
+    let key: ChatTranscriptRowKey
+    @ViewBuilder let content: () -> Content
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.key == rhs.key }
+    var body: some View { content() }
+}
+
+/// What one segment's rows show: its entries, compared field by field, and
+/// all else they read (`Shown`).
+private struct ChatTranscriptRowKey: Equatable {
+    struct Shown: Equatable {
+        var speaker: String?
+        var accents: [Color] = []
+        var streaming: Set<String> = []
+        var expanded: Set<String> = []
+        var running: [Bool] = []
+        var last = false
+        var foldChoice: Bool?
+        var live = false
+        var busy = false, connected = false, team = false
+        var workspace: String?
+        var style: [Double] = []
+        var font = ""
+        var reduceMotion = false
+    }
+    let entries: [ChatEntry]
+    let shown: Shown
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.shown == rhs.shown && lhs.entries.count == rhs.entries.count && zip(lhs.entries, rhs.entries).allSatisfy { same($0, $1) }
+    }
+
+    /// Every field of an entry, as ChatEntry is not Equatable. A field added
+    /// to it belongs here too; test_chat_transcript_scroll.py checks.
+    static func same(_ a: ChatEntry, _ b: ChatEntry) -> Bool {
+        guard a.id == b.id, a.time == b.time, a.kind == b.kind, a.text == b.text, a.route == b.route else { return false }
+        guard a.tool == b.tool, a.summary == b.summary, a.detail == b.detail, a.recorded == b.recorded, a.isError == b.isError else { return false }
+        guard a.changedFiles == b.changedFiles, a.agentID == b.agentID, a.agentIDs == b.agentIDs, a.workspace == b.workspace else { return false }
+        guard a.memberID == b.memberID, a.memberName == b.memberName, a.contributionID == b.contributionID else { return false }
+        guard a.clientRequest == b.clientRequest, a.textOffset == b.textOffset, a.mentions == b.mentions, a.scheduledFor == b.scheduledFor else { return false }
+        return same(a.attachments, b.attachments) && same(a.question, b.question) && same(a.reactions, b.reactions)
+    }
+    private static func same(_ a: [ChatAttachment]?, _ b: [ChatAttachment]?) -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        return a.count == b.count && zip(a, b).allSatisfy { a, b in
+            a.id == b.id && a.name == b.name && a.path == b.path && a.kind == b.kind && a.size == b.size && a.extractedText == b.extractedText
+        }
+    }
+    private static func same(_ a: ChatQuestionRecord?, _ b: ChatQuestionRecord?) -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        guard a.id == b.id, a.status == b.status, a.mode == b.mode, a.asker == b.asker, a.answers == b.answers,
+              a.questions.count == b.questions.count else { return false }
+        return zip(a.questions, b.questions).allSatisfy { a, b in
+            a.id == b.id && a.header == b.header && a.question == b.question && a.multiSelect == b.multiSelect
+                && a.options.map(\.label) == b.options.map(\.label) && a.options.map(\.description) == b.options.map(\.description)
+        }
+    }
+    private static func same(_ a: [ChatReaction]?, _ b: [ChatReaction]?) -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        return a.count == b.count && zip(a, b).allSatisfy { a, b in
+            a.emoji == b.emoji && a.author == b.author && a.authorName == b.authorName && a.route == b.route && a.time == b.time
         }
     }
 }

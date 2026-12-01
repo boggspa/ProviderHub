@@ -95,18 +95,18 @@ final class TranscriptParityTests: XCTestCase {
         let entries = (0..<2400).map { entry("r\($0)", "assistant", member: $0 % 2 == 0 ? "sol" : "luna", text: "Reply \($0)") }
         let rows = outline(entries, open: false)
         let target = rows.firstIndex { $0.id == "r3" }!
-        let window = Segment.visibleWindow(rows, around: target, before: 50, after: 50)
-        XCTAssertLessThanOrEqual(window.segments.count, 102)
+        let window = ChatTranscriptWindow().around(target, in: rows).visible(rows)
+        XCTAssertLessThanOrEqual(window.segments.count, ChatTranscriptWindow.page + 2)
         XCTAssertTrue(window.segments.contains { $0.id == "r3" })
         XCTAssertTrue(window.hasLater)
-        XCTAssertEqual(window.hasEarlier, target > 50)
+        XCTAssertEqual(window.hasEarlier, target > ChatTranscriptWindow.page / 2)
         XCTAssertEqual(Set(window.segments.map(\.id)).count, window.segments.count)
-        // Reaching the bottom, the window is the paged tail it would grow into.
+        // Near the bottom, the window is the paged tail it would grow into.
         let near = rows.count - 10
-        let bottom = Segment.visibleWindow(rows, around: near, before: 40, after: 50)
+        let bottom = ChatTranscriptWindow().around(near, in: rows).visible(rows)
         XCTAssertFalse(bottom.hasLater)
-        XCTAssertEqual(bottom.segments.map(\.id), Segment.visibleTail(rows, limit: rows.count - (near - 40)).map(\.id))
-        XCTAssertTrue(Segment.visibleWindow([], around: 0, before: 5, after: 5).segments.isEmpty)
+        XCTAssertEqual(bottom.segments.map(\.id), Segment.visibleTail(rows, limit: ChatTranscriptWindow.page).map(\.id))
+        XCTAssertTrue(ChatTranscriptWindow().around(0, in: [Segment]()).visible([Segment]()).segments.isEmpty)
     }
 
     func testWindowStartingInsideASectionKeepsItsAuthorHeader() throws {
@@ -118,10 +118,14 @@ final class TranscriptParityTests: XCTestCase {
             if case .fold = rows[index].content { return true }
             return false
         })
-        let window = Segment.visibleWindow(rows, around: target, before: 0, after: 3)
+        var held = ChatTranscriptWindow()
+        held.start = .segment(rows[target].id)
+        let window = held.visible(rows)
         let speaker = try XCTUnwrap(rows[target].previousSpeaker)
         XCTAssertEqual(window.segments.first?.id, "speaker-" + speaker.id)
         XCTAssertEqual(window.segments.dropFirst().first?.id, rows[target].id)
+        // Drawn above where it belongs, so it never holds the reader.
+        XCTAssertEqual(window.borrowed, ["speaker-" + speaker.id])
     }
 
     func testSharedFoldSummaryIncludesOrderedGlyphsFileCountsPatchTotalsAndFailures() {

@@ -670,7 +670,9 @@ Framing searches each byte once; rescanning the buffer on every read made a
 before `ready`, and once per chat in a subscription: the `snapshot`, followed
 by that chat's helper, Side Chat and Team state.
 
-The transcript initially renders the last 100 layout segments. “Load earlier
-messages” reveals 100 more at a time, preserving the full transcript and its
-speaker/fold grouping while bounding layout during a chat switch. Workspace
-history is persisted only when its folder order changes.
+The transcript renders a window of layout segments: the latest 100 while
+following. Scrolling up pages earlier history in 25 segments at a time, ahead
+of the reader and without moving the row being read; returning to the latest
+shrinks it again. The window keeps the transcript's speaker/fold grouping and
+bounds layout during a chat switch. Workspace history is persisted only when
+its folder order changes.

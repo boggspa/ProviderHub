@@ -45,6 +45,7 @@ struct CompanionTranscript: View {
     var models: [RemoteValue] = []
     var members: [RemoteValue] = []
     var fallbackRoute = ""
+    /// The Mac holds rows older than the first the phone has.
     var hasOlder = false
     var loadingOlder = false
     var loadOlder: () -> Void = {}
@@ -60,14 +61,21 @@ struct CompanionTranscript: View {
     @State private var followsLatest = true
     @State private var expanded = Set<String>()
     @State private var foldChoice: [String: Bool] = [:]
-    /// The tail of the outline on screen, paged like the Mac's.
-    @State private var visibleSegmentLimit = CompanionTranscript.page
-    /// The first row on screen when older messages were asked of the Mac.
-    @State private var olderAnchor: String?
+    /// The run of the outline the eager stack holds, as on the Mac
+    /// (ChatTranscriptWindow): the latest page while following, held still
+    /// and grown a chunk at a time as the reader nears either end.
+    @State private var window = ChatTranscriptWindow()
+    /// The phone's first row when it last asked the Mac for the page before
+    /// it, so each page is asked for once.
+    @State private var requestedBefore: String?
+    /// That request ended without its page; the top row offers another try.
+    @State private var olderFailed = false
+    /// The tops of the rows on screen, for the probe that holds the one
+    /// being read where it is.
+    @State private var marks = CompanionRowMarks()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var textSize: CGFloat = 13
 
-    private static let page = 100
     private static let bottomID = "transcript-bottom"
     private var scale: CGFloat { textSize / 13 }
     private var items: [RemoteTranscriptItem] { entries.map(RemoteTranscriptItem.init) }
@@ -101,7 +109,7 @@ struct CompanionTranscript: View {
         // One outline per update: every row reads these instead of rebuilding them.
         let live = liveEntryIDs
         let segments = outline(live: live)
-        let visible = ChatTranscriptSegment.visibleTail(segments, limit: visibleSegmentLimit, liveEntryIDs: live)
+        let shown = window.visible(segments, liveEntryIDs: live)
         let liveSpeakers = Self.liveSpeakerIDs(segments, live: live)
         let labelled = interleaved
         return ScrollViewReader { proxy in
@@ -110,18 +118,13 @@ struct CompanionTranscript: View {
                 // drawn, so when a section above the viewport shrinks or leaves,
                 // the viewport can land past the rows it drew and stay blank
                 // until a scroll, and it jumps as estimates correct while
-                // scrolling. The tail is paged, so every row it holds is exact.
+                // scrolling. The window is paged, so every row it holds is exact.
                 VStack(alignment: .leading, spacing: 0) {
                     if entries.isEmpty && !hasOlder && !runIsOpen { invitation }
-                    if hasOlder || segments.count > visibleSegmentLimit {
-                        Button { showEarlier(segments: segments.count, firstVisible: visible.first?.id, proxy: proxy) } label: {
-                            HStack(spacing: 6) { if loadingOlder { ProgressView().controlSize(.small) }; Text(loadingOlder ? "Loading older messages…" : "Load earlier messages") }
-                                .font(.system(size: 12 * scale)).foregroundStyle(CompanionTheme.secondary)
-                                .padding(.horizontal, 12).frame(minHeight: 32).background(CompanionTheme.raised, in: Capsule())
-                                .contentShape(Capsule())
-                        }.buttonStyle(.plain).companionHover(cornerRadius: 16).frame(maxWidth: .infinity).padding(.bottom, 16).disabled(loadingOlder)
-                    }
-                    ForEach(visible) { segment in
+                    // Every row the phone holds is laid out and the Mac has
+                    // more: the next page is on its way, or why it is not.
+                    if hasOlder && !shown.hasEarlier { olderRow }
+                    ForEach(shown.segments) { segment in
                         Group {
                             switch segment.content {
                             case .speaker(let item): speaker(item, live: liveSpeakers.contains(segment.id))
@@ -129,7 +132,9 @@ struct CompanionTranscript: View {
                             case .fold(let items): fold(items, live: live)
                             case .changes(let items): changes(items)
                             }
-                        }.padding(.top, gap(segment.spacing)).id(segment.id)
+                        }.padding(.top, gap(segment.spacing))
+                            .background(alignment: .top) { CompanionRowMark(marks: marks, holds: !shown.borrowed.contains(segment.id)) }
+                            .id(segment.id)
                     }
                     if runIsOpen && activities.isEmpty && live.isEmpty {
                         HStack(spacing: 8) {
@@ -141,27 +146,41 @@ struct CompanionTranscript: View {
                 }
                 .modifier(CompanionColumn())
                 .padding(.top, 16)
-                .background(CompanionScrollProbe(following: followsLatest) { placed($0, proxy: proxy) })
+                .background(CompanionScrollProbe(following: followsLatest, marks: marks, earlier: earlier(segments, hasEarlier: shown.hasEarlier),
+                                                 later: shown.hasLater ? { if let grown = window.later(in: segments) { window = grown } } : nil) {
+                    placed($0, proxy: proxy, atLatest: !shown.hasLater)
+                })
             }
             .modifier(CompanionKeyboardDismissal())
             .onAppear { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             .onChange(of: entries) { old, new in
-                if let first = old.first, new.first?.id != first.id, new.contains(where: { $0.id == first.id }) {
-                    // Older rows from the Mac arrive above the page the reader
-                    // already holds; keep all of it and the row they were on.
-                    followsLatest = false
-                    visibleSegmentLimit = max(visibleSegmentLimit, outline(live: liveEntryIDs).count)
-                    let anchor = olderAnchor ?? first.id
-                    olderAnchor = nil
-                    DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) }
-                } else if followsLatest { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                if followsLatest { proxy.scrollTo(Self.bottomID, anchor: .bottom); return }
+                // Older rows from the Mac land above the window, which holds
+                // still, and come into it as it grows; the probe keeps the row
+                // being read where it is meanwhile. When the top row was
+                // waiting for them, a chunk comes in with them, so the row's
+                // place never shows empty for a frame.
+                guard old.first?.id != new.first?.id, window.start != .tail else { return }
+                let current = liveEntryIDs
+                let before = ChatTranscriptSegment.outline(old.map(RemoteTranscriptItem.init), open: runIsOpen, isLive: { current.contains($0.id) })
+                guard window.range(in: before).lowerBound == 0, let grown = window.earlier(in: outline(live: current)) else { return }
+                window = grown
             }
             .onChange(of: followsLatest) { _, follows in
-                // Back at the latest activity, history paged in for reading goes again.
-                guard follows, visibleSegmentLimit > Self.page else { return }
-                visibleSegmentLimit = Self.page
-                DispatchQueue.main.async { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                // Back at the latest activity, history paged in for reading
+                // goes again. Away from it the window holds still: rows that
+                // arrive below never push one out of the top being read.
+                if follows {
+                    window = ChatTranscriptWindow()
+                    DispatchQueue.main.async { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                } else { window = window.held(in: outline(live: liveEntryIDs)) }
             }
+            .onChange(of: loadingOlder) { _, loading in
+                // The request ended and the phone's first row is still the one
+                // it asked before: the Mac did not answer, or refused.
+                if !loading, hasOlder, let requestedBefore, entries.first?.id == requestedBefore { olderFailed = true }
+            }
+            .onChange(of: connected) { _, _ in olderFailed = false; requestedBefore = nil }
             .onChange(of: jumpToken) { _, _ in
                 guard let jumpEntryID else { return }
                 let segments = outline(live: liveEntryIDs)
@@ -174,9 +193,10 @@ struct CompanionTranscript: View {
                 }) else { return }
                 let target = segments[index].id
                 if case .fold = segments[index].content { foldChoice[target] = true }
+                // The rows around it, which grow as the reader moves either way.
+                window = window.around(index, in: segments)
                 followsLatest = false
-                if segments.count - index > visibleSegmentLimit { visibleSegmentLimit = segments.count - index + 20 }
-                // After the page and fold have laid out.
+                // After the window and fold have laid out.
                 DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
             }
             .overlay(alignment: .bottom) {
@@ -196,8 +216,10 @@ struct CompanionTranscript: View {
     /// Following is the reader's choice, as on the Mac: reaching the end
     /// resumes it and scrolling away pauses it, while rows growing or
     /// leaving under a following viewport only bring the end back into view.
-    private func placed(_ placement: CompanionScrollPlacement, proxy: ScrollViewProxy) {
-        if placement.distanceFromEnd <= 36 * scale + 6 {
+    /// The end of a window that stops above the latest rows (a jump's) is
+    /// not the end: there the window grows instead.
+    private func placed(_ placement: CompanionScrollPlacement, proxy: ScrollViewProxy, atLatest: Bool) {
+        if placement.distanceFromEnd <= 36 * scale + 6, atLatest {
             if !followsLatest { followsLatest = true }
         } else if placement.interacting || placement.scrolled {
             if followsLatest { followsLatest = false }
@@ -206,17 +228,53 @@ struct CompanionTranscript: View {
         }
     }
 
-    /// Page in rows the phone already holds before asking the Mac for more,
-    /// keeping the row being read where it is.
-    private func showEarlier(segments: Int, firstVisible: String?, proxy: ScrollViewProxy) {
-        followsLatest = false
-        if segments > visibleSegmentLimit {
-            visibleSegmentLimit += Self.page
-            if let firstVisible { DispatchQueue.main.async { proxy.scrollTo(firstVisible, anchor: .top) } }
-        } else {
-            olderAnchor = firstVisible
-            loadOlder()
+    /// Near the window's top: a chunk more of the rows the phone holds and,
+    /// before those run out, the Mac's page before its first. A page is asked
+    /// for once; after a failure only the top row's Try Again asks again.
+    private func earlier(_ segments: [ChatTranscriptSegment<RemoteTranscriptItem>], hasEarlier: Bool) -> (() -> Void)? {
+        let fetches = hasOlder && connected && !loadingOlder && !olderFailed && requestedBefore != entries.first?.id
+        // The latest page grows only once held. All the phone holds and too
+        // short to scroll, it still asks the Mac for the page before it (the
+        // probe asks while following only then), until the screen is full.
+        guard window.start != .tail else { return fetches && !hasEarlier ? { askOlder() } : nil }
+        guard hasEarlier || fetches else { return nil }
+        return {
+            let grown = window.earlier(in: segments)
+            if let grown { window = grown }
+            if fetches, (grown ?? window).range(in: segments).lowerBound <= Self.prefetch { askOlder() }
         }
+    }
+
+    /// Segments the phone keeps in hand above the window: fewer, and it asks
+    /// the Mac for the page before its first.
+    private static let prefetch = ChatTranscriptWindow.page / 2
+
+    private func askOlder() {
+        guard let first = entries.first?.id else { return }
+        requestedBefore = first; olderFailed = false
+        loadOlder()
+    }
+
+    /// The top of what the phone holds while the Mac has more: a quiet
+    /// spinner while the page before it is on its way, and a way to ask again
+    /// when it did not come. One height throughout, so nothing below moves.
+    private var olderRow: some View {
+        Group {
+            if !connected {
+                Text("Earlier messages load when your Mac is connected.")
+            } else if olderFailed && !loadingOlder {
+                HStack(spacing: 8) {
+                    Text("Earlier messages did not load.")
+                    Button("Try Again") { askOlder() }.font(.system(size: 12 * scale, weight: .semibold))
+                        .foregroundStyle(chat.providerAccent).buttonStyle(.plain).companionHover(cornerRadius: 8)
+                }
+            } else {
+                ProgressView().controlSize(.small).accessibilityLabel("Loading earlier messages")
+            }
+        }
+        .font(.system(size: 12 * scale)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .padding(.bottom, 8)
     }
 
     /// A chat with no turns yet says who it will talk to, as the Mac does.
@@ -955,31 +1013,104 @@ struct CompanionScrollPlacement: Equatable {
     var interacting: Bool
 }
 
+/// The tops of the transcript's rows on screen (CompanionRowMark), so the
+/// probe can tell which row the reader is at and keep it where it is.
+final class CompanionRowMarks {
+    #if os(iOS)
+    let views = NSHashTable<CompanionRowMark.Mark>.weakObjects()
+    /// The probe, which a mark asks to look again when it stops or starts
+    /// being a row the reader can be held by.
+    weak var probe: UIView?
+    #endif
+}
+
 #if os(iOS)
+/// The top of one transcript row, behind it.
+struct CompanionRowMark: UIViewRepresentable {
+    let marks: CompanionRowMarks
+    /// False for a row drawn above where it belongs (ChatTranscriptWindow's
+    /// `borrowed`), which the reader is never held by.
+    var holds = true
+    func makeUIView(context: Context) -> Mark { Mark(marks: marks) }
+    func updateUIView(_ view: Mark, context: Context) {
+        guard view.holds != holds else { return }
+        view.holds = holds
+        // Which row the reader is at may have changed: look again.
+        marks.probe?.setNeedsLayout()
+    }
+
+    final class Mark: UIView {
+        let marks: CompanionRowMarks
+        var holds = true
+        init(marks: CompanionRowMarks) { self.marks = marks; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { marks.views.add(self) } else { marks.views.remove(self) }
+        }
+    }
+}
+
 /// Observes the transcript's own UIScrollView. SwiftUI reports no scroll
 /// position before iOS 18, and preferences from inside the scroll view do not
 /// reach it on current releases, so the viewport is read where it lives. The
 /// probe never takes touches and adds no scroll view of its own.
+///
+/// It also pages history in, as the Mac's does: near either end of the
+/// window it asks for a chunk more there, four screens ahead while the
+/// reader is still and two while a finger or a glide moves the rows. And while
+/// the reader is away from the latest, the row the viewport's top is in stays
+/// where it is on screen whatever comes, goes or grows above it.
 struct CompanionScrollProbe: UIViewRepresentable {
     /// The reader is at the latest row and means to stay there.
     var following: Bool
+    var marks: CompanionRowMarks?
+    /// Grow the window by a chunk above or below; nil when it cannot.
+    var earlier: (() -> Void)?
+    var later: (() -> Void)?
     let report: (CompanionScrollPlacement) -> Void
     func makeUIView(context: Context) -> Probe { Probe() }
-    func updateUIView(_ view: Probe, context: Context) { view.following = following; view.report = report; view.attach() }
+    func updateUIView(_ view: Probe, context: Context) {
+        view.following = following; view.marks = marks; view.earlier = earlier; view.later = later; view.report = report
+        marks?.probe = view
+        view.attach()
+        // Once this update is placed: hold the reader's row, then measure.
+        view.setNeedsLayout(); view.queue()
+    }
     static func dismantleUIView(_ view: Probe, coordinator: ()) { view.detach() }
 
     final class Probe: UIView {
         var following = false
+        var marks: CompanionRowMarks?
+        var earlier: (() -> Void)?
+        var later: (() -> Void)?
         var report: (CompanionScrollPlacement) -> Void = { _ in }
         private weak var scroll: UIScrollView?
         private var observations: [NSKeyValueObservation] = []
         private var last: (offset: CGFloat, content: CGFloat, viewport: CGFloat)?
         private var queued = false
+        private var growing = false
+        /// The row the viewport's top edge was in, and where that row's top
+        /// was in the content, when the layout or the reader last moved.
+        private var spot: (row: UIView, y: CGFloat)?
+        /// Screens of rows kept laid out beyond the viewport at either end of
+        /// the window, as on the Mac (ChatTranscriptScrollObserver).
+        static let stillReach: CGFloat = 4
+        static let movingReach: CGFloat = 2
 
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window == nil { detach() } else { attach() }
+        }
+
+        // SwiftUI has placed every row by the time this view lays out, in the
+        // same pass, before the frame is drawn: the window's change shows
+        // with the reader's row already back where it was.
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            hold()
         }
 
         func attach() {
@@ -989,16 +1120,64 @@ struct CompanionScrollProbe: UIViewRepresentable {
             guard let found = view as? UIScrollView, found !== scroll else { return }
             detach(); scroll = found
             let changed: (UIScrollView) -> Void = { [weak self] _ in self?.queue() }
-            observations = [found.observe(\.contentOffset) { scroll, _ in changed(scroll) },
+            observations = [found.observe(\.contentOffset) { [weak self] scroll, _ in self?.note(); changed(scroll) },
                             found.observe(\.contentSize) { scroll, _ in changed(scroll) },
                             found.observe(\.bounds) { scroll, _ in changed(scroll) }]
             queue()
         }
 
-        func detach() { observations.removeAll(); scroll = nil; last = nil }
+        func detach() { observations.removeAll(); scroll = nil; last = nil; spot = nil }
+
+        /// Rows the window gained or lost above the reader, or that grew
+        /// there, moved the row the reader is at down or up the content. The
+        /// offset moves by as much in the layout pass that moved it, measured
+        /// from that row rather than the content's height, so rows growing at
+        /// the bottom take no part, and from where it is in the content, so
+        /// the reader's own scrolling never counts. Following, the end is held.
+        private func hold() {
+            defer { note() }
+            guard !following, let scroll, let spot, spot.row.window != nil, spot.row.isDescendant(of: scroll) else { return }
+            let moved = spot.row.convert(spot.row.bounds, to: scroll).minY - spot.y
+            guard abs(moved) > 0.5 else { return }
+            scroll.contentOffset.y += moved
+        }
+
+        /// The row the viewport's top edge is in, now: the last to start at
+        /// or above it, or, above the first row, the first. A row drawn above
+        /// where it belongs is passed over.
+        private func note() {
+            guard let scroll, let marks else { spot = nil; return }
+            let top = scroll.contentOffset.y + scroll.adjustedContentInset.top
+            var above: (row: UIView, y: CGFloat)?, below: (row: UIView, y: CGFloat)?
+            for mark in marks.views.allObjects where mark.holds && mark.window != nil && mark.isDescendant(of: scroll) {
+                let y = mark.convert(mark.bounds, to: scroll).minY
+                if y <= top + 0.5 { if y > above?.y ?? -.infinity { above = (mark, y) } }
+                else if y < below?.y ?? .infinity { below = (mark, y) }
+            }
+            spot = above ?? below
+        }
+
+        /// Near either end of the window while the reader is away from the
+        /// latest, ask for a chunk more there: ahead while the rows are still,
+        /// and while they move only once the end is near, since a step lays
+        /// out every row the window holds again.
+        private func reach() {
+            guard !growing, let scroll else { return }
+            let moving = scroll.isTracking || scroll.isDragging || scroll.isDecelerating
+            let viewport = scroll.bounds.height - scroll.adjustedContentInset.top - scroll.adjustedContentInset.bottom
+            // Following, only rows too few to fill the screen ask for more.
+            guard !following || scroll.contentSize.height <= viewport else { return }
+            let reach = max(1, viewport) * (moving ? Self.movingReach : Self.stillReach)
+            let above = scroll.contentOffset.y + scroll.adjustedContentInset.top
+            let below = scroll.contentSize.height - (scroll.contentOffset.y + scroll.bounds.height - scroll.adjustedContentInset.bottom)
+            guard let grow = (above < reach ? earlier : nil) ?? (below < reach ? later : nil) else { return }
+            growing = true
+            // Never inside the update or layout pass this may be called from.
+            DispatchQueue.main.async { [weak self] in self?.growing = false; grow() }
+        }
 
         /// Offsets change inside UIKit and SwiftUI layout; report once, after it.
-        private func queue() {
+        func queue() {
             guard !queued else { return }
             queued = true
             DispatchQueue.main.async { [weak self] in
@@ -1034,7 +1213,15 @@ struct CompanionScrollProbe: UIViewRepresentable {
             let scrolled = !resized && previous.map { abs($0.offset - offset) > 0.5 } ?? false
             report(CompanionScrollPlacement(distanceFromEnd: distance, scrolled: scrolled, resized: resized,
                                             interacting: scroll.isTracking || scroll.isDragging || scroll.isDecelerating))
+            reach()
+            // Moving rows stop without a change to observe: look again once
+            // they are still, to lay out what the next scroll will want.
+            if !settling, scroll.isTracking || scroll.isDragging || scroll.isDecelerating {
+                settling = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.settling = false; self?.queue() }
+            }
         }
+        private var settling = false
     }
 }
 #else
@@ -1042,7 +1229,15 @@ struct CompanionScrollProbe: UIViewRepresentable {
 /// transcript follows its viewport; nothing is observed here.
 struct CompanionScrollProbe: View {
     var following: Bool
+    var marks: CompanionRowMarks?
+    var earlier: (() -> Void)?
+    var later: (() -> Void)?
     let report: (CompanionScrollPlacement) -> Void
     var body: some View { Color.clear }
+}
+struct CompanionRowMark: View {
+    let marks: CompanionRowMarks
+    var holds = true
+    var body: some View { Color.clear.frame(height: 0) }
 }
 #endif

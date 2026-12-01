@@ -68,13 +68,22 @@ extension CompanionModel {
         select(id)
     }
 
+    /// Asks the Mac for the page before the phone's first row. The Mac
+    /// acknowledges before the page reaches the delta stream, so loading lasts
+    /// until its rows land, or five seconds without them: the transcript's top
+    /// row keeps its spinner until then and no page is asked for twice. One
+    /// that ends with the first row unchanged failed, and that row offers to
+    /// try again, so the composer says nothing of it.
     @MainActor
     public func loadOlder() async {
         guard !historyLoading, store.hasOlder, let first = store.visibleEntries.first else { return }
         historyLoading = true
         defer { historyLoading = false }
-        do { _ = try await performControl("remote_history", ["before": .string(first.id)]) }
-        catch { composeNotice = error.localizedDescription }
+        guard (try? await performControl("remote_history", ["before": .string(first.id)])) != nil else { return }
+        let deadline = Date().addingTimeInterval(5)
+        while isConnected, store.hasOlder, store.visibleEntries.first?.id == first.id, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
     }
 
     public func addAttachment(name: String, data: Data) throws {

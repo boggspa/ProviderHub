@@ -156,22 +156,7 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
         return withSectionHeader(Array(segments[start...]), start: start, in: segments)
     }
 
-    /// A jump far above the paged tail shows a window around its target
-    /// rather than paging everything below it in: `before` segments above
-    /// the target and `after` below. A window that reaches the bottom is the
-    /// tail, live rows included.
-    public static func visibleWindow(_ segments: [Self], around anchor: Int, before: Int, after: Int,
-                              liveEntryIDs: Set<String> = []) -> (segments: [Self], hasEarlier: Bool, hasLater: Bool) {
-        let anchor = min(max(0, anchor), max(0, segments.count - 1))
-        let start = max(0, anchor - max(0, before))
-        let end = anchor + max(0, after) + 1
-        guard end < segments.count else {
-            return (visibleTail(segments, limit: segments.count - start, liveEntryIDs: liveEntryIDs), start > 0, false)
-        }
-        return (withSectionHeader(Array(segments[start..<end]), start: start, in: segments), start > 0, true)
-    }
-
-    private static func withSectionHeader(_ slice: [Self], start: Int, in segments: [Self]) -> [Self] {
+    fileprivate static func withSectionHeader(_ slice: [Self], start: Int, in segments: [Self]) -> [Self] {
         guard start > 0, let first = slice.first, let speaker = first.previousSpeaker else { return slice }
         switch first.content {
         case .entry(let item) where item.kind == "assistant" || item.kind == "tool": break
@@ -281,6 +266,137 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
         flush()
         if !open { closeTurn() }
         return result
+    }
+}
+
+/// The run of the outline a transcript lays out. An eager stack measures
+/// every row it holds on every update, so it holds a window rather than a
+/// whole long chat: the latest page while the reader follows it, and while
+/// they read history, a run held by the row it starts at, so rows that arrive
+/// never push one out of it. It grows a chunk at a time at whichever end the
+/// reader nears and lets go of the far end past `cap`; the view keeps what is
+/// on screen where it is whenever the window changes above it.
+public struct ChatTranscriptWindow: Equatable {
+    public enum Start: Equatable {
+        /// The latest page, which moves on as rows arrive.
+        case tail
+        /// A segment, by id. Rows that arrive above it, as an earlier page
+        /// from the Mac does on the phone, stay out until the window grows.
+        case segment(String)
+    }
+
+    /// Segments in the latest page.
+    public static let page = 100
+    /// Segments in each step the window grows by.
+    public static let chunk = 25
+    /// The most segments a held window lays out: updates cost what the
+    /// window holds, so reading far back costs no more than twice following.
+    public static let cap = 2 * page
+
+    public var start = Start.tail
+    /// The last segment, by id; nil runs to the latest row, or to `cap`.
+    public var last: String?
+
+    public init() {}
+
+    /// Where the window starts and ends in this outline.
+    public func range<Item>(in segments: [ChatTranscriptSegment<Item>]) -> Range<Int> {
+        let tail = max(0, segments.count - Self.page)
+        let lower: Int
+        switch start {
+        case .tail: lower = tail
+        case .segment(let id): lower = Self.index(of: id, in: segments) ?? tail
+        }
+        var upper = last.flatMap { Self.index(of: $0, in: segments) }.map { $0 + 1 } ?? segments.count
+        if start != .tail { upper = min(upper, lower + Self.cap) }
+        return lower..<max(lower, upper)
+    }
+
+    /// The rows to draw, and whether there are rows beyond either end. The
+    /// latest page also brings live rows from above it, as `visibleTail`
+    /// does; a held window does not, so nothing above it grows while it is read.
+    ///
+    /// `borrowed` names the rows drawn above where they belong: the header of
+    /// a section the window starts inside, so its first row keeps its author,
+    /// and live rows above the latest page. Rows the window gains can arrive
+    /// between one of them and the rest, so none is a row to hold the reader by.
+    public func visible<Item>(_ segments: [ChatTranscriptSegment<Item>], liveEntryIDs: Set<String> = [])
+        -> (segments: [ChatTranscriptSegment<Item>], hasEarlier: Bool, hasLater: Bool, borrowed: Set<String>) {
+        let range = range(in: segments)
+        let rows = start == .tail
+            ? ChatTranscriptSegment.visibleTail(segments, limit: Self.page, liveEntryIDs: liveEntryIDs)
+            : ChatTranscriptSegment.withSectionHeader(Array(segments[range]), start: range.lowerBound, in: segments)
+        // Every row of the range is drawn, in order, after any from above it.
+        let borrowed = Set(rows.prefix(max(0, rows.count - range.count)).map(\.id))
+        return (rows, range.lowerBound > 0, range.upperBound < segments.count, borrowed)
+    }
+
+    /// Held where it is: from now on its first row stays first, whatever arrives.
+    public func held<Item>(in segments: [ChatTranscriptSegment<Item>]) -> Self {
+        guard start == .tail, !segments.isEmpty else { return self }
+        var held = self
+        held.start = Self.start(at: range(in: segments).lowerBound, in: segments)
+        return held
+    }
+
+    /// A chunk more above, letting go of rows past `cap` at the far end;
+    /// nil when the window starts at the first row, or is still the latest
+    /// page, which grows only once it is held.
+    public func earlier<Item>(in segments: [ChatTranscriptSegment<Item>]) -> Self? {
+        let lower = range(in: segments).lowerBound
+        guard start != .tail, lower > 0 else { return nil }
+        var grown = self
+        grown.start = Self.start(at: max(0, lower - Self.chunk), in: segments)
+        return grown
+    }
+
+    /// A chunk more below, letting go of rows past `cap` at the top; nil
+    /// when the window runs to the latest row.
+    public func later<Item>(in segments: [ChatTranscriptSegment<Item>]) -> Self? {
+        let range = range(in: segments)
+        guard range.upperBound < segments.count else { return nil }
+        let upper = min(segments.count, range.upperBound + Self.chunk)
+        var grown = self
+        grown.last = upper == segments.count ? nil : segments[upper - 1].id
+        if upper - range.lowerBound > Self.cap { grown.start = Self.start(at: upper - Self.cap, in: segments) }
+        return grown
+    }
+
+    /// What a jump to a segment shows: this window when the segment is in
+    /// it; the latest rows out to it when they fit in a held window;
+    /// otherwise a page around it, which grows as the reader moves.
+    public func around<Item>(_ index: Int, in segments: [ChatTranscriptSegment<Item>]) -> Self {
+        guard segments.indices.contains(index) else { return self }
+        if range(in: segments).contains(index) { return held(in: segments) }
+        var window = Self()
+        if segments.count - max(0, index - 20) <= Self.cap {
+            window.start = Self.start(at: max(0, index - 20), in: segments)
+        } else {
+            window.start = Self.start(at: max(0, index - Self.page / 2), in: segments)
+            window.last = segments[min(segments.count - 1, index + Self.page / 2)].id
+        }
+        return window
+    }
+
+    private static func start<Item>(at index: Int, in segments: [ChatTranscriptSegment<Item>]) -> Start {
+        .segment(segments[index].id)
+    }
+
+    /// A segment by id. The outline can regroup the rows it names: an entry
+    /// joins a fold of tool rows, a fold or a speaker's section gains rows
+    /// from an earlier page above its first. Then it is found by the row
+    /// it started with, wherever that now sits.
+    private static func index<Item>(of id: String, in segments: [ChatTranscriptSegment<Item>]) -> Int? {
+        if let index = segments.firstIndex(where: { $0.id == id }) { return index }
+        var entry = Substring(id)
+        for prefix in ["speaker-", "fold-", "changes-"] where entry.hasPrefix(prefix) { entry = entry.dropFirst(prefix.count); break }
+        return segments.firstIndex { segment in
+            switch segment.content {
+            case .entry(let item): return item.id == entry
+            case .fold(let items), .changes(let items): return items.contains { $0.id == entry }
+            case .speaker: return false
+            }
+        }
     }
 }
 
