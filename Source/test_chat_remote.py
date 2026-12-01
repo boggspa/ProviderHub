@@ -98,10 +98,11 @@ class NetworkTests(unittest.TestCase):
                 server = RemoteServer(lambda _: None, Path(directory) / "identity.json", dispatch=lambda task: task())
                 with mock.patch("chat_remote.socket.socket") as create_socket, mock.patch("chat_remote.threading.Thread"):
                     create_socket.return_value.getsockname.return_value = (host, 8765)
-                    server.start(host)
+                    server.start([host])
                     create_socket.assert_called_once_with(family)
                     create_socket.return_value.bind.assert_called_once_with((host, 8765))
-                    self.assertEqual(server.bootstrap(host)["host"], host)
+                    self.assertEqual(server.bootstrap()["host"], host)
+                    self.assertEqual(server.bootstrap()["hosts"], [host])
                     server.stop()
 
     def test_tailscale_boundaries_do_not_admit_other_networks(self):
@@ -111,8 +112,96 @@ class NetworkTests(unittest.TestCase):
                 for host in ("100.63.255.255", "100.128.0.1", "fd7a:115c:a1df::1",
                              "fd7a:115c:a1e1::1", "fd00::1", "2606:4700:4700::1111", "::", "0.0.0.0"):
                     with self.assertRaises(ValueError, msg=host):
-                        server.start(host)
+                        server.start([host])
                 create_socket.assert_not_called()
+
+    def test_every_address_is_checked_before_any_socket_and_a_refusal_names_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = RemoteServer(lambda _: None, Path(directory) / "identity.json", dispatch=lambda task: task())
+            with mock.patch("chat_remote.socket.socket") as create_socket:
+                for hosts, named in ((["127.0.0.1", "8.8.8.8"], "8.8.8.8"), (["192.168.1.20", "169.254.1.1"], "169.254.1.1"),
+                                     (["100.64.0.1", "fd00::1"], "fd00::1"), (["10.0.0.2", "mac.local"], "mac.local")):
+                    with self.assertRaises(ValueError, msg=hosts) as refused:
+                        server.start(hosts)
+                    self.assertIn(named, str(refused.exception))
+                for hosts in ([], "127.0.0.1", [None], ["127.0.0.1"] * 9, {"host": "127.0.0.1"}):
+                    with self.assertRaises(ValueError, msg=repr(hosts)):
+                        server.start(hosts)
+                create_socket.assert_not_called()
+            self.assertIsNone(server.listener)
+            self.assertFalse(server.status()["listening"])
+            self.assertEqual(server.status()["hosts"], [])
+
+    def test_listens_on_every_address_on_one_port_and_pairs_through_either(self):
+        tasks = queue.Queue()
+        worker = threading.Thread(target=lambda: [task() for task in iter(tasks.get, None)], daemon=True)
+        worker.start()
+        with tempfile.TemporaryDirectory() as directory:
+            server = RemoteServer(lambda _: None, Path(directory) / "identity.json", dispatch=tasks.put)
+            # The same address twice is one listener.
+            port = server.start(["127.0.0.1", "::1", "127.0.0.1"], 0)
+            try:
+                status = server.status()
+                self.assertTrue(status["listening"])
+                self.assertEqual(status["hosts"], ["127.0.0.1", "::1"])
+                self.assertEqual(status["port"], port)
+                self.assertEqual(len(server.listener), 2)
+                self.assertEqual(server.bootstrap(), {
+                    "host": "127.0.0.1", "hosts": ["127.0.0.1", "::1"], "port": port,
+                    "sessionId": "providerhub-phone", "macIdentityPubKey": server.bridge.identity_b64()})
+                for address in ("127.0.0.1", "::1"):
+                    socket.create_connection((address, port), timeout=2).close()
+                # A phone that dials the second address pairs, and the snapshot
+                # it is sent names every address the Mac listens on.
+                phone = PhoneClient("providerhub-phone")
+                received = []
+                deliver = phone.session.on_app
+                phone.session.on_app = lambda message: (received.append(message), deliver(message))
+                sock = socket.create_connection(("::1", port), timeout=2)
+                reader = sock.makefile("rb")
+                def flush():
+                    for frame in phone.take(): sock.sendall(encode_line(frame))
+                phone.start(); flush()
+                phone.feed(json.loads(reader.readline())); flush()
+                deadline = time.monotonic() + 3
+                while server.status()["pendingPairing"] is None:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+                pending = server.status()["pendingPairing"]
+                server.confirm_pairing(pending["identity"], pending["confirmCode"], True)
+                phone.feed(json.loads(reader.readline())); flush()
+                phone.feed(json.loads(reader.readline()))
+                self.assertTrue(phone.established)
+                self.assertEqual(received[-1]["method"], "session.snapshot")
+                self.assertEqual(received[-1]["params"]["hosts"], ["127.0.0.1", "::1"])
+                reader.close(); sock.close()
+            finally:
+                server.stop()
+                tasks.put(None); worker.join(2)
+            self.assertIsNone(server.listener)
+            self.assertEqual(server.status()["hosts"], [])
+            for address in ("127.0.0.1", "::1"):
+                with self.assertRaises(OSError):
+                    socket.create_connection((address, port), timeout=2)
+
+    def test_an_address_that_cannot_be_bound_leaves_nothing_bound(self):
+        blocker = socket.socket(socket.AF_INET6)
+        blocker.bind(("::1", 0))
+        blocker.listen(1)
+        port = blocker.getsockname()[1]
+        with tempfile.TemporaryDirectory() as directory, blocker:
+            server = RemoteServer(lambda _: None, Path(directory) / "identity.json", dispatch=lambda task: task())
+            with self.assertRaises(RemoteError) as refused:
+                server.start(["127.0.0.1", "::1"], port)
+            self.assertIn("::1", str(refused.exception))
+            self.assertIsNone(server.listener)
+            self.assertFalse(server.status()["listening"])
+            self.assertEqual(server.status()["hosts"], [])
+            # The first address was bound before the second failed; it was let go.
+            with self.assertRaises(OSError):
+                socket.create_connection(("127.0.0.1", port), timeout=2)
+            with self.assertRaises(RemoteError):
+                server.bootstrap()
 
     def test_private_transport_pair_reconnect_revoke_and_queue(self):
         tasks = queue.Queue()
@@ -131,8 +220,8 @@ class NetworkTests(unittest.TestCase):
                                   Path(directory) / "identity.json", dispatch=tasks.put)
             self.assertFalse(server.status()["listening"])
             for address in ("0.0.0.0", "8.8.8.8", "::", "169.254.1.1"):
-                with self.assertRaises(ValueError): server.start(address)
-            port = server.start("127.0.0.1", 0)
+                with self.assertRaises(ValueError): server.start([address])
+            port = server.start(["127.0.0.1"], 0)
             identity = server.bridge.identity_b64()
             phone = PhoneClient("providerhub-phone")
             def connect():
@@ -187,6 +276,43 @@ class NetworkTests(unittest.TestCase):
         exchange(mac, phone)
         self.assertEqual(host.commands, [])
         self.assertFalse(phone.acks["wrong-chat"]["ok"])
+
+
+class RemoteStartCommandTests(unittest.TestCase):
+    """The Mac app's remote_start: ``hosts``, or the one ``host`` older apps send."""
+
+    def test_hosts_and_a_single_host_both_start_and_the_status_carries_the_bootstrap(self):
+        from chat_runtime import ChatStore
+        from chat_sessions import ChatHost
+        from test_chat_runtime import FakeTransport
+        with tempfile.TemporaryDirectory() as directory:
+            events = []
+            host = ChatHost(ChatStore(Path(directory), lock=False), FakeTransport([]), events.append,
+                            dispatch=lambda task: task(), dispatch_event=lambda task: True)
+            def status():
+                return [event for event in events if event["event"] == "remote"][-1]["status"]
+            try:
+                host.handle({"command": "remote_start", "hosts": ["127.0.0.1", "::1"], "port": 0})
+                self.assertEqual(status()["hosts"], ["127.0.0.1", "::1"])
+                self.assertEqual(status()["bootstrap"]["hosts"], ["127.0.0.1", "::1"])
+                self.assertEqual(status()["bootstrap"]["host"], "127.0.0.1")
+                self.assertEqual(status()["bootstrap"]["port"], status()["port"])
+                host.handle({"command": "remote_stop"})
+                self.assertFalse(status()["listening"])
+                self.assertNotIn("bootstrap", status())
+                host.handle({"command": "remote_start", "host": "127.0.0.1", "port": 0})
+                self.assertEqual(status()["hosts"], ["127.0.0.1"])
+                self.assertEqual(status()["bootstrap"]["hosts"], ["127.0.0.1"])
+                self.assertEqual(status()["bootstrap"]["host"], "127.0.0.1")
+                host.handle({"command": "remote_stop"})
+                # A refusal is the Devices notice, and it names the address.
+                with self.assertRaises(ValueError) as refused:
+                    host.handle({"command": "remote_start", "hosts": ["127.0.0.1", "8.8.8.8"], "port": 0})
+                host.reject({"command": "remote_start"}, refused.exception)
+                self.assertIn("8.8.8.8", events[-1]["notice"])
+                self.assertFalse(status()["listening"])
+            finally:
+                host.shutdown()
 
 CHAT = "ab" * 16
 OTHER = "cd" * 16

@@ -227,7 +227,7 @@ import Combine
         remotePrefs.set("100.80.90.100", forKey: "chatRemoteHost")
         let remoteModel = ChatModel(sendCommand: { remoteCmds.append($0); return true }, preferences: remotePrefs)
         remoteModel.consume(try JSONSerialization.data(withJSONObject: ["event":"ready"]) + Data([10]))
-        check(remoteCmds.contains { $0["command"] as? String == "remote_start" && $0["host"] as? String == "100.80.90.100" },
+        check(remoteCmds.contains { $0["command"] as? String == "remote_start" && $0["hosts"] as? [String] == ["100.80.90.100"] },
               "remote access not auto-enabled on gateway ready with configured host")
         remoteModel.stopRemote()
         check(remotePrefs.bool(forKey: "chatRemoteDisabled") == true, "stopRemote did not mark remote disabled")
@@ -236,8 +236,11 @@ import Combine
         disabledModel.consume(try JSONSerialization.data(withJSONObject: ["event":"ready"]) + Data([10]))
         check(!disabledCmds.contains { $0["command"] as? String == "remote_start" },
               "disabled remote must not auto-start on ready")
-        disabledModel.startRemote(host: "100.80.90.100")
+        disabledModel.startRemote(hosts: ["100.80.90.100", "192.168.0.147"])
         check(remotePrefs.bool(forKey: "chatRemoteDisabled") == false, "startRemote did not clear remote disabled")
+        check(disabledCmds.last?["hosts"] as? [String] == ["100.80.90.100", "192.168.0.147"], "remote_start did not carry every chosen address")
+        check(remotePrefs.stringArray(forKey: "chatRemoteHosts") == ["100.80.90.100", "192.168.0.147"] && remotePrefs.string(forKey: "chatRemoteHost") == nil,
+              "the chosen addresses did not replace the single saved address")
         // The listener lives in the worker. A start before ready is left to the
         // ready event, a listening worker is not asked again, and once that
         // worker is gone its replacement reopens remote access even though the

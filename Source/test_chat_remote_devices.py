@@ -296,7 +296,7 @@ class RemoteDeviceTests(unittest.TestCase):
         failed = threading.Event()
 
         def interrupted_accept(connection):
-            if connection is listener and not failed.is_set():
+            if connection in listener and not failed.is_set():
                 failed.set()
                 raise OSError(errno.EMFILE, "temporary file descriptor pressure")
             return accept(connection)

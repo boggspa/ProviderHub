@@ -10,10 +10,14 @@ enum ChatPairingCode {
               let port = bootstrap["port"] as? Int, (1...65535).contains(port),
               let session = bootstrap["sessionId"] as? String, !session.isEmpty,
               let key = bootstrap["macIdentityPubKey"] as? String,
-              Data(base64Encoded: key)?.count == 32,
-              let data = try? JSONSerialization.data(withJSONObject: [
-                "host": host, "port": port, "sessionId": session, "macIdentityPubKey": key
-              ], options: [.sortedKeys]), data.count <= 4096 else { return nil }
+              Data(base64Encoded: key)?.count == 32 else { return nil }
+        var fields: [String: Any] = ["host": host, "port": port, "sessionId": session, "macIdentityPubKey": key]
+        // Every address the Mac listens on, for companions that try them all;
+        // `host` is the first, for those that read one.
+        if let hosts = bootstrap["hosts"] as? [String], (1...8).contains(hosts.count), hosts.allSatisfy({ !$0.isEmpty }) {
+            fields["hosts"] = hosts
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]), data.count <= 4096 else { return nil }
         return String(data: data, encoding: .utf8)
     }
 

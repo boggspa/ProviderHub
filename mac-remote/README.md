@@ -21,16 +21,31 @@ Legacy Patcher, and runs on any Mac from Big Sur on, Intel or Apple silicon.
 ## Pairing
 
 1. In Provider Hub on the other Mac, choose Devices… from the settings menu
-   (the gear under the chat list). Under Remote access enter that Mac's LAN or
-   Tailscale address, click Enable, then click Copy pairing text.
+   (the gear under the chat list). Under Remote access switch on the addresses
+   this Mac can reach: a LAN address (Ethernet or Wi-Fi) works on the same
+   network, which is the way for a Mac that cannot run Tailscale, and the
+   Tailscale address works from anywhere on the tailnet. Click Enable, then
+   Copy pairing text.
 2. Get that text to this Mac (AirDrop, Notes, a message to yourself), open
    Provider Hub Remote, paste it into the pairing field and click Connect.
 3. Both Macs show a six-digit code. If they match, click Codes match · Pair on
    the Provider Hub Mac.
 
+The pairing text names every address switched on. This Mac dials them all,
+the first at once and each next one 300 ms later, keeps the first that
+connects and checks it is the paired Mac before anything else; the address
+that worked last time is dialled first. The connecting screen and the
+connection row above the chat list show the address in use, or the ones being
+tried. Each connection also brings the Provider Hub Mac's current addresses,
+so one added later needs no new pairing. A router can hand that Mac a new LAN
+address (DHCP): reserve it in the router, or paste a fresh pairing text when
+it changes (the code is not asked for again).
+
 The pairing is remembered. The app reconnects by itself when the other Mac
-wakes, when this one wakes, and when you bring the app forward. File >
-Connection… shows how the link stands; File > Forget This Mac… removes it.
+wakes, when this one wakes, when you bring the app forward, and when Provider
+Hub on the other Mac is quit and opened again: it keeps dialling an address
+that refuses, and keeps App Nap from slowing that down while it is trying.
+File > Connection… shows how the link stands; File > Forget This Mac… removes it.
 
 ## Building
 
@@ -73,8 +88,10 @@ swift test --package-path mac-remote
 `connection` and `new-chat` sheets over a chat; panes are `changes`, `team`,
 `todos`, `blackboard`, `side`, `processes` and `browser`; the size defaults to
 1120x720. The tests cover the Markdown reader, streamed edits
-against a full rebuild, the commands the app sends, and a live pairing and
-send against the real Python host (`Tests/remote_peer.py`, run with `uv`).
+against a full rebuild, the commands the app sends, how the pairing keeps its
+addresses current, and a live pairing and send against the real Python host
+listening on two loopback addresses (`Tests/remote_peer.py`, run with `uv`),
+through the app's own connection with an identity held in memory.
 
 ## Why AppKit, opaque and plain
 

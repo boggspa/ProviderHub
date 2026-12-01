@@ -156,6 +156,27 @@ requests (`select`, `subscribe`) do not, so it cannot steer its replacement. The
 `subscribe.client` to the attachment ID and stamps `native_result` with the
 attachment that sent it; clients cannot choose either.
 
+## Remote access
+
+`remote_start` takes `hosts`, the addresses to listen on in the order pairings
+should list them, and `port` (8765). A Mac app from before remote access could
+listen on several sends one address as `host`, which still works. Every
+address must be loopback, a LAN range (`10/8`, `172.16/12`, `192.168/16`) or
+Tailscale (`100.64/10`, `fd7a:115c:a1e0::/48`); wildcard, public, multicast
+and link-local addresses are refused before any socket exists. There is one
+listening socket per address, all on the same port. If any address cannot be
+bound, the ones already bound are closed and the refusal (the Devices notice)
+names that address.
+
+The `remote` event's `status` carries `listening`, `hosts`, `port`, the
+paired devices and, while listening, `bootstrap`: `{host, hosts, port,
+sessionId, macIdentityPubKey}`, where `host` is the first of `hosts` for
+companions that read one address. Every `session.snapshot` sent to a device
+carries `hosts` too, so a device paired before an address was added learns it
+on its next connection. Companions dial every address, the first at once and
+each next one 300 ms later, keep the first that connects and run the pinned
+handshake on it; the address that last worked is dialled first.
+
 ## Delivery and reconnect
 
 - Events are serialised under one delivery lock (the stdio worker's ordering)

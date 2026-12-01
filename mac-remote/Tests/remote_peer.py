@@ -1,9 +1,10 @@
 """Test-only Provider Hub host for Provider Hub Remote's wire test.
 
-A real RemoteServer on loopback, as the Mac's Devices settings run it. It
-prints the pairing text, approves the pairing it is shown (as a person would
-after comparing codes), prints how the device introduced itself, and answers
-a sent message with a reply entry after the send has been acknowledged.
+A real RemoteServer on two loopback addresses, as the Mac's Devices settings
+run it on a LAN and a Tailscale address. It prints the pairing text, approves
+the pairing it is shown (as a person would after comparing codes), prints how
+the device introduced itself, and answers a sent message with a reply entry
+after the send has been acknowledged.
 """
 import json
 import queue
@@ -28,10 +29,10 @@ def execute(command):
 
 with tempfile.TemporaryDirectory() as directory:
     server = RemoteServer(execute, Path(directory) / "state.json", "remote-wire", dispatch=tasks.put)
-    server.start("127.0.0.1", 0)
+    server.start(["127.0.0.1", "::1"], 0)
     server.publish({"event": "chats", "chats": [{"id": CHAT, "title": "Wire chat", "status": "Ready", "busy": False}]})
     server.publish({"event": "snapshot", "chat": CHAT, "entries": [{"role": "user", "text": "Cross-language transcript"}]})
-    print(json.dumps(server.bootstrap("127.0.0.1")), flush=True)
+    print(json.dumps(server.bootstrap()), flush=True)
     reported = set()
     while True:
         try:

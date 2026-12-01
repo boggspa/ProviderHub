@@ -36,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = """
         This app shows the chats running in Provider Hub on another Mac. Models, tools and files stay on that Mac.
 
-        To pair: in Provider Hub on that Mac choose Devices… from the settings menu, turn on Remote access and click Copy pairing text. Paste it here, click Connect, and once both Macs show the same six-digit code click Codes match · Pair on that Mac.
+        To pair: in Provider Hub on that Mac choose Devices… from the settings menu, switch on an address this Mac can reach under Remote access (a LAN address works on the same network, even without Tailscale), click Enable, then Copy pairing text. Paste it here, click Connect, and once both Macs show the same six-digit code click Codes match · Pair on that Mac. This Mac tries every address the pairing names and keeps the first that answers.
 
         Return sends a message and Shift-Return starts a new line. While a reply is running, sending a message steers it. ⌘Y allows a tool call once; ⌘D or Escape denies it.
         """

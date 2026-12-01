@@ -66,6 +66,43 @@ final class WireTests: XCTestCase {
         connection.start(queue: network)
         wait(for: [done], timeout: 10)
     }
+    /// RemoteConnection against the real Python host, with the pairing's first
+    /// address refusing, as a LAN address does when the device is away from it.
+    /// The next address wins the race, goes first in the saved pairing once
+    /// the handshake has proved the Mac, and the Mac's snapshot then replaces
+    /// the list with the addresses it listens on now.
+    func testTheRaceReachesThePythonHostAndLearnsItsAddresses() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["uv", "run", "python", root.appendingPathComponent("wire_peer.py").path, "--tcp"]
+        process.currentDirectoryURL = root.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let output = Pipe()
+        process.standardOutput = output
+        try process.run()
+        defer { process.terminate(); process.waitUntilExit() }
+        var line = Data()
+        while let byte = try output.fileHandleForReading.read(upToCount: 1), !byte.isEmpty {
+            if byte[0] == 10 { break }
+            line.append(byte)
+        }
+        var bootstrap = try RemoteBootstrap.decodePairingText(String(decoding: line, as: UTF8.self))
+        XCTAssertEqual(bootstrap.addresses, ["127.0.0.1"])
+        XCTAssertEqual(bootstrap.hosts, ["127.0.0.1"])
+        // The host listens on 127.0.0.1 alone, so ::1 refuses.
+        bootstrap.host = "::1"
+        bootstrap.hosts = ["::1", "127.0.0.1"]
+        let recorder = ConnectionRecorder()
+        let connection = recorder.connect(bootstrap.pairingText)
+        defer { connection.disconnect() }
+        XCTAssertTrue(recorder.wait { $0.statuses.contains("Connected") }, "never connected: \(recorder.statuses)")
+        XCTAssertEqual(recorder.addresses.compactMap { $0 }, ["127.0.0.1"])
+        XCTAssertTrue(recorder.wait { $0.pairings.count == 2 }, "pairings: \(recorder.pairings)")
+        let pairings = try recorder.pairings.map(RemoteBootstrap.decodePairingText)
+        XCTAssertEqual(pairings[0].addresses, ["127.0.0.1", "::1"], "the address that worked goes first")
+        XCTAssertEqual(pairings[1].addresses, ["127.0.0.1"], "the Mac's own list replaces the old one")
+        XCTAssertTrue(pairings.allSatisfy { $0.isSameMac(as: bootstrap) })
+    }
     func testPythonHandshakeSnapshotAndCommand() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let process = Process()

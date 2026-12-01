@@ -9,6 +9,8 @@ public final class CompanionModel: ObservableObject {
     @Published public var draft = ""
     @Published public var confirmCode: String?
     @Published public var status = "Not paired"
+    /// The Mac address the connection reached; nil while it tries them all.
+    @Published public private(set) var address: String?
     @Published public var selectedChatID: String? {
         didSet {
             if let oldValue { drafts[oldValue] = draft }
@@ -77,7 +79,33 @@ public final class CompanionModel: ObservableObject {
         native?.onMessage = { [weak self] message in
             DispatchQueue.main.async { self?.receiveRemote(message) }
         }
+        native?.onAddress = { [weak self] address in
+            DispatchQueue.main.async { self?.address = address }
+        }
+        native?.onPairing = { [weak self] text in
+            DispatchQueue.main.async { self?.keep(pairing: text) }
+        }
         pairingText = preferences.string(forKey: "remote-bootstrap") ?? ""
+    }
+
+    /// Saves what the connection learned about the paired Mac: the address
+    /// that reached it, tried first next time, and the addresses it listens
+    /// on now. Only over a pairing with that same Mac, and an unsaved edit in
+    /// the pairing field stays as it is.
+    func keep(pairing text: String) {
+        guard let saved = preferences.string(forKey: "remote-bootstrap"),
+              let old = try? RemoteBootstrap.decodePairingText(saved),
+              let new = try? RemoteBootstrap.decodePairingText(text), new.isSameMac(as: old) else { return }
+        if pairingText == saved { pairingText = text }
+        preferences.set(text, forKey: "remote-bootstrap")
+    }
+
+    /// The address in use, or while there is none every address the saved
+    /// pairing names, for the connection status. Nil when nothing is paired.
+    public var addressSummary: String? {
+        if let address { return address }
+        return (try? RemoteBootstrap.decodePairingText(preferences.string(forKey: "remote-bootstrap") ?? ""))?
+            .addresses.joined(separator: ", ")
     }
 
     func receiveRemote(_ message: [String: Any]) {
@@ -502,7 +530,8 @@ public struct CompanionView: View {
                 if model.isConnected { Button("New chat") { creatingChat = true }.buttonStyle(.borderedProminent) }
                 if !model.isConnected { pairingSteps; pairingControls }
                 if !model.isConnected && !["Not paired", "Disconnected"].contains(model.status) {
-                    Text(model.status).font(.caption).foregroundStyle(CompanionTheme.secondary).multilineTextAlignment(.center)
+                    Text(model.status + (model.addressSummary.map { "\n" + $0 } ?? ""))
+                        .font(.caption).foregroundStyle(CompanionTheme.secondary).multilineTextAlignment(.center)
                 }
             }.padding(22).frame(maxWidth: 440).frame(maxWidth: .infinity)
         }
@@ -557,7 +586,7 @@ public struct CompanionView: View {
                 }.frame(maxWidth: .infinity).padding(.top, 4)
             }
             CompanionTheme.hairline.frame(height: 1)
-            Text("Away from home? Connect Tailscale on your iPhone and Mac to the same tailnet, then pair using the Mac’s Tailscale IP. Works over cellular and other Wi-Fi networks. Keep Provider Hub running on your Mac.")
+            Text("The code carries every address your Mac listens on, and the app uses whichever it can reach. Away from home? Connect Tailscale on your iPhone and Mac to the same tailnet and turn on the Mac’s Tailscale address in Devices. Keep Provider Hub running on your Mac.")
                 .font(.caption).foregroundStyle(CompanionTheme.secondary)
         }.padding(16).companionCard(cornerRadius: CompanionTheme.panelRadius)
     }
@@ -772,7 +801,9 @@ public struct CompanionView: View {
         NavigationStack {
             Form {
                 Section("Your Mac") {
-                    LabeledContent("Connection", value: model.isConnected ? "Connected" : "Offline")
+                    LabeledContent("Connection", value: model.isConnected ? "Connected" : model.connectionPhase ?? "Not paired")
+                    // The address in use, or every one being tried while none is.
+                    if let address = model.addressSummary { LabeledContent("Address", value: address) }
                     let host = model.store.controls["options"]?["host"] ?? .null
                     LabeledContent("Mac host", value: host["version"].text.isEmpty ? "Older host — update required for all controls" : host["version"].text + " (" + host["build"].text + ")")
                     LabeledContent("iOS companion", value: (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development") + " (" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "source") + ")")

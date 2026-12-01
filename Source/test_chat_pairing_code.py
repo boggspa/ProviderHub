@@ -36,7 +36,10 @@ import Vision
  }
  @MainActor static func main() throws {
   let key = Data(repeating: 7, count: 32).base64EncodedString()
-  let bootstrap: [String: Any] = ["host":"192.168.1.23", "port":8765,
+  // A Mac on Tailscale (both families), Ethernet and Wi-Fi: the largest code a
+  // user is likely to scan, read at the size Devices draws it.
+  let hosts = ["100.101.102.103", "fd7a:115c:a1e0::1234:5678", "192.168.1.23", "192.168.1.24"]
+  let bootstrap: [String: Any] = ["host":hosts[0], "hosts":hosts, "port":8765,
       "sessionId":"providerhub-phone", "macIdentityPubKey":key,
       "privateKey":"MUST_NOT_BE_ENCODED", "token":"MUST_NOT_BE_ENCODED"]
   guard let text = ChatPairingCode.payload(bootstrap), let image = ChatPairingCode.image(for: text) else { fatalError("QR generation failed") }
@@ -62,8 +65,13 @@ import Vision
    try decode(display.makeImage()!, expected:text, label:"\(size)-point display")
   }
   let decoded = try JSONSerialization.jsonObject(with:Data(text.utf8)) as! [String:Any]
-  precondition(Set(decoded.keys) == Set(["host","port","sessionId","macIdentityPubKey"]))
+  precondition(Set(decoded.keys) == Set(["host","hosts","port","sessionId","macIdentityPubKey"]))
   precondition(decoded["macIdentityPubKey"] as? String == key)
+  precondition(decoded["hosts"] as? [String] == hosts && decoded["host"] as? String == hosts[0])
+  // A bootstrap from before the Mac listened on several addresses has no list.
+  var single = bootstrap; single["hosts"] = nil
+  let older = try JSONSerialization.jsonObject(with:Data(ChatPairingCode.payload(single)!.utf8)) as! [String:Any]
+  precondition(Set(older.keys) == Set(["host","port","sessionId","macIdentityPubKey"]))
   precondition(ChatPairingCode.payload(["host":"192.168.1.23"]) == nil)
   precondition(ChatPairingCode.image(for:String(repeating:"a",count:4097)) == nil)
   print("PAIRING_QR_ROUNDTRIP_OK")

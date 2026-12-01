@@ -78,11 +78,14 @@ enum Snapshot {
         switch scenario {
         case "welcome": break
         case "pairing":
-            model.stage(status: "Compare code and approve on your Mac", code: "482913", linkState: "ready", pairing: Fixtures.pairing, since: Date())
+            // The LAN address answered first; the code is on both screens.
+            model.stage(status: "Compare code and approve on your Mac", code: "482913", linkState: "ready", pairing: Fixtures.pairing,
+                        address: "192.168.1.20", since: Date())
         case "connecting":
-            // A first connection that has waited long enough to explain itself.
+            // A first connection that has waited long enough to explain itself,
+            // still trying every address the pairing names.
             model.stage(status: "Connecting…", code: nil, linkState: "waiting(POSIXErrorCode(rawValue: 50): Network is down)",
-                        pairing: Fixtures.pairing, since: Date().addingTimeInterval(-12))
+                        pairing: Fixtures.pairing, address: nil, since: Date().addingTimeInterval(-12))
         default: model.load(Fixtures.session(sheets[scenario] == nil ? scenario : "chat"))
         }
         let controller = MainWindowController(model: model, preferences: preferences, size: size, fixed: true)

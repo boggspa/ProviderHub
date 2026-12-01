@@ -12,9 +12,9 @@ if "--tcp" in sys.argv:
     tasks = queue.Queue()
     with tempfile.TemporaryDirectory() as directory:
         server = RemoteServer(lambda command: None, Path(directory) / "state.json", "wire-integration", dispatch=tasks.put)
-        server.start("127.0.0.1", 0)
+        server.start(["127.0.0.1"], 0)
         server.publish({"event": "chats", "chats": [{"id": "ab" * 16, "title": "TCP chat"}]})
-        print(json.dumps(server.bootstrap("127.0.0.1")), flush=True)
+        print(json.dumps(server.bootstrap()), flush=True)
         while True:
             try:
                 tasks.get(timeout=.05)()

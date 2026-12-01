@@ -1,13 +1,94 @@
 import AppKit
 import Darwin
 import SwiftUI
+import SystemConfiguration
+
+/// One of this Mac's private addresses that remote access can listen on,
+/// named for what carries it.
+struct ChatRemoteAddress: Equatable, Identifiable {
+    let address: String
+    /// "Tailscale", the interface's name ("Ethernet", "Wi-Fi"), or "LAN" for a
+    /// chosen address this Mac does not have now.
+    let kind: String
+    /// The pairing's order: Tailscale first, because it reaches the Mac from
+    /// anywhere and a companion that reads one address takes the first; then
+    /// wired, Wi-Fi and anything else.
+    let rank: Int
+    var present = true
+    var id: String { address }
+
+    /// This Mac's LAN and Tailscale addresses now, in the pairing's order.
+    static func current() -> [ChatRemoteAddress] {
+        var services: [String: (name: String, rank: Int)] = [:]
+        for interface in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
+            guard let bsd = SCNetworkInterfaceGetBSDName(interface) as String?,
+                  let name = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String? else { continue }
+            let type = SCNetworkInterfaceGetInterfaceType(interface)
+            services[bsd] = (name, type == kSCNetworkInterfaceTypeEthernet ? 2 : type == kSCNetworkInterfaceTypeIEEE80211 ? 3 : 4)
+        }
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0 else { return [] }
+        defer { freeifaddrs(interfaces) }
+        var found: [ChatRemoteAddress] = []
+        var cursor = interfaces
+        while let interface = cursor {
+            defer { cursor = interface.pointee.ifa_next }
+            guard let socketAddress = interface.pointee.ifa_addr,
+                  [UInt8(AF_INET), UInt8(AF_INET6)].contains(socketAddress.pointee.sa_family) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(socketAddress, socklen_t(socketAddress.pointee.sa_len),
+                              &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let address = String(cString: host)
+            guard let range = range(of: address), !found.contains(where: { $0.address == address }) else { continue }
+            let service = services[String(cString: interface.pointee.ifa_name)]
+            found.append(range == "Tailscale"
+                ? ChatRemoteAddress(address: address, kind: range, rank: address.contains(":") ? 1 : 0)
+                : ChatRemoteAddress(address: address, kind: service?.name ?? String(cString: interface.pointee.ifa_name), rank: service?.rank ?? 4))
+        }
+        return ordered(found)
+    }
+
+    /// In the pairing's order, keeping the interfaces' own order within a rank.
+    static func ordered(_ rows: [ChatRemoteAddress]) -> [ChatRemoteAddress] {
+        rows.enumerated().sorted { ($0.element.rank, $0.offset) < ($1.element.rank, $1.offset) }.map(\.element)
+    }
+
+    /// "Tailscale" or "LAN" for an address remote access may listen on, as
+    /// the worker decides it; nil for loopback, link-local and public ones.
+    static func range(of address: String) -> String? {
+        var ipv4 = in_addr(), ipv6 = in6_addr()
+        if inet_pton(AF_INET, address, &ipv4) == 1 {
+            let bytes = withUnsafeBytes(of: &ipv4) { Array($0) }
+            if bytes[0] == 100 && (64...127).contains(bytes[1]) { return "Tailscale" }
+            if bytes[0] == 10 || bytes[0] == 172 && (16...31).contains(bytes[1]) || bytes[0] == 192 && bytes[1] == 168 { return "LAN" }
+        } else if inet_pton(AF_INET6, address, &ipv6) == 1,
+                  withUnsafeBytes(of: &ipv6, { Array($0.prefix(6)) }) == [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0] {
+            return "Tailscale"
+        }
+        return nil
+    }
+}
 
 @MainActor
 struct ChatDevicesSettings: View {
     @ObservedObject var model: ChatModel
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("chatRemoteHost") private var address = ""
+    /// This Mac's addresses, read again every second while the sheet is open,
+    /// so one that comes up (Tailscale connecting) appears without reopening it.
+    @State private var addresses: [ChatRemoteAddress] = []
     private var listening: Bool { model.remoteStatus["listening"] as? Bool ?? false }
+    /// What the switches show: the addresses being listened on while remote
+    /// access is on, otherwise the saved choice.
+    private var chosen: [String] { listening ? model.remoteStatus["hosts"] as? [String] ?? [] : model.remoteHosts }
+    /// This Mac's addresses, and any chosen one it does not have now, which
+    /// stays in the list so it can be switched off.
+    private var rows: [ChatRemoteAddress] {
+        let missing = chosen.filter { address in !addresses.contains { $0.address == address } }.map { address -> ChatRemoteAddress in
+            let range = ChatRemoteAddress.range(of: address)
+            return ChatRemoteAddress(address: address, kind: range ?? "Address", rank: range == "Tailscale" ? 0 : 5, present: false)
+        }
+        return ChatRemoteAddress.ordered(addresses + missing)
+    }
     private var pending: [String: Any]? { model.remoteStatus["pendingPairing"] as? [String: Any] }
     private var pendingPairings: [[String: Any]] {
         model.remoteStatus["pendingPairings"] as? [[String: Any]] ?? pending.map { [$0] } ?? []
@@ -23,20 +104,32 @@ struct ChatDevicesSettings: View {
             HStack { Text("Devices").font(.headline); Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
             Form {
                 Section("Remote access") {
-                    TextField("Mac’s LAN or Tailscale IP", text: $address).disabled(listening)
-                    if !listening, let tailscale = tailscaleAddress {
-                        Button("Use Tailscale · \(tailscale)") { address = tailscale }
+                    // Only this Mac's own addresses: a typed one it does not have
+                    // could never be listened on. One that is down keeps its row.
+                    ForEach(rows) { row in
+                        Toggle(isOn: isChosen(row)) {
+                            HStack(spacing: 6) {
+                                Text(row.kind)
+                                Text(row.address).monospacedDigit().foregroundStyle(.secondary)
+                                if !row.present { Text("· not on this Mac now").foregroundStyle(.secondary) }
+                            }
+                        }.disabled(listening)
                     }
+                    if rows.isEmpty {
+                        Text("This Mac has no LAN or Tailscale address right now.").foregroundStyle(.secondary)
+                    }
+                    Text("LAN reaches devices on this network, including Macs that can’t run Tailscale; Tailscale reaches them anywhere. A router can change a LAN address (DHCP); reserve it in the router for devices that use only the LAN.")
+                        .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Text(connectionStatus)
                             .font(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Button(listening ? "Turn off" : "Enable") {
                             if listening { model.stopRemote() }
-                            else { model.startRemote(host: address.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                        }.disabled(!model.connected || !listening && address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            else { model.startRemote(hosts: rows.map(\.address).filter(chosen.contains)) }
+                        }.disabled(!model.connected || !listening && chosen.isEmpty)
                     }
-                    Text("Pair your iPhone and iPad separately; each device keeps its own connection and selected chat. Keep Provider Hub running on this Mac. For access over cellular or another Wi-Fi network, connect the devices to the same Tailscale tailnet and use this Mac’s Tailscale IP. Allow TCP port 8765 in your tailnet policy.")
+                    Text("Pair each iPhone, iPad or Mac separately; each keeps its own connection and selected chat. Keep Provider Hub running on this Mac, and allow TCP port 8765 in your tailnet policy.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if listening {
@@ -51,7 +144,7 @@ struct ChatDevicesSettings: View {
                                 Text("Choose Scan QR code in the iOS companion, then compare the code shown on both devices.")
                                     .font(.caption).foregroundStyle(.secondary)
                                 Button("Copy pairing text") { copyBootstrap() }
-                                Text("For Tailscale, this QR code must contain the Mac’s Tailscale IP. You can also copy the pairing text to your phone. On another Mac, paste it into Provider Hub Remote.")
+                                Text("The code carries every address switched on above, and each device uses whichever it can reach. You can also copy the pairing text to your phone. On another Mac, paste it into Provider Hub Remote.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -99,14 +192,28 @@ struct ChatDevicesSettings: View {
             .task {
                 while !Task.isCancelled {
                     model.refreshDevices()
+                    let current = ChatRemoteAddress.current()
+                    if current != addresses { addresses = current }
                     do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
                 }
             }
             .onAppear {
-                if address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let tailscale = tailscaleAddress {
-                    address = tailscale
+                let current = ChatRemoteAddress.current()
+                addresses = current
+                // As the single address field once did, a first choice starts
+                // on this Mac's Tailscale address.
+                if !listening, model.remoteHosts.isEmpty, let tailscale = current.first(where: { $0.kind == "Tailscale" }) {
+                    model.remoteHosts = [tailscale.address]
                 }
             }
+    }
+    /// A switch adds its address to the saved choice or takes it out, in the
+    /// pairing's order. Switching off one this Mac no longer has drops its row.
+    private func isChosen(_ row: ChatRemoteAddress) -> Binding<Bool> {
+        Binding(get: { chosen.contains(row.address) }, set: { on in
+            let next = Set(chosen.filter { $0 != row.address } + (on ? [row.address] : []))
+            model.remoteHosts = rows.map(\.address).filter(next.contains)
+        })
     }
     private var connectionStatus: String {
         let count = model.remoteStatus["connectedCount"] as? Int ?? (model.remoteStatus["connected"] as? Bool == true ? 1 : 0)
@@ -116,24 +223,5 @@ struct ChatDevicesSettings: View {
         guard let text = pairingText else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-    }
-
-    private var tailscaleAddress: String? {
-        var interfaces: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&interfaces) == 0 else { return nil }
-        defer { freeifaddrs(interfaces) }
-        var cursor = interfaces
-        while let interface = cursor {
-            defer { cursor = interface.pointee.ifa_next }
-            guard let socketAddress = interface.pointee.ifa_addr,
-                  socketAddress.pointee.sa_family == UInt8(AF_INET) else { continue }
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            guard getnameinfo(socketAddress, socklen_t(socketAddress.pointee.sa_len),
-                              &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
-            let address = String(cString: host)
-            let bytes = address.split(separator: ".").compactMap { Int($0) }
-            if bytes.count == 4, bytes[0] == 100, (64...127).contains(bytes[1]) { return address }
-        }
-        return nil
     }
 }

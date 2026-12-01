@@ -7,14 +7,15 @@ This is that handshake and AES-256-GCM channel, not a new scheme, and it is
 not the TaskWraith relay, push, or resolve stack.
 
 Nothing in this module binds a socket on import. ``RemoteServer.start``
-requires an explicit loopback, LAN or Tailscale interface IP. Provider
-credentials are never written into a frame or a device record.
+requires explicit loopback, LAN or Tailscale interface IPs, one listening
+socket each on the same port. Provider credentials are never written into a
+frame or a device record.
 
 Root attaches the desktop host. This module does not import it::
 
     server = RemoteServer(host.handle, state_path, dispatch=enqueue_on_host_queue)
-    server.start("192.168.1.10", 8765)
-    pairing_text = server.bootstrap("192.168.1.10")
+    server.start(["100.101.102.103", "192.168.1.10"], 8765)
+    pairing_text = server.bootstrap()
     server.publish(event)          # enqueue from host emit path
     pending = server.status()["pendingPairing"]
     server.confirm_pairing(pending["identity"], pending["confirmCode"], True)
@@ -67,6 +68,9 @@ MAX_LOG = 200
 MAX_REQUESTS = 64
 DISPLAY_TEXT_LIMIT = 8000
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+# A Mac has a few private addresses at most (Ethernet, Wi-Fi, Tailscale); the
+# bound keeps the pairing QR code small enough to scan comfortably.
+MAX_HOSTS = 8
 
 
 class RemoteError(Exception):
@@ -638,6 +642,9 @@ class MacBridge:
         self.client_id = "remote"
         self.device_name = "iPhone / iPad"
         self.device_role = "iphone"
+        # The addresses the Mac listens on. Every snapshot carries them, so a
+        # device paired before one was added learns it without pairing again.
+        self.hosts = []
 
     @property
     def established(self):
@@ -791,8 +798,10 @@ class MacBridge:
         # chat history within the fixed encrypted frame limit.
         controls = {k: v for k, v in self.view["controls"].items() if k not in {"browserPreview", "blackboard", "options", "turnChanges"}}
         if len(json.dumps(controls, ensure_ascii=False).encode()) > 80000: controls.pop("team", None)
-        return {"cursor": self.cursor, "chats": self.view["chats"], "approval": self.view["approval"],
-                "selected": self.view["selected"], "controls": controls}
+        snapshot = {"cursor": self.cursor, "chats": self.view["chats"], "approval": self.view["approval"],
+                    "selected": self.view["selected"], "controls": controls}
+        if self.hosts: snapshot["hosts"] = self.hosts
+        return snapshot
 
     def _on_app(self, message):
         msg_id = message.get("msgId")
@@ -1125,7 +1134,10 @@ class RemoteServer:
         self.dispatch = dispatch
         self.detach = detach
         self.lock = threading.RLock()
+        # One socket per address, as one tuple; None while not listening. A
+        # new tuple is a new listening session: accept loops of the old one end.
         self.listener = None
+        self.hosts = []
         self.connections = {}
         self._bridges = ()
         self.port = None
@@ -1164,45 +1176,69 @@ class RemoteServer:
             temporary.unlink(missing_ok=True)
             raise
 
-    def start(self, host, port=8765):
-        address = ipaddress.ip_address(host)
-        # Explicit interfaces only. Never wildcard, public, multicast or link-local.
-        allowed = address.is_loopback or (address.version == 4 and
-            any(address in ipaddress.ip_network(net) for net in
-                ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))) or (
-            address.version == 6 and address in ipaddress.ip_network("fd7a:115c:a1e0::/48"))
-        if not allowed:
-            raise ValueError("choose an explicit LAN, Tailscale or loopback IP")
+    def start(self, hosts, port=8765):
+        """Listen on every address in ``hosts`` on one port: all of them or none."""
+        if (not isinstance(hosts, (list, tuple)) or not 0 < len(hosts) <= MAX_HOSTS
+                or not all(isinstance(host, str) for host in hosts)):
+            raise ValueError(f"choose one to {MAX_HOSTS} explicit LAN, Tailscale or loopback IPs")
+        addresses = []
+        for host in hosts:
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                raise ValueError(f"{host} is not an IP address") from None
+            # Explicit interfaces only. Never wildcard, public, multicast or link-local.
+            allowed = address.is_loopback or (address.version == 4 and
+                any(address in ipaddress.ip_network(net) for net in
+                    ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))) or (
+                address.version == 6 and address in ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+            if not allowed:
+                raise ValueError(f"{host} is not a LAN, Tailscale or loopback IP")
+            if address not in addresses:
+                addresses.append(address)
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("bad port")
         with self.lock:
             if self.listener:
                 raise RemoteError("already listening")
-            listener = socket.socket(socket.AF_INET6 if address.version == 6 else socket.AF_INET)
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listeners = []
             try:
-                listener.bind((host, port))
-                listener.listen(8)
-                listener.settimeout(0.5)
+                for address in addresses:
+                    listener = socket.socket(socket.AF_INET6 if address.version == 6 else socket.AF_INET)
+                    listeners.append(listener)
+                    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        listener.bind((str(address), port))
+                    except OSError as exc:
+                        raise RemoteError(f"Could not listen on {address} port {port}: {exc.strerror or exc}") from exc
+                    listener.listen(8)
+                    listener.settimeout(0.5)
+                    # Port 0 asks for any free port once; the other addresses share it.
+                    port = listener.getsockname()[1]
             except Exception:
-                listener.close()
+                for listener in listeners:
+                    listener.close()
                 raise
-            self.listener = listener
-            self.port = listener.getsockname()[1]
-            threading.Thread(target=self._listen, args=(listener,), daemon=True).start()
+            self.listener = tuple(listeners)
+            self.hosts = [str(address) for address in addresses]
+            self.port = port
+            for listener in listeners:
+                threading.Thread(target=self._listen, args=(listener, self.listener), daemon=True).start()
             return self.port
 
-    def bootstrap(self, host):
+    def bootstrap(self):
+        """The pairing text's fields. ``hosts`` is every address, in the order
+        given to ``start``; ``host`` is the first, for companions that read one."""
         if not self.listener:
             raise RemoteError("not listening")
-        return {"host": host, "port": self.port, "sessionId": self.bridge.session.session_id,
-                "macIdentityPubKey": self.bridge.identity_b64()}
+        return {"host": self.hosts[0], "hosts": list(self.hosts), "port": self.port,
+                "sessionId": self.bridge.session.session_id, "macIdentityPubKey": self.bridge.identity_b64()}
 
     def status(self):
         with self.lock:
             connected = {bridge.peer for bridge in self.connections.values() if bridge.established}
             pending = [bridge.pending_pairing for bridge in self.connections.values() if bridge.pending_pairing]
-            return {"listening": self.listener is not None, "port": self.port,
+            return {"listening": self.listener is not None, "hosts": list(self.hosts), "port": self.port,
                     "connected": bool(connected), "connectedCount": len(connected),
                     "pendingPairing": pending[0] if pending else None, "pendingPairings": pending, "error": self.error,
                     "devices": [{"identity": identity, **row, "connected": identity in connected}
@@ -1262,14 +1298,14 @@ class RemoteServer:
         if self.detach is not None:
             self.detach(bridge.client_id)
 
-    def _listen(self, listener):
-        while self.listener is listener:
+    def _listen(self, listener, session):
+        while self.listener is session:
             try:
                 conn, _ = listener.accept()
             except socket.timeout:
                 continue
             except OSError as exc:
-                if self.listener is not listener:
+                if self.listener is not session:
                     return
                 self.error = str(exc)[:300]
                 # Resource pressure can interrupt accept without closing the
@@ -1287,6 +1323,7 @@ class RemoteServer:
                 bridge.hold_pairing = True
                 bridge.client_id = "remote:" + os.urandom(16).hex()
                 bridge.view = copy.deepcopy(self.bridge.view)
+                bridge.hosts = self.hosts
                 self.connections[conn] = bridge
                 self._bridges = tuple(self.connections.values())
                 conn.settimeout(2)
@@ -1400,8 +1437,9 @@ class RemoteServer:
 
     def stop(self):
         with self.lock:
-            listener, self.listener = self.listener, None
-            if listener:
+            listeners, self.listener = self.listener or (), None
+            self.hosts = []
+            for listener in listeners:
                 listener.close()
             for connection in list(self.connections):
                 self._disconnect(connection)

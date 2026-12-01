@@ -12,8 +12,9 @@ enum Fixtures {
     static let workspace = "/Users/x/Developer/BF2-Rework"
     static let approvalID = String(repeating: "a1", count: 8)
     static let questionID = String(repeating: "b2", count: 8)
-    /// A pairing with a Mac on the local network, as Devices… copies it.
-    static let pairing = "{\"host\":\"192.168.1.20\",\"port\":51820,\"sessionId\":\"demo\",\"macIdentityPubKey\":\"\(Data(count: 32).base64EncodedString())\"}"
+    /// A pairing with a Mac that listens on its LAN and Tailscale addresses,
+    /// as Devices… copies it.
+    static let pairing = "{\"host\":\"192.168.1.20\",\"hosts\":[\"192.168.1.20\",\"100.101.102.103\"],\"port\":51820,\"sessionId\":\"demo\",\"macIdentityPubKey\":\"\(Data(count: 32).base64EncodedString())\"}"
 
     static let models: [[String: Any]] = [
         ["id": "codex/gpt-6.1-sol|", "route": "codex/gpt-6.1-sol", "label": "GPT 6.1 Sol", "provider": "Codex", "accountLabel": "Codex",
@@ -283,6 +284,8 @@ final class DemoHost: RemoteTransport {
     var onMessage: (([String: Any]) -> Void)?
     var onStatus: ((String, String?) -> Void)?
     var onState: ((String) -> Void)?
+    var onAddress: ((String?) -> Void)?
+    var onPairing: ((String) -> Void)?
 
     private var cursor = 0
     private var selected = Fixtures.solo
@@ -301,11 +304,12 @@ final class DemoHost: RemoteTransport {
     func connect(text: String) {
         DispatchQueue.main.async {
             self.onState?("ready")
+            self.onAddress?((try? RemoteBootstrap.decodePairingText(text))?.addresses.first)
             self.onStatus?("Connected", nil)
             self.sendSnapshot()
         }
     }
-    func disconnect() { stream = nil; onStatus?("Disconnected", nil) }
+    func disconnect() { stream = nil; onAddress?(nil); onStatus?("Disconnected", nil) }
     func snapshot() { DispatchQueue.main.async { self.sendSnapshot() } }
 
     private func panels(_ chat: String) -> [String: Any] {

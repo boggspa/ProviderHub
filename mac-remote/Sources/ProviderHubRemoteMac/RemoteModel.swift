@@ -3,11 +3,13 @@ import Foundation
 import ProviderHubRemoteCore
 
 /// Where a connection reports back. RemoteConnection has these already; the
-/// demo host and the tests' transport provide the same three.
+/// demo host and the tests' transport provide the same five.
 public protocol RemoteEvents: AnyObject {
     var onMessage: (([String: Any]) -> Void)? { get set }
     var onStatus: ((String, String?) -> Void)? { get set }
     var onState: ((String) -> Void)? { get set }
+    var onAddress: ((String?) -> Void)? { get set }
+    var onPairing: ((String) -> Void)? { get set }
 }
 extension RemoteConnection: RemoteEvents {}
 public typealias RemoteTransport = CompanionTransport & RemoteEvents
@@ -35,6 +37,8 @@ public final class RemoteModel {
     public private(set) var confirmCode: String?
     /// The connection's raw state ("preparing", "waiting(…)", "ready").
     public private(set) var linkState = ""
+    /// The Mac address the connection reached; nil while it tries them all.
+    public private(set) var address: String?
     /// When this attempt to reach the Mac began; nil once it is connected.
     public private(set) var connectingSince: Date?
     public private(set) var selectedChatID: String?
@@ -62,6 +66,11 @@ public final class RemoteModel {
     private var turnChatID: String?
     /// A pairing exists and the user has not disconnected.
     private var wantsConnection = false
+    /// Held while a pairing is trying to reach its Mac. App Nap can stretch the
+    /// redial timers of an app in the background to minutes, long enough to
+    /// leave this Mac offline after Provider Hub on the other one is quit and
+    /// opened again. The Mac may still go to sleep.
+    private(set) var reconnecting: NSObjectProtocol?
     private var retryDelay: TimeInterval = 4
     private var retry: DispatchWorkItem?
     private var lastAttempt = Date.distantPast
@@ -90,9 +99,25 @@ public final class RemoteModel {
         self.transport.onState = { [weak self] state in
             DispatchQueue.main.async { self?.linkState = state; self?.changed() }
         }
+        self.transport.onAddress = { [weak self] address in
+            DispatchQueue.main.async { self?.address = address; self?.changed() }
+        }
+        self.transport.onPairing = { [weak self] text in
+            DispatchQueue.main.async { self?.keep(pairing: text) }
+        }
     }
 
-    private func changed() { onChange?() }
+    private func changed() {
+        let trying = wantsConnection && !isConnected
+        if trying, reconnecting == nil {
+            reconnecting = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                                 reason: "Reconnecting to Provider Hub on your Mac")
+        } else if !trying, let activity = reconnecting {
+            ProcessInfo.processInfo.endActivity(activity)
+            reconnecting = nil
+        }
+        onChange?()
+    }
 
     // MARK: Reading the session
 
@@ -212,6 +237,17 @@ public final class RemoteModel {
         return nil
     }
 
+    /// Saves what the connection learned about the paired Mac: the address
+    /// that reached it, tried first next time, and the addresses it listens
+    /// on now. Only over a pairing with that same Mac.
+    func keep(pairing text: String) {
+        guard let old = try? RemoteBootstrap.decodePairingText(pairingText),
+              let new = try? RemoteBootstrap.decodePairingText(text), new.isSameMac(as: old) else { return }
+        pairingText = text
+        preferences.set(text, forKey: Self.pairingKey)
+        changed()
+    }
+
     /// Resume the pinned Mac. The Keychain identity and the Mac's allowlist
     /// decide trust as before; nothing here re-pairs.
     public func resume() {
@@ -242,11 +278,12 @@ public final class RemoteModel {
         scheduleRetry()
     }
 
-    /// The connection retries a dropped socket itself after three seconds. It
-    /// does not retry a host it cannot reach, or a handshake the Mac refused,
-    /// so this does: doubling from four seconds to a minute, for as long as a
-    /// pairing exists. It never interrupts a pairing the user is approving,
-    /// because a new attempt would show a new code.
+    /// The connection retries a dropped socket itself after three seconds, and
+    /// addresses that refuse or cannot be reached up to every 30 seconds. It
+    /// does not retry a handshake the Mac refused, so this does, and starts
+    /// the whole race over: doubling from four seconds to a minute, for as
+    /// long as a pairing exists. It never interrupts a pairing the user is
+    /// approving, because a new attempt would show a new code.
     private func scheduleRetry() {
         guard wantsConnection, retry == nil else { return }
         let item = DispatchWorkItem { [weak self] in
@@ -265,6 +302,7 @@ public final class RemoteModel {
         retry?.cancel(); retry = nil
         connectingSince = nil
         transport.disconnect()
+        changed()
     }
 
     /// Forget this Mac: drop the pairing and everything shown from it.
@@ -274,7 +312,7 @@ public final class RemoteModel {
         preferences.removeObject(forKey: Self.connectedKey)
         pairingText = ""; hasConnected = false
         reset()
-        status = "Not paired"; confirmCode = nil
+        status = "Not paired"; confirmCode = nil; address = nil
         changed()
     }
 
@@ -683,13 +721,17 @@ public final class RemoteModel {
     /// Fills the model from recorded events, as if a Mac had sent them.
     func load(_ messages: [[String: Any]], connected: Bool = true) {
         if pairingText.isEmpty { pairingText = Fixtures.pairing }
-        if connected { status = "Connected"; connectingSince = nil; hasConnected = true }
+        if connected {
+            status = "Connected"; connectingSince = nil; hasConnected = true
+            // A live connection names the address that answered; the first one did.
+            address = (try? RemoteBootstrap.decodePairingText(pairingText))?.addresses.first
+        }
         for message in messages { receive(message) }
     }
 
     /// Puts the model in a named connection state, for the pairing view's snapshots.
-    func stage(status: String, code: String?, linkState: String, pairing: String, since: Date?) {
+    func stage(status: String, code: String?, linkState: String, pairing: String, address: String?, since: Date?) {
         pairingText = pairing
-        self.status = status; confirmCode = code; self.linkState = linkState; connectingSince = since
+        self.status = status; confirmCode = code; self.linkState = linkState; self.address = address; connectingSince = since
     }
 }

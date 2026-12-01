@@ -649,11 +649,25 @@ final class ChatModel: ObservableObject {
     func refresh() { write(["command": "refresh"]) }
     func refreshPlugins() { write(["command": "plugins"]) }
     func refreshDevices() { write(["command": "remote_status"]) }
-    func startRemote(host: String) {
+    /// The addresses remote access listens on, in the order a pairing lists
+    /// them. Before it could listen on several, the Mac saved its one address
+    /// as `chatRemoteHost`; that reads as a choice of one until the next choice.
+    var remoteHosts: [String] {
+        get {
+            if let hosts = preferences.stringArray(forKey: "chatRemoteHosts") { return hosts }
+            let saved = preferences.string(forKey: "chatRemoteHost")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return saved.isEmpty ? [] : [saved]
+        }
+        set {
+            objectWillChange.send()
+            preferences.set(newValue, forKey: "chatRemoteHosts")
+            preferences.removeObject(forKey: "chatRemoteHost")
+        }
+    }
+    func startRemote(hosts: [String]) {
         preferences.set(false, forKey: "chatRemoteDisabled")
-        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { preferences.set(trimmed, forKey: "chatRemoteHost") }
-        write(["command": "remote_start", "host": trimmed, "port": 8765])
+        remoteHosts = hosts
+        write(["command": "remote_start", "hosts": hosts, "port": 8765])
     }
     func stopRemote() {
         preferences.set(true, forKey: "chatRemoteDisabled")
@@ -668,8 +682,9 @@ final class ChatModel: ObservableObject {
         }
         let listening = remoteStatus["listening"] as? Bool ?? false
         guard !listening else { return }
-        guard let host = preferences.string(forKey: "chatRemoteHost")?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty else { return }
-        write(["command": "remote_start", "host": host, "port": 8765])
+        let hosts = remoteHosts
+        guard !hosts.isEmpty else { return }
+        write(["command": "remote_start", "hosts": hosts, "port": 8765])
     }
     func confirmDevice(identity: String, code: String, allow: Bool) {
         write(["command": "remote_confirm", "identity": identity, "code": code, "allow": allow])

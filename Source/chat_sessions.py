@@ -177,7 +177,6 @@ class ChatHost:
         self.dispatch = dispatch
         self.dispatch_event = dispatch_event
         self.remote = None
-        self.remote_host = None
         self._remote_delivery_lock = threading.Lock()
         self._remote_events = []
         self._remote_resync = False
@@ -337,9 +336,8 @@ class ChatHost:
 
     def publish_remote(self, notice=""):
         status = self.remote.status() if self.remote is not None else {"listening": False, "connected": False}
-        if self.remote is not None:
-            if status.get("listening") and self.remote_host:
-                status["bootstrap"] = self.remote.bootstrap(self.remote_host)
+        if status.get("listening"):
+            status["bootstrap"] = self.remote.bootstrap()
         self._emit({"event": "remote", "status": status, "notice": notice})
 
     def remote_command(self, command):
@@ -350,9 +348,11 @@ class ChatHost:
             if self.remote is None:
                 from chat_remote import RemoteServer
                 self.remote = RemoteServer(self.handle, self.store.root / "remote.json", dispatch=self.dispatch, detach=self.detach_client)
-            self.remote.start(host=command.get("host"), port=command.get("port", 8765))
+            # Every address to listen on. Mac apps from before remote access
+            # could listen on several send one, as `host`.
+            hosts = command["hosts"] if "hosts" in command else [command.get("host")]
+            self.remote.start(hosts, port=command.get("port", 8765))
             self._cancel_remote_delivery()
-            self.remote_host = command.get("host")
             self._last_summaries = None
             self.publish_summaries()
         elif action == "remote_stop" and self.remote is not None:

@@ -101,10 +101,19 @@ does not restart and replay the action automatically.
 
 ## Remote companion
 
-Open **Settings → Devices**, enter the Mac's explicit LAN or Tailscale IP,
-and choose Enable. Listening is off by default and never restored automatically
-at app launch. Scan the QR code with the iOS companion (or copy pairing text),
-compare the code on both devices and confirm on the Mac. Turn off remote access or remove the
+Open **Settings → Devices**, switch on the addresses to listen on and choose
+Enable. The list is this Mac's own LAN and Tailscale addresses, each named for
+what carries it (Ethernet, Wi-Fi, Tailscale). A LAN address reaches devices on
+the same network, including Macs that cannot run Tailscale; Tailscale reaches
+them from anywhere. A router can hand the Mac a new LAN address (DHCP), so
+reserve it in the router for devices that use only the LAN. Listening is off
+until you first enable it, then comes back with the app until you turn it off.
+If any chosen address cannot be listened on, none is, and the notice names it.
+Scan the QR code with the iOS companion (or copy pairing text): it carries
+every chosen address, and each device dials them all, keeps the first that
+answers and tries that one first next time. A device paired before an address
+was added learns it the next time it connects, without pairing again.
+Compare the code on both devices and confirm on the Mac. Turn off remote access or remove the
 device to revoke its connection. Up to eight devices can connect on the private
 network, each with its own selected chat. Removing one does not disconnect the
 others. A removed device can pair again after a fresh matching-code approval;

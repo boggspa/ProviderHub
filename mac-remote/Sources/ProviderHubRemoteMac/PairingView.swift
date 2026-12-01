@@ -5,6 +5,8 @@ import ProviderHubRemoteCore
 struct PairingState: Equatable {
     enum Mode { case enter, connecting, connected }
     var mode = Mode.enter
+    /// The Mac address in use, or every address the pairing names while they
+    /// are being tried.
     var host = ""
     var port = 0
     var status = ""
@@ -20,7 +22,7 @@ struct PairingState: Equatable {
 
     init(_ model: RemoteModel, now: Date = Date()) {
         if let bootstrap = try? RemoteBootstrap.decodePairingText(model.pairingText) {
-            host = bootstrap.host
+            host = model.address ?? bootstrap.addresses.joined(separator: ", ")
             port = Int(bootstrap.port)
         }
         guard model.isPaired else { return }
@@ -52,7 +54,7 @@ final class PairingView: FillView, NSTextFieldDelegate {
     private let field = NSTextField(string: "")
     private let problem = Make.label("", Theme.font(11.5), Theme.failure, lines: 3, selectable: true)
     private lazy var connect = PillButton("Connect", filled: true, target: self, action: #selector(connectAction(_:)))
-    private let address = Make.label("", Theme.mono(12), Theme.secondaryInk, selectable: true)
+    private let address = Make.label("", Theme.mono(12), Theme.secondaryInk, lines: 2, selectable: true)
     private let standing = Make.label("", Theme.font(13), Theme.ink, lines: 3, selectable: true)
     private let digits = Make.label("", Theme.mono(40, .medium), Theme.ink)
     private let compare = Make.label("Compare this with the code on your Mac and approve it there.", Theme.font(13), Theme.secondaryInk, lines: 2)
@@ -106,12 +108,13 @@ final class PairingView: FillView, NSTextFieldDelegate {
         // The buttons' names keep their words on one line (no-break spaces),
         // so each reads as the button it names.
         steps.attributedStringValue = Self.list([
-            "In Provider Hub on that Mac, choose Devices… from the settings menu, turn on Remote access and click Copy\u{A0}pairing\u{A0}text.",
+            "In Provider Hub on that Mac, choose Devices… from the settings menu. Under Remote access switch on an address this Mac can reach (a LAN address works on the same network, even without Tailscale), click Enable, then Copy\u{A0}pairing\u{A0}text.",
             "Paste it below and click Connect.",
             "Check that both Macs show the same six-digit code, then click Codes\u{A0}match\u{A0}·\u{A0}Pair on that Mac.",
         ], numbered: true, font: Theme.font(12.5), color: Theme.ink)
         steps.preferredMaxLayoutWidth = 430
         hints.preferredMaxLayoutWidth = 430
+        address.preferredMaxLayoutWidth = 430
         field.placeholderString = "Paste the pairing text"
         field.font = Theme.mono(11)
         field.isBordered = false

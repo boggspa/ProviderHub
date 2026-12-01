@@ -7,6 +7,8 @@ final class NullTransport: RemoteTransport {
     var onMessage: (([String: Any]) -> Void)?
     var onStatus: ((String, String?) -> Void)?
     var onState: ((String) -> Void)?
+    var onAddress: ((String?) -> Void)?
+    var onPairing: ((String) -> Void)?
     private(set) var sent: [RemoteCommand] = []
     private(set) var snapshots = 0
     func connect(text: String) {}

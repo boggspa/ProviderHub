@@ -143,11 +143,11 @@ same snapshot protocol and do not need an update for this Mac-side fix.
 1. Install Tailscale on the Mac and iPhone, sign both into the same tailnet,
    and connect the Tailscale VPN on the phone. Tailscale must permit cellular
    connections if you use its VPN On Demand rules.
-2. Open **Devices** in Provider Hub on the Mac. Choose **Use Tailscale** to
-   fill its detected `100.x.x.x` address, or paste its Tailscale IPv4 or IPv6
-   address from Tailscale. Enable remote access. The QR code now advertises
-   that exact address; an old LAN pairing code will not reach the Mac from
-   another network.
+2. Open **Devices** in Provider Hub on the Mac. Remote access lists the Mac's
+   own addresses by what carries them, for example "Tailscale 100.101.102.103",
+   "Ethernet 192.168.0.147" and "Wi-Fi 192.168.0.139". Switch on the Tailscale
+   address, and a LAN address too if devices on your own network should
+   connect directly (a Mac that cannot run Tailscale needs one), then Enable.
 3. Scan the Mac's QR code, or expand **Use pairing text** on the iPhone and
    paste the JSON copied from the Mac. This is useful when operating the Mac
    remotely. Compare the six-digit code and approve on the Mac.
@@ -155,12 +155,23 @@ same snapshot protocol and do not need an update for this Mac-side fix.
    cellular or a different Wi-Fi network. Tailnet ACLs/grants and the Mac
    firewall must permit the iPhone to reach TCP port 8765 on this Mac.
 
-Only explicit LAN, loopback, Tailscale IPv4 (`100.64.0.0/10`) and Tailscale
-IPv6 (`fd7a:115c:a1e0::/48`) addresses are accepted. No public listener,
-router port forwarding, exit node or Tailscale Funnel is needed. MagicDNS
-hostnames are not pairing addresses: use the numeric IP. The app allows
-metered and Low Data Mode paths and reconnects when its TCP session ends;
-pending drafts are retained. iOS may suspend the app in the background.
+The QR code carries every address switched on. The companion dials them all,
+the first at once and each next one 300 ms later, keeps the first that
+connects and runs the pinned handshake on it, so at home it may use the LAN
+and elsewhere Tailscale. It tries the address that worked last time first.
+Every connection also tells the companion the Mac's current addresses, so an
+iPhone paired on Tailscale alone learns a LAN address added later without
+pairing again. Settings shows the address in use, or the ones being tried.
+
+Only explicit LAN (`10/8`, `172.16/12`, `192.168/16`), loopback, Tailscale IPv4
+(`100.64.0.0/10`) and Tailscale IPv6 (`fd7a:115c:a1e0::/48`) addresses are
+accepted, each of them checked. No public listener, router port forwarding,
+exit node or Tailscale Funnel is needed. MagicDNS hostnames are not pairing
+addresses. A router can hand the Mac a new LAN address (DHCP); reserve it in
+the router for devices that use only the LAN. The app allows metered and Low
+Data Mode paths and reconnects when its TCP session ends, dialling again while
+the Mac refuses (Provider Hub quit and reopened); pending drafts are retained.
+iOS may suspend the app in the background.
 
 ## Appearance and layout
 
@@ -189,9 +200,9 @@ Control-Command-S shows chats and Control-Command-I the inspector.
 
 ## Pair
 
-1. In Provider Hub's remote settings, explicitly start the listener on the
-   Mac's private interface IP and port. It is off by default. Wildcard and
-   public interface binds are rejected.
+1. In Provider Hub's Devices settings, switch on the Mac's addresses to listen
+   on (its LAN and Tailscale addresses are listed) and Enable. It is off by
+   default. Wildcard and public interface binds are rejected.
 2. Choose **Scan QR code** in the companion and scan the code in the Mac's
    Devices settings. Camera permission is requested only when opening the scanner.
    If the camera is unavailable or permission is off, copy the Mac's JSON pairing
