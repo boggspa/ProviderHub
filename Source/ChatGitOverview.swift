@@ -121,31 +121,35 @@ struct ChatGitOverviewState {
 struct ChatGitOverviewPane: View {
     @ObservedObject var model: ChatModel
     private var state: ChatGitOverviewState { model.gitOverview }
+    private typealias Semantic = HubTheme.Semantic
 
     var body: some View {
+        // The first read of each half says so where its rows will be; only a
+        // refresh of rows already shown spins beside the title.
+        let refreshing = state.request != nil && state.snapshot != nil || state.pullRequest != nil && state.pullRequests != nil
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Label("Repository", systemImage: "arrow.triangle.branch").font(.system(size: 11.5, weight: .semibold))
+            HStack(spacing: 10) {
+                Label("Repository", systemImage: "arrow.triangle.branch").font(.system(size: 12, weight: .semibold)).foregroundStyle(Semantic.ink)
                 Spacer(minLength: 4)
-                if state.request != nil || state.pullRequest != nil { ProgressView().controlSize(.mini) }
+                if refreshing { ChatSharedSpinner(accent: Semantic.secondaryInk, size: 10) }
                 Button { model.refreshGitOverview(); model.refreshPullRequests(); model.refreshGitStatus() } label: {
-                    Image(systemName: "arrow.clockwise")
-                }.buttonStyle(.plain).disabled(!model.connected || state.request != nil || state.pullRequest != nil)
+                    Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                }.buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
+                    .disabled(!model.connected || state.request != nil || state.pullRequest != nil)
                     .help("Refresh repository information").accessibilityLabel("Refresh repository information")
             }.padding(.horizontal, 14).padding(.vertical, 10)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 8) {
                     if let snapshot = state.snapshot {
-                        HStack(spacing: 5) {
-                            Text(snapshot.branch).font(.system(size: 11, weight: .medium, design: .monospaced))
+                        HStack(spacing: 6) {
+                            Text(snapshot.branch).font(.system(size: 11.5, weight: .medium, design: .monospaced)).foregroundStyle(Semantic.ink)
                                 .lineLimit(1).truncationMode(.middle)
                             if let upstream = snapshot.upstream {
-                                Text("· " + upstream).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                Text("→ " + upstream).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
                                     .lineLimit(1).truncationMode(.middle)
                             }
                         }.help(snapshot.root)
-                        Text(snapshot.upstream == nil ? "Local commits" : "Unpushed commits")
-                            .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        heading(snapshot.upstream == nil ? "Local commits" : "Unpushed commits")
                         if snapshot.upstream == nil, snapshot.head != nil {
                             note("No upstream is set; these are local commits.")
                         }
@@ -156,14 +160,15 @@ struct ChatGitOverviewPane: View {
                                 .buttonStyle(.link).font(.system(size: 11)).disabled(state.request != nil)
                         }
                         if snapshot.truncated { note("Showing the first 200 commits.") }
-                    } else { note(state.request != nil ? "Reading local Git information…" : "Choose a Git workspace.") }
+                    } else if state.request != nil { loading("Reading local Git information…") }
+                    else { note("Choose a Git workspace.") }
                     if !state.notice.isEmpty { note(state.notice) }
-                    Divider().padding(.vertical, 2)
+                    Divider().padding(.vertical, 4)
                     HStack {
-                        Text("Open pull requests").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        heading("Open pull requests")
                         Spacer(minLength: 4)
                         if let link = (state.pullRequests?.repository ?? state.snapshot?.repository)?.pullsURL {
-                            Link("GitHub ↗", destination: link).font(.system(size: 10.5))
+                            Link("GitHub ↗", destination: link).font(.system(size: 11))
                         }
                     }
                     if let pulls = state.pullRequests {
@@ -174,7 +179,7 @@ struct ChatGitOverviewPane: View {
                             Button("Load more pull requests") { model.refreshPullRequests(more: true) }
                                 .buttonStyle(.link).font(.system(size: 11)).disabled(state.pullRequest != nil)
                         } else if pulls.nextCursor != nil { note("Showing the first 200 pull requests. Open GitHub to see all.") }
-                    } else if state.pullRequest != nil { note("Looking up pull requests…") }
+                    } else if state.pullRequest != nil { loading("Looking up pull requests…") }
                     if !state.pullsNotice.isEmpty { note(state.pullsNotice) }
                 }.padding(.horizontal, 14).padding(.bottom, 14)
             }
@@ -185,29 +190,39 @@ struct ChatGitOverviewPane: View {
         .onChange(of: model.busy) { _, busy in if !busy { model.refreshGitOverview() } }
         .accessibilityLabel("Repository information")
     }
+    private func heading(_ value: String) -> some View {
+        Text(value).font(.system(size: 11, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+    }
     private func note(_ value: String) -> some View {
-        Text(value).font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(value).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).fixedSize(horizontal: false, vertical: true)
+    }
+    /// A small spinner and the words on one baseline.
+    private func loading(_ value: String) -> some View {
+        HStack(spacing: 6) {
+            ChatSharedSpinner(accent: Semantic.secondaryInk, size: 10).accessibilityHidden(true)
+            note(value)
+        }
     }
     private func commitRow(_ commit: ChatGitLogCommit, repository: ChatGitRepository?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
             if let repository, let url = URL(string: repository.url + "/commit/" + commit.hash) {
-                Link(destination: url) { Text(commit.subject).foregroundStyle(.primary).lineLimit(2) }
-            } else { Text(commit.subject).lineLimit(2) }
-            Text(String(commit.hash.prefix(7)) + " · " + commit.author).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-        }.font(.system(size: 11.5)).frame(maxWidth: .infinity, alignment: .leading)
+                Link(destination: url) { Text(commit.subject).foregroundStyle(Semantic.ink).lineLimit(2).multilineTextAlignment(.leading) }
+            } else { Text(commit.subject).foregroundStyle(Semantic.ink).lineLimit(2) }
+            Text(String(commit.hash.prefix(7)) + " · " + commit.author).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+        }.font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
             .help(commit.subject).textSelection(.enabled)
     }
     @ViewBuilder private func pullRow(_ pull: ChatGitPullRequest) -> some View {
         if let url = pull.link {
             Link(destination: url) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .top, spacing: 5) {
-                        Image(systemName: "arrow.triangle.pull").font(.system(size: 10)).foregroundStyle(pull.draft ? Color.secondary : .green)
-                        Text(pull.title).foregroundStyle(.primary).lineLimit(2)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "arrow.triangle.pull").font(.system(size: 10.5)).foregroundStyle(pull.draft ? Semantic.secondaryInk : .green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pull.title).foregroundStyle(Semantic.ink).lineLimit(2).multilineTextAlignment(.leading)
+                        Text("#\(pull.number) · " + pull.author + (pull.draft ? " · Draft" : ""))
+                            .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
                     }
-                    Text("#\(pull.number) · " + pull.author + (pull.draft ? " · Draft" : ""))
-                        .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-                }.font(.system(size: 11.5)).frame(maxWidth: .infinity, alignment: .leading)
+                }.font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
             }.help(pull.branch).accessibilityLabel("Pull request \(pull.number): \(pull.title)")
         }
     }

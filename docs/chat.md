@@ -4,8 +4,9 @@ Choose **Chat with Model…** from the menu bar, or the chat button in the compa
 Hub window. Chat runs in its own native window alongside Claude and Codex, using
 the provider connections already configured in the Hub.
 
-The header selects a model/account, reasoning level, and workspace folder.
-The compact picker follows TaskWraith's provider rail, model list, and reasoning
+The model button in the composer's toolbar selects the model/account and
+reasoning level; the header holds the workspace folder and branch. The compact
+picker follows TaskWraith's provider rail, model list, and reasoning
 sidecar. It lists the union of models enabled in the launcher's Claude and
 Codex catalogues, deduplicated by route; it does not introduce another catalogue
 to maintain. Opening it refreshes saved model and account choices, including
@@ -55,8 +56,12 @@ picker and sidebar after restart or after deleting their last chat. Path
 aliases share one group; different folders with the same name show their
 paths. Disconnected folders stay in the list and their saved chats can still
 be read. The selected row carries a thin bar in its model's provider accent.
-Each running chat shows a small spinner; a hand marks a chat waiting for
-approval, including chats in another folder.
+Each row shows one mark at most: a hand for a chat waiting for approval
+(including chats in another folder), a small spinner while it runs, or a dot
+in its provider accent for a chat that finished while you were looking
+elsewhere, until you open it; a split glyph marks a chat already open in
+another pane. **New chat** (⌘N) and **Search** (⇧⌘F) sit at
+the top of the sidebar.
 In a narrow window, the saved-chats button opens the same list in a popover.
 
 Press **⌘F** to search the selected pane's transcript, including messages
@@ -115,7 +120,7 @@ Queued continuations keep their place, and members that already finished
 receive another contribution afterward. Running tools finish and record their
 real results. Use Stop to cancel the Team.
 
-**Turn time** beneath the composer counts the active turn, including tool and
+**Turn time** in the composer's toolbar counts the active turn, including tool and
 approval waits. Steering and provider-request restarts keep the same clock;
 completion, failure or an acknowledged Stop resets it to `00:00`. Solo and Team
 chats show what is running in the live activity strip above the composer,
@@ -199,7 +204,7 @@ The right-hand **inspector** has four views, each using the whole pane:
   running processes. See background shells under Files and commands.
 
 Drag the hairline at either side of the conversation to resize the workspace
-rail (150–360 points, default 190) or inspector (at least 260 points, at most
+rail (150–360 points, default 232) or inspector (at least 260 points, at most
 everything but the conversation's 420). The inspector and the conversation
 share width equally: without a drag override the inspector takes half of what
 is left beside the rail, giving ground only so the rail stays available, so a
@@ -214,7 +219,10 @@ The main turn clock and context count describe the parent;
 Side Chat runs independently.
 
 The small gear at the bottom-left of the sidebar offers Allow web search, Theme, Glass/Solid,
-Font, and Text size. Glass lays a 75% scrim over the window material (black in
+Font, and Text size. **Notify when a chat finishes or needs you** (on by
+default) posts a macOS notification when a chat you are not looking at
+finishes, fails, or waits for an approval or an answer; clicking it opens
+that chat. Glass lays a 75% scrim over the window material (black in
 Dark, white in Light) so text holds on a busy wallpaper; the Hub window's Glass
 surface lays the same scrim beneath its chroma wash, so the two windows read as
 one. In Glass the conversation is one opaque sheet from the header rule to the
@@ -227,12 +235,13 @@ font files are never copied. An unavailable custom font falls back to System.
 Theme and surface reuse the Hub's existing preferences. Text choices affect
 the transcript and composer; code and diffs keep their monospace treatment.
 
-**Zoom** enlarges the conversation without rescaling the app. Use the header's
-**− 100% +** control (click the percentage for actual size) or View › Zoom In
-(⌘+), Zoom Out (⌘−) and Actual Size (⌘0) while the Chat window is in front.
+**Zoom** enlarges the conversation without rescaling the app. Use View › Zoom
+In (⌘+), Zoom Out (⌘−) and Actual Size (⌘0) while the Chat window is in front.
+Away from 100% the header shows the zoom as a small chip: hover it for − and
++, or click the percentage for actual size.
 Steps run from 85% to 300% on top of the Text size choice. Transcript text,
 tool rows, glyphs, tables and the composer scale, and the reading column
-widens with them; the header, rail, footer and buttons keep their size. The
+widens with them; the header, rail and buttons keep their size. The
 zoom is saved across launches.
 
 The send and stop buttons stay monochrome and invert with the theme: a light
@@ -339,7 +348,7 @@ New chats default to Manual. Modes can be changed between turns. Expand a
 proposed patch to review it before allowing.
 The mode menu shows its state in colour: Manual is blue, Accept Edits neutral,
 and YOLO red, which also tints the composer outline faintly. While a turn runs
-the mode cannot change, but it stays in full colour beneath the composer.
+the mode cannot change, but it stays in full colour in the composer's toolbar.
 Choosing YOLO in a
 folder for the first time asks once to confirm; that answer is remembered per
 folder on this Mac and never sent to the worker.
@@ -352,11 +361,12 @@ the note the host sends with its tools says so explicitly, because seats have
 read the nested CLI's posture as the host's and stopped editing.
 
 The transcript reads like Claude and Codex Desktop. Your messages sit in a
-bubble on the trailing edge and open with a bold **User:** label inside the
-bubble, so that in a Team transcript, where members' replies and tool calls
-interleave with yours, an instruction is never read as the preceding member's
-words; **Copy Message** still copies the message without the label. A helper's
-inspector transcript labels the parent's task the same way. Your messages and
+bubble on the trailing edge. In a Team chat, and over turns a Team took before
+it was turned off, the bubble opens with a bold **User:** label, so that where
+members' replies and tool calls interleave with yours an instruction is never
+read as the preceding member's words; **Copy Message** still copies the
+message without the label. A helper's inspector transcript shows the parent's
+task under a small **Parent task** title. Your messages and
 replies can carry emoji reactions from Team members or from you (right-click
 **React**, or click an existing chip); see [Reactions](chat-team.md#reactions). Each speaker (the chat's model, or a Team member
 by name) gets a section header; in a Team, every text reply starts a new section

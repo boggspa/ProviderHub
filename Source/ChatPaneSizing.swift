@@ -5,7 +5,7 @@ import Foundation
 enum ChatPaneSizing {
     static let divider: CGFloat = 8
     static let transcriptMinimum: CGFloat = 420
-    static let railDefault: CGFloat = 190
+    static let railDefault: CGFloat = 232
     static func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
         min(max(value.isFinite ? value : lower, lower), max(lower, upper))
     }

@@ -25,7 +25,9 @@ func chatReveal(_ path: String, in workspace: String?) {
 }
 
 /// A speaker's mark and name, once above a run of their replies and tool
-/// calls. A Team member leads with their own name, then the model.
+/// calls. A Team member leads with their own name, then the model. The time
+/// the section opened waits at the trailing edge for the pointer: it is there
+/// for whoever looks for it, not on every header.
 struct ChatSpeakerHeader: View {
     var member: String?
     var time: Double? = nil
@@ -33,14 +35,28 @@ struct ChatSpeakerHeader: View {
     var presentation: ProviderPresentation?
     var accent: Color
     var live = false
+    @State private var hovering = false
     @Environment(\.chatTextStyle) private var textStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ChatSharedSpeakerHeader(member: member, label: label, timestamp: ChatSectionTime.label(time),
-            accent: accent, ink: Semantic.ink, secondary: Semantic.secondaryInk, live: live, scale: textStyle.scaled(1)) {
-                ChatProviderIcon(presentation: presentation, size: textStyle.scaled(15))
+        HStack(spacing: textStyle.scaled(8)) {
+            ChatSharedSpeakerHeader(member: member, label: label, timestamp: nil,
+                accent: accent, ink: Semantic.ink, secondary: Semantic.secondaryInk, live: live, scale: textStyle.scaled(1)) {
+                    ChatProviderIcon(presentation: presentation, size: textStyle.scaled(15))
+            }
+            Spacer(minLength: 0)
+            if let stamp = ChatSectionTime.label(time) {
+                Text(stamp).font(textStyle.system(10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+                    .opacity(hovering ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+            }
         }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .help(ChatSectionTime.help(time) ?? label)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -93,20 +109,28 @@ struct ChatReactionsRow: View {
 
 /// A stable action gutter beside message text. Hovering reveals the button
 /// without moving the text or covering selection, links, or reaction chips.
+/// On either side of the column it sits level with the first line of text.
 private struct ChatMessageCopy: ViewModifier {
+    static let gutter: CGFloat = 30
     var text: String
     var leading = false
+    /// How far below the content's top edge the first line starts: a bubble's padding.
+    var inset: CGFloat = 0
     @State private var hovering = false
+    /// The pointer is on the button itself.
+    @State private var onButton = false
     @State private var copied = false
     @FocusState private var focused: Bool
     @Environment(\.chatTextStyle) private var textStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         if text.isEmpty {
             content
         } else {
+            let side = textStyle.scaled(22), shown = hovering || focused || copied
             content
-                .padding(leading ? .leading : .trailing, textStyle.scaled(30))
+                .padding(leading ? .leading : .trailing, textStyle.scaled(Self.gutter))
                 .overlay(alignment: leading ? .topLeading : .topTrailing) {
                     Button {
                         ChatTranscriptTable.copy(text)
@@ -115,14 +139,18 @@ private struct ChatMessageCopy: ViewModifier {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(textStyle.system(11, weight: .medium))
                             .foregroundStyle(Semantic.secondaryInk)
-                            .frame(width: textStyle.scaled(24), height: textStyle.scaled(26))
-                            .background(RoundedRectangle(cornerRadius: textStyle.scaled(5)).fill(Semantic.surface))
+                            .frame(width: side, height: side)
+                            .background(RoundedRectangle(cornerRadius: textStyle.scaled(6), style: .continuous)
+                                .fill(onButton ? Semantic.raisedSurface : .clear))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .focused($focused)
-                    .opacity(hovering || focused || copied ? 1 : 0)
-                    .allowsHitTesting(hovering || focused || copied)
+                    .onHover { onButton = $0 }
+                    .offset(y: inset + (ChatSelectableText.lineHeight(textStyle.nsFont) - side) / 2)
+                    .opacity(shown ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: shown)
+                    .allowsHitTesting(shown)
                     .help(copied ? "Copied message" : "Copy message")
                     .accessibilityLabel(copied ? "Message copied" : "Copy message")
                 }
@@ -139,12 +167,45 @@ private struct ChatMessageCopy: ViewModifier {
     }
 }
 
-/// The user's turn, as a bubble on the trailing edge, opening with a bold
-/// **User:** label. In a Team transcript members' replies and tool calls
-/// interleave with the user's messages, and an instruction has been read as
-/// the preceding member's words; the label names the speaker inside the
-/// bubble itself. In a Team its recorded `@Name` tags wear their members'
-/// accents, as they did in the composer.
+private struct ChatLabelsUserKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// Whether the user's bubble opens with its bold **User:** label. A Team
+    /// transcript sets it; a solo chat, where nothing interleaves, leaves it off.
+    var chatLabelsUser: Bool {
+        get { self[ChatLabelsUserKey.self] }
+        set { self[ChatLabelsUserKey.self] = newValue }
+    }
+}
+
+/// The user's side of the column: one child on the trailing edge, offered a
+/// share of the width and its action gutter, so a long message never reads
+/// as a full-width block.
+private struct ChatTrailingShare: Layout {
+    var share: CGFloat
+    var gutter: CGFloat
+
+    private func offer(_ width: CGFloat?) -> CGFloat? {
+        width.flatMap { $0.isFinite ? min($0, $0 * share + gutter) : nil }
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let size = subviews.first?.sizeThatFits(ProposedViewSize(width: offer(proposal.width), height: proposal.height)) ?? .zero
+        return CGSize(width: proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? size.width, height: size.height)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: CGPoint(x: bounds.maxX, y: bounds.minY), anchor: .topTrailing,
+                              proposal: ProposedViewSize(width: offer(bounds.width), height: bounds.height))
+    }
+}
+
+/// The user's turn, as a bubble on the trailing edge. In a Team transcript
+/// members' replies and tool calls interleave with the user's messages, and
+/// an instruction has been read as the preceding member's words; there the
+/// bubble opens with a bold **User:** label that names the speaker inside the
+/// bubble itself, and its recorded `@Name` tags wear their members' accents,
+/// as they did in the composer.
 struct UserRow: View {
     var entry: ChatEntry
     var title = "You"
@@ -154,39 +215,47 @@ struct UserRow: View {
     var onReact: ((String, Bool) -> Void)? = nil
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.chatHues) private var hues
+    @Environment(\.chatLabelsUser) private var labelsUser
 
-    /// The bubble's text: the speaker label in bold, then the message with its
-    /// mention tags. A message with only attachments still carries the label.
-    static func labelled(_ entry: ChatEntry, title: String, accent: ((String) -> Color)?) -> AttributedString {
-        var label = AttributedString(title == "You" ? "User:" : title + ":")
-        label.inlinePresentationIntent = .stronglyEmphasized
-        guard !entry.text.isEmpty else { return label }
+    /// The bubble's text: the message with its mention tags, after the
+    /// speaker label in bold where the transcript asks for one. A labelled
+    /// message with only attachments still carries the label.
+    static func labelled(_ entry: ChatEntry, title: String, accent: ((String) -> Color)?, labels: Bool) -> AttributedString {
         let message = accent.map { ChatMentions.marked(entry.text, mentions: entry.mentions ?? [], accent: $0) }
             ?? AttributedString(entry.text)
-        return label + AttributedString(" ") + message
+        guard labels else { return message }
+        var label = AttributedString(title == "You" ? "User:" : title + ":")
+        label.inlinePresentationIntent = .stronglyEmphasized
+        return entry.text.isEmpty ? label : label + AttributedString(" ") + message
     }
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            if title != "You" {
-                Text(title).font(textStyle.system(10.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
-            }
-            VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
-                if let attachments = entry.attachments, !attachments.isEmpty { ChatAttachmentStrip(attachments: attachments) }
-                ChatSelectableText(text: Self.labelled(entry, title: title, accent: accent),
-                                   font: textStyle.nsFont, color: hues.textColor ?? Semantic.nsInk, message: entry.text.isEmpty ? nil : entry.text)
-            }
-            .padding(.horizontal, textStyle.scaled(13)).padding(.vertical, textStyle.scaled(8))
-            .background(RoundedRectangle(cornerRadius: textStyle.scaled(15), style: .continuous).fill(hues.bubbleFill ?? Semantic.selection))
-            if let reactions = entry.reactions, !reactions.isEmpty {
-                // Tapbacks hang off the bubble's bottom trailing corner.
-                ChatReactionsRow(reactions: reactions, onReact: onReact)
-                    .padding(.top, -textStyle.scaled(8)).padding(.trailing, textStyle.scaled(10))
+        ChatTrailingShare(share: 0.82, gutter: textStyle.scaled(ChatMessageCopy.gutter)) {
+            VStack(alignment: .trailing, spacing: 4) {
+                if title != "You" {
+                    Text(title).font(textStyle.system(10.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+                }
+                // The copy gutter belongs to the bubble, so its button stays
+                // level with the message's first line under a title.
+                VStack(alignment: .trailing, spacing: 4) {
+                    VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
+                        if let attachments = entry.attachments, !attachments.isEmpty { ChatAttachmentStrip(attachments: attachments) }
+                        if labelsUser || !entry.text.isEmpty {
+                            ChatSelectableText(text: Self.labelled(entry, title: title, accent: accent, labels: labelsUser),
+                                               font: textStyle.nsFont, color: hues.textColor ?? Semantic.nsInk, message: entry.text.isEmpty ? nil : entry.text)
+                        }
+                    }
+                    .padding(.horizontal, textStyle.scaled(13)).padding(.vertical, textStyle.scaled(9))
+                    .background(RoundedRectangle(cornerRadius: textStyle.scaled(16), style: .continuous).fill(hues.bubbleFill ?? Semantic.selection))
+                    if let reactions = entry.reactions, !reactions.isEmpty {
+                        // Tapbacks hang off the bubble's bottom trailing corner.
+                        ChatReactionsRow(reactions: reactions, onReact: onReact)
+                            .padding(.top, -textStyle.scaled(8)).padding(.trailing, textStyle.scaled(10))
+                    }
+                }
+                .modifier(ChatMessageCopy(text: entry.text, leading: true, inset: textStyle.scaled(9)))
             }
         }
-        .modifier(ChatMessageCopy(text: entry.text, leading: true))
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.leading, 56)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(title)
     }
@@ -242,7 +311,7 @@ struct AssistantRow: View {
     }
 }
 
-/// Search citations as one quiet pill ("12 sources · github.com · …") that
+/// Search citations as one quiet chip ("12 sources · github.com · …") that
 /// opens into a numbered list, instead of a paragraph of links.
 struct ChatSourcesRow: View {
     var links: [ChatReplySources.Link]
@@ -251,9 +320,10 @@ struct ChatSourcesRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let chip = RoundedRectangle(cornerRadius: textStyle.scaled(6), style: .continuous)
         VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
             Button {
-                if reduceMotion { open.toggle() } else { withAnimation(.easeInOut(duration: 0.15)) { open.toggle() } }
+                if reduceMotion { open.toggle() } else { withAnimation(.easeOut(duration: 0.16)) { open.toggle() } }
             } label: {
                 HStack(spacing: textStyle.scaled(6)) {
                     ChatToolGlyph(name: "web_search", size: textStyle.scaled(14)).foregroundStyle(Semantic.secondaryInk)
@@ -263,10 +333,10 @@ struct ChatSourcesRow: View {
                     Image(systemName: "chevron.right").font(textStyle.system(8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
                         .rotationEffect(.degrees(open ? 90 : 0))
                 }
-                .padding(.horizontal, textStyle.scaled(10)).padding(.vertical, textStyle.scaled(5))
-                .background(Capsule().fill(Semantic.raisedSurface))
-                .overlay(Capsule().stroke(Semantic.hairline, lineWidth: 1))
-                .contentShape(Capsule())
+                .padding(.horizontal, textStyle.scaled(9)).padding(.vertical, textStyle.scaled(5))
+                .background(chip.fill(Semantic.raisedSurface))
+                .overlay(chip.strokeBorder(Semantic.hairline, lineWidth: 1))
+                .contentShape(chip)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(links.count == 1 ? "1 source" : "\(links.count) sources")
@@ -302,7 +372,8 @@ struct ChatSourcesRow: View {
 
 /// One tool call: the caller's glyph in their accent, a past-tense verb and
 /// what it acted on ("Ran swift build", "Edited Model.swift"). Hovering lifts
-/// the row; clicking opens the recorded output beneath it.
+/// the row and shows its disclosure beside the text; clicking opens the
+/// recorded output in a well beneath the text.
 struct ToolRow: View {
     var entry: ChatEntry
     var accent: Color
@@ -336,7 +407,7 @@ struct ToolRow: View {
     private var header: some View {
         let display = display
         return Button {
-            if reduceMotion { expanded.toggle() } else { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
+            if reduceMotion { expanded.toggle() } else { withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() } }
         } label: {
             HStack(spacing: textStyle.scaled(7)) {
                 ChatToolGlyph(name: ChatToolDisplay.glyph(entry.tool), size: textStyle.scaled(15)).foregroundStyle(accent)
@@ -350,23 +421,27 @@ struct ToolRow: View {
                 if !display.context.isEmpty {
                     Text(display.context).font(textStyle.system(11)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
                 }
-                Spacer(minLength: 0)
-                if running { ProgressView().controlSize(.mini).accessibilityHidden(true) }
                 if let stats = ChatPatchStats.count(chatPatchText(entry)) { ChatPatchStatsLabel(stats: stats, size: textStyle.scaled(11)) }
                 if !entry.changedFiles.isEmpty {
                     Text(entry.changedFiles.count == 1 ? "1 file" : "\(entry.changedFiles.count) files")
-                        .font(textStyle.system(11)).foregroundStyle(Semantic.secondaryInk)
+                        .font(textStyle.system(11)).foregroundStyle(Semantic.secondaryInk).fixedSize()
                 }
+                if running { ProgressView().controlSize(.mini).tint(accent).accessibilityHidden(true) }
                 if entry.isError {
                     Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(10)).foregroundStyle(Color(nsColor: .systemRed))
                 }
+                // The row reads as one line from its glyph, like a fold's
+                // header, and its disclosure closes that line: beside the
+                // text it opens, once the pointer is on the row or it is open.
                 Image(systemName: "chevron.right").font(textStyle.system(8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
-                    .rotationEffect(.degrees(expanded ? 90 : 0)).opacity(hovering || expanded ? 1 : 0.4)
+                    .rotationEffect(.degrees(expanded ? 90 : 0)).opacity(hovering || expanded ? 1 : 0)
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 6).padding(.vertical, textStyle.scaled(4))
-            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(hovering || expanded ? Semantic.raisedSurface : .clear))
+            .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(hovering ? Semantic.raisedSurface : .clear))
             .padding(.horizontal, -6)
             .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
@@ -379,28 +454,34 @@ struct ToolRow: View {
     @ViewBuilder private var details: some View {
         let detail = entry.detail?.isEmpty == false ? entry.detail! : entry.text
         let command = display.command
+        let mono = textStyle.nsFont.pointSize * 0.9, pad = textStyle.scaled(10)
+        let well = RoundedRectangle(cornerRadius: textStyle.scaled(HubTheme.Radius.row), style: .continuous)
         VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
             if let attachments = entry.attachments, !attachments.isEmpty { ChatAttachmentStrip(attachments: attachments) }
             if entry.tool == "todo_write", let items = ChatTodoChecklist.parse(detail) {
                 ChatSharedTodoChecklist(items: items, scale: textStyle.scaled(1), accent: accent, ink: Semantic.ink, secondary: Semantic.secondaryInk)
-                    .padding(10).frame(maxWidth: .infinity, alignment: .leading).hubCard(cornerRadius: 8)
+                    .padding(.horizontal, pad).padding(.vertical, textStyle.scaled(8))
+                    .frame(maxWidth: .infinity, alignment: .leading).background(well.fill(Semantic.raisedSurface))
             } else if !detail.isEmpty || command != nil {
                 VStack(alignment: .leading, spacing: 0) {
                     if let command {
-                        Text("$ " + command).font(textStyle.system(11.5, design: .monospaced)).foregroundStyle(Semantic.secondaryInk)
+                        Text("$ " + command).font(.system(size: mono, design: .monospaced)).foregroundStyle(Semantic.secondaryInk)
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .padding(.horizontal, pad).padding(.vertical, textStyle.scaled(8))
                         if !detail.isEmpty { Rectangle().fill(Semantic.hairline).frame(height: 1) }
                     }
                     if !detail.isEmpty {
-                        ScrollView([.vertical, .horizontal]) {
-                            PatchText(text: detail, size: textStyle.scaled(11.5)).padding(10)
+                        // Output that fits the well scrolls only down; a longer line scrolls sideways too.
+                        ViewThatFits(in: .horizontal) {
+                            ScrollView(.vertical) { output(detail, size: mono, gutter: pad).frame(maxWidth: .infinity, alignment: .leading) }
+                            ScrollView([.vertical, .horizontal]) { output(detail, size: mono, gutter: pad) }
                         }
                         .frame(maxHeight: textStyle.scaled(260))
                     }
                 }
-                .hubCard(cornerRadius: 8)
+                .background(well.fill(Semantic.raisedSurface))
+                .clipShape(well)
             }
             if !entry.changedFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
@@ -418,7 +499,12 @@ struct ToolRow: View {
                 }
             }
         }
+        // Under the row's text, past its glyph.
         .padding(.leading, textStyle.scaled(22))
+    }
+
+    private func output(_ text: String, size: CGFloat, gutter: CGFloat) -> some View {
+        PatchText(text: text, size: size, gutter: gutter).padding(.vertical, textStyle.scaled(8))
     }
 }
 
@@ -448,28 +534,50 @@ struct ChatFoldHoverGroup<Content: View>: View {
     @State private var hovering = false
     var open: Bool
     @ViewBuilder var content: (Bool) -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         content(hovering)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
                     .fill(hovering ? Semantic.raisedSurface.opacity(open ? 0.55 : 1) : .clear)
                     .padding(.horizontal, -6)
             }
             .contentShape(Rectangle().inset(by: -6))
             .onHover { hovering = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
     }
 }
 
-/// Monospaced output; when it reads as a patch, added and removed lines are
-/// tinted and headers recede. One attributed Text keeps selection and copy plain.
+/// Monospaced output as selectable lines that never wrap; the caller scrolls
+/// them. When it reads as a patch, added and removed lines take the diff's
+/// green and red with a faint band behind each, and headers recede. Selection
+/// and copy return the plain text.
 struct PatchText: View {
     var text: String
     var onDark = false
     var size: CGFloat = 11.5
+    /// Room inside the view on both sides of every line, so a band reaches
+    /// the edges of the well it sits in.
+    var gutter: CGFloat = 0
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
-        ChatSharedPatchText(text: text, onDark: onDark, size: size, ink: Semantic.ink, secondaryInk: Semantic.secondaryInk)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let limit = ChatSharedPatchText.lineLimit
+        let patch = lines.contains { $0.hasPrefix("@@") || $0.hasPrefix("+++ ") || $0.hasPrefix("--- ") || $0.hasPrefix("*** ") }
+        VStack(alignment: .leading, spacing: 0) {
+            ChatSelectableText(text: AttributedString(lines.count > limit ? lines.prefix(limit).joined(separator: "\n") : text),
+                               font: .monospacedSystemFont(ofSize: size, weight: .regular), color: Semantic.nsInk,
+                               code: patch ? "diff" : "", gutter: gutter, message: text, swatches: false)
+            if lines.count > limit {
+                Text("… \(lines.count - limit) more lines").font(.system(size: size, design: .monospaced))
+                    .foregroundStyle(Semantic.secondaryInk).padding(.horizontal, gutter)
+            }
+        }
+        // On a dark well every ink resolves as it does in the dark appearance.
+        .environment(\.colorScheme, onDark ? .dark : scheme)
     }
 }
 
@@ -556,7 +664,7 @@ struct ChatTurnChangesRow: View {
     var body: some View {
         ChatSharedTurnChanges(changes: ChatTurnChanges.collect(entries), scale: textStyle.scaled(1),
             ink: Semantic.ink, secondary: Semantic.secondaryInk, hairline: Semantic.hairline,
-            fill: Semantic.cardFill, rim: Semantic.cardRim) { path in
+            fill: Semantic.cardFill, rim: Semantic.composerRim) { path in
                 Button("Reveal in Finder") { chatReveal(path, in: workspace) }
                     .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(.secondary)
             }

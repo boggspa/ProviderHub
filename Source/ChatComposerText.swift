@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// A plain NSTextView: Return and ⌘Return send, Shift-Return and Option-Return
-/// insert a line, and the view grows with its text up to a few lines.
+/// insert a line, and the view grows with its text from one line to about ten.
 struct ComposerTextView: NSViewRepresentable {
     @Environment(\.chatTextStyle) private var textStyle
     @Binding var text: String
@@ -17,13 +17,16 @@ struct ComposerTextView: NSViewRepresentable {
     var mentions: [ChatMentionTarget] = []
     /// The `@` list's state, when the composer floats one.
     var mentionMenu: ChatMentionMenu? = nil
+    /// The text view took or gave up the keyboard, for the composer's rim.
+    var onFocus: ((Bool) -> Void)? = nil
 
     private static let minHeight: CGFloat = 22
-    private static let maxHeight: CGFloat = 160
+    private static let maxLines: CGFloat = 10
 
     final class SendTextView: NSTextView {
         var onSend: (() -> Void)?
         var onPasteFiles: (([URL]) -> Bool)?
+        var onFocus: ((Bool) -> Void)?
         /// An input method's composition changed. AppKit posts no text change
         /// for marked text, so the draft follows it through here; otherwise a
         /// send would drop it, and the next SwiftUI update would erase it.
@@ -34,6 +37,18 @@ struct ComposerTextView: NSViewRepresentable {
             let command = event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command)
             if event.keyCode == 36, command, isEditable { onSend?(); return }
             super.keyDown(with: event)
+        }
+
+        override func becomeFirstResponder() -> Bool {
+            let became = super.becomeFirstResponder()
+            if became { onFocus?(true) }
+            return became
+        }
+
+        override func resignFirstResponder() -> Bool {
+            let resigned = super.resignFirstResponder()
+            if resigned { onFocus?(false) }
+            return resigned
         }
 
         override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
@@ -254,6 +269,7 @@ struct ComposerTextView: NSViewRepresentable {
         guard let view = scroll.documentView as? SendTextView else { return }
         view.onSend = onSend
         view.onPasteFiles = onPasteFiles
+        view.onFocus = onFocus
         view.placeholder = placeholder
         var repaint = coordinator.members != mentions
         var refresh = repaint
@@ -293,15 +309,20 @@ struct ComposerTextView: NSViewRepresentable {
         measure(view)
     }
 
-    /// Publish the height the text needs, clamped to a few lines; the SwiftUI
-    /// frame follows and the scroll view takes over past the ceiling.
+    /// Publish the height the text needs, clamped to about ten lines; the
+    /// SwiftUI frame follows and the scroll view takes over past the ceiling.
     func measure(_ view: NSTextView) {
         guard let container = view.textContainer, let layout = view.layoutManager else { return }
         layout.ensureLayout(for: container)
         let used = layout.usedRect(for: container).height + view.textContainerInset.height * 2
-        // The ceiling grows with zoom (to twice its height) so large print
-        // still shows a few lines before the composer scrolls.
-        let next = min(max(used.rounded(.up), Self.minHeight), Self.maxHeight * min(CGFloat(textStyle.zoom), 2))
+        // The ceiling is a whole number of lines plus one inset, so the view
+        // ends on a line boundary at the top of a long draft and at its end,
+        // and no sliver of the next line shows: ten lines, and fewer past
+        // twice the size, where ten lines of large print would leave the
+        // transcript no room.
+        let lines = min(Self.maxLines, (Self.maxLines * 2 / max(CGFloat(textStyle.zoom), 1)).rounded(.down))
+        let ceiling = (layout.defaultLineHeight(for: view.font ?? textStyle.editorFont) * lines).rounded(.up) + view.textContainerInset.height
+        let next = min(max(used.rounded(.up), Self.minHeight), ceiling)
         guard abs(next - height) > 0.5 else { return }
         DispatchQueue.main.async { height = next }
     }

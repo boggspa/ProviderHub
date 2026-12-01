@@ -30,7 +30,8 @@ public enum ChatCodeHighlight {
         case .comment, .meta: return dark ? 0x8B949E : 0x656D76
         case .number: return dark ? 0x79C0FF : 0x0550AE
         case .type: return dark ? 0xFFA657 : 0x953800
-        case .call: return dark ? 0xD2A8FF : 0x8250DF
+        // The darker purple keeps 4.5:1 on the Glass style's translucent code fill.
+        case .call: return dark ? 0xD2A8FF : 0x6639BA
         case .attribute, .added: return dark ? 0x7EE787 : 0x116329
         case .removed: return dark ? 0xFFA198 : 0x82071E
         }

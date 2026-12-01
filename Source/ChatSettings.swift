@@ -9,6 +9,7 @@ struct ChatSettingsMenu: View {
     @AppStorage("chatFontChoice") private var fontChoice = ""
     @AppStorage("chatCustomFontName") private var customFontName = ""
     @AppStorage("chatTextSize") private var textSize = 13.0
+    @AppStorage(ChatNotifications.defaultsKey) private var notifications = true
     @Environment(\.chatHues) private var hues
     @State private var showPlugins = false
     @State private var showDevices = false
@@ -20,6 +21,8 @@ struct ChatSettingsMenu: View {
             if model.webSearchEnabled, let route = model.selectedRoute, route.supportsWebSearch != true {
                 Text("Native search unavailable for this model").font(.caption)
             }
+            Toggle("Notify when a chat finishes or needs you", isOn: $notifications)
+                .help("A notification when a chat finishes, fails, or waits for approval or an answer while you are looking elsewhere.")
             Divider()
             Button("Plugins…") { showPlugins = true; model.refreshPlugins() }
             Button("Devices…") { showDevices = true; model.refreshDevices() }

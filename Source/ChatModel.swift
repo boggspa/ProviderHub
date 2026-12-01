@@ -175,6 +175,9 @@ private struct ChatSessionState {
     var processes: [ChatProcess] = []
     var processesNotice = ""
     var pendingSend: (chat: String, request: String, text: String, attachments: [ChatAttachment])?
+    /// The newest reply or error as one line, kept for chats in no pane too,
+    /// so a notification can say how a turn ended.
+    var lastLine = ""
     var active: Bool {
         busy || approval != nil || branchBusy || teamRequest != nil || sideOpening || sideChat?.busy == true || agents.contains(where: \.busy)
     }
@@ -204,10 +207,53 @@ struct ChatSearchResult: Decodable, Identifiable {
     var id: String { chat + ":" + entry }
 }
 
+/// A moment a chat wants its user: a turn ran to its end or failed, or the
+/// chat stopped to ask for approval or an answer.
+struct ChatAttention: Equatable {
+    enum Kind: Equatable { case finished, approval, question, failed }
+    var kind: Kind
+    var chat: String
+    var title: String
+    /// One line: how the reply opens, the action awaiting approval, the
+    /// question, or what failed.
+    var detail: String
+    /// The user could not see it happen, so it is worth a notification.
+    var notify: Bool
+
+    /// What a moment means for a user who may be elsewhere. `front` is Chat
+    /// in front of them, `focused` the chat in the focused pane, `onScreen`
+    /// whether any pane shows this chat. A chat they are not reading becomes
+    /// unread; one they cannot see at all is also worth a notification.
+    static func reach(chat: String, front: Bool, focused: String?, onScreen: Bool) -> (unread: Bool, notify: Bool) {
+        (unread: !(front && focused == chat), notify: !(front && onScreen))
+    }
+
+    /// The first line that says something, without Markdown marks, in at most
+    /// 120 characters. Headings and code fences say nothing on their own, and
+    /// a line that only introduces the next ("Run in ~/x:") takes that one
+    /// with it.
+    static func line(_ text: String) -> String {
+        let marks = CharacterSet(charactersIn: ">*-_` \t")
+        let lines = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { line in !line.hasPrefix("```") && !line.hasPrefix("Sources: [") && !line.drop(while: { $0 == "#" }).hasPrefix(" ") }
+            .map { $0.trimmingCharacters(in: marks).replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "") }
+            .filter { !$0.isEmpty }
+        guard var line = lines.first else { return "" }
+        if line.hasSuffix(":"), lines.count > 1 { line += " " + lines[1] }
+        return line.count > 120 ? line.prefix(119).trimmingCharacters(in: .whitespaces) + "…" : line
+    }
+}
+
 @MainActor
 final class ChatModel: ObservableObject {
     @Published var chats: [ChatSummary] = []
-    @Published var selectedID: String? { didSet { for pane in paneModels.values { pane.objectWillChange.send() } } }
+    @Published var selectedID: String? {
+        didSet {
+            for pane in paneModels.values { pane.objectWillChange.send() }
+            if let selectedID { markRead(selectedID) }
+        }
+    }
     private var pendingSelection: String?
     private var pendingSelectionRequest: String?
     private var paneFocusManaged = false
@@ -383,6 +429,43 @@ final class ChatModel: ObservableObject {
     func setPaneFocus(_ chat: String?) {
         paneFocusManaged = true; focusedViewChatID = chat
         for pane in paneModels.values { pane.objectWillChange.send() }
+        if let chat { markRead(chat) }
+    }
+
+    // Attention: what happened in a chat while its user was looking elsewhere.
+
+    /// Chats that finished, failed or stopped to ask and have not been looked
+    /// at since. Kept on the window's own model, the one the rail is given;
+    /// never saved.
+    @Published private(set) var unreadChats: Set<String> = []
+    /// Every such moment, seen or not; `notify` says which were out of sight.
+    var onAttention: ((ChatAttention) -> Void)?
+    /// Whether Chat is in front of its user. The app narrows this to its
+    /// window being visible on the Code half.
+    var isFrontmost: () -> Bool = { NSApp?.isActive ?? false }
+
+    private var focusedChatID: String? { paneFocusManaged ? focusedViewChatID : selectedID }
+    private func markRead(_ chat: String) { if unreadChats.contains(chat) { unreadChats.remove(chat) } }
+    /// The user is back in front of Chat: the focused pane's chat is seen.
+    func markFrontChatRead() {
+        if isFrontmost(), let focusedChatID { markRead(focusedChatID) }
+    }
+    private func raise(_ kind: ChatAttention.Kind, _ detail: String) {
+        guard let chat = stateChatID else { return }
+        let reach = ChatAttention.reach(chat: chat, front: isFrontmost(), focused: focusedChatID, onScreen: isObserved(chat))
+        if reach.unread, !unreadChats.contains(chat) { unreadChats.insert(chat) }
+        onAttention?(ChatAttention(kind: kind, chat: chat, title: chats.first { $0.id == chat }?.title ?? "",
+                                   detail: ChatAttention.line(detail), notify: reach.notify))
+    }
+    /// A turn that ran to its end, or failed. A stop is the user's own doing,
+    /// here or on a paired device, and asks for no one's attention.
+    private func turnEnded(_ status: String) {
+        guard !["Stopped", "Team stopped"].contains(status) else { return }
+        raise(["Request failed", "Team needs attention"].contains(status) ? .failed : .finished, value(\.lastLine))
+    }
+    /// A new approval, not the same one sent again in a state refresh.
+    private func approvalArrived(since previous: String?) {
+        if let approval, approval.id != previous { raise(.approval, approval.summary) }
     }
 
     func observe(chats: Set<String>) {
@@ -771,7 +854,11 @@ final class ChatModel: ObservableObject {
     private func setBusy(_ value: Bool) {
         // A steer cancels/restarts the provider request while the logical turn
         // remains busy. Only the idle→working edge starts a new clock.
-        if value && !busy { turnStartedAt = uptime() }
+        if value && !busy {
+            turnStartedAt = uptime()
+            // The last turn's closing line does not describe this one.
+            if let stateChatID { storage.sessions[stateChatID]?.lastLine = "" }
+        }
         if !value { turnStartedAt = nil; interrupting = false }
         busy = value
     }
@@ -895,6 +982,7 @@ final class ChatModel: ObservableObject {
                 }
                 let remaining = Set(chats.map(\.id))
                 for id in previous.keys where !remaining.contains(id) && !isActive(id) { sessions[id] = nil; sideRequests[id] = nil }
+                if !unreadChats.isSubset(of: remaining) { unreadChats.formIntersection(remaining) }
             case "transcript_search":
                 guard event["request"] as? String == searchRequest else { return }
                 searchResults = (try? payload([ChatSearchResult].self, "results")) ?? []
@@ -951,23 +1039,38 @@ final class ChatModel: ObservableObject {
         case "entry":
             guard let entry = try? payload(ChatEntry.self, "entry") else { return }
             if entry.kind == "user", let pendingSend, entry.clientRequest == pendingSend.request { self.pendingSend = nil }
+            // Before the pane check: a chat in no pane asks and finishes too.
+            // The line is written straight to storage, so it redraws nothing.
+            if entry.kind == "question", let question = entry.question, question.status == "pending" {
+                raise(.question, question.questions.first?.question ?? "")
+            } else if ["assistant", "error"].contains(entry.kind), !entry.text.isEmpty, let stateChatID {
+                storage.sessions[stateChatID, default: ChatSessionState()].lastLine = ChatAttention.line(String(entry.text.prefix(600)))
+            }
             guard isObserved(stateChatID) else { return }
             if let index = entries.firstIndex(where: { $0.id == entry.id }) { entries[index] = entry } else { entries.append(entry) }
         case "delta":
             guard isObserved(stateChatID), let id = event["id"] as? String,
                   let index = entries.firstIndex(where: { $0.id == id }) else { return }
             entries[index].text = streamedText(entries[index].text, event: event, baseOffset: entries[index].textOffset ?? 0)
-        case "approval": approval = decodeApproval(event["approval"]); status = "Needs approval"
+        case "approval":
+            let previous = approval?.id
+            approval = decodeApproval(event["approval"]); status = "Needs approval"
+            approvalArrived(since: previous)
         case "state":
+            let wasBusy = busy, previous = approval?.id
             setBusy(event["busy"] as? Bool ?? false); status = event["status"] as? String ?? "Ready"
             interrupting = event["interrupting"] as? Bool ?? (busy && interrupting)
             tokenUsage = event["usage"] as? Int ?? tokenUsage
             if event.keys.contains("approval") { approval = decodeApproval(event["approval"]) }
             if !busy || (event["interrupting"] as? Bool == true) { approval = nil }
+            approvalArrived(since: previous)
+            if wasBusy, !busy { turnEnded(status) }
         case "error":
             let message = event["message"] as? String ?? "Chat failed."
             if !connected { workerFailure = message }
+            let wasBusy = busy
             restorePendingSend(); notice = message; setBusy(false); approval = nil
+            if wasBusy { raise(.failed, message) }
         case "rejected":
             restorePendingSend(); notice = event["message"] as? String ?? "The update was not accepted."
             setBusy(event["busy"] as? Bool ?? false); interrupting = event["interrupting"] as? Bool ?? false

@@ -1616,6 +1616,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self.model.chatHasActiveWork = self.chatModel.hasActiveWork
             self.applyWindowStyle()
         }
+        // A chat is seen only while the window shows Code in front of the
+        // user. What a chat raises out of sight becomes a notification, and
+        // a click on one comes back to that chat.
+        chatModel.isFrontmost = { [weak self] in
+            guard let self, let window = self.window else { return false }
+            return NSApp.isActive && window.occlusionState.contains(.visible) && self.tabs?.current == .code
+        }
+        chatModel.onAttention = { ChatNotifications.shared.post($0) }
+        ChatNotifications.shared.open = { [weak self] chat in
+            guard let self else { return }
+            self.tabs.select(.code); self.present(); self.chatModel.select(chat)
+        }
         model.onGatewayStarted = { [weak self] in
             guard let self else { return }
             Task { @MainActor in
@@ -1693,6 +1705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             content.install(ChatWindow(model: chatModel).environment(\.hubWindow, windowContext), for: .code)
         }
         content.show(tab)
+        if tab == .code { chatModel.markFrontChatRead() }
         // The zoom and pane commands act on Chat's text, so only while it shows.
         ChatZoomCommands.shared.window = tab == .code ? window : nil
         for (item, menuItem) in tabMenuItems { menuItem.state = item == tab ? .on : .off }
@@ -1789,6 +1802,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if !hasVisibleWindows { present() }
         return true
     }
+    /// Back in front of the window, the user has seen the chat it shows:
+    /// when the app comes forward, and when its window comes into view.
+    func applicationDidBecomeActive(_ notification: Notification) { chatModel?.markFrontChatRead() }
+    func windowDidChangeOcclusionState(_ notification: Notification) { chatModel?.markFrontChatRead() }
     @objc func launchClaude() { model.perform({ await self.model.launchClaude() }, attention: { [weak self] in self?.noticeAttention() }) }
     @objc func launchCodex() { model.perform({ await self.model.launchCodex() }, attention: { [weak self] in self?.noticeAttention() }) }
     @objc func launchVibe() { model.perform({ await self.model.launchVibe() }, attention: { [weak self] in self?.noticeAttention() }) }

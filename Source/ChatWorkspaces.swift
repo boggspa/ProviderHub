@@ -78,18 +78,22 @@ extension EnvironmentValues {
     }
 }
 
+private typealias Semantic = HubTheme.Semantic
+
 struct ChatWorkspaceRail: View {
     @ObservedObject var model: ChatModel
     @Environment(\.chatSearchRequest) private var searchRequest
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searching = false
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
     @State private var collapsed: Set<String> = []
-    @State private var renaming: String?
-    @State private var renameText = ""
     @State private var pendingDelete: ChatSummary?
-    @Environment(\.chatPaneOpener) private var paneOpener
-    private typealias Semantic = HubTheme.Semantic
+    /// The workspace header under the pointer; its + stays quiet until then.
+    @State private var hoveredGroup: String?
+    /// The row being renamed, by its place in the rail: only one at a time,
+    /// and only the row that was asked, though its chat may sit in two places.
+    @State private var renaming: String?
 
     private static let recentsKey = "chat-rail-recents"
 
@@ -97,28 +101,43 @@ struct ChatWorkspaceRail: View {
         let rail = ChatWorkspaceGroup.rail(chats: model.chats, folders: model.recentFolders, projects: model.workspaceProjects)
         let names = Dictionary(grouping: rail.projects + rail.workspaces) { ($0.id as NSString).lastPathComponent }
         VStack(alignment: .leading, spacing: 0) {
-            if searching {
-                HStack {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search all threads", text: $searchText).textFieldStyle(.plain).focused($searchFocused)
-                    Button { searching = false; searchText = ""; searchFocused = false } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).help("Close search")
-                }.padding(10).onExitCommand { searching = false; searchText = ""; searchFocused = false }
-            }
+            VStack(spacing: 2) {
+                Button { model.newChat() } label: { actionLabel("square.and.pencil", "New chat", hint: "⌘N") }
+                    .buttonStyle(.plain).disabled(!model.connected).modifier(ChatRailBacking())
+                    .help("New chat (⌘N)").accessibilityLabel("New chat")
+                // The search row turns into its own field, so the glass stays put.
+                if searching { searchField } else {
+                    Button { searching = true } label: { actionLabel("magnifyingglass", "Search", hint: "⇧⌘F") }
+                        .buttonStyle(.plain).modifier(ChatRailBacking())
+                        .help("Search all threads (⇧⌘F)").accessibilityLabel("Search all threads")
+                }
+            }.padding(.horizontal, 6).padding(.top, 8).padding(.bottom, 2)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     if searching && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        if model.searchPending { ProgressView().controlSize(.small).padding(10) }
-                        else if model.searchResults.isEmpty { Text("No matches").font(.system(size: 11)).foregroundStyle(.secondary).padding(10) }
+                        if model.searchPending {
+                            HStack(spacing: 6) {
+                                ChatSharedSpinner(accent: Semantic.secondaryInk, size: 10)
+                                Text("Searching…").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                            }.padding(.horizontal, 12).padding(.vertical, 8)
+                        } else if model.searchResults.isEmpty {
+                            Text("No matches").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                        }
                         ForEach(model.searchResults) { result in
                             Button { model.openSearchResult(result) } label: {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(result.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                                    Text(result.excerpt).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(3)
-                                }.frame(maxWidth: .infinity, alignment: .leading).padding(7).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                                    Text(result.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Semantic.ink).lineLimit(1)
+                                    Text(result.excerpt).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                                        .lineLimit(3).multilineTextAlignment(.leading)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12).padding(.vertical, 7).contentShape(Rectangle())
+                            }.buttonStyle(.plain).modifier(ChatRailBacking())
                         }
-                        if model.searchLimited { Text("First 200 matches shown").font(.system(size: 10)).foregroundStyle(.secondary).padding(8) }
+                        if model.searchLimited {
+                            Text("First 200 matches shown").font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk)
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                        }
                     } else {
                     // A chat appears in both its workspace and Recents. Give
                     // each placement its own lazy-stack identity; commands
@@ -131,41 +150,35 @@ struct ChatWorkspaceRail: View {
                                 ForEach(group.secondaries, id: \.self) { folder in
                                     secondaryRow(folder, primary: group.id)
                                 }
-                                ForEach(group.chats) { chat in chatRow(chat).id("project:\(group.id):\(chat.id)") }
-                                if group.chats.isEmpty {
-                                    Text("No chats yet").font(.system(size: 11))
-                                        .foregroundStyle(Semantic.secondaryInk).padding(.leading, 24).padding(.bottom, 8)
-                                }
+                                ForEach(group.chats) { chat in chatRow(chat, place: "project:\(group.id):\(chat.id)") }
+                                if group.chats.isEmpty { noChats }
                             }
                         }
                     }
                     if !rail.recents.isEmpty {
                         recentsHeader
                         if !collapsed.contains(Self.recentsKey) {
-                            ForEach(rail.recents) { chat in chatRow(chat, showWorkspace: true).id("recent:\(chat.id)") }
+                            ForEach(rail.recents) { chat in chatRow(chat, place: "recent:\(chat.id)", showWorkspace: true) }
                         }
                     }
                     sectionHeader("Workspaces")
                     ForEach(rail.workspaces) { group in
                         workspaceHeader(group, duplicate: (names[(group.id as NSString).lastPathComponent]?.count ?? 0) > 1)
                         if !collapsed.contains(group.id) {
-                            ForEach(group.chats) { chat in chatRow(chat).id("workspace:\(group.id):\(chat.id)") }
-                            if group.chats.isEmpty {
-                                Text("No chats yet").font(.system(size: 11))
-                                    .foregroundStyle(Semantic.secondaryInk).padding(.leading, 24).padding(.bottom, 8)
-                            }
+                            ForEach(group.chats) { chat in chatRow(chat, place: "workspace:\(group.id):\(chat.id)") }
+                            if group.chats.isEmpty { noChats }
                         }
                     }
                     if rail.projects.isEmpty && rail.workspaces.isEmpty && rail.recents.isEmpty {
                         Text(model.connected ? "Choose a folder to begin." : (model.connectionError.isEmpty ? "Connecting…" : "Chat could not connect. Use Retry connection above."))
-                            .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk).padding(8)
+                            .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 12).padding(.vertical, 8)
                     }
                     }
                 }.padding(.horizontal, 6).padding(.bottom, 8)
             }
             HStack { ChatSettingsMenu(model: model); Spacer() }.padding(.horizontal, 14).padding(.vertical, 12)
         }
-        .onAppear { if searchRequest != nil { searching = true; searchFocused = true } }
+        .onAppear { if searchRequest != nil { searching = true } }
         .onChange(of: searchRequest) { _, request in if request != nil { searching = true; searchFocused = true } }
         .task(id: searchText) {
             try? await Task.sleep(for: .milliseconds(250))
@@ -182,50 +195,87 @@ struct ChatWorkspaceRail: View {
         } message: { _ in Text("The saved transcript is removed from this Mac.") }
     }
 
+    /// New chat and Search: a glyph in the rows' mark column, the name, and
+    /// the shortcut as a quiet hint.
+    private func actionLabel(_ icon: String, _ title: String, hint: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 12.5)).foregroundStyle(Semantic.secondaryInk).frame(width: 16, height: 16)
+            Text(title).font(.system(size: 13)).foregroundStyle(Semantic.ink).lineLimit(1)
+            Spacer(minLength: 4)
+            Text(hint).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk.opacity(0.7)).fixedSize()
+        }.padding(.leading, 12).padding(.trailing, 8).frame(height: 30).contentShape(Rectangle())
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundStyle(Semantic.secondaryInk).frame(width: 16, height: 16)
+            // The field does not exist until the row is asked for, so it takes focus as it arrives.
+            TextField("Search all threads", text: $searchText).textFieldStyle(.plain).font(.system(size: 13))
+                .focused($searchFocused).onAppear { searchFocused = true }
+            Button { closeSearch() } label: {
+                Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).frame(width: 16, height: 16).contentShape(Rectangle())
+            }.buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk).help("Close search").accessibilityLabel("Close search")
+        }
+        .padding(.leading, 12).padding(.trailing, 6).frame(height: 30)
+        .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.raisedSurface))
+        .onExitCommand { closeSearch() }
+    }
+
+    private func closeSearch() { searching = false; searchText = ""; searchFocused = false }
+
     private func sectionHeader(_ title: String) -> some View {
         Text(title).font(.system(size: 11, weight: .semibold))
             .foregroundStyle(Semantic.secondaryInk)
-            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 6)
+            .padding(.leading, 12).padding(.top, 14).padding(.bottom, 4)
+    }
+
+    private var noChats: some View {
+        Text("No chats yet").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).padding(.leading, 36).padding(.vertical, 4)
     }
 
     private var recentsHeader: some View {
-        Button {
+        let open = !collapsed.contains(Self.recentsKey)
+        return Button {
             if !collapsed.insert(Self.recentsKey).inserted { collapsed.remove(Self.recentsKey) }
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: collapsed.contains(Self.recentsKey) ? "chevron.right" : "chevron.down")
-                    .font(.system(size: 9)).frame(width: 10)
                 Text("Recents").font(.system(size: 11, weight: .semibold))
                 Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                    .rotationEffect(.degrees(open ? 90 : 0)).opacity(0.7).frame(width: 16, height: 16)
             }.foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
         }.buttonStyle(.plain)
-        .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 6)
-        .accessibilityLabel("Recents").accessibilityValue(collapsed.contains(Self.recentsKey) ? "Collapsed" : "Expanded")
+        .padding(.leading, 12).padding(.trailing, 6).padding(.top, 12).padding(.bottom, 2)
+        .accessibilityLabel("Recents").accessibilityValue(open ? "Expanded" : "Collapsed")
     }
 
     private func workspaceHeader(_ group: ChatWorkspaceGroup, duplicate: Bool) -> some View {
         let name = (group.id as NSString).lastPathComponent
         let label = group.id == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
-        return HStack(spacing: 5) {
+        let open = !collapsed.contains(group.id)
+        return HStack(spacing: 2) {
             Button {
                 if !collapsed.insert(group.id).inserted { collapsed.remove(group.id) }
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: collapsed.contains(group.id) ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 9)).frame(width: 10)
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+                        .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 16, height: 16)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(label).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
-                        if duplicate { Text(group.id).font(.system(size: 9.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle) }
+                        Text(label).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        if duplicate { Text(group.id).font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle) }
                     }
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help(group.id)
-                .accessibilityLabel(label).accessibilityValue(collapsed.contains(group.id) ? "Collapsed" : "Expanded")
+                .accessibilityLabel(label).accessibilityValue(open ? "Expanded" : "Collapsed")
             Button { model.newChat(in: group.id) } label: {
-                Image(systemName: "plus").font(.system(size: 11)).frame(width: 20, height: 24)
+                Image(systemName: "plus").font(.system(size: 11, weight: .medium)).frame(width: 22, height: 22).contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(!model.connected)
+                .foregroundStyle(hoveredGroup == group.id ? Semantic.ink : Semantic.secondaryInk.opacity(0.55))
                 .help("New chat here").accessibilityLabel("New chat in \(label)")
-        }.foregroundStyle(Semantic.ink).padding(.horizontal, 6).padding(.top, 8).padding(.bottom, 3)
+        }.foregroundStyle(Semantic.ink).padding(.leading, 12).padding(.trailing, 3).padding(.top, 8).padding(.bottom, 2)
+        .onHover { over in hoveredGroup = over ? group.id : hoveredGroup == group.id ? nil : hoveredGroup }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveredGroup)
         .contextMenu {
             Button("Attach folder…") { model.attachFolder(to: group.id) }
         }
@@ -234,12 +284,12 @@ struct ChatWorkspaceRail: View {
     private func secondaryRow(_ folder: String, primary: String) -> some View {
         let name = (folder as NSString).lastPathComponent
         let label = folder == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
-        return HStack(spacing: 5) {
-            Image(systemName: "folder").font(.system(size: 9)).foregroundStyle(Semantic.secondaryInk).frame(width: 10)
-            Text(label).font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+        return HStack(spacing: 8) {
+            Image(systemName: "folder").font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk).frame(width: 16, height: 16)
+            Text(label).font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
             Spacer(minLength: 0)
         }
-        .padding(.leading, 24).padding(.trailing, 8).padding(.vertical, 3)
+        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 3)
         .contentShape(Rectangle())
         .help(folder)
         .accessibilityLabel("Attached folder \(label)")
@@ -248,52 +298,52 @@ struct ChatWorkspaceRail: View {
         }
     }
 
-    private func chatRow(_ chat: ChatSummary, showWorkspace: Bool = false) -> some View {
+    private func chatRow(_ chat: ChatSummary, place: String, showWorkspace: Bool = false) -> some View {
+        ChatRailRow(model: model, chat: chat, showWorkspace: showWorkspace, unread: model.unreadChats.contains(chat.id),
+                    renaming: Binding(get: { renaming == place }, set: { renaming = $0 ? place : nil })) { pendingDelete = chat }
+            .id(place)
+    }
+}
+
+/// One chat in the rail: the provider's mark, the title, where and when it
+/// last moved, and a single state mark at the trailing edge.
+private struct ChatRailRow: View {
+    @ObservedObject var model: ChatModel
+    var chat: ChatSummary
+    var showWorkspace = false
+    /// Finished, failed or stopped to ask since the user last looked at it.
+    /// The model decides that (`ChatModel.unreadChats`); the rail only draws it.
+    var unread = false
+    @Binding var renaming: Bool
+    var delete: () -> Void
+    @Environment(\.chatPaneOpener) private var paneOpener
+    @State private var renameText = ""
+    @FocusState private var renameFocused: Bool
+
+    private static let insets = EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 6)
+
+    var body: some View {
         let selected = chat.id == model.selectedID
         let route = model.models.first { $0.route == chat.route && $0.account == chat.account }
-        return HStack(spacing: 7) {
-            if let presentation = route?.presentation { ProviderMark(presentation: presentation, size: 13) }
-            else { Image(systemName: "bubble.left").font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk) }
-            if renaming == chat.id {
-                TextField("Title", text: $renameText).textFieldStyle(.plain).font(.system(size: 12.5))
-                    .onSubmit {
-                        let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !title.isEmpty, title != chat.title { model.rename(chat.id, title: title) }
-                        renaming = nil
-                    }.onExitCommand { renaming = nil }
-            } else {
-                Button { model.select(chat.id) } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(chat.title).font(.system(size: 12.5)).foregroundStyle(Semantic.ink).lineLimit(1)
-                        Text(subtitle(chat, route: route, showWorkspace: showWorkspace)).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
-                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain).disabled(!model.connected)
-                if model.needsApproval(chat.id) {
-                    Image(systemName: "hand.raised.fill").font(.system(size: 11))
-                        .foregroundStyle(Semantic.secondaryInk).accessibilityLabel("Needs approval")
-                } else if model.isActive(chat.id) {
-                    ProgressView().controlSize(.mini).tint(route?.accent ?? Semantic.secondaryInk).accessibilityLabel("Working")
-                } else if paneOpener.split, paneOpener.openChats.contains(chat.id) {
-                    // On screen in one of the window's panes, as Claude Desktop marks it.
-                    Circle().fill(Semantic.secondaryInk).frame(width: 5, height: 5).padding(.trailing, 2)
-                        .help("Open in a pane").accessibilityLabel("Open in a pane")
-                }
+        Group {
+            // The title becomes its own field in place: nothing else in the row moves.
+            if renaming { content(route) } else {
+                Button { model.select(chat.id) } label: { content(route) }.buttonStyle(.plain).disabled(!model.connected)
             }
         }
-        .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row).fill(selected ? Semantic.selection : Color.clear))
+        .modifier(ChatRailBacking(selected: selected))
         // The selected row carries its model's accent as a 2pt leading bar,
         // the rail's one touch of colour; an unbranded route keeps it neutral.
         .overlay(alignment: .leading) {
             if selected {
                 RoundedRectangle(cornerRadius: 1).fill(route?.accent ?? Semantic.secondaryInk)
-                    .frame(width: 2).padding(.vertical, 7).padding(.leading, 7).accessibilityHidden(true)
+                    .frame(width: 2).padding(.vertical, 8).padding(.leading, 4).accessibilityHidden(true)
             }
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onDrag {
             let provider = NSItemProvider()
-            guard renaming != chat.id else { return provider }
+            guard !renaming else { return provider }
             provider.registerDataRepresentation(forTypeIdentifier: "com.mistralbridge.providerhub.chat-id", visibility: .ownProcess) { completion in
                 completion(Data(chat.id.utf8), nil)
                 return nil
@@ -308,37 +358,120 @@ struct ChatWorkspaceRail: View {
                 }.disabled(!model.connected)
                 Divider()
             }
-            Button("Rename") { renameText = chat.title; renaming = chat.id }.disabled(model.isActive(chat.id))
-            Button("Delete…") { pendingDelete = chat }.disabled(model.isActive(chat.id))
+            Button("Rename") { renameText = chat.title; renaming = true }.disabled(model.isActive(chat.id))
+            Button("Delete…") { delete() }.disabled(model.isActive(chat.id))
         }
     }
 
+    private func content(_ route: ChatRoute?) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            mark(route)
+            VStack(alignment: .leading, spacing: 2) {
+                // The state mark's place is kept beside the title whether or not
+                // there is one, so a title does not reflow as a chat starts and stops.
+                HStack(spacing: 8) {
+                    if renaming {
+                        TextField("Title", text: $renameText).textFieldStyle(.plain).font(.system(size: 13, weight: .medium))
+                            .focused($renameFocused).onAppear { renameFocused = true }
+                            .onSubmit {
+                                let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !title.isEmpty, title != chat.title { model.rename(chat.id, title: title) }
+                                renaming = false
+                            }.onExitCommand { renaming = false }
+                    } else {
+                        Text(chat.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Semantic.ink)
+                            .lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ZStack { status(route) }.frame(width: 16, height: 16)
+                }
+                // The age never gives way: the place and model truncate before it.
+                // It keeps its own time, so an idle window does not show a stale one.
+                HStack(spacing: 0) {
+                    Text(detail(route)).lineLimit(1).truncationMode(.tail)
+                    TimelineView(.everyMinute) { _ in
+                        if let age = ChatRailTime.short(chat.updated) { Text(" · " + age).fixedSize() }
+                    }
+                }.font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.padding(Self.insets).contentShape(Rectangle())
+    }
+
+    @ViewBuilder private func mark(_ route: ChatRoute?) -> some View {
+        if let presentation = route?.presentation { ProviderMark(presentation: presentation, size: 16) }
+        else { Image(systemName: "bubble.left").font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk).frame(width: 16, height: 16) }
+    }
+
+    /// Exactly one mark: waiting on the user, working, finished unseen, or on
+    /// screen in another pane.
+    @ViewBuilder private func status(_ route: ChatRoute?) -> some View {
+        if model.needsApproval(chat.id) {
+            Image(systemName: "hand.raised.fill").font(.system(size: 11))
+                .foregroundStyle(Semantic.approvalManual).accessibilityLabel("Needs approval")
+        } else if model.isActive(chat.id) {
+            ChatSharedSpinner(accent: route?.accent ?? Semantic.secondaryInk)
+        } else if unread {
+            Circle().fill(route?.accent ?? Semantic.secondaryInk).frame(width: 7, height: 7).accessibilityLabel("Finished, not yet seen")
+        } else if paneOpener.split, paneOpener.openChats.contains(chat.id) {
+            // On screen in one of the window's panes. A glyph, not Claude
+            // Desktop's dot: here a dot means finished and unseen.
+            Image(systemName: "rectangle.split.2x1").font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk)
+                .help("Open in a pane").accessibilityLabel("Open in a pane")
+        }
+    }
+
+    private func detail(_ route: ChatRoute?) -> String {
+        let label = route?.label ?? chat.route
+        guard showWorkspace else { return label }
+        let resolved = ChatWorkspaceGroup.identity(chat.workspace)
+        let name = (resolved as NSString).lastPathComponent
+        return (resolved == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name) + " · " + label
+    }
+}
+
+/// What sits behind a rail row: the selection fill, or a quieter one that
+/// fades in under the pointer.
+private struct ChatRailBacking: ViewModifier {
+    var selected = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                .fill(selected ? Semantic.selection : hovering ? Semantic.raisedSurface : Color.clear))
+            .onHover { hovering = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+    }
+}
+
+/// A chat's age as the rail writes it: now, 5m, 1h, 3d, 2w, then the day and
+/// month, and the month and year once the day alone would be ambiguous.
+enum ChatRailTime {
     private static let timestamp = ISO8601DateFormatter()
     private static let fractionalTimestamp: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
-    private static let relativeTime: RelativeDateTimeFormatter = {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .short
+    private static func calendar(_ template: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.setLocalizedDateFormatFromTemplate(template)
         return formatter
-    }()
-
-    private func subtitle(_ chat: ChatSummary, route: ChatRoute?, showWorkspace: Bool = false) -> String {
-        var label = route?.label ?? chat.route
-        if showWorkspace { label = workspaceLabel(chat.workspace) + " · " + label }
-        let date = Self.timestamp.date(from: chat.updated) ?? Self.fractionalTimestamp.date(from: chat.updated)
-        guard let date else { return label }
-        // A working chat saves every few seconds; a ticking "13 sec ago", or
-        // "in 0 sec" when the save lands a moment ahead, only jitters.
-        if date.timeIntervalSinceNow > -60 { return label + " · now" }
-        return label + " · " + Self.relativeTime.localizedString(for: date, relativeTo: Date())
     }
+    private static let day = calendar("dMMM"), month = calendar("MMMyyyy")
 
-    private func workspaceLabel(_ path: String) -> String {
-        let resolved = ChatWorkspaceGroup.identity(path)
-        let name = (resolved as NSString).lastPathComponent
-        return resolved == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
+    static func short(_ stamp: String, now: Date = Date()) -> String? {
+        (timestamp.date(from: stamp) ?? fractionalTimestamp.date(from: stamp)).map { short($0, now: now) }
+    }
+    static func short(_ date: Date, now: Date = Date()) -> String {
+        // A working chat saves every few seconds, and a save can land a
+        // moment ahead of this clock; both read as now rather than jitter.
+        let minutes = Int(now.timeIntervalSince(date) / 60)
+        if minutes < 1 { return "now" }
+        if minutes < 60 { return "\(minutes)m" }
+        if minutes < 24 * 60 { return "\(minutes / 60)h" }
+        let days = minutes / (24 * 60)
+        if days < 7 { return "\(days)d" }
+        if days < 30 { return "\(days / 7)w" }
+        return (days < 335 ? day : month).string(from: date)
     }
 }

@@ -18,17 +18,17 @@ struct ChatBlackboardSection: View {
             HStack(spacing: 6) {
                 Button { expanded.toggle() } label: {
                     Label("Blackboard", systemImage: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                }.buttonStyle(.plain).accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                }.buttonStyle(.plain).labelStyle(ChatInspectorSectionLabel()).accessibilityValue(expanded ? "Expanded" : "Collapsed")
                 if let snapshot = state.snapshot {
                     Text("\(snapshot.posts.count)/\(snapshot.limits.posts)").font(.system(size: 10.5)).foregroundStyle(.secondary)
                         .help("Posts on this chat's board")
                 }
                 Spacer(minLength: 0)
-                if state.request != nil { ProgressView().controlSize(.mini) }
+                if state.request != nil { ChatSharedSpinner(accent: HubTheme.Semantic.secondaryInk, size: 10) }
                 Button { ChatBlackboardWindows.shared.show(model: model, chat: chat) } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                }.buttonStyle(.plain).help("Open the Blackboard window").accessibilityLabel("Open Blackboard window")
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 11))
+                }.buttonStyle(.plain).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    .help("Open the Blackboard window").accessibilityLabel("Open Blackboard window")
             }
             if expanded {
             Text("Pinned facts, decisions and files every member and you can refer to. Posts are reference notes, not verified facts.")
@@ -45,7 +45,7 @@ struct ChatBlackboardSection: View {
                         .buttonStyle(.link).font(.system(size: 11.5))
                 }
             } else if state.notice.isEmpty {
-                ProgressView().controlSize(.small)
+                ChatInspectorLoading(text: "Loading…")
             }
             ChatBlackboardComposer(model: model, chat: chat)
             }
@@ -73,14 +73,14 @@ struct ChatBlackboardFilesSection: View {
             HStack(spacing: 6) {
                 Button { expanded.toggle() } label: {
                     Label("Images & attachments", systemImage: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                }.buttonStyle(.plain).accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                }.buttonStyle(.plain).labelStyle(ChatInspectorSectionLabel()).accessibilityValue(expanded ? "Expanded" : "Collapsed")
                 if let snapshot = state.snapshot {
                     Text("\(snapshot.attachments.count)").font(.system(size: 10.5)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
-                Button { model.chooseBlackboardFiles(chat) } label: { Image(systemName: "plus") }
-                    .buttonStyle(.plain).help("Add files").accessibilityLabel("Add images or attachments")
+                Button { model.chooseBlackboardFiles(chat) } label: { Image(systemName: "plus").font(.system(size: 11, weight: .medium)) }
+                    .buttonStyle(.plain).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    .help("Add files").accessibilityLabel("Add images or attachments")
             }
             if expanded {
                 if let snapshot = state.snapshot {
@@ -94,7 +94,7 @@ struct ChatBlackboardFilesSection: View {
                                 .buttonStyle(.link).font(.system(size: 11.5))
                         }
                     }
-                } else { ProgressView().controlSize(.small) }
+                } else { ChatInspectorLoading(text: "Loading…") }
             }
         }
         .padding(14)
@@ -197,7 +197,7 @@ struct ChatBlackboardPostCard: View {
         ChatSharedBlackboardPost(author: post.authorName, key: post.key, text: post.body, category: post.category,
             quote: post.quote?.excerpt ?? "", quoteAuthor: post.quote.map { $0.author + " · " + ($0.tool ?? $0.kind) } ?? "",
             updated: post.updatedDate, accent: accent, ink: Semantic.ink, secondary: Semantic.secondaryInk,
-            fill: Semantic.cardFill, rim: Semantic.cardRim) {
+            fill: Semantic.cardFill, rim: Semantic.hairline) {
                 if post.byUser { Image(systemName: "person.fill").font(.system(size: 8)) }
                 else { ChatProviderIcon(presentation: model.models.first { $0.route == post.route }?.presentation, size: 10) }
             }

@@ -108,6 +108,10 @@ enum HubTheme {
         /// A neutral edge that stays consistent when the selected model changes.
         static let composerRim = dynamic(light: NSColor.black.withAlphaComponent(0.12),
                                          dark: NSColor.white.withAlphaComponent(0.14))
+        /// The same edge while the composer has the keyboard: a step brighter,
+        /// still neutral. Focus is never a coloured glow.
+        static let composerRimFocused = dynamic(light: NSColor.black.withAlphaComponent(0.26),
+                                                dark: NSColor.white.withAlphaComponent(0.30))
         /// A selected navigation row or an active control background.
         static let selection = dynamic(light: NSColor.black.withAlphaComponent(0.09),
                                        dark: NSColor.white.withAlphaComponent(0.09))
@@ -195,6 +199,8 @@ enum HubTheme {
         static let metric: CGFloat = 12
         // MistralBridge.swift:1108-1109.
         static let panel: CGFloat = 14
+        /// Chat's composer, the one surface rounder than a panel.
+        static let composer: CGFloat = 16
     }
 
     /// The recurring subset of today's spacing scale. Other literals such as

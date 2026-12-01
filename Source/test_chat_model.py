@@ -23,6 +23,23 @@ class GatewayReadyCallbackTests(unittest.TestCase):
         self.assertEqual(bridge.count("onGatewayStarted?()"), 1)
 
 
+class ChatAttentionWiringTests(unittest.TestCase):
+    """A chat's attention moments reach the notifier, which the user can
+    turn off, and coming back to Chat marks the chat in front read."""
+
+    def test_the_notifier_is_wired_and_has_its_setting(self):
+        source = Path(__file__).parent
+        bridge = (source / "MistralBridge.swift").read_text()
+        self.assertIn("chatModel.onAttention = { ChatNotifications.shared.post($0) }", bridge)
+        # Chat is in front when the app is active, its window in view and on
+        # the Code half; each of the three coming true marks the chat read.
+        self.assertIn("if tab == .code { chatModel.markFrontChatRead() }", bridge)
+        self.assertIn("func applicationDidBecomeActive(_ notification: Notification) { chatModel?.markFrontChatRead() }", bridge)
+        self.assertIn("func windowDidChangeOcclusionState(_ notification: Notification) { chatModel?.markFrontChatRead() }", bridge)
+        self.assertIn('static let defaultsKey = "chatNotifications"', (source / "ChatNotifications.swift").read_text())
+        self.assertIn('Toggle("Notify when a chat finishes or needs you", isOn: $notifications)', (source / "ChatSettings.swift").read_text())
+
+
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "Swift/AppKit state test needs macOS")
 class ChatModelStateTests(unittest.TestCase):
     def test_drafts_acknowledgements_approval_and_split_transport(self):
@@ -31,11 +48,15 @@ import AppKit
 import SwiftUI
 struct ProviderPresentation: Decodable { var accent: String; var runtimeProvider: String; var displayProvider: String; var color: Color { .blue } }
 enum HubTheme {
-    enum Semantic { static let ink = Color.primary; static let secondaryInk = Color.secondary; static let selection = Color.gray }
+    enum Semantic {
+        static let ink = Color.primary; static let secondaryInk = Color.secondary; static let selection = Color.gray
+        static let raisedSurface = Color.gray; static let approvalManual = Color.blue
+    }
     enum Typography { static let detail = Font.system(size: 11) }
     enum Radius { static let row: CGFloat = 6 }
 }
 struct ProviderMark: View { var presentation: ProviderPresentation; var size: CGFloat; var body: some View { Text("provider") } }
+struct ChatSharedSpinner: View { var accent: Color; var size: CGFloat = 12; var body: some View { Text("working") } }
 struct ChatSettingsMenu: View { var model: ChatModel; var body: some View { Text("settings") } }
 @MainActor final class BridgeModel {
     var python: String? = nil
@@ -184,6 +205,13 @@ import Combine
         let capped = ChatWorkspaceGroup.rail(chats: many, folders: [])
         check(capped.recents.count == 10 && capped.recents.first?.id == "c13" && capped.recents.last?.id == "c4",
               "recents not capped at the ten newest chats")
+        // A row's age: short, and never a ticking count while a chat works.
+        let railNow = Date(timeIntervalSince1970: 1_800_000_000)
+        func age(_ seconds: Double) -> String { ChatRailTime.short(railNow.addingTimeInterval(-seconds), now: railNow) }
+        check([age(-20), age(59), age(60), age(3599), age(3600), age(86_399), age(86_400), age(6 * 86_400), age(7 * 86_400), age(29 * 86_400)]
+              == ["now", "now", "1m", "59m", "1h", "23h", "1d", "6d", "1w", "4w"], "rail ages are not now, m, h, d, w")
+        check(ChatRailTime.short("2026-10-09T12:00:00.250Z", now: railNow) != nil && ChatRailTime.short("yesterday") == nil,
+              "rail timestamps must parse with fractional seconds and refuse anything else")
         try send(["event":"catalogue", "models":[route], "folders":["/tmp"]])
         check(model.webSearchEnabled && commands.last?["webSearch"] as? Bool == true, "search must default on and sync at connection")
         model.setWebSearchEnabled(false)
@@ -1291,6 +1319,102 @@ import Combine
         check(shared.selectedID == "A", "Old rejection cleared a newer pending selection")
         try paneEvent(["event":"selected", "id":"B", "entries":[], "busy":false])
         check(shared.selectedID == "B", "New selection was lost after an older rejection")
+
+        // Attention: a turn that ends, fails or stops to ask while its user
+        // is elsewhere leaves the chat unread, and one in no pane is worth a
+        // notification too. Looking at the chat clears it.
+        func reach(front: Bool, focused: String?, onScreen: Bool) -> [Bool] {
+            let reach = ChatAttention.reach(chat: "A", front: front, focused: focused, onScreen: onScreen)
+            return [reach.unread, reach.notify]
+        }
+        check(reach(front: true, focused: "A", onScreen: true) == [false, false], "The chat being read asked for attention")
+        check(reach(front: true, focused: "B", onScreen: true) == [true, false], "A chat in another pane must be unread without a notification")
+        check(reach(front: true, focused: "B", onScreen: false) == [true, true], "A chat in no pane must be unread and notify")
+        check(reach(front: false, focused: "A", onScreen: true) == [true, true], "With Chat behind, the focused chat must be unread and notify")
+        check(ChatAttention.line("## Result\n\n**Both** fixes are `in`.\nMore.") == "Both fixes are in.", "The line kept a heading or its Markdown marks")
+        check(ChatAttention.line("Run in /tmp:\nswift build") == "Run in /tmp: swift build" && ChatAttention.line("#12 is fixed") == "#12 is fixed",
+              "A line that introduces the next lost it, or an issue number read as a heading")
+        check(ChatAttention.line(String(repeating: "word ", count: 40)).count == 120 && ChatAttention.line("```swift\n```").isEmpty,
+              "The line is not capped at 120 characters, or a code fence read as text")
+        var moments: [ChatAttention] = []
+        var front = true
+        let attentive = ChatModel(sendCommand: { _ in true }, preferences: preferences)
+        attentive.isFrontmost = { front }
+        attentive.onAttention = { moments.append($0) }
+        func attend(_ raw: [String: Any]) throws {
+            attentive.consume(try JSONSerialization.data(withJSONObject: raw) + Data([10]))
+        }
+        func row(_ kind: String, _ text: String) -> [String: Any] {
+            ["id":UUID().uuidString, "kind":kind, "text":text, "route":"ollama/test", "isError":kind == "error", "changedFiles":[]]
+        }
+        func turn(_ chat: String, _ text: String, kind: String = "assistant", ending status: String = "Ready") throws {
+            try attend(["event":"state", "chat":chat, "busy":true, "status":"Thinking"])
+            if !text.isEmpty { try attend(["event":"entry", "chat":chat, "entry":row(kind, text)]) }
+            try attend(["event":"state", "chat":chat, "busy":false, "status":status])
+        }
+        func moment(_ kind: ChatAttention.Kind, _ chat: String, _ detail: String, notify: Bool) -> ChatAttention {
+            ChatAttention(kind: kind, chat: chat, title: chat, detail: detail, notify: notify)
+        }
+        try attend(["event":"catalogue", "models":[route], "folders":["/tmp"]])
+        try attend(["event":"chats", "chats":[summary("A"), summary("B"), summary("C")]])
+        try attend(["event":"ready"])
+        try attend(["event":"selected", "id":"A", "entries":[], "busy":false])
+        attentive.observe(chats: ["A", "B"])
+        try turn("A", "Done with A.")
+        check(attentive.unreadChats.isEmpty && moments == [moment(.finished, "A", "Done with A.", notify: false)],
+              "A turn ending under the user's eyes left its chat unread, or went unreported")
+        try turn("B", "Done with B.")
+        check(attentive.unreadChats == ["B"] && moments.last == moment(.finished, "B", "Done with B.", notify: false),
+              "A turn ending in another pane must leave its chat unread and not notify")
+        try turn("C", "The provider refused the request.", kind: "error", ending: "Request failed")
+        check(attentive.unreadChats == ["B", "C"] && moments.last == moment(.failed, "C", "The provider refused the request.", notify: true),
+              "A turn failing in no pane must leave its chat unread and notify")
+        try turn("C", "Half an answer", ending: "Stopped")
+        try turn("A", "")
+        check(moments.count == 4 && moments.last == moment(.finished, "A", "", notify: false),
+              "A stopped turn asked for attention, or a turn with no reply repeated the last one's line")
+        let ask: [String: Any] = ["id":"ask-1", "summary":"Run in /tmp:\nswift build", "workspace":"/tmp"]
+        try attend(["event":"state", "chat":"B", "busy":true, "status":"Thinking"])
+        try attend(["event":"approval", "chat":"B", "approval":ask])
+        try attend(["event":"approval", "chat":"B", "approval":ask])
+        try attend(["event":"state", "chat":"B", "busy":true, "status":"Needs approval", "approval":ask])
+        check(moments.count == 5 && moments.last == moment(.approval, "B", "Run in /tmp: swift build", notify: false),
+              "An approval was not reported once, with its action")
+        func question(_ status: String) -> [String: Any] {
+            ["event":"entry", "chat":"C", "entry":["id":"ask-row", "kind":"question", "text":"", "route":"ollama/test", "isError":false, "changedFiles":[],
+                "question":["id":"q1", "status":status, "mode":"wait", "asker":"Sol", "answers":[String: [String]](),
+                            "questions":[["id":"i1", "header":"", "question":"Which folder?", "options":[], "multiSelect":false]]]]]
+        }
+        try attend(question("pending"))
+        try attend(question("answered"))
+        check(moments.count == 6 && moments.last == moment(.question, "C", "Which folder?", notify: true),
+              "A pending question was not reported once, with its text")
+        attentive.setPaneFocus("B")
+        check(attentive.unreadChats == ["C"], "Focusing a pane did not mark its chat read")
+        attentive.select("C")
+        try attend(["event":"selected", "id":"C", "entries":[], "busy":false])
+        check(attentive.unreadChats.isEmpty, "Opening a chat did not mark it read")
+        front = false
+        try attend(["event":"entry", "chat":"B", "entry":row("assistant", "Built.")])
+        try attend(["event":"state", "chat":"B", "busy":false, "status":"Ready"])
+        check(attentive.unreadChats == ["B"] && moments.last == moment(.finished, "B", "Built.", notify: true),
+              "With Chat behind, the focused chat's turn must leave it unread and notify")
+        attentive.markFrontChatRead()
+        check(attentive.unreadChats == ["B"], "A chat was marked read while Chat was behind")
+        front = true
+        attentive.markFrontChatRead()
+        check(attentive.unreadChats.isEmpty, "Coming back to Chat did not mark the focused chat read")
+        try attend(["event":"state", "chat":"C", "busy":true, "status":"Thinking"])
+        try attend(["event":"error", "chat":"C", "message":"Connection lost."])
+        check(attentive.unreadChats == ["C"] && moments.last == moment(.failed, "C", "Connection lost.", notify: false),
+              "A turn the worker gave up on must be reported as failed")
+        try attend(["event":"chats", "chats":[summary("A"), summary("B")]])
+        check(attentive.unreadChats.isEmpty, "A deleted chat stayed unread")
+        for (kind, detail, text) in [(ChatAttention.Kind.finished, "Built.", "Finished: Built."), (.finished, "", "Finished"),
+                                     (.failed, "Connection lost.", "Failed: Connection lost."), (.approval, "Run swift build", "Needs approval: Run swift build"),
+                                     (.question, "Which folder?", "Which folder?")] {
+            check(ChatNotifications.body(moment(kind, "A", detail, notify: true)) == text, "A notification does not say what happened: " + text)
+        }
         print("ChatModel state transitions passed")
     }
 }
@@ -1302,7 +1426,7 @@ import Combine
             binary = root / "chat-model-tests"
             compiled = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
                 "-module-cache-path", str(root / "cache"), str(root / "Stubs.swift"),
-                str(Path(__file__).with_name("ChatModel.swift")), str(Path(__file__).with_name("ChatMentions.swift")), str(Path(__file__).with_name("ChatInspectorModel.swift")), str(Path(__file__).with_name("ChatWorkspaces.swift")), str(Path(__file__).with_name("ChatBlackboardModel.swift")), str(Path(__file__).with_name("ChatGitOverview.swift")), str(Path(__file__).with_name("ChatTeamControls.swift")), str(root / "Cases.swift"),
+                str(Path(__file__).with_name("ChatModel.swift")), str(Path(__file__).with_name("ChatMentions.swift")), str(Path(__file__).with_name("ChatInspectorModel.swift")), str(Path(__file__).with_name("ChatWorkspaces.swift")), str(Path(__file__).with_name("ChatBlackboardModel.swift")), str(Path(__file__).with_name("ChatGitOverview.swift")), str(Path(__file__).with_name("ChatTeamControls.swift")), str(Path(__file__).with_name("ChatNotifications.swift")), str(root / "Cases.swift"),
                 "-framework", "AppKit", "-framework", "SwiftUI", "-framework", "PDFKit", "-o", str(binary)], capture_output=True, text=True, timeout=90)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)

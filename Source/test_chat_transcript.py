@@ -136,6 +136,13 @@ import Combine
         check(narrow == [80, 80, 80, 80], "Narrow table crushed columns instead of overflowing")
         let ideal = ChatTableLayout.columnWidths(available: nil, hints: [8, 60], minimum: 80)
         check(ideal == [80, 80], "Ideal minimum prevents responsive layout")
+        // Scrolled, a wide table gives its longest sampled value one line, keeps
+        // short columns near their minimum and still wraps prose at the cap.
+        let scroll = ChatTableLayout.scrollWidth(hints: [22, 5], minimum: 91, character: 7, padding: 20)
+        let scrolled = ChatTableLayout.columnWidths(available: scroll, hints: [22, 5], minimum: 91)
+        check(abs(scrolled[0] - 174) < 0.01 && scrolled[1] > 91 && scrolled[1] < 120, "Scrolling table did not widen for its longest value")
+        check(ChatTableLayout.scrollWidth(hints: [5, 5], minimum: 91, character: 7, padding: 20) == 182, "Short columns left their minimum")
+        check(abs(ChatTableLayout.scrollWidth(hints: [64], minimum: 91, character: 7, padding: 20) - 230) < 0.01, "Long prose did not wrap at the cap")
 
         // Reading zoom: bounded steps, a stored preference, scaled reading
         // text, and a View menu that only acts on the Chat window.
@@ -270,8 +277,8 @@ import Combine
         func blockFont(_ word: String) -> NSFont { blockNative.attribute(.font, at: spot(word), effectiveRange: nil) as! NSFont }
         func paragraph(_ word: String) -> NSParagraphStyle? { blockNative.attribute(.paragraphStyle, at: spot(word), effectiveRange: nil) as? NSParagraphStyle }
         let weight = { (font: NSFont) in NSFontManager.shared.weight(of: font) }
-        check(blockFont("What").pointSize == 15 && weight(blockFont("What")) > weight(base), "h3 not semibold body size")
-        check(abs(blockFont("Big").pointSize - 18.75) < 0.01, "h1 not larger")
+        check(abs(blockFont("What").pointSize - 16.2) < 0.01 && weight(blockFont("What")) > weight(base), "h3 not semibold at 1.08x")
+        check(abs(blockFont("Big").pointSize - 20.7) < 0.01, "h1 not larger")
         check(blockFont("Unified").fontDescriptor.symbolicTraits.contains(.bold), "Bold lost inside a list item")
         check(blockNative.attribute(.chatCodeChip, at: spot("Physics"), effectiveRange: nil) != nil && blockFont("Physics").isFixedPitch,
               "Inline code is not a chip")
@@ -305,6 +312,49 @@ import Combine
         drawn.layoutManager!.ensureLayout(for: drawn.textContainer!)
         check(abs(blockSizing.size(width: 90).height - ceil(drawn.layoutManager!.usedRect(for: drawn.textContainer!).height)) < 0.5,
               "Measured height differs from drawn height")
+
+        // Rhythm: each line takes the document's line height, a blank line
+        // is the gap between paragraphs rather than a line of text, and a
+        // heading counts the gap already beside it.
+        let rhythm = ChatSelectableText.attributed(ChatMarkdownBlocks.format("One\n\n## Two\n\nThree\n\nFour"), font: base, color: .systemRed)
+        func lineHeight(_ index: Int, in text: NSAttributedString) -> Double? {
+            (text.attribute(.chatLineHeight, at: index, effectiveRange: nil) as? NSNumber)?.doubleValue
+        }
+        check(rhythm.string == "One\n\nTwo\n\nThree\n\nFour", "Rhythm changed the text: " + rhythm.string)
+        check(lineHeight(0, in: rhythm) == 21 && lineHeight(10, in: rhythm) == 21, "Body lines are not 1.38x the font")
+        check(lineHeight(4, in: rhythm) == 9 && lineHeight(16, in: rhythm) == 9, "A blank line is not the paragraph gap")
+        check(lineHeight(9, in: rhythm) == 5, "The gap under a heading is not a third of the body size")
+        let two = rhythm.attribute(.paragraphStyle, at: 5, effectiveRange: nil) as! NSParagraphStyle
+        check(two.paragraphSpacingBefore == 6 && two.paragraphSpacing == 0, "A heading ignored the blank lines beside it")
+        check(lineHeight(spot("Big"), in: blockNative) == 26 && paragraph("Big")!.paragraphSpacingBefore == 15 && paragraph("Big")!.paragraphSpacing == 5,
+              "A heading with no blank lines beside it lost its room")
+        check(paragraph("Factored")!.paragraphSpacingBefore == 4, "List items are not a quarter of the body size apart")
+        let rhythmSizing = ChatSelectableText.Coordinator()
+        _ = rhythmSizing.attributed(for: ChatSelectableText(text: AttributedString("One\n\nThree"), font: base, color: .systemRed))
+        check(rhythmSizing.size(width: 400).height == 21 + 9 + 21, "Layout ignored the line heights: \(rhythmSizing.size(width: 400))")
+
+        // Fenced code: the shared highlighter's colours over the ink, a band
+        // behind a diff's changed lines, and lines that never wrap.
+        let coloured = ChatCodeInk.attributed("let answer = 42 // why", language: "swift", font: base, color: .systemRed)
+        func ink(_ word: String) -> NSColor? {
+            coloured.attribute(.foregroundColor, at: (coloured.string as NSString).range(of: word).location, effectiveRange: nil) as? NSColor
+        }
+        check(coloured.string == "let answer = 42 // why" && ink("answer") == .systemRed, "Code changed, or plain code lost the ink")
+        check(ink("let") === ChatCodeInk.colors[.keyword] && ink("42") === ChatCodeInk.colors[.number] && ink("//") === ChatCodeInk.colors[.comment],
+              "Code is not in the shared highlighter's colours")
+        check(ChatCodeInk.colors.count == ChatCodeHighlight.Kind.allCases.count, "A token kind has no colour")
+        check(lineHeight(0, in: coloured) == 22, "Code lines are not 1.45x the font")
+        let patched = ChatCodeInk.attributed("@@ -1 +1 @@\n-old\n+new\n same", language: "diff", font: base, color: .systemRed)
+        func band(_ line: String) -> NSColor? {
+            patched.attribute(.chatLineFill, at: (patched.string as NSString).range(of: line).location, effectiveRange: nil) as? NSColor
+        }
+        check(band("-old") != nil && band("+new") != nil && band("-old") !== band("+new") && band("@@") == nil && band(" same") == nil,
+              "A diff's added and removed lines have no band, or other lines have one")
+        let codeSizing = ChatSelectableText.Coordinator()
+        _ = codeSizing.attributed(for: ChatSelectableText(text: AttributedString(String(repeating: "word ", count: 200) + "\nshort"),
+                                                           font: base, color: .systemRed, code: "", gutter: 12))
+        let unwrapped = codeSizing.size(width: 10_000)
+        check(unwrapped.height == 44 && unwrapped.width > 5_000, "Code wrapped or lost its line height: \(unwrapped)")
 
         // A recorded @tag is a semibold chip in its member's accent; nothing else in the message changes.
         let tagged = ChatSelectableText.attributed(ChatMentions.marked("Ship it, @Sol.", mentions: [
@@ -463,6 +513,19 @@ import SwiftUI
                 checkHeight(drawn[0], "hosted width=\(width), zoom=\(zoom)")
                 check(drawn[0].string == message, "Bubble changed the message")
             }
+        }
+
+        // Code takes the width it is offered, gutters included, so a diff
+        // line's band reaches the edges of its block.
+        let code = NSHostingView(rootView: ChatSelectableText(text: AttributedString("-old\n+new"), font: .monospacedSystemFont(ofSize: 12, weight: .regular),
+                                                               color: .labelColor, code: "diff", gutter: 12))
+        for width in [400.0, 620] {
+            code.frame = NSRect(x: 0, y: 0, width: width, height: 200)
+            code.layoutSubtreeIfNeeded()
+            let drawn = textViews(code)
+            check(drawn.count == 1 && drawn[0].frame.width == width && drawn[0].textContainer?.lineFragmentPadding == 12,
+                  "Code did not fill its block at \(width): \(drawn.map(\.frame))")
+            checkHeight(drawn[0], "hosted code, width=\(width)")
         }
         print("Selectable bubble sizing and native hosting checks passed")
     }
@@ -870,16 +933,35 @@ import Foundation
                         "Activity buckets keep commands, tools and members apart")
 
     def test_parser_streaming_copy_budgets_and_column_layout(self):
-        self.run_native(["ChatFonts.swift", "ChatHues.swift", "ChatMentions.swift", "ChatSharedHexColor.swift", "ChatSelectableText.swift", "ChatTranscriptText.swift"], CASES,
+        self.run_native(["ChatFonts.swift", "ChatHues.swift", "ChatMentions.swift", "ChatSharedHexColor.swift", "ChatCodeHighlight.swift", "ChatSelectableText.swift", "ChatTranscriptText.swift"], CASES,
                         "Transcript parser, streaming, copy and layout checks passed", stubs=STUBS)
 
     def test_selectable_bubble_height_matches_rendered_width(self):
-        self.run_native(["ChatFonts.swift", "ChatHues.swift", "ChatMentions.swift", "ChatSharedHexColor.swift", "ChatSelectableText.swift", "ChatTranscriptText.swift"], BUBBLE_CASES,
+        self.run_native(["ChatFonts.swift", "ChatHues.swift", "ChatMentions.swift", "ChatSharedHexColor.swift", "ChatCodeHighlight.swift", "ChatSelectableText.swift", "ChatTranscriptText.swift"], BUBBLE_CASES,
                         "Selectable bubble sizing and native hosting checks passed", stubs=STUBS)
 
     def test_outline_tool_phrasing_sources_notices_and_glyphs(self):
         self.run_native(["ChatTranscriptLayout.swift", "ChatToolGlyph.swift"], LAYOUT_CASES,
                         "Transcript outline, tool phrasing, sources, notices and glyph checks passed")
+
+    def test_user_label_waits_for_a_team_transcript(self):
+        # A solo chat's bubble opens with the message; only a transcript that
+        # asks for it, a Team's, gets the bold label. What is copied and what
+        # VoiceOver reads are the same either way.
+        rows = (Path(__file__).parent / "ChatTranscriptRows.swift").read_text()
+        key = rows.split("private struct ChatLabelsUserKey: EnvironmentKey {", 1)[1].split("}", 1)[0]
+        self.assertIn("static let defaultValue = false", key)
+        user = rows.split("struct UserRow: View", 1)[1].split("struct AssistantRow: View", 1)[0]
+        self.assertIn("@Environment(\\.chatLabelsUser) private var labelsUser", user)
+        self.assertIn("guard labels else { return message }", user)
+        self.assertIn('AttributedString(title == "You" ? "User:" : title + ":")', user)
+        self.assertIn("ChatMessageCopy(text: entry.text, leading: true", user)
+        self.assertIn(".accessibilityLabel(title)", user)
+        # The Mac transcript asks for it while a Team is on and over turns a
+        # Team took before it went off.
+        window = (Path(__file__).parent / "ChatWindow.swift").read_text()
+        self.assertIn(".environment(\\.chatLabelsUser, labelsUser)", window)
+        self.assertIn("model.team?.enabled == true || model.entries.contains { $0.memberName?.isEmpty == false }", window)
 
 
 if __name__ == "__main__":

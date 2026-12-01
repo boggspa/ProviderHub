@@ -89,6 +89,20 @@ final class ControlTests: XCTestCase {
         let plain = ChatSharedPatchText(text: "-ordinary prose", onDark: false).attributed
         XCTAssertFalse(plain.runs.contains { $0.foregroundColor == ChatSharedPatchText.removed })
     }
+    /// The inspector's diff bands sit behind the patch text by line count, so
+    /// there is one kind for every line the text draws.
+    func testPatchLineKindsCoverEveryDrawnLine() {
+        let patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n same"
+        XCTAssertEqual(ChatSharedPatchText.lines(patch), [.meta, .meta, .meta, .removed, .added, .plain])
+        XCTAssertEqual(ChatSharedPatchText.lines("-ordinary prose\n+more"), [.plain, .plain])
+        let long = "@@\n" + String(repeating: "+x\n", count: ChatSharedPatchText.lineLimit + 5)
+        XCTAssertEqual(ChatSharedPatchText.lines(long).count, ChatSharedPatchText.lineLimit + 1, "the line that stands in for the rest counts too")
+        XCTAssertEqual(ChatSharedPatchText.lines(long).last, .meta)
+    }
+    func testMemberContextReadoutIsShort() {
+        XCTAssertEqual([999, 1_000, 172_900, 950_000, 999_949, 999_950, 1_000_000, 1_340_000].map(ChatSharedMemberRow<EmptyView>.tokens),
+                       ["999", "1K", "172.9K", "950K", "999.9K", "1M", "1M", "1.3M"])
+    }
     func testBundledBrandingResolvesTheDesktopLogoVariants() throws {
         let sol = CompanionBranding.presentation(route: "codex/gpt-6.1-sol", label: "Sol")
         XCTAssertTrue(sol.logo["light"].text.contains("codex-cloud"))

@@ -1,8 +1,8 @@
 import SwiftUI
 
-// A live activity strip between the transcript and the composer. One working
-// speaker stays a single line in the transcript's own words ("Running swift
-// build -c release", "Editing main.swift", "Thinking…"). Several speakers
+// A live activity strip under the transcript, on its reading column. One
+// working speaker stays a single line in the transcript's own words ("Running
+// swift build -c release", "Editing main.swift", "Thinking…"). Several speakers
 // collapse to counts by state, with each member's provider icon on that
 // count, and expand back to those same lines. A click on a line jumps to
 // that member's current row. Nothing here is invented status.
@@ -120,9 +120,10 @@ struct ChatActivityStrip: View {
                     }
                 }
             }
-            // No panel or rule of its own: the lines float on the pane between
-            // the transcript and the composer.
-            .padding(.horizontal, 20).padding(.vertical, textStyle.scaled(6))
+            // No panel or rule of its own: the lines float on the reading
+            // column, which the window sets, between the transcript and what
+            // is docked under it.
+            .padding(.top, textStyle.scaled(4)).padding(.bottom, textStyle.scaled(10))
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Live activity")

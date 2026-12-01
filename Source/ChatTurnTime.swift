@@ -1,20 +1,18 @@
 import SwiftUI
 
-/// A one-second refresh scoped to the footer, never the transcript/model loop.
+/// The running turn's clock, beside the composer's stop button. A one-second
+/// refresh scoped to this label, never the transcript/model loop. An idle
+/// chat shows no clock: a row of zeroes carries no information.
 struct ChatTurnTime: View {
     @ObservedObject var model: ChatModel
     var body: some View {
-        Group {
-            if model.turnStartedAt != nil {
-                TimelineView(.periodic(from: .now, by: 1)) { _ in value }
-            } else { value }
-        }.font(.system(size: 10.5)).foregroundStyle(HubTheme.Semantic.secondaryInk)
-            .accessibilityElement(children: .combine)
-    }
-    private var value: some View {
-        HStack(spacing: 6) {
-            Text("Turn time")
-            Text(model.turnTimecode).monospacedDigit()
-        }.fixedSize().accessibilityLabel("Turn time " + model.turnTimecode)
+        if model.turnStartedAt != nil {
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                Text(model.turnTimecode).font(.system(size: 11)).monospacedDigit()
+                    .foregroundStyle(HubTheme.Semantic.secondaryInk).fixedSize()
+                    .accessibilityLabel("Turn time " + model.turnTimecode)
+            }
+            .help("Turn time")
+        }
     }
 }

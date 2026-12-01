@@ -39,10 +39,22 @@ struct ChatSharedFoldHeader: View {
                 Text(summary.latest).font(.system(size: 11.5 * scale))
                     .foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
             }
+            // With a pointer the disclosure sits beside the text it opens and
+            // shows once the row is hovered or open. Touch has no hover, so
+            // there it stays in view at the row's trailing edge.
+            #if os(macOS)
+            chevron.opacity(hovering || open ? 1 : 0)
             Spacer(minLength: 0)
-            Image(systemName: "chevron.right").font(.system(size: 8.5 * scale, weight: .semibold)).foregroundStyle(secondary)
-                .rotationEffect(.degrees(open ? 90 : 0)).opacity(hovering || open ? 1 : 0.4)
+            #else
+            Spacer(minLength: 0)
+            chevron.opacity(hovering || open ? 1 : 0.4)
+            #endif
         }
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.right").font(.system(size: 8.5 * scale, weight: .semibold)).foregroundStyle(secondary)
+            .rotationEffect(.degrees(open ? 90 : 0))
     }
 }
 

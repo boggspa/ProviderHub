@@ -258,7 +258,10 @@ struct ChatSharedHexText: View {
             // set a taller line than the text has.
             var image = Text(swatch.renderingMode(.original))
             if let font = ghost[span].runs.last?[AttributeScopes.SwiftUIAttributes.FontAttribute.self] { image = image.font(font) }
-            result = result + Text(AttributedString(ghost[cursor..<span.upperBound])) + image
+            // A word joiner keeps the swatch on its code's line: the text
+            // wraps the kerned code as one word, and the copy must wrap the
+            // code and its swatch together or the swatch lands mid-code.
+            result = result + Text(AttributedString(ghost[cursor..<span.upperBound])) + Text(verbatim: "\u{2060}") + image
             cursor = span.upperBound
         }
         return result + Text(AttributedString(ghost[cursor..<ghost.endIndex]))

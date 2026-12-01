@@ -79,33 +79,36 @@ struct ChatTeamControls: View {
     @State private var expandedTasks: Set<String> = []
     /// The member card (or "" for Unassigned) a task chip is over mid-drag.
     @State private var dropTarget: String?
+    @State private var showingGuide = false
     var openEditor: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            // The header keeps its height whether or not a button sits in it.
+            HStack(spacing: 10) {
                 Button { expanded.toggle() } label: {
                     Label("Team", systemImage: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                }.buttonStyle(.plain).accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                }.buttonStyle(.plain).labelStyle(ChatInspectorSectionLabel()).accessibilityValue(expanded ? "Expanded" : "Collapsed")
                 Spacer()
+                if model.team?.enabled == true, model.busy {
+                    Button("Stop Team") { model.stop() }.buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Semantic.approvalYolo)
+                        .help("Stop every member’s current run")
+                }
                 Button(model.team == nil ? "Set up" : "Edit") { openEditor() }
                     .controlSize(.small).disabled(!model.canEditTeam)
-            }
+            }.frame(minHeight: 20)
             if expanded {
-            Text(model.team?.taskMode == false
-                 ? "One contribution each. Members can continue when more work is needed."
-                 : "Up to \(ChatTeamSnapshot.maxMembers) members working independently on the same task.")
-                .font(.system(size: 11.5)).foregroundStyle(.secondary)
             if let team = model.team {
-                if !team.enabled { Text("Team is off").font(.system(size: 11.5)).foregroundStyle(.secondary) }
+                guideLine(team.taskMode ? "One task, worked independently." : "One contribution each.")
+                if !team.enabled { Text("Team is off").font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk) }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("Unassigned · \(model.teamTasks.filter { $0.owner.isEmpty && $0.status != "completed" }.count)")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(Semantic.ink)
                         Spacer()
                         Button { taskTitle = ""; newTaskFor = "" } label: {
                             Label("Task", systemImage: "plus")
-                        }.buttonStyle(.plain).font(.system(size: 11))
+                        }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
                             .disabled(!model.connected || !team.enabled)
                             .popover(isPresented: Binding(get: { newTaskFor == "" }, set: { if !$0 { newTaskFor = nil } })) {
                                 VStack(alignment: .leading, spacing: 8) {
@@ -117,65 +120,49 @@ struct ChatTeamControls: View {
                             }
                     }
                     taskList(owner: "", members: team.members)
-                }.padding(8)
-                    .background(HubTheme.Semantic.cardFill, in: RoundedRectangle(cornerRadius: 7))
+                }.padding(10)
+                    .chatSharedCard(fill: Semantic.cardFill, rim: Semantic.hairline)
                     .overlay { dropRing("") }
                     .onDrop(of: [.chatTeamTask], isTargeted: targeting("")) { receive($0, owner: "") }
                     .accessibilityHint("Drop a task here to unassign it.")
-                ForEach(team.members) { member in
-                    VStack(alignment: .leading, spacing: 0) {
-                    ChatSharedMemberRow(name: member.name, model: member.label + (member.account.isEmpty ? "" : " · " + member.account),
-                        status: member.status, responsibility: member.responsibility, nextStep: member.nextStep,
-                        failure: member.failureReason ?? "", waitReason: member.waitReason ?? "",
-                        pendingLabel: member.pendingChange?.remove == true ? "Removing…" : member.pendingChange?.label,
-                        pending: member.pendingChange != nil, used: member.usage, limit: member.context,
-                        canControl: model.canControlTeamMember, stoppedByUser: member.memberStoppedByUser == true,
-                        needsInput: team.needsInput, accent: model.activeAccent, fill: HubTheme.Semantic.cardFill,
-                        ink: HubTheme.Semantic.ink, secondary: HubTheme.Semantic.secondaryInk,
-                        control: { model.controlTeamMember(member.id, start: $0) }) {
-                            ChatProviderIcon(presentation: model.models.first { $0.id == member.choice }?.presentation)
-                        }
-                    taskList(owner: member.id, members: team.members)
-                        .padding(.horizontal, 8).padding(.bottom, 8)
-                        .background(HubTheme.Semantic.cardFill)
-                    }.clipShape(RoundedRectangle(cornerRadius: 7))
-                    .overlay { dropRing(member.id) }
-                    .onDrop(of: [.chatTeamTask], isTargeted: targeting(member.id)) { receive($0, owner: member.id) }
-                    .accessibilityHint("Drop a task chip here to assign it to \(member.name).")
-                }
+                ForEach(team.members) { member in memberCard(member, team: team) }
                 if !model.teamTasksNotice.isEmpty {
-                    Text(model.teamTasksNotice).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(model.teamTasksNotice).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).textSelection(.enabled)
                 }
                 if team.needsInput {
-                    Text("Answer in the main composer to continue.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Text("Answer in the main composer to continue.").font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk)
                 }
                 if let advice = team.limitAdvice {
                     Text(advice)
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary).textSelection(.enabled)
+                        .font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).textSelection(.enabled)
                 }
                 if let run = team.runUsage, let tokens = run.tokens, (run.requests ?? 0) > 0 {
                     TimelineView(.periodic(from: .now, by: 60)) { tick in
                         Text(runReadout(team, tokens: tokens, now: tick.date))
-                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                            .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(Semantic.secondaryInk)
                             .help("Cumulative input, output and cache tokens across all members; not a billing estimate." +
                                   (run.usageComplete == false ? " Some requests did not report usage." : ""))
                     }
                 }
-                HStack {
-                    if team.canResume {
-                        Button("Resume unfinished work") { model.resumeTeam() }.controlSize(.small)
-                            .disabled(!model.canConfigureTeam)
-                    }
-                    if team.enabled, model.busy { Button("Stop Team") { model.stop() }.controlSize(.small) }
-                    Spacer(minLength: 0)
+                if team.canResume {
+                    Button("Resume unfinished work") { model.resumeTeam() }.controlSize(.small)
+                        .disabled(!model.canConfigureTeam)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "person.2").font(.system(size: 28, weight: .light)).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    guideLine("No Team in this chat.")
+                }.frame(maxWidth: .infinity).padding(.vertical, 14)
+            }
+            if !model.teamNotice.isEmpty {
+                Text(model.teamNotice).font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).textSelection(.enabled)
+            }
+            if model.teamRequest != nil {
+                HStack(spacing: 6) {
+                    ChatSharedSpinner(accent: Semantic.secondaryInk, size: 10)
+                    Text("Updating the Team…").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
                 }
             }
-            Text("Members think and read together. Workspace changes and approvals queue one at a time, using this chat’s approval mode. Tag @Name in a message to address only those members.")
-                .font(.system(size: 10.5)).foregroundStyle(.secondary)
-            if !model.teamNotice.isEmpty {
-                Text(model.teamNotice).font(.system(size: 11.5)).foregroundStyle(.secondary).textSelection(.enabled)
-            }
-            if model.teamRequest != nil { ProgressView().controlSize(.small) }
             } else if let team = model.team {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
@@ -185,10 +172,61 @@ struct ChatTeamControls: View {
                                 Text(member.name).font(.system(size: 11, weight: .medium))
                             }.help("\(member.name) · \(member.status)")
                         }
-                    }.padding(9)
-                }.background(HubTheme.Semantic.cardFill, in: RoundedRectangle(cornerRadius: 8))
+                    }.padding(10)
+                }.chatSharedCard(fill: Semantic.cardFill, rim: Semantic.hairline)
             }
         }.padding(14)
+    }
+
+    /// One short line stays in the panel; how a Team shares the chat is one
+    /// click away rather than two paragraphs on every visit.
+    private func guideLine(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text(text).font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk)
+            Button { showingGuide = true } label: { Image(systemName: "info.circle").font(.system(size: 11)) }
+                .buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
+                .help("How a Team works").accessibilityLabel("How a Team works")
+                .popover(isPresented: $showingGuide, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("How a Team works").font(.headline)
+                        Text(model.team?.taskMode == false
+                             ? "One contribution each. Members can continue when more work is needed."
+                             : "Up to \(ChatTeamSnapshot.maxMembers) members working independently on the same task.")
+                        Text("Members think and read together. Workspace changes and approvals queue one at a time, using this chat’s approval mode. Tag @Name in a message to address only those members.")
+                    }.font(.system(size: 12)).fixedSize(horizontal: false, vertical: true).padding(14).frame(width: 300, alignment: .leading)
+                }
+        }
+    }
+
+    /// A member's card and the tasks it holds; a task chip dropped on it is
+    /// assigned to that member.
+    private func memberCard(_ member: ChatTeamMember, team: ChatTeamSnapshot) -> some View {
+        let route = model.models.first { $0.id == member.choice }
+        let accent = route?.accent ?? model.accent(for: member.route)
+        // Which account only matters when its provider has several.
+        let shared = route.map { own in Set(model.models.filter { $0.provider == own.provider }.map(\.account)).count > 1 } ?? false
+        let identity = [member.label, shared ? route?.accountLabel ?? member.account : "",
+                        member.effort.isEmpty ? "" : ChatSharedEffort.title(member.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
+        let removing = member.pendingChange?.remove == true
+        let working = member.status == "working" && member.pendingChange == nil && member.memberStoppedByUser != true
+        return VStack(alignment: .leading, spacing: 8) {
+            ChatSharedMemberRow(name: member.name, model: identity,
+                status: member.status, responsibility: member.responsibility, nextStep: member.nextStep,
+                failure: member.failureReason ?? "", waitReason: member.waitReason ?? "",
+                pendingLabel: removing ? nil : member.pendingChange?.label,
+                pending: member.pendingChange != nil, removing: removing, used: member.usage, limit: member.context,
+                canControl: model.canControlTeamMember, stoppedByUser: member.memberStoppedByUser == true,
+                needsInput: team.needsInput, accent: accent, fill: Semantic.cardFill,
+                ink: Semantic.ink, secondary: Semantic.secondaryInk, warn: Semantic.contextWarn, critical: Semantic.contextCritical,
+                framed: false, control: { model.controlTeamMember(member.id, start: $0) }) {
+                    ChatProviderIcon(presentation: route?.presentation, size: 16)
+                }
+            taskList(owner: member.id, members: team.members)
+        }.padding(10)
+        .chatSharedCard(fill: Semantic.cardFill, rim: Semantic.hairline, working: working ? accent : nil)
+        .overlay { dropRing(member.id) }
+        .onDrop(of: [.chatTeamTask], isTargeted: targeting(member.id)) { receive($0, owner: member.id) }
+        .accessibilityHint("Drop a task chip here to assign it to \(member.name).")
     }
     @ViewBuilder private func taskList(owner: String, members: [ChatTeamMember]) -> some View {
         let rows = model.teamTasks.filter { $0.owner == owner }
@@ -258,9 +296,9 @@ struct ChatTeamControls: View {
     /// Without this a refused drop and a missing feature look the same.
     @ViewBuilder private func dropRing(_ owner: String) -> some View {
         if dropTarget == owner {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(model.activeAccent.opacity(0.08))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(model.activeAccent.opacity(0.8), lineWidth: 1.5))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(model.activeAccent.opacity(0.8), lineWidth: 1.5))
                 .allowsHitTesting(false)
         }
     }
@@ -299,7 +337,7 @@ struct ChatTeamControls: View {
 /// context and hand-over trail rather than status buttons; the user's status
 /// override is in the context menu, for tasks a stopped seat never closed.
 private struct ChatTeamTaskChip: View {
-    static let radius: CGFloat = 5
+    static let radius: CGFloat = 6
     static let statuses = ["pending", "in_progress", "blocked", "paused", "completed"]
     var task: ChatTeamTask
     @ObservedObject var model: ChatModel
@@ -323,9 +361,12 @@ private struct ChatTeamTaskChip: View {
         Button { showing.toggle() } label: {
             HStack(spacing: 6) {
                 ChatTeamTaskGlyph(status: task.status).foregroundStyle(tone ?? Semantic.secondaryInk)
-                // The title gives way first, so the status never leaves the chip.
+                // The title gives way first, so the status never leaves the
+                // chip, and takes the room left over: every chip spans its
+                // card, so the statuses line up down the panel.
                 Text(task.title).lineLimit(expanded ? nil : 1).truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: expanded)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .foregroundStyle(task.status == "completed" ? Semantic.secondaryInk : Semantic.ink)
                 Rectangle().fill(Semantic.secondaryInk.opacity(0.3)).frame(width: 0.5, height: 11)
                 Text(label).foregroundStyle(Semantic.secondaryInk).fixedSize().layoutPriority(1)

@@ -13,99 +13,190 @@ import SwiftUI
     }
 }
 
+/// Gives a scroll view the height of what it holds, up to a ceiling: a short
+/// card stays short, a long one scrolls. A plain `frame(maxHeight:)` would
+/// take the whole ceiling every time. Declared here, not with the other
+/// docked chrome, because this file compiles alone in its test target.
+struct ChatCappedHeight: Layout {
+    var ceiling: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let scroll = subviews.first else { return .zero }
+        let content = scroll.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: proposal.width ?? content.width, height: min(content.height, ceiling))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+/// A question as the transcript keeps it: who asked, what was asked and what
+/// was answered, in a card of its own. A question still waiting is drawn by
+/// the pinned stack instead, from the same parts.
 @MainActor struct ChatQuestionCard: View {
     let question: ChatQuestionRecord
     let accent: Color
     let enabled: Bool
     var answer: ([String: [String]], Bool) -> Void
-    @ObservedObject private var drafts = QuestionDrafts.shared
     @Environment(\.chatTextStyle) private var textStyle
     private var pending: Bool { question.status == "pending" }
-    private var complete: Bool {
-        question.questions.allSatisfy { !(drafts.answers[question.id]?[$0.id] ?? []).isEmpty }
-    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "questionmark.bubble").foregroundStyle(accent)
-                Text(question.asker + (pending ? " asks" : " asked")).font(textStyle.system(11.5, weight: .semibold))
-                Spacer()
-                Text(pending ? (question.mode == "wait" ? "Waiting for you" : "Answer when ready") : statusLabel)
-                    .font(textStyle.system(10)).foregroundStyle(HubTheme.Semantic.secondaryInk)
-            }
-            ForEach(question.questions) { item in
-                VStack(alignment: .leading, spacing: 8) {
-                    if !item.header.isEmpty { Text(item.header).font(textStyle.system(10.5, weight: .semibold)).foregroundStyle(accent) }
-                    Text(item.question).font(textStyle.system(13)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    if pending { controls(item) }
-                    else if let values = question.answers[item.id], !values.isEmpty {
-                        Label(values.joined(separator: "; "), systemImage: "checkmark")
-                            .font(textStyle.system(12, weight: .medium)).foregroundStyle(accent).textSelection(.enabled)
-                    }
-                }
-            }
-            if pending {
-                HStack {
-                    Button("Dismiss") { answer([:], true) }.buttonStyle(.plain).foregroundStyle(HubTheme.Semantic.secondaryInk)
-                    Spacer()
-                    Button("Send answer") { answer(drafts.answers[question.id] ?? [:], false) }
-                        .buttonStyle(.borderedProminent).tint(accent).disabled(!complete)
-                }.font(textStyle.system(11.5)).disabled(!enabled)
-            }
+        VStack(alignment: .leading, spacing: textStyle.scaled(12)) {
+            ChatQuestionAsker(question: question, accent: accent)
+            ChatQuestionItems(question: question, accent: accent)
+            if pending { ChatQuestionActions(question: question, enabled: enabled, answer: answer) }
         }
         .padding(14).frame(maxWidth: 640, alignment: .leading)
         .hubCard(cornerRadius: HubTheme.Radius.panel, accent: accent)
-        .onChange(of: question.status) { _, status in if status != "pending" { drafts.clear(question.id) } }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(question.asker + " question, " + (pending ? "pending" : statusLabel))
+        .accessibilityLabel(question.asker + " question, " + (pending ? "pending" : ChatQuestionAsker.status(question)))
     }
+}
 
-    private var statusLabel: String {
+/// Who asks, and where the question stands.
+@MainActor private struct ChatQuestionAsker: View {
+    let question: ChatQuestionRecord
+    let accent: Color
+    @Environment(\.chatTextStyle) private var textStyle
+
+    static func status(_ question: ChatQuestionRecord) -> String {
         switch question.status {
+        case "pending": return question.mode == "wait" ? "Waiting for you" : "Answer when ready"
         case "answered": return "Answered"
         case "dismissed": return "Dismissed · no answer sent"
         default: return "Cancelled · no answer sent"
         }
     }
 
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "questionmark.bubble.fill").font(textStyle.system(11.5)).foregroundStyle(accent)
+            Text(question.asker + (question.status == "pending" ? " asks" : " asked"))
+                .font(textStyle.system(12.5, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+            Text(Self.status(question)).font(textStyle.system(11)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+        }
+        .lineLimit(1)
+    }
+}
+
+/// Each thing a question asks: its options as selectable rows while it
+/// waits, the answer that was sent once it has one.
+@MainActor private struct ChatQuestionItems: View {
+    let question: ChatQuestionRecord
+    let accent: Color
+    @ObservedObject private var drafts = QuestionDrafts.shared
+    @Environment(\.chatTextStyle) private var textStyle
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: textStyle.scaled(14)) {
+            ForEach(question.questions) { item in
+                VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
+                    if !item.header.isEmpty { Text(item.header).font(textStyle.system(10.5, weight: .semibold)).foregroundStyle(accent) }
+                    Text(item.question).font(textStyle.system(13)).foregroundStyle(HubTheme.Semantic.ink)
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    if question.status == "pending" { controls(item) }
+                    else if let values = question.answers[item.id], !values.isEmpty {
+                        Label(values.joined(separator: "; "), systemImage: "checkmark")
+                            .font(textStyle.system(12, weight: .medium)).foregroundStyle(accent).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: question.status) { _, status in if status != "pending" { drafts.clear(question.id) } }
+    }
+
     @ViewBuilder private func controls(_ item: ChatQuestionRecord.Item) -> some View {
         let key = question.id + ":" + item.id
         let custom = item.options.isEmpty || drafts.custom.contains(key)
         if !custom {
-            ForEach(item.options) { option in
-                let selected = (drafts.answers[question.id]?[item.id] ?? []).contains(option.label)
-                Button {
-                    var values = drafts.answers[question.id]?[item.id] ?? []
-                    if item.multiSelect {
-                        if selected { values.removeAll { $0 == option.label } } else { values.append(option.label) }
-                    } else { values = [option.label] }
-                    drafts.answers[question.id, default: [:]][item.id] = values
-                } label: {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: item.multiSelect ? (selected ? "checkmark.square.fill" : "square") : (selected ? "largecircle.fill.circle" : "circle"))
-                            .foregroundStyle(selected ? accent : HubTheme.Semantic.secondaryInk)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(option.label).font(textStyle.system(12, weight: .medium))
-                            if !option.description.isEmpty { Text(option.description).font(textStyle.system(11)).foregroundStyle(HubTheme.Semantic.secondaryInk) }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.padding(8).background(selected ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                }.buttonStyle(.plain).accessibilityLabel(option.label + (selected ? ", selected" : ""))
+            VStack(spacing: 2) {
+                ForEach(item.options) { option in
+                    let selected = (drafts.answers[question.id]?[item.id] ?? []).contains(option.label)
+                    ChatQuestionOption(option: option, multiSelect: item.multiSelect, selected: selected, accent: accent) {
+                        var values = drafts.answers[question.id]?[item.id] ?? []
+                        if item.multiSelect {
+                            if selected { values.removeAll { $0 == option.label } } else { values.append(option.label) }
+                        } else { values = [option.label] }
+                        drafts.answers[question.id, default: [:]][item.id] = values
+                    }
+                }
             }
             Button("Other…") { drafts.custom.insert(key); drafts.answers[question.id, default: [:]][item.id] = [] }
-                .buttonStyle(.plain).font(textStyle.system(11.5)).foregroundStyle(accent)
+                .buttonStyle(.plain).font(textStyle.system(11.5)).foregroundStyle(accent).padding(.leading, 10)
         } else {
             TextField("Your answer…", text: Binding(get: { drafts.text[key] ?? "" }, set: { value in
                 drafts.text[key] = value
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 drafts.answers[question.id, default: [:]][item.id] = trimmed.isEmpty ? [] : [trimmed]
-            }), axis: .vertical).lineLimit(2...6).textFieldStyle(.plain).font(textStyle.system(12))
-                .padding(10).background(HubTheme.Semantic.raisedSurface, in: RoundedRectangle(cornerRadius: 7))
+            }), axis: .vertical).lineLimit(2...6).textFieldStyle(.plain).font(textStyle.system(12.5))
+                .padding(10).background(HubTheme.Semantic.raisedSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .accessibilityLabel("Your answer to " + item.question)
             if !item.options.isEmpty {
                 Button("Back to options") { drafts.custom.remove(key); drafts.answers[question.id, default: [:]][item.id] = [] }
-                    .buttonStyle(.plain).font(textStyle.system(11)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    .buttonStyle(.plain).font(textStyle.system(11.5)).foregroundStyle(HubTheme.Semantic.secondaryInk).padding(.leading, 10)
             }
         }
+    }
+}
+
+/// One answer on offer: a radio or checkbox glyph, the label and what it
+/// means underneath. The whole row is the target; the chosen one takes the
+/// asker's accent.
+@MainActor private struct ChatQuestionOption: View {
+    let option: ChatQuestionRecord.Option
+    let multiSelect: Bool
+    let selected: Bool
+    let accent: Color
+    var choose: () -> Void
+    @Environment(\.chatTextStyle) private var textStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: choose) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: multiSelect ? (selected ? "checkmark.square.fill" : "square") : (selected ? "largecircle.fill.circle" : "circle"))
+                    .font(textStyle.system(12)).foregroundStyle(selected ? accent : HubTheme.Semantic.secondaryInk)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.label).font(textStyle.system(12.5, weight: .medium)).foregroundStyle(HubTheme.Semantic.ink)
+                    if !option.description.isEmpty {
+                        Text(option.description).font(textStyle.system(11.5)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    }
+                }
+                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(selected ? accent.opacity(0.12) : hovering ? HubTheme.Semantic.raisedSurface : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        .accessibilityLabel(option.label + (selected ? ", selected" : ""))
+    }
+}
+
+/// Dismiss, or send what has been chosen once every item has an answer.
+@MainActor private struct ChatQuestionActions: View {
+    let question: ChatQuestionRecord
+    let enabled: Bool
+    var answer: ([String: [String]], Bool) -> Void
+    @ObservedObject private var drafts = QuestionDrafts.shared
+    private var complete: Bool {
+        question.questions.allSatisfy { !(drafts.answers[question.id]?[$0.id] ?? []).isEmpty }
+    }
+    var body: some View {
+        HStack {
+            Button("Dismiss") { answer([:], true) }
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+            Spacer()
+            Button("Send answer") { answer(drafts.answers[question.id] ?? [:], false) }
+                .buttonStyle(ChatButtonStyle(primary: true)).disabled(!complete)
+        }
+        .disabled(!enabled)
     }
 }
 
@@ -214,10 +305,11 @@ struct ChatQuestionQueue: Equatable {
 /// screen at a time. Every question keeps its transcript row, which becomes
 /// the record once it is answered.
 @MainActor struct ChatPinnedQuestionStack: View {
-    /// A card can bundle several questions and their options. Capping it
-    /// keeps the composer and the transcript where they are, rather than
-    /// letting one long card push the composer off the pane.
-    static let maxCardHeight: CGFloat = 280
+    /// A card can bundle several questions and their options. Capping what
+    /// scrolls keeps the composer and the transcript where they are, rather
+    /// than letting one long card push the composer off the pane; the header
+    /// and the buttons stay in view above and below it.
+    static let maxCardHeight: CGFloat = 220
 
     /// The questions still waiting, oldest first.
     let questions: [ChatPendingQuestion]
@@ -235,21 +327,24 @@ struct ChatQuestionQueue: Equatable {
     var body: some View {
         Group {
             if let card = queue.visible(in: questions) {
-                VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
+                VStack(alignment: .leading, spacing: textStyle.scaled(10)) {
                     header(card)
                     if otherAskers.isEmpty == false {
                         Text("Also waiting: " + otherAskers.joined(separator: ", "))
-                            .font(textStyle.system(10.5)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                            .font(textStyle.system(11)).foregroundStyle(HubTheme.Semantic.secondaryInk)
                     }
-                    ScrollView {
-                        ChatQuestionCard(question: card.record, accent: accent(card), enabled: enabled) { answers, dismiss in
-                            onAnswer(card, answers, dismiss)
-                        }
+                    ChatCappedHeight(ceiling: Self.maxCardHeight) {
+                        ScrollView { ChatQuestionItems(question: card.record, accent: accent(card)) }
+                            .scrollBounceBehavior(.basedOnSize)
                     }
-                    .frame(maxHeight: Self.maxCardHeight)
+                    ChatQuestionActions(question: card.record, enabled: enabled) { answers, dismiss in
+                        onAnswer(card, answers, dismiss)
+                    }
                 }
-                .padding(.horizontal, 20).padding(.vertical, textStyle.scaled(6))
+                .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .chatDockedCard()
+                .padding(.bottom, 8)
             }
         }
         .onChange(of: questions.map(\.id)) { _, _ in
@@ -265,32 +360,31 @@ struct ChatQuestionQueue: Equatable {
         .accessibilityLabel("Pending question")
     }
 
-    /// The queue line: how many questions are waiting, which one is on top,
-    /// and the controls to walk through the rest.
+    /// The card's head: who asks and how it waits, then, when more than one
+    /// question is waiting, which one is on top and the controls to walk
+    /// through the rest.
     private func header(_ card: ChatPendingQuestion) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "questionmark.bubble.fill")
-                .font(textStyle.system(11, weight: .semibold)).foregroundStyle(accent(card))
-            Text(questions.count == 1 ? "1 question waiting" : "\(questions.count) questions waiting")
-                .font(textStyle.system(11.5, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+            ChatQuestionAsker(question: card.record, accent: accent(card))
             Spacer(minLength: 8)
             if questions.count > 1 {
                 Text(position)
                     .font(textStyle.system(11)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    .accessibilityLabel("Pending questions: " + position)
                 Button { queue.step(-1, in: questions) } label: {
                     Image(systemName: "chevron.left").font(textStyle.system(10, weight: .semibold))
+                        .frame(width: textStyle.scaled(18), height: textStyle.scaled(18)).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(HubTheme.Semantic.secondaryInk)
-                .disabled(canStep(-1) == false).help("Previous question")
+                .disabled(canStep(-1) == false).help("Previous question").accessibilityLabel("Previous question")
                 Button { queue.step(1, in: questions) } label: {
                     Image(systemName: "chevron.right").font(textStyle.system(10, weight: .semibold))
+                        .frame(width: textStyle.scaled(18), height: textStyle.scaled(18)).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(HubTheme.Semantic.secondaryInk)
-                .disabled(canStep(1) == false).help("Next question")
+                .disabled(canStep(1) == false).help("Next question").accessibilityLabel("Next question")
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Pending questions: " + position)
     }
 
     /// The other askers still waiting, so a Team's questions read as a queue
@@ -325,7 +419,7 @@ struct ChatQuestionQueue: Equatable {
 
 /// The pinned stack for a chat: it reads the pending questions from the
 /// model, answers through the model, and takes the accent from the asker's
-/// route. The window places it above the activity strip, above the composer.
+/// route. The window docks it above the composer, under the activity strip.
 @MainActor struct ChatPinnedQuestions: View {
     @ObservedObject var model: ChatModel
 

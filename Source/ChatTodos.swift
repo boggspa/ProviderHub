@@ -13,45 +13,47 @@ struct ChatTodosSection: View {
         let todos = model.todos
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
+                // How the lists are kept is the header's tooltip once there are lists to read.
                 Button { expanded.toggle() } label: {
                     Label("To-dos", systemImage: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 13, weight: .semibold))
-                }.buttonStyle(.plain).accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                }.buttonStyle(.plain).labelStyle(ChatInspectorSectionLabel()).accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                    .help(todos?.team == true
+                          ? "Each member keeps its own list, and any member can claim items on the shared list. A member's replacement model resumes from its list."
+                          : "The model's plan for this chat. A model you switch to resumes from it.")
                 // A solo chat's one list carries its own count.
                 if let todos, todos.team, !todos.isEmpty {
                     let lanes = todos.all
                     Text("\(lanes.reduce(0) { $0 + $1.done })/\(lanes.reduce(0) { $0 + $1.total })")
-                        .font(.system(size: 10.5)).foregroundStyle(.secondary).help("Completed to-dos across every list")
+                        .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(Semantic.secondaryInk).help("Completed to-dos across every list")
                 }
                 Spacer(minLength: 0)
             }
             if expanded {
-            Text(todos?.team == true
-                 ? "Each member keeps its own list, and any member can claim items on the shared list. A member's replacement model resumes from its list."
-                 : "The model's plan for this chat. A model you switch to resumes from it.")
-                .font(.system(size: 10.5)).foregroundStyle(.secondary)
             if let todos, !todos.isEmpty {
                 ForEach(todos.team ? todos.lanes.filter { !$0.items.isEmpty } : todos.lanes) { lane in
                     let route = route(lane)
                     ChatSharedTodoLane(title: todos.team ? lane.name : route?.label ?? "This chat", items: lane.checklist,
                                        done: lane.done, total: lane.total, accent: route?.accent ?? model.activeAccent,
-                                       ink: Semantic.ink, secondary: Semantic.secondaryInk, fill: Semantic.cardFill) {
-                        ChatProviderIcon(presentation: route?.presentation, size: 12)
+                                       ink: Semantic.ink, secondary: Semantic.secondaryInk, fill: Semantic.cardFill, rim: Semantic.hairline) {
+                        ChatProviderIcon(presentation: route?.presentation, size: 14)
                     }
                 }
                 if let shared = todos.shared, !shared.items.isEmpty {
                     ChatSharedTodoLane(title: shared.name, items: shared.checklist, done: shared.done, total: shared.total,
                                        accent: Semantic.accentOnSurface, ink: Semantic.ink, secondary: Semantic.secondaryInk,
-                                       fill: Semantic.cardFill) {
-                        Image(systemName: "person.2").font(.system(size: 9.5)).foregroundStyle(Semantic.secondaryInk)
+                                       fill: Semantic.cardFill, rim: Semantic.hairline) {
+                        Image(systemName: "person.2").font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk).frame(width: 14, height: 14)
                     }
                 }
             } else if model.todosNotice.isEmpty {
-                Text("No to-dos yet. Models keep one here for multi-step work.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                Text(todos?.team == true
+                     ? "No to-dos yet. Each member keeps its own list, and any member can claim items on the shared list. A member's replacement model resumes from its list."
+                     : "No to-dos yet. Models keep one here for multi-step work; a model you switch to resumes from it.")
+                    .font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk)
             }
             }
             if !model.todosNotice.isEmpty {
-                Text(model.todosNotice).font(.system(size: 11.5)).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(model.todosNotice).font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).textSelection(.enabled)
             }
         }
         .padding(14)

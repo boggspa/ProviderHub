@@ -100,6 +100,13 @@ struct ChatSelectableText: NSViewRepresentable {
     var text: AttributedString
     var font: NSFont
     var color: NSColor
+    /// A fence's language when the text is source code, empty when the fence
+    /// named none. Code takes its colour from `ChatCodeHighlight`, never
+    /// wraps, and fills the width it is offered, so a diff line's band and a
+    /// selection reach the edges of the block.
+    var code: String?
+    /// Room inside the view on both sides of every line of code.
+    var gutter: CGFloat = 0
     /// The whole entry for **Copy Message**; nil leaves the item out.
     var message: String?
     /// A swatch after each `#RRGGBB` colour code; code blocks show none.
@@ -132,6 +139,7 @@ struct ChatSelectableText: NSViewRepresentable {
 
     func updateNSView(_ view: TextView, context: Context) {
         let attributed = context.coordinator.attributed(for: self)
+        if view.textContainer?.lineFragmentPadding != gutter { view.textContainer?.lineFragmentPadding = gutter }
         if view.textStorage?.isEqual(to: attributed) == false { view.textStorage?.setAttributedString(attributed) }
         view.message = message
         view.blackboardPin = blackboardPin
@@ -141,14 +149,20 @@ struct ChatSelectableText: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: TextView, context: Context) -> CGSize? {
         _ = context.coordinator.attributed(for: self)
-        let width = proposal.width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 10_000
-        return context.coordinator.size(width: width)
+        let offered = proposal.width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        guard code == nil else {
+            // Laid out at its own width, so no line wraps; then as wide as
+            // the block when the block is wider.
+            let size = context.coordinator.size(width: 10_000)
+            return CGSize(width: max(size.width, offered ?? 0), height: size.height)
+        }
+        return context.coordinator.size(width: offered ?? 10_000)
     }
 
     /// Owns a private TextKit 1 stack for measuring, so sizing never touches
     /// the displayed view's layout or selection.
     final class Coordinator {
-        private var source: (text: AttributedString, font: NSFont, color: NSColor, swatches: Bool)?
+        private var source: (text: AttributedString, font: NSFont, color: NSColor, swatches: Bool, code: String?, gutter: CGFloat)?
         private var converted = NSAttributedString()
         /// A rule runs across the column, so its block takes the full width.
         private var fillsWidth = false
@@ -165,9 +179,11 @@ struct ChatSelectableText: NSViewRepresentable {
 
         func attributed(for view: ChatSelectableText) -> NSAttributedString {
             if let source, source.text == view.text, source.font == view.font, source.color === view.color,
-               source.swatches == view.swatches { return converted }
-            source = (view.text, view.font, view.color, view.swatches)
-            converted = ChatSelectableText.attributed(view.text, font: view.font, color: view.color, swatches: view.swatches)
+               source.swatches == view.swatches, source.code == view.code, source.gutter == view.gutter { return converted }
+            source = (view.text, view.font, view.color, view.swatches, view.code, view.gutter)
+            converted = view.code.map { ChatCodeInk.attributed(String(view.text.characters), language: $0, font: view.font, color: view.color) }
+                ?? ChatSelectableText.attributed(view.text, font: view.font, color: view.color, swatches: view.swatches)
+            container.lineFragmentPadding = view.gutter
             fillsWidth = false
             converted.enumerateAttribute(.chatRule, in: NSRange(location: 0, length: converted.length)) { value, _, stop in
                 if value != nil { fillsWidth = true; stop.pointee = true }
@@ -200,6 +216,13 @@ struct ChatSelectableText: NSViewRepresentable {
         }
     }
 
+    /// A line's box as a multiple of its point size, on whole points so
+    /// every baseline lands on a pixel: 1.38 for prose, less for headings,
+    /// more for code.
+    static func lineHeight(_ font: NSFont, _ multiple: CGFloat = 1.38) -> CGFloat {
+        (font.pointSize * multiple).rounded()
+    }
+
     /// Inline Markdown as real fonts and attributes: strong, emphasis, code
     /// chips, strikethrough and links; block styles become heading fonts,
     /// hanging list indents, quotes and rules. Unparsed text keeps the base
@@ -208,7 +231,7 @@ struct ChatSelectableText: NSViewRepresentable {
     static func attributed(_ text: AttributedString, font: NSFont, color: NSColor, swatches: Bool = true) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let size = font.pointSize
-        let chip = NSColor(HubTheme.Semantic.selection)
+        let chip = NSColor(HubTheme.Semantic.raisedSurface)
         var headings: [Int: NSFont] = [:]
         for run in text.runs {
             let block = run[ChatBlockStyleAttribute.self]
@@ -217,13 +240,13 @@ struct ChatSelectableText: NSViewRepresentable {
             switch block?.kind {
             case .heading(let level)?:
                 if headings[level] == nil {
-                    let scaled = NSFont(descriptor: font.fontDescriptor, size: size * (level == 1 ? 1.25 : level == 2 ? 1.12 : 1)) ?? font
+                    let scaled = NSFont(descriptor: font.fontDescriptor, size: size * (level == 1 ? 1.38 : level == 2 ? 1.2 : 1.08)) ?? font
                     headings[level] = semibold(scaled)
                 }
                 base = headings[level]!
             case .quote?:
                 attributes[.foregroundColor] = NSColor(HubTheme.Semantic.secondaryInk)
-                attributes[.chatQuoteBar] = NSColor(HubTheme.Semantic.selection)
+                attributes[.chatQuoteBar] = HubTheme.Semantic.nsQuoteBar
             case .rule?:
                 attributes[.foregroundColor] = NSColor.clear
                 attributes[.chatRule] = NSColor(HubTheme.Semantic.hairline)
@@ -233,7 +256,7 @@ struct ChatSelectableText: NSViewRepresentable {
             var runFont = base
             let intent = run.inlinePresentationIntent ?? []
             if intent.contains(.code) {
-                runFont = .monospacedSystemFont(ofSize: base.pointSize * 0.94, weight: .regular)
+                runFont = .monospacedSystemFont(ofSize: base.pointSize * 0.92, weight: .regular)
                 attributes[.chatCodeChip] = chip
             }
             if let accent = run[ChatMentionAttribute.self] {
@@ -257,42 +280,72 @@ struct ChatSelectableText: NSViewRepresentable {
         ChatLayoutManager.padChips(result)
         if swatches { ChatLayoutManager.markSwatches(result, ChatHexColor.find(in: text)) }
 
+        // Rhythm, in two passes: what each paragraph is, then its room
+        // against its neighbours. A blank line is the gap between two
+        // paragraphs, not a line of text, and a heading counts the gap
+        // already beside it: about one body size above and a third below.
+        var paragraphs: [(range: NSRange, style: ChatBlockStyle?, blank: Bool)] = []
         var location = 0
         while location < string.length {
-            let paragraph = string.paragraphRange(for: NSRange(location: location, length: 0))
-            let style = (result.attribute(.chatBlockStyle, at: paragraph.location, effectiveRange: nil) as? ChatBlockStyleBox)?.style
-            let lead = (result.attribute(.chatCodeChip, at: paragraph.location, effectiveRange: nil) == nil ? nil
-                : result.attribute(.font, at: paragraph.location, effectiveRange: nil) as? NSFont).map(ChatLayoutManager.chipPadding) ?? 0
-            if style != nil || lead > 0 {
-                result.addAttribute(.paragraphStyle, value: paragraphStyle(style, size: size, lead: lead, first: paragraph.location == 0),
-                                    range: paragraph)
+            var end = 0, contentsEnd = 0
+            string.getParagraphStart(nil, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
+            let style = (result.attribute(.chatBlockStyle, at: location, effectiveRange: nil) as? ChatBlockStyleBox)?.style
+            let blank = string.rangeOfCharacter(from: ChatLayoutManager.ink, range: NSRange(location: location, length: contentsEnd - location)).location == NSNotFound
+            paragraphs.append((NSRange(location: location, length: end - location), style, blank))
+            location = end
+        }
+        let gap = (size * 0.6).rounded(), third = (size / 3).rounded(), quarter = (size * 0.25).rounded()
+        var gapAbove: CGFloat = 0, headingAbove = false
+        for (index, paragraph) in paragraphs.enumerated() {
+            if paragraph.blank {
+                gapAbove = headingAbove ? third : gap
+                headingAbove = false
+                result.addAttribute(.chatLineHeight, value: NSNumber(value: Double(gapAbove)), range: paragraph.range)
+                continue
             }
-            location = NSMaxRange(paragraph)
+            var line = lineHeight(font), before: CGFloat = 0, after: CGFloat = 0
+            switch paragraph.style?.kind {
+            case .heading(let level)?:
+                line = lineHeight(headings[level] ?? font, 1.25)
+                if index > 0 { before = max(0, size.rounded() - gapAbove) }
+                if index + 1 < paragraphs.count, !paragraphs[index + 1].blank { after = third }
+                headingAbove = true
+            case .item?:
+                if index > 0, gapAbove == 0 { before = quarter }
+                headingAbove = false
+            default: headingAbove = false
+            }
+            gapAbove = 0
+            result.addAttribute(.chatLineHeight, value: NSNumber(value: Double(line)), range: paragraph.range)
+            let lead = (result.attribute(.chatCodeChip, at: paragraph.range.location, effectiveRange: nil) == nil ? nil
+                : result.attribute(.font, at: paragraph.range.location, effectiveRange: nil) as? NSFont).map(ChatLayoutManager.chipPadding) ?? 0
+            if paragraph.style != nil || lead > 0 {
+                result.addAttribute(.paragraphStyle, value: paragraphStyle(paragraph.style, size: size, lead: lead, before: before, after: after),
+                                    range: paragraph.range)
+            }
         }
         result.removeAttribute(.chatBlockStyle, range: whole)
         return result
     }
 
-    private static func paragraphStyle(_ style: ChatBlockStyle?, size: CGFloat, lead: CGFloat, first: Bool) -> NSParagraphStyle {
+    private static func paragraphStyle(_ style: ChatBlockStyle?, size: CGFloat, lead: CGFloat, before: CGFloat, after: CGFloat) -> NSParagraphStyle {
         let paragraph = NSMutableParagraphStyle()
         if let style {
             paragraph.firstLineHeadIndent = style.first * size
             paragraph.headIndent = style.content * size
             switch style.kind {
-            case .heading(let level):
-                paragraph.paragraphSpacingBefore = first ? 0 : size * (level <= 2 ? 0.6 : 0.45)
-                paragraph.paragraphSpacing = size * 0.15
             case .item:
                 paragraph.tabStops = [NSTextTab(textAlignment: .right, location: style.marker * size),
                                       NSTextTab(textAlignment: .left, location: style.content * size)]
-                paragraph.paragraphSpacingBefore = first ? 0 : size * 0.15
             case .quote:
                 paragraph.firstLineHeadIndent = size * 0.9
                 paragraph.headIndent = size * 0.9
-            case .continuation, .rule: break
+            case .heading, .continuation, .rule: break
             }
         }
         paragraph.firstLineHeadIndent += lead
+        paragraph.paragraphSpacingBefore = before
+        paragraph.paragraphSpacing = after
         return paragraph
     }
 
@@ -383,8 +436,75 @@ extension NSAttributedString.Key {
     static let chatRule = NSAttributedString.Key("ProviderHub.chatRule")
     /// A colour code, as 0xRRGGBB; its swatch is drawn after the code.
     static let chatHexSwatch = NSAttributedString.Key("ProviderHub.chatHexSwatch")
+    /// The height, in points, of each line the text is laid out on.
+    static let chatLineHeight = NSAttributedString.Key("ProviderHub.chatLineHeight")
+    /// Colour of a band across the whole line: a diff's added or removed line.
+    static let chatLineFill = NSAttributedString.Key("ProviderHub.chatLineFill")
     /// Carries a block style to the paragraph pass; removed before display.
     fileprivate static let chatBlockStyle = NSAttributedString.Key("ProviderHub.chatBlockStyle")
+}
+
+extension HubTheme.Semantic {
+    /// A blockquote's bar: plainly there, and quieter than the text beside it.
+    static let nsQuoteBar = dynamicNS(light: NSColor.black.withAlphaComponent(0.2), dark: NSColor.white.withAlphaComponent(0.22))
+    /// The bands behind a diff's added and removed lines, faint enough that
+    /// the line's own green or red text still carries the meaning.
+    static let nsAddedLine = dynamicNS(light: NSColor(srgbRed: 0.18, green: 0.63, blue: 0.26, alpha: 0.14),
+                                       dark: NSColor(srgbRed: 0.18, green: 0.63, blue: 0.26, alpha: 0.18))
+    static let nsRemovedLine = dynamicNS(light: NSColor(srgbRed: 0.97, green: 0.32, blue: 0.29, alpha: 0.12),
+                                         dark: NSColor(srgbRed: 0.97, green: 0.32, blue: 0.29, alpha: 0.16))
+}
+
+/// Syntax colour for the transcript's text views. Each token kind is one
+/// dynamic light and dark colour, so a coloured block follows the appearance
+/// without being built again. A block's tokens are kept, so only a block
+/// whose text changed, the one still streaming, is scanned again.
+enum ChatCodeInk {
+    static let colors: [ChatCodeHighlight.Kind: NSColor] = Dictionary(uniqueKeysWithValues: ChatCodeHighlight.Kind.allCases.map { kind in
+        (kind, HubTheme.Semantic.dynamicNS(light: rgb(ChatCodeHighlight.colour(kind, dark: false)),
+                                           dark: rgb(ChatCodeHighlight.colour(kind, dark: true))))
+    })
+
+    private static func rgb(_ value: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat(value >> 16 & 0xFF) / 255, green: CGFloat(value >> 8 & 0xFF) / 255, blue: CGFloat(value & 0xFF) / 255, alpha: 1)
+    }
+
+    private final class Scan: NSObject {
+        let tokens: [ChatCodeHighlight.Token]
+        init(_ tokens: [ChatCodeHighlight.Token]) { self.tokens = tokens }
+    }
+
+    /// Bounded by the code it holds, in UTF-16 units.
+    private static let scans: NSCache<NSString, Scan> = {
+        let cache = NSCache<NSString, Scan>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 2_000_000
+        return cache
+    }()
+
+    static func tokens(_ code: String, language: String) -> [ChatCodeHighlight.Token] {
+        // Plain output names no language: nothing to scan, nothing to keep.
+        guard !language.isEmpty else { return [] }
+        let key = (language + "\n" + code) as NSString
+        if let known = scans.object(forKey: key) { return known.tokens }
+        let tokens = ChatCodeHighlight.tokens(code, language: language)
+        scans.setObject(Scan(tokens), forKey: key, cost: key.length)
+        return tokens
+    }
+
+    /// Source as one monospaced run: the ink, each token's colour over it,
+    /// and a band behind a diff's added and removed lines.
+    static func attributed(_ code: String, language: String, font: NSFont, color: NSColor) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: code, attributes: [
+            .font: font, .foregroundColor: color,
+            .chatLineHeight: NSNumber(value: Double(ChatSelectableText.lineHeight(font, 1.45)))])
+        for token in tokens(code, language: language) where NSMaxRange(token.range) <= result.length {
+            result.addAttribute(.foregroundColor, value: colors[token.kind] ?? color, range: token.range)
+            if token.kind == .added { result.addAttribute(.chatLineFill, value: HubTheme.Semantic.nsAddedLine, range: token.range) }
+            if token.kind == .removed { result.addAttribute(.chatLineFill, value: HubTheme.Semantic.nsRemovedLine, range: token.range) }
+        }
+        return result
+    }
 }
 
 private final class ChatBlockStyleBox: NSObject {
@@ -414,12 +534,46 @@ enum ChatMentionStyle {
 }
 
 /// TextKit 1 layout that draws the transcript's block decorations behind
-/// the text: rounded code chips (one per line fragment when a chip wraps),
-/// a blockquote's bar and a rule's hairline; and a colour code's swatch in
-/// front of it, in room kerned after the code. Layout itself is the stock
-/// typesetter, so the measuring stack and the view agree on every height.
-final class ChatLayoutManager: NSLayoutManager {
+/// the text: a diff line's band, rounded code chips (one per line fragment
+/// when a chip wraps), a blockquote's bar and a rule's hairline; and a
+/// colour code's swatch in front of it, in room kerned after the code. The
+/// stock typesetter breaks the lines; this class only gives each one the
+/// height its text asks for. The measuring stack and the view both use it,
+/// so they agree on every height.
+final class ChatLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
     static func chipPadding(_ font: NSFont) -> CGFloat { font.pointSize * 0.22 }
+    /// Anything that marks the page; a line holding none of it is blank.
+    static let ink = CharacterSet.whitespacesAndNewlines.inverted
+
+    override init() {
+        super.init()
+        delegate = self
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        delegate = self
+    }
+
+    /// `chatLineHeight` is the line's box. The room it adds to the font's
+    /// own line is split above and below the glyphs, and the spacing the
+    /// typesetter proposed around the line is kept. Only a blank line may be
+    /// shorter than its font: a tall fallback glyph keeps the room it needs.
+    func layoutManager(_ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
+                       lineFragmentUsedRect: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>,
+                       in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange) -> Bool {
+        guard let storage = textStorage, glyphRange.length > 0 else { return false }
+        let characters = characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        guard let height = storage.attribute(.chatLineHeight, at: characters.location, effectiveRange: nil) as? NSNumber else { return false }
+        let extra = CGFloat(height.doubleValue) - lineFragmentUsedRect.pointee.height
+        if extra == 0 || (extra < 0 && storage.mutableString.rangeOfCharacter(from: Self.ink, options: [], range: characters).location != NSNotFound) {
+            return false
+        }
+        lineFragmentRect.pointee.size.height += extra
+        lineFragmentUsedRect.pointee.size.height += extra
+        baselineOffset.pointee += (extra / 2).rounded(.down)
+        return true
+    }
 
     /// Room around each chip, so its fill never touches its neighbours.
     static func padChips(_ text: NSMutableAttributedString) {
@@ -481,12 +635,20 @@ final class ChatLayoutManager: NSLayoutManager {
         if let storage = textStorage, storage.length > 0 {
             let characters = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
             let all = NSRange(location: 0, length: storage.length)
+            storage.enumerateAttribute(.chatLineFill, in: characters) { value, range, _ in
+                guard let color = value as? NSColor else { return }
+                color.setFill()
+                enumerateLineFragments(forGlyphRange: glyphRange(forCharacterRange: range, actualCharacterRange: nil)) { rect, _, _, _, _ in
+                    NSBezierPath.fill(rect.offsetBy(dx: origin.x, dy: origin.y))
+                }
+            }
             storage.enumerateAttribute(.chatQuoteBar, in: characters) { value, range, _ in
                 guard let color = value as? NSColor, let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont else { return }
                 color.setFill()
+                // Square ends, so the bar of a quote that runs over several lines has no seams.
                 enumerateLineFragments(forGlyphRange: glyphRange(forCharacterRange: range, actualCharacterRange: nil)) { rect, _, _, _, _ in
-                    NSBezierPath(roundedRect: NSRect(x: origin.x + rect.minX, y: origin.y + rect.minY, width: max(2, font.pointSize / 6.5),
-                                                     height: rect.height), xRadius: 1, yRadius: 1).fill()
+                    NSBezierPath.fill(NSRect(x: origin.x + rect.minX, y: origin.y + rect.minY, width: max(2, (font.pointSize / 6.5).rounded()),
+                                             height: rect.height))
                 }
             }
             storage.enumerateAttribute(.chatRule, in: characters) { value, range, _ in
@@ -511,7 +673,7 @@ final class ChatLayoutManager: NSLayoutManager {
         guard let storage = textStorage, let font = storage.attribute(.font, at: characters.location, effectiveRange: nil) as? NSFont else { return }
         let glyphs = glyphRange(forCharacterRange: characters, actualCharacterRange: nil)
         let string = storage.string as NSString
-        let pad = Self.chipPadding(font), lift = font.pointSize * 0.12, radius = font.pointSize * 0.3
+        let pad = Self.chipPadding(font), lift = font.pointSize * 0.06, radius = font.pointSize / 3
         color.setFill()
         var glyph = glyphs.location
         while glyph < NSMaxRange(glyphs) {

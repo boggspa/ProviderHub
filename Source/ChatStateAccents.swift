@@ -2,9 +2,10 @@ import AppKit
 import SwiftUI
 
 // State-driven accents for the Chat harness: the approval mode's colour, a
-// context ring, a provider-hued working shimmer and patch line counts. Every
-// colour is a dynamic HubTheme.Semantic token or the route accent ChatModel
-// already resolves, so nothing here keeps a palette of its own.
+// context ring, a provider-hued working shimmer and patch line counts, then
+// the chrome the composer and the cards docked above it share. Every colour
+// is a dynamic HubTheme.Semantic token or the route accent ChatModel already
+// resolves, so nothing here keeps a palette of its own.
 
 /// Approval mode is state the user should read at a glance: Manual asks first
 /// (blue), Accept Edits sits in between (neutral), YOLO runs tools without
@@ -89,5 +90,74 @@ struct ChatPatchStatsLabel: View {
     var size: CGFloat = 11
     var body: some View {
         ChatSharedPatchStatsLabel(stats: stats, size: size)
+    }
+}
+
+// MARK: - Docked chrome
+
+/// Chat's one level of elevation, for the composer and the cards docked above
+/// it: a soft shadow under an opaque fill. Put it on the fill, never on the
+/// content, so typing does not redraw a shadow.
+private struct ChatElevation: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    func body(content: Content) -> some View {
+        let dark = scheme == .dark
+        return content.shadow(color: .black.opacity(dark ? 0.30 : 0.10), radius: dark ? 12 : 14, y: dark ? 3 : 4)
+    }
+}
+
+/// A card docked above the composer because the chat waits on the user: an
+/// approval, a pending question. The card tint sits on an opaque copy of the
+/// paper, since a see-through fill would cast no shadow, inside a rim in the
+/// waiting-on-you blue.
+private struct ChatDockedCard: ViewModifier {
+    @Environment(\.hubSurfaceStyle) private var style
+    @Environment(\.chatHues) private var hues
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.panel, style: .continuous)
+        return content.background {
+            shape.fill(paper).chatElevation()
+                .overlay(shape.fill(HubTheme.Semantic.cardFill))
+                .overlay(shape.strokeBorder(HubTheme.Semantic.approvalManual.opacity(0.45), lineWidth: 1))
+        }
+    }
+    /// What the transcript pane is painted with (HubGlass.swift).
+    private var paper: Color {
+        hues.transcriptFill ?? (style == .glass ? HubTheme.Glass.transcript : Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+extension View {
+    func chatElevation() -> some View { modifier(ChatElevation()) }
+    func chatDockedCard() -> some View { modifier(ChatDockedCard()) }
+}
+
+/// The buttons on a docked card or an empty state. The primary one is drawn
+/// as the composer's send button is, ink under a label in the surface colour,
+/// so it inverts with the appearance; its quiet partner is an outline.
+struct ChatButtonStyle: ButtonStyle {
+    var primary = false
+    func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration, primary: primary) }
+
+    private struct Face: View {
+        let configuration: Configuration
+        let primary: Bool
+        @Environment(\.isEnabled) private var enabled
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+            configuration.label
+                .font(.system(size: 12, weight: .medium)).lineLimit(1)
+                .foregroundStyle(primary ? HubTheme.Semantic.surface : HubTheme.Semantic.ink)
+                .padding(.horizontal, 12).frame(height: 26)
+                .background {
+                    if primary { shape.fill(HubTheme.Semantic.ink) }
+                    else {
+                        shape.fill(configuration.isPressed ? HubTheme.Semantic.selection : .clear)
+                            .overlay(shape.strokeBorder(HubTheme.Semantic.composerRim, lineWidth: 1))
+                    }
+                }
+                .opacity(enabled ? (primary && configuration.isPressed ? 0.8 : 1) : 0.35)
+                .contentShape(Rectangle())
+        }
     }
 }

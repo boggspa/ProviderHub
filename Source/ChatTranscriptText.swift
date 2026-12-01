@@ -437,90 +437,110 @@ struct ChatTranscriptText: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(presentation.blocks) { block in
-                switch block.content {
-                case .text(let content):
-                    ChatSelectableText(text: content, font: textStyle.nsFont, color: hues.textColor ?? HubTheme.Semantic.nsInk, message: message)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                case .table(let table): ChatTranscriptTable(table: table)
-                case .code(let code): ChatTranscriptCode(code: code, message: message)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(presentation.blocks.enumerated()), id: \.element.id) { index, block in
+                Group {
+                    switch block.content {
+                    case .text(let content):
+                        ChatSelectableText(text: content, font: textStyle.nsFont, color: hues.textColor ?? HubTheme.Semantic.nsInk, message: message)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    case .table(let table): ChatTranscriptTable(table: table)
+                    case .code(let code): ChatTranscriptCode(code: code, message: message)
+                    }
                 }
+                .padding(.top, index == 0 ? 0 : textStyle.scaled(Self.gap(after: presentation.blocks[index - 1], before: block)))
             }
         }
         .onChange(of: text) { _, value in presentation.update(text: value, streaming: streaming) }
         .onChange(of: streaming) { _, value in presentation.update(text: text, streaming: value) }
     }
+
+    /// The room between two blocks. A heading belongs to the code or table it
+    /// introduces: close to what follows it, a clear break from what came before.
+    private static func gap(after previous: ChatRenderedBlock, before block: ChatRenderedBlock) -> CGFloat {
+        func heading(_ block: ChatRenderedBlock, closes: Bool) -> Bool {
+            guard case .text(let text) = block.content, let run = closes ? text.runs.last : text.runs.first,
+                  case .heading? = run[ChatBlockStyleAttribute.self]?.kind else { return false }
+            return true
+        }
+        return heading(previous, closes: true) ? 6 : heading(block, closes: false) ? 18 : 12
+    }
 }
 
-/// A fenced code block: a contained, selectable monospaced box whose long
-/// lines scroll sideways instead of wrapping. The language sits quietly at
-/// the top; Copy appears on hover and copies the code without its fences.
+extension HubTheme.Semantic {
+    /// Fenced code sits a step below the transcript: darker on dark, greyer
+    /// on light, and light enough there for the syntax colours to read.
+    static let codeFill = Color(nsColor: dynamicNS(light: NSColor.black.withAlphaComponent(0.03), dark: NSColor.black.withAlphaComponent(0.22)))
+}
+
+/// A fenced code block: a contained, selectable monospaced box in syntax
+/// colour, whose long lines scroll sideways instead of wrapping. A bar across
+/// the top names the language and copies the code without its fences.
 struct ChatTranscriptCode: View {
     let code: ChatMarkdownCode
     var message: String?
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.chatHues) private var hues
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
-    @State private var copied = false
+    /// When the code was last copied; the checkmark shows for a moment after.
+    @State private var copied: Date?
 
     var body: some View {
-        let size = textStyle.nsFont.pointSize
-        let shape = RoundedRectangle(cornerRadius: textStyle.scaled(7))
+        let shape = RoundedRectangle(cornerRadius: textStyle.scaled(10), style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
-            if !code.language.isEmpty {
-                HStack(spacing: 6) {
-                    Text(code.language).font(textStyle.system(10.5)).foregroundStyle(HubTheme.Semantic.secondaryInk)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    copyButton
-                }
-                .padding(.leading, textStyle.scaled(12)).padding(.trailing, textStyle.scaled(6)).padding(.top, textStyle.scaled(5))
-                .frame(minHeight: textStyle.scaled(22))
+            HStack(spacing: textStyle.scaled(6)) {
+                Text(code.language.isEmpty ? "text" : code.language).font(textStyle.system(11))
+                    .foregroundStyle(HubTheme.Semantic.secondaryInk).lineLimit(1)
+                Spacer(minLength: 0)
+                copyButton
             }
+            .padding(.leading, textStyle.scaled(12)).padding(.trailing, textStyle.scaled(4))
+            .frame(height: textStyle.scaled(28))
+            Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
             ViewThatFits(in: .horizontal) {
-                lines(size)
-                ScrollView(.horizontal) { lines(size) }.fixedSize(horizontal: false, vertical: true)
+                lines
+                ScrollView(.horizontal) { lines }.fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.vertical, textStyle.scaled(8))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(HubTheme.Semantic.cardFill))
+        .background(shape.fill(HubTheme.Semantic.codeFill))
         .clipShape(shape)
-        .overlay(shape.strokeBorder(HubTheme.Semantic.cardRim, lineWidth: 0.5))
-        .overlay(alignment: .topTrailing) {
-            if code.language.isEmpty { copyButton.padding(textStyle.scaled(5)) }
-        }
-        .padding(.leading, code.indent > 0 ? size * Double(min(code.indent, 8)) * 0.55 : 0)
+        .overlay(shape.strokeBorder(HubTheme.Semantic.hairline, lineWidth: 1))
+        .padding(.leading, code.indent > 0 ? textStyle.nsFont.pointSize * Double(min(code.indent, 8)) * 0.55 : 0)
         .onHover { hovering = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(code.language.isEmpty ? "Code block" : "Code block, \(code.language)")
     }
 
-    private func lines(_ size: CGFloat) -> some View {
-        ChatSelectableText(text: AttributedString(code.body), font: .monospacedSystemFont(ofSize: size * 0.92, weight: .regular),
-                           color: hues.textColor ?? HubTheme.Semantic.nsInk, message: message, swatches: false)
-            .fixedSize()
-            .padding(.horizontal, textStyle.scaled(12))
-            .padding(.top, textStyle.scaled(code.language.isEmpty ? 9 : 3)).padding(.bottom, textStyle.scaled(9))
+    private var lines: some View {
+        ChatSelectableText(text: AttributedString(code.body), font: .monospacedSystemFont(ofSize: textStyle.nsFont.pointSize * 0.92, weight: .regular),
+                           color: hues.textColor ?? HubTheme.Semantic.nsInk, code: code.language, gutter: textStyle.scaled(12),
+                           message: message, swatches: false)
     }
 
     private var copyButton: some View {
         Button {
             ChatTranscriptTable.copy(code.body)
-            copied = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+            copied = Date()
         } label: {
-            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                .font(textStyle.system(10.5, weight: .medium))
+            Image(systemName: copied == nil ? "doc.on.doc" : "checkmark")
+                .font(textStyle.system(11, weight: .medium))
                 .foregroundStyle(HubTheme.Semantic.secondaryInk)
-                .padding(.horizontal, textStyle.scaled(7)).padding(.vertical, textStyle.scaled(3))
-                .background(RoundedRectangle(cornerRadius: textStyle.scaled(5)).fill(HubTheme.Semantic.surface))
-                .overlay(RoundedRectangle(cornerRadius: textStyle.scaled(5)).strokeBorder(HubTheme.Semantic.hairline, lineWidth: 1))
+                .frame(width: textStyle.scaled(26), height: textStyle.scaled(22))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .opacity(hovering || copied ? 1 : 0)
-        .allowsHitTesting(hovering || copied)
-        .help("Copy code")
+        .opacity(hovering || copied != nil ? 1 : 0.55)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+        // A second click starts the moment again rather than cutting it short.
+        .task(id: copied) {
+            guard copied != nil else { return }
+            try? await Task.sleep(for: .seconds(1.2))
+            if !Task.isCancelled { copied = nil }
+        }
+        .help(copied == nil ? "Copy code" : "Copied")
         .accessibilityLabel("Copy code")
     }
 }
@@ -546,6 +566,16 @@ struct ChatTableLayout: Layout {
         let weights = hints.map { max(1, min(64, $0)) }
         let sum = weights.reduce(0, +)
         return weights.map { minimum + (width - floor) * $0 / sum }
+    }
+    /// The width a table too wide for its pane scrolls at. Scrolling has room
+    /// to spare, so the table widens past its column minima until the longest
+    /// sampled value in every column reads on one line, up to `cap` characters
+    /// of the `character` width given; a path or an identifier is then never
+    /// broken mid-word to fit a minimum.
+    static func scrollWidth(hints: [CGFloat], minimum: CGFloat, character: CGFloat, padding: CGFloat, cap: CGFloat = 30) -> CGFloat {
+        let weights = hints.map { max(1, min(64, $0)) }
+        let stretch = weights.map { max(0, min($0, cap) * character + padding - minimum) / $0 }.max() ?? 0
+        return minimum * CGFloat(hints.count) + weights.reduce(0, +) * stretch
     }
     private func measure(_ proposal: ProposedViewSize, _ subviews: Subviews, _ cache: inout Cache) {
         let widths = Self.columnWidths(available: proposal.width, hints: hints, minimum: minimum)
@@ -586,18 +616,23 @@ struct ChatTranscriptTable: View {
     private var columns: Int { table.source.header.count }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: textStyle.scaled(10), style: .continuous)
         ViewThatFits(in: .horizontal) {
             grid
             VStack(alignment: .leading, spacing: 0) {
-                ScrollView(.horizontal) { grid.fixedSize(horizontal: true, vertical: true) }
-                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView(.horizontal) {
+                    grid.frame(width: ChatTableLayout.scrollWidth(hints: table.columnHints, minimum: minimum,
+                        character: textStyle.nsFont.pointSize * 0.56, padding: textStyle.scaled(20)))
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
                 Label("Scroll for more columns", systemImage: "arrow.left.and.right")
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .font(textStyle.system(10.5)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    .padding(.horizontal, textStyle.scaled(10)).padding(.vertical, textStyle.scaled(5))
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(HubTheme.Semantic.hairline, lineWidth: 1))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(HubTheme.Semantic.hairline, lineWidth: 1))
         .contextMenu {
             Button("Copy table (TSV)") { Self.copy(table.tsv) }
             Button("Copy table as Markdown") { Self.copy(table.source.source) }
@@ -607,9 +642,13 @@ struct ChatTranscriptTable: View {
         .accessibilityLabel("Table, \(columns) columns, \(table.source.rows.count) rows")
     }
 
+    /// A column's least width: enough that a one-word header such as
+    /// "Reviewed" keeps to one line.
+    private var minimum: CGFloat { max(88, textStyle.nsFont.pointSize * 7) }
+
     private var grid: some View {
         let nativeFont = textStyle.nsFont
-        return ChatTableLayout(hints: table.columnHints, minimum: max(80, nativeFont.pointSize * 6)) {
+        return ChatTableLayout(hints: table.columnHints, minimum: minimum) {
             ForEach(0..<(table.cells.count * columns), id: \.self) { index in
                 let row = index / columns, column = index % columns
                 let cell = table.cells[row][column]
@@ -617,15 +656,14 @@ struct ChatTranscriptTable: View {
                 ChatSharedHexText(text: cell.formatted, size: nativeFont.pointSize)
                     .font(Font(nativeFont)).fontWeight(row == 0 ? .semibold : .regular)
                     .foregroundStyle(hues.textInk ?? HubTheme.Semantic.ink)
-                    .multilineTextAlignment(alignment.text).fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .multilineTextAlignment(alignment.text).lineSpacing(nativeFont.pointSize * 0.18)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, textStyle.scaled(10)).padding(.vertical, textStyle.scaled(7))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment.frame)
-                    .background(row == 0 ? HubTheme.Semantic.selection : row.isMultiple(of: 2) ? Color.primary.opacity(0.025) : Color.clear)
+                    .background(row == 0 ? HubTheme.Semantic.raisedSurface : Color.clear)
+                    // Rows are ruled apart; columns are held by alignment alone.
                     .overlay(alignment: .bottom) {
-                        if row < table.cells.count - 1 { Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 0.5) }
-                    }
-                    .overlay(alignment: .trailing) {
-                        if column < columns - 1 { Rectangle().fill(HubTheme.Semantic.hairline).frame(width: 0.5) }
+                        if row < table.cells.count - 1 { Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1) }
                     }
                     .accessibilityLabel(row == 0 ? cell.plain : "\(table.cells[0][column].plain): \(cell.plain)")
                     .accessibilityAddTraits(row == 0 ? .isHeader : [])

@@ -250,28 +250,13 @@ struct ChatWorkspaceContent: View {
         }
     }
     private func picker(_ pane: UUID) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Open a chat").font(.headline)
-            Text("Choose a chat or drag one from the sidebar.").font(.caption).foregroundStyle(.secondary)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(model.chats) { chat in
-                        Button { workspace.drop(chat: chat.id, pane: pane, zone: .center, model: model) } label: {
-                            Text(chat.title).font(.system(size: 12)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(6)
-                        }.buttonStyle(.plain)
-                    }
-                }
-            }
-            HStack {
-                Button("New chat") { workspace.focus(pane, model: model); model.newChat() }
-                if let chat = model.selectedID, workspace.browserPane(for: chat) == nil {
-                    Button("Browser") {
-                        workspace.layout.assignBrowser(paneID: pane, surface: chat)
-                        workspace.focus(pane, model: model)
-                    }
-                }
-            }
-        }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        let browser = model.selectedID.flatMap { chat in workspace.browserPane(for: chat) == nil ? chat : nil }
+        return ChatWelcome(model: model,
+            open: { workspace.drop(chat: $0, pane: pane, zone: .center, model: model) },
+            newChat: { workspace.focus(pane, model: model); model.newChat() },
+            openBrowser: browser.map { chat in
+                { workspace.layout.assignBrowser(paneID: pane, surface: chat); workspace.focus(pane, model: model) }
+            })
     }
     private func registerCommands() {
         ChatPaneCommands.shared.perform = { command in

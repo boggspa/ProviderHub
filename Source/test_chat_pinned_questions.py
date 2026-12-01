@@ -37,6 +37,11 @@ extension EnvironmentValues {
 
 extension View {
     func hubCard(cornerRadius: CGFloat, accent: Color? = nil) -> some View { self }
+    func chatDockedCard() -> some View { self }
+}
+struct ChatButtonStyle: ButtonStyle {
+    var primary = false
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
 struct ChatQuestionRecord: Decodable, Identifiable {

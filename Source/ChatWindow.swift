@@ -3,9 +3,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 // Provider Hub's Chat window. One quiet glass surface over ChatModel: a
-// collapsible rail of saved chats, a header that names the route, reasoning
-// effort and working folder, a transcript that is the only main scroll, an
-// approval strip above the composer, and a composer that sends on Return.
+// collapsible rail of saved chats, a header that names the chat, its working
+// folder and branch, and a transcript that is the only main scroll. Under the
+// transcript, on its reading column, sit the live activity line, the cards
+// that wait on the user (a pending question, an approval) and a composer that
+// carries the model, reasoning effort and approval mode and sends on Return.
 //
 // Colour comes from the Python branding records through ChatRoute.presentation
 // and ChatModel.accent(for:); nothing here keeps a provider colour table. A
@@ -14,10 +16,27 @@ import UniformTypeIdentifiers
 
 private typealias Semantic = HubTheme.Semantic
 
+/// True while the workspace heads each pane with its chat's title (a split,
+/// or one pane maximised), so the chat header does not say it twice.
+private struct ChatPaneTitledKey: EnvironmentKey { static let defaultValue = false }
+/// Where a transcript reports the room a legacy scroller takes beside its
+/// rows, so what is docked under it stays on the same column as the text.
+private struct ChatScrollerInsetKey: EnvironmentKey { static let defaultValue = Binding.constant(CGFloat(0)) }
+private extension EnvironmentValues {
+    var chatPaneTitled: Bool {
+        get { self[ChatPaneTitledKey.self] }
+        set { self[ChatPaneTitledKey.self] = newValue }
+    }
+    var chatScrollerInset: Binding<CGFloat> {
+        get { self[ChatScrollerInsetKey.self] }
+        set { self[ChatScrollerInsetKey.self] = newValue }
+    }
+}
+
 struct ChatWindow: View {
     @ObservedObject var model: ChatModel
     @AppStorage("chatRailVisible") private var railPreferred = true
-    @AppStorage("chatRailWidth") private var railWidth = 190.0
+    @AppStorage("chatRailWidth") private var railWidth = Double(ChatPaneSizing.railDefault)
     @AppStorage("chatInspectorWidth") private var inspectorWidth = 0.0
     @AppStorage(HubTheme.WindowStyle.defaultsKey) private var windowStyle = HubTheme.WindowStyle.Mode.glass
     @AppStorage("chatMonospacedText") private var monospacedText = false
@@ -74,6 +93,7 @@ struct ChatWindow: View {
                         if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
                         ChatWorkspaceContent(model: model, workspace: workspace, browser: browser,
                                              railVisible: panes.rail > 0, railAvailable: panes.railAvailable) { railPreferred.toggle() }
+                            .environment(\.chatPaneTitled, workspace.layout.panes.count > 1 || workspace.focusedOnly)
                     }
                     if model.inspectorVisible {
                         ChatPaneDivider(label: "Inspector width", width: panes.inspector, direction: -1,
@@ -202,6 +222,21 @@ private func tokenCount(_ value: Int) -> String {
     return String(value)
 }
 
+/// The wash a quiet control takes under the pointer: nothing at rest, the
+/// hover surface on a short fade, and nothing while it is disabled.
+private struct ChatHoverFill: ViewModifier {
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                .fill(hovering && enabled ? Semantic.raisedSurface : .clear))
+            .onHover { hovering = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+    }
+}
+
 struct ChatProviderIcon: View {
     var presentation: ProviderPresentation?
     var size: CGFloat = 14
@@ -219,6 +254,9 @@ struct ChatPane: View {
     var railAvailable: Bool
     var compactHeader: Bool
     var toggleRail: () -> Void
+    @Environment(\.chatTextStyle) private var textStyle
+    /// What the transcript last reported through `chatScrollerInset`.
+    @State private var scrollerInset: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -228,19 +266,30 @@ struct ChatPane: View {
             // edge: the live strip and the composer sit on the transcript
             // rather than on a band of glass under a hard edge.
             VStack(spacing: 0) {
-                if model.selectedID == nil { ChatWelcome(model: model) }
-                else { ChatTranscript(model: model) }
-                if model.selectedID != nil {
-                    // The pinned stack owns the pending questions: one card
-                    // at a time, above the activity rows and the composer.
-                    // The identity wrapper keeps its queue memory inside one
-                    // chat, so a chat switch starts the queue afresh.
-                    ChatPinnedQuestions(model: model)
-                        .id(model.stateChatID)
+                if model.selectedID == nil {
+                    ChatWelcome(model: model, open: { model.select($0) }, newChat: { model.newChat() })
+                } else {
+                    ChatTranscript(model: model).environment(\.chatScrollerInset, $scrollerInset)
                 }
-                if model.selectedID != nil { ChatActivityStrip(model: model) }
-                if let approval = model.approval { ApprovalStrip(model: model, approval: approval) }
-                ChatComposer(model: model)
+                // Docked under the transcript, on its reading column: the
+                // live line reads as the transcript's last row, and the cards
+                // that wait on the user sit against the composer.
+                VStack(spacing: 0) {
+                    if model.selectedID != nil {
+                        ChatActivityStrip(model: model)
+                        // The pinned stack owns the pending questions: one
+                        // card at a time. The identity wrapper keeps its
+                        // queue memory inside one chat, so a chat switch
+                        // starts the queue afresh.
+                        ChatPinnedQuestions(model: model)
+                            .id(model.stateChatID)
+                    }
+                    if let approval = model.approval { ChatApprovalCard(model: model, approval: approval) }
+                    ChatComposer(model: model)
+                }
+                .frame(maxWidth: textStyle.scaled(760)).frame(maxWidth: .infinity)
+                .padding(.horizontal, 20).padding(.trailing, model.selectedID == nil ? 0 : scrollerInset)
+                .padding(.bottom, 12)
             }
             .hubGlassPane(.transcript)
         }
@@ -249,51 +298,76 @@ struct ChatPane: View {
 
 // MARK: - Header
 
+/// The chat's name, then where it works (folder and branch) as quiet menus,
+/// with what it has used on the right. The model belongs to the composer.
+/// A narrow pane, or a Team with its row of member rings, moves the folder,
+/// branch and Git summary to a second row.
 private struct ChatHeader: View {
     @ObservedObject var model: ChatModel
     var railVisible: Bool
     var railAvailable: Bool
     var compact: Bool
     var toggleRail: () -> Void
-    @State private var showingModels = false
     @State private var showingChats = false
     @Environment(\.chatSearchRequest) private var searchRequest
+    @Environment(\.chatPaneTitled) private var paneTitled
     private var workspaceOnSecondRow: Bool { compact || model.team?.enabled == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: HubTheme.Spacing.sm) {
                 railButton
-                newChatButton
+                // The rail has its own New chat row; without the rail this is the way in.
+                if !railVisible { newChatButton }
                 if model.selectedID != nil {
-                    if model.team?.enabled == true {
-                        Button { model.inspectedAgentID = nil; model.showInspector(.agents) } label: {
-                            Label("Team · \(model.team?.members.count ?? 0)", systemImage: "person.3")
-                        }.buttonStyle(.plain).font(HubTheme.Typography.rowTitle).help("Team members and progress")
-                    } else { modelMenu }
-                    if !workspaceOnSecondRow { workspaceControls }
+                    if !paneTitled { title }
+                    if !workspaceOnSecondRow { workspaceMenus.padding(.leading, 4) }
                 }
                 Spacer(minLength: 4)
+                if model.selectedID != nil, !workspaceOnSecondRow { gitSummary }
                 usage
                 connection
                 ChatZoomControl()
                 inspectorButton
             }
-            if workspaceOnSecondRow, model.selectedID != nil { workspaceControls.padding(.leading, 4) }
+            if workspaceOnSecondRow, model.selectedID != nil {
+                HStack(spacing: 9) {
+                    workspaceMenus
+                    Spacer(minLength: 0)
+                    gitSummary
+                }.padding(.leading, 4)
+            }
         }
         .padding(.horizontal, HubTheme.Spacing.md).padding(.vertical, 7)
+        // ⌘N stays with the header whether or not its button shows.
+        .background {
+            Button("New chat") { model.newChat() }.disabled(!model.connected)
+                .keyboardShortcut(model.hasPaneFocus ? KeyboardShortcut("n", modifiers: .command) : nil)
+                .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+        }
     }
 
-    private var workspaceControls: some View {
+    private var title: some View {
+        let title = model.selected?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return Text(title.isEmpty ? "New chat" : title)
+            .font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
+            .lineLimit(1).truncationMode(.tail)
+            .help(title).accessibilityAddTraits(.isHeader)
+    }
+
+    private var workspaceMenus: some View {
         HStack(spacing: 9) {
             folderMenu
             ChatBranchChip(model: model)
-            Spacer(minLength: 0)
-            ChatGitIndicator(model: model).contentShape(Rectangle())
-                .layoutPriority(1)
-                .onTapGesture { model.showInspector(.changes) }
-                .accessibilityAction(named: Text("Inspect file changes")) { model.showInspector(.changes) }
         }
+        .layoutPriority(1)
+    }
+
+    private var gitSummary: some View {
+        ChatGitIndicator(model: model).contentShape(Rectangle())
+            .layoutPriority(1)
+            .onTapGesture { model.showInspector(.changes) }
+            .accessibilityAction(named: Text("Inspect file changes")) { model.showInspector(.changes) }
     }
 
     private var inspectorButton: some View {
@@ -332,38 +406,7 @@ private struct ChatHeader: View {
                 .frame(width: 24, height: 22).contentShape(Rectangle())
         }
         .buttonStyle(.plain).disabled(!model.connected)
-        .keyboardShortcut(model.hasPaneFocus ? KeyboardShortcut("n", modifiers: .command) : nil)
         .accessibilityLabel("New chat").help("New chat (⌘N)")
-    }
-
-    private var modelMenu: some View {
-        Button {
-            showingModels = true; model.refresh()
-        } label: {
-            HStack(spacing: 6) {
-                ChatProviderIcon(presentation: model.selectedRoute?.presentation)
-                Text(model.selectedRoute?.label ?? "Choose model").font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink)
-                if let route = model.selectedRoute, model.hasSeveralAccounts(route.provider), !route.accountLabel.isEmpty {
-                    Text(route.accountLabel).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
-                }
-                if let effort = model.selected?.effort, !effort.isEmpty {
-                    Text("· " + ChatSharedEffort.title(effort)).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
-                }
-                if let speed = model.selected?.speed, !speed.isEmpty {
-                    ChatSpeedGlyph(speed: speed).foregroundStyle(model.selectedRoute?.accent ?? Semantic.secondaryInk)
-                        .accessibilityLabel(speed == "ultrafast" ? "Ultrafast" : "Fast")
-                }
-                Image(systemName: "chevron.down").font(.system(size: 9)).foregroundStyle(Semantic.secondaryInk)
-            }
-            .lineLimit(1)
-        }
-        .buttonStyle(.plain)
-        .popover(isPresented: $showingModels, arrowEdge: .bottom) {
-            ChatModelPicker(model: model) { showingModels = false }
-        }
-        .disabled(model.busy || model.branchBusy)
-        .accessibilityLabel("Model")
-        .help(model.selectedRoute.map { "\(model.providerTitle($0)) · \($0.accountLabel)" } ?? "Choose a model")
     }
 
     private var folderMenu: some View {
@@ -379,10 +422,19 @@ private struct ChatHeader: View {
                 }
             }
         } label: {
-            Label(path.isEmpty ? "Choose folder" : folderName(path), systemImage: "folder")
-                .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+            HStack(spacing: 4) {
+                Image(systemName: "folder").font(.system(size: 11))
+                Text(path.isEmpty ? "Choose folder" : folderName(path)).font(HubTheme.Typography.detail)
+                    .lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 8))
+            }
+            .foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
         }
-        .menuStyle(.button).buttonStyle(.borderless).frame(maxWidth: 170, alignment: .leading)
+        // Plain, so the label stays the quiet secondary the branch beside it
+        // is (a borderless menu draws it in full ink), and as wide as its
+        // name up to a point: a fixed slot left a gap before the branch.
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .frame(maxWidth: 170, alignment: .leading).fixedSize()
         .disabled(model.busy || model.branchBusy)
         .accessibilityLabel("Working folder")
         .help(path.isEmpty ? "Choose the folder tools work in" : shortPath(path) + " — drop a folder here to change it")
@@ -453,27 +505,42 @@ private struct ChatHeader: View {
     }
 }
 
-/// "− 100% +" in the header: the reading zoom for transcript and composer
-/// text. The percentage resets to 100%. The View menu offers the same steps
-/// as ⌘+, ⌘− and ⌘0.
+/// The reading zoom for transcript and composer text, in the header only
+/// while it is away from 100%: a chip such as "115%" that resets on a click
+/// and shows − and + under the pointer. The View menu offers the same steps
+/// as ⌘+, ⌘− and ⌘0 at any zoom.
 private struct ChatZoomControl: View {
     @AppStorage(ChatZoom.defaultsKey) private var zoom = 1.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
 
     var body: some View {
         let current = ChatZoom.clamp(zoom)
-        HStack(spacing: 0) {
-            step("minus", label: "Zoom out", help: "Smaller text (⌘−)", enabled: current > ChatZoom.steps[0]) { zoom = ChatZoom.smaller(zoom) }
-            Button { zoom = 1 } label: {
-                Text(ChatZoom.percent(current)).font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(current == 1 ? Semantic.secondaryInk : Semantic.ink)
-                    .frame(minWidth: 34).frame(height: 20).contentShape(Rectangle())
+        if current != 1 {
+            HStack(spacing: 0) {
+                if hovering {
+                    step("minus", label: "Zoom out", help: "Smaller text (⌘−)", enabled: current > ChatZoom.steps[0]) { zoom = ChatZoom.smaller(zoom) }
+                }
+                Button { zoom = 1 } label: {
+                    Text(ChatZoom.percent(current)).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Semantic.ink)
+                        .padding(.horizontal, hovering ? 0 : 8).frame(minWidth: 34).frame(height: 20).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("Text zoom · click for actual size (⌘0)")
+                .accessibilityLabel("Text zoom \(ChatZoom.percent(current))").accessibilityHint("Resets to 100%")
+                .accessibilityAdjustableAction { direction in
+                    zoom = direction == .increment ? ChatZoom.larger(zoom) : ChatZoom.smaller(zoom)
+                }
+                if hovering {
+                    step("plus", label: "Zoom in", help: "Larger text (⌘+)", enabled: current < ChatZoom.steps[ChatZoom.steps.count - 1]) { zoom = ChatZoom.larger(zoom) }
+                }
             }
-            .buttonStyle(.plain).help("Text zoom · click for actual size (⌘0)")
-            .accessibilityLabel("Text zoom \(ChatZoom.percent(current))").accessibilityHint("Resets to 100%")
-            step("plus", label: "Zoom in", help: "Larger text (⌘+)", enabled: current < ChatZoom.steps[ChatZoom.steps.count - 1]) { zoom = ChatZoom.larger(zoom) }
+            .background(Capsule().fill(Semantic.raisedSurface))
+            .fixedSize()
+            .onHover { hovering = $0 }
+            // Back at 100% the chip goes while the pointer is still on it.
+            .onDisappear { hovering = false }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         }
-        .background(Capsule().fill(Semantic.raisedSurface))
-        .fixedSize()
     }
 
     private func step(_ icon: String, label: String, help: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -488,54 +555,103 @@ private struct ChatZoomControl: View {
 
 // MARK: - Empty states
 
-/// No chat is selected: say what a new chat would use and offer to start one.
-private struct ChatWelcome: View {
+/// No chat is open here: the newest chats to reopen, and a way to start one
+/// that says what it would use. The pane with no chats at all shows it over
+/// its composer; the split workspace can show it in an empty pane, where
+/// `open` puts the chat in that pane and a chat dragged from the sidebar
+/// lands as before.
+struct ChatWelcome: View {
     @ObservedObject var model: ChatModel
+    /// Opens a saved chat here.
+    var open: (String) -> Void
+    /// Starts a chat here.
+    var newChat: () -> Void
+    /// Shows the selected chat's browser here, where the workspace offers one.
+    var openBrowser: (() -> Void)? = nil
+
+    private var recents: [ChatSummary] {
+        Array(model.chats.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }.prefix(5))
+    }
 
     var body: some View {
-        VStack(spacing: HubTheme.Spacing.md) {
-            Spacer()
-            Text("Chat").font(HubTheme.Typography.paneTitle).foregroundStyle(Semantic.ink)
-            Text(invitation).font(HubTheme.Typography.body).foregroundStyle(Semantic.secondaryInk)
-                .multilineTextAlignment(.center).frame(maxWidth: 420)
-            if let route = model.models.first {
-                HStack(spacing: 14) {
-                    HStack(spacing: 6) { ChatProviderIcon(presentation: route.presentation); Text(route.label) }
-                    Label(folderName(model.recentFolders.first ?? NSHomeDirectory()), systemImage: "folder")
+        let recents = recents
+        VStack(spacing: 0) {
+            Text(recents.isEmpty ? "Start a chat" : "Open a chat")
+                .font(.system(size: 17, weight: .semibold)).foregroundStyle(Semantic.ink)
+            Text(invitation(recents.isEmpty)).font(.system(size: 12.5)).foregroundStyle(Semantic.secondaryInk)
+                .multilineTextAlignment(.center).padding(.top, 6)
+            if !recents.isEmpty {
+                VStack(spacing: 2) { ForEach(recents) { row($0) } }.padding(.top, 18)
+            }
+            HStack(spacing: 8) {
+                Button("New chat", action: newChat).buttonStyle(ChatButtonStyle(primary: true))
+                    .disabled(!model.connected || model.models.isEmpty)
+                if let openBrowser { Button("Browser", action: openBrowser).buttonStyle(ChatButtonStyle()) }
+            }
+            .padding(.top, 18)
+            // What New chat would use, as ChatModel.newChat chooses it.
+            if let route = model.selectedRoute ?? model.models.first {
+                HStack(spacing: 12) {
+                    HStack(spacing: 5) { ChatProviderIcon(presentation: route.presentation, size: 13); Text(route.label) }
+                    Label(folderName(model.selected?.workspace ?? model.recentFolders.first ?? NSHomeDirectory()), systemImage: "folder")
+                    // With no chat selected this sets the folder the next one starts in.
+                    if model.selectedID == nil {
+                        Button("Choose Folder…") { model.chooseFolder() }.buttonStyle(.plain).underline()
+                            .disabled(model.busy || model.branchBusy || !model.connected)
+                    }
                 }
                 .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+                .padding(.top, 10)
             }
-            Button("New chat") { model.newChat() }
-                .buttonStyle(HubTheme.Control.prominentButton).controlSize(.regular)
-                .disabled(!model.connected || model.models.isEmpty)
-            Button("Choose Folder…") { model.chooseFolder() }
-                .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
-                .disabled(model.busy || model.branchBusy || !model.connected || model.models.isEmpty)
-            Spacer()
         }
+        .frame(maxWidth: 420)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(HubTheme.Spacing.xl)
     }
 
-    private var invitation: String {
-        if !model.connected { return "Connecting to the chat runtime…" }
+    private func invitation(_ empty: Bool) -> String {
+        if !model.connected { return model.connectionError.isEmpty ? "Connecting to the chat runtime…" : "Chat is disconnected." }
         if model.models.isEmpty { return "Configure a provider and refresh its models in Provider Hub, then come back here." }
-        return "A new chat uses the model and folder below. Both can be changed from the header once it is open."
+        return empty ? "A new chat uses the model and folder below. Both can be changed once it is open."
+                     : "Choose a chat or drag one from the sidebar."
+    }
+
+    private func row(_ chat: ChatSummary) -> some View {
+        let route = model.models.first { $0.route == chat.route && $0.account == chat.account }
+        // The age as the rail writes it.
+        let age = ChatRailTime.short(chat.updated) ?? ""
+        return Button { open(chat.id) } label: {
+            HStack(spacing: 9) {
+                ChatProviderIcon(presentation: route?.presentation, size: 15)
+                Text(chat.title).font(.system(size: 13)).foregroundStyle(Semantic.ink).truncationMode(.tail)
+                Spacer(minLength: 12)
+                Text(folderName(chat.workspace) + (age.isEmpty ? "" : " · " + age))
+                    .font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).layoutPriority(1)
+            }
+            .lineLimit(1).padding(.horizontal, 10).frame(height: 32).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).modifier(ChatHoverFill()).disabled(!model.connected)
+        .accessibilityLabel(chat.title + ", " + folderName(chat.workspace) + (age.isEmpty ? "" : ", " + age))
     }
 }
 
-/// A chat is open but has no turns yet.
+/// A chat is open but has no turns yet. The transcript centres it in the
+/// room above the composer; it scales with the reading zoom like the rows
+/// that will replace it.
 private struct ChatInvitation: View {
     @ObservedObject var model: ChatModel
+    @Environment(\.chatTextStyle) private var textStyle
 
     var body: some View {
-        VStack(spacing: 6) {
-            Text(headline).font(HubTheme.Typography.body).foregroundStyle(Semantic.ink)
+        VStack(spacing: textStyle.scaled(6)) {
+            ChatProviderIcon(presentation: model.selectedRoute?.presentation, size: textStyle.scaled(28))
+                .padding(.bottom, textStyle.scaled(8))
+            Text(headline).font(textStyle.system(17, weight: .semibold)).foregroundStyle(Semantic.ink)
             Text("Tools run inside that folder and ask before changing files. Changing the model, account or folder starts a fresh context; the transcript stays.")
-                .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                .font(textStyle.system(12.5)).foregroundStyle(Semantic.secondaryInk)
         }
-        .multilineTextAlignment(.center).frame(maxWidth: 460).frame(maxWidth: .infinity)
-        .padding(.top, 60)
+        .multilineTextAlignment(.center).frame(maxWidth: textStyle.scaled(420))
+        .padding(.horizontal, 20)
     }
 
     private var headline: String {
@@ -665,6 +781,12 @@ struct ChatTranscript: View {
     private let bottomID = "chat-transcript-bottom"
     /// How far back a jump may still page the tail rather than open a window.
     private static let jumpPagingReach = 200
+    /// The transcript as it stood when following paused, so Latest can say
+    /// that more has arrived since.
+    @State private var pausedVersion: UInt64 = 0
+    @Environment(\.chatScrollerInset) private var scrollerInset
+    /// The scroll view's own frame, scroller included, for the inset probe.
+    fileprivate static let viewport = "chat-transcript-viewport"
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -675,11 +797,14 @@ struct ChatTranscript: View {
             }
             ScrollView {
                 content(proxy).background(ChatTranscriptScrollObserver(follow: follow))
+                    .background(ChatScrollerInsetProbe())
             }
+            .coordinateSpace(.named(Self.viewport))
             .onChange(of: model.transcriptVersion) { _, _ in scrollToEnd(proxy) }
             // Back at the latest activity, history paged in for reading goes
             // again, so the eager stack stays one page tall while it streams.
             .onChange(of: follow.followsLatest) { _, follows in if follows { visibleSegmentLimit = 100; jumpWindow = nil } }
+            .onChange(of: follow.followsLatest) { _, follows in if !follows { pausedVersion = model.transcriptVersion } }
             .onChange(of: jumpWindow) { _, window in follow.holdsAboveLatest = window != nil }
             .onChange(of: model.jumpRequest) { _, request in
                 if let request { jump(to: request.id, proxy: proxy) }
@@ -694,17 +819,14 @@ struct ChatTranscript: View {
                 } else { scrollToEnd(proxy) }
             }
             .onDisappear { follow.cancel() }
-            .overlay(alignment: .bottomTrailing) {
-                if !follow.followsLatest {
-                    Button {
-                        jumpWindow = nil; follow.resume(); scrollToEnd(proxy)
-                    } label: {
-                        Label("Latest", systemImage: "arrow.down").font(.system(size: 11.5, weight: .medium))
-                            .padding(.horizontal, 11).padding(.vertical, 7)
-                            .background(.regularMaterial, in: Capsule())
-                    }.buttonStyle(.plain).padding(12).accessibilityLabel("Go to latest activity")
+            // A chat with no turns yet says what it would do, in the middle
+            // of the room above the composer.
+            .overlay {
+                if model.entries.isEmpty {
+                    ChatInvitation(model: model).padding(.trailing, scrollerInset.wrappedValue).allowsHitTesting(false)
                 }
             }
+            .overlay(alignment: .bottom) { latest(proxy) }
             }
             .background {
                 Button("Find in transcript") { searching = true; searchFocusRequest += 1 }
@@ -712,6 +834,34 @@ struct ChatTranscript: View {
                     .frame(width: 0, height: 0).opacity(0)
             }
         }
+    }
+
+    /// Back to the latest activity, while following is paused: a round button
+    /// over the foot of the column, with a dot in the chat's accent once more
+    /// has arrived than was there when the reader left.
+    private func latest(_ proxy: ScrollViewProxy) -> some View {
+        let unseen = model.transcriptVersion != pausedVersion
+        return ZStack {
+            if !follow.followsLatest {
+                Button {
+                    jumpWindow = nil; follow.resume(); scrollToEnd(proxy)
+                } label: {
+                    Image(systemName: "arrow.down").font(.system(size: 12, weight: .semibold)).foregroundStyle(Semantic.ink)
+                        .frame(width: 30, height: 30)
+                        .background(Circle().fill(.regularMaterial).chatElevation())
+                        .overlay(Circle().strokeBorder(Semantic.hairline, lineWidth: 1))
+                        .overlay(alignment: .topTrailing) {
+                            if unseen { Circle().fill(model.activeAccent).frame(width: 7, height: 7).offset(x: -2, y: 2) }
+                        }
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain).help("Latest")
+                .accessibilityLabel("Go to latest activity").accessibilityValue(unseen ? "New activity" : "")
+                .transition(.opacity)
+            }
+        }
+        .padding(.bottom, 10).padding(.trailing, scrollerInset.wrappedValue)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: follow.followsLatest)
     }
 
     private func content(_ proxy: ScrollViewProxy) -> some View {
@@ -753,7 +903,6 @@ struct ChatTranscript: View {
         // follow aimed at the estimated end stops short of it. The tail is
         // paged, so every row it holds is measured exactly.
         return VStack(alignment: .leading, spacing: 0) {
-            if model.entries.isEmpty { ChatInvitation(model: model) }
             if hasEarlier {
                 Button("Load earlier messages") {
                     follow.pause()
@@ -803,6 +952,14 @@ struct ChatTranscript: View {
         }
         .frame(maxWidth: textStyle.scaled(760)).frame(maxWidth: .infinity)
         .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
+        .environment(\.chatLabelsUser, labelsUser)
+    }
+
+    /// The user's bubble names its speaker wherever members' words interleave
+    /// with it: while a Team is on, and over turns a Team took before it went
+    /// off. A solo chat's bubble is only the message.
+    private var labelsUser: Bool {
+        model.team?.enabled == true || model.entries.contains { $0.memberName?.isEmpty == false }
     }
 
     /// Wide between speakers, tight inside one speaker's block.
@@ -892,7 +1049,8 @@ struct ChatTranscript: View {
                     ToolRow(entry: entry, accent: model.accent(for: entry.route), expanded: expandedBinding(entry.id), workspace: entry.workspace ?? model.selected?.workspace, onInspect: {
                         model.inspectedAgentID = nil; model.showInspector(.agents)
                     }, running: model.agents.contains { ids.contains($0.id) && $0.busy }, live: live)
-                    ChatParallelLanes(model: model, agentIDs: ids).padding(.leading, 18)
+                    // Under the tool row's text, past its glyph, as its details are.
+                    ChatParallelLanes(model: model, agentIDs: ids).padding(.leading, textStyle.scaled(22))
                 }
             } else if let agentID = entry.agentID {
                 ToolRow(entry: entry, accent: model.accent(for: entry.route), expanded: expandedBinding(entry.id), workspace: model.selected?.workspace, onInspect: {
@@ -973,6 +1131,21 @@ struct ChatTranscript: View {
     }
 }
 
+/// Measures the room a legacy scroller takes beside the transcript's rows:
+/// the scroll view's own width less the width its content is laid out in.
+/// Nothing with an overlay scroller, about 15 points with "Always" showing.
+private struct ChatScrollerInsetProbe: View {
+    @Environment(\.chatScrollerInset) private var inset
+    var body: some View {
+        GeometryReader { proxy in
+            let viewport = proxy.bounds(of: .named(ChatTranscript.viewport))?.width ?? proxy.size.width
+            Color.clear.onChange(of: max(0, (viewport - proxy.size.width).rounded()), initial: true) { _, value in
+                inset.wrappedValue = value
+            }
+        }
+    }
+}
+
 private struct ErrorRow: View {
     var entry: ChatEntry
     var canRetry: Bool
@@ -981,7 +1154,7 @@ private struct ErrorRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(11)).foregroundStyle(Color(nsColor: .systemRed)).padding(.top, 2)
+            Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(11)).foregroundStyle(Semantic.approvalYolo).padding(.top, 2)
             Text(entry.text).font(textStyle.system(13)).foregroundStyle(Semantic.ink).textSelection(.enabled)
             Spacer(minLength: 0)
             if canRetry {
@@ -996,44 +1169,80 @@ private struct ErrorRow: View {
 
 // MARK: - Approval
 
-private struct ApprovalStrip: View {
+/// A tool waiting for the user's word, docked above the composer: what it
+/// would do in a code well, where it would do it, and the two answers. The
+/// text is the thing to read, so it follows the reading zoom.
+private struct ChatApprovalCard: View {
     @ObservedObject var model: ChatModel
     var approval: ChatApproval
     @State private var showDetail = false
+    @Environment(\.chatTextStyle) private var textStyle
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "hand.raised.fill").font(.system(size: 11)).foregroundStyle(model.activeAccent)
-                Text("Approval needed").font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink)
-                Spacer(minLength: 0)
-                Text(shortPath(approval.workspace)).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Semantic.secondaryInk)
-                    .lineLimit(1).truncationMode(.middle)
+        VStack(alignment: .leading, spacing: textStyle.scaled(10)) {
+            HStack(spacing: 7) {
+                Image(systemName: "hand.raised.fill").font(textStyle.system(11.5)).foregroundStyle(model.activeAccent)
+                Text("Approval needed").font(textStyle.system(12.5, weight: .semibold)).foregroundStyle(Semantic.ink).fixedSize()
+                Spacer(minLength: 12)
+                Text(shortPath(approval.workspace)).font(textStyle.system(10.5, design: .monospaced)).foregroundStyle(Semantic.secondaryInk)
+                    .lineLimit(1).truncationMode(.middle).help(approval.workspace)
             }
-            ScrollView(.vertical) {
-                Text(approval.summary).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Semantic.ink)
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(height: min(140, max(34, CGFloat(approval.summary.split(separator: "\n", omittingEmptySubsequences: false).count) * 17)))
+            action
             if let detail = approval.detail, !detail.isEmpty { detailDisclosure(detail) }
-            HStack {
+            HStack(spacing: 8) {
                 Spacer()
-                Button("Deny") { model.decideApproval(allow: false, target: approval) }
-                    .controlSize(.small).keyboardShortcut(model.hasPaneFocus ? KeyboardShortcut("d", modifiers: .command) : nil).help("Deny (⌘D)")
-                Button("Allow once") { model.decideApproval(allow: true, target: approval) }
-                    .buttonStyle(HubTheme.Control.prominentButton).controlSize(.small)
+                Button { model.decideApproval(allow: false, target: approval) } label: { answer("Deny", "⌘D") }
+                    .buttonStyle(ChatButtonStyle())
+                    .keyboardShortcut(model.hasPaneFocus ? KeyboardShortcut("d", modifiers: .command) : nil).help("Deny (⌘D)")
+                    .accessibilityLabel("Deny")
+                Button { model.decideApproval(allow: true, target: approval) } label: { answer("Allow once", "⌘Y") }
+                    .buttonStyle(ChatButtonStyle(primary: true))
                     .keyboardShortcut(model.hasPaneFocus ? KeyboardShortcut("y", modifiers: .command) : nil).help("Allow this once (⌘Y)")
+                    .accessibilityLabel("Allow once")
             }
         }
-        .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 6)
+        .padding(14)
+        .chatDockedCard()
+        .padding(.bottom, 8)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Approval needed: \(approval.summary)")
     }
 
+    /// The action as the tool states it: up to six lines, then it scrolls.
+    private var action: some View {
+        ChatCappedHeight(ceiling: textStyle.scaled(6 * 15 + 16)) {
+            ScrollView(.vertical) {
+                Text(approval.summary).font(textStyle.system(11.5, design: .monospaced)).foregroundStyle(Semantic.ink)
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.raisedSurface))
+    }
+
+    /// A button's words with its existing shortcut beside them.
+    private func answer(_ title: String, _ shortcut: String) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+            Text(shortcut).opacity(0.55)
+        }
+    }
+
+    /// The details as the tool sent them, on the same well as the action.
+    /// Details that fit scroll only down, from the well's leading edge; a
+    /// longer line scrolls sideways too.
     private func detailDisclosure(_ detail: String) -> some View {
         DisclosureGroup(isExpanded: $showDetail) {
-            ScrollView([.vertical, .horizontal]) { PatchText(text: detail).padding(8) }
-                .frame(maxHeight: 220)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Semantic.surface.opacity(0.6)))
+            ChatCappedHeight(ceiling: 220) {
+                ViewThatFits(in: .horizontal) {
+                    ScrollView(.vertical) { PatchText(text: detail, gutter: 8).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading) }
+                    ScrollView([.vertical, .horizontal]) { PatchText(text: detail, gutter: 8).padding(.vertical, 8) }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+            .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.raisedSurface))
+            .clipShape(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous))
         } label: {
             Text("Action details").font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
         }
@@ -1042,49 +1251,62 @@ private struct ApprovalStrip: View {
 
 // MARK: - Composer
 
+/// One card on the reading column: any attachments, the text, then a toolbar
+/// that holds what used to sit around the composer. On the left, attach, the
+/// model with its reasoning effort (a Team's roster in a Team chat) and the
+/// approval mode; on the right, context used, the running turn's clock and
+/// send or stop. In a narrow pane the pills keep their glyphs and drop their
+/// words.
 private struct ChatComposer: View {
-    @Environment(\.displayScale) private var displayScale
     @Environment(\.chatHues) private var hues
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: ChatModel
     @State private var height: CGFloat = 22
+    @State private var focused = false
+    @State private var showingModels = false
     @StateObject private var mentionMenu = ChatMentionMenu()
     /// The workspace waiting on a first-time YOLO confirmation, while shown.
     @State private var yoloWorkspace: String?
     @State private var yoloChatID: String?
 
     var body: some View {
-        VStack(spacing: 5) {
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 6) {
                 if !model.attachments.isEmpty {
                     ChatAttachmentStrip(attachments: model.attachments, remove: model.removeAttachment)
+                        .padding(.horizontal, 4)
                 }
-                HStack(alignment: .bottom, spacing: 8) {
-                    Button { model.chooseAttachments() } label: {
-                        Image(systemName: "plus").font(.system(size: 15, weight: .medium)).foregroundStyle(Semantic.secondaryInk)
-                            .frame(width: 23, height: 24).contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(!editable).help("Attach files or images")
-                        .accessibilityLabel("Attach files or images")
-                    ComposerTextView(text: $model.draft, height: $height, placeholder: placeholder, enabled: editable,
-                                     onSend: { model.send() }, onPasteFiles: { urls in
-                        guard editable else { return false }
-                        model.addAttachments(urls); return true
-                    }, mentions: model.mentionTargets, mentionMenu: mentionMenu)
-                        .frame(height: height)
-                        .accessibilityLabel("Message")
-                    if model.busy {
-                        if !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty { interruptButton }
-                        stopButton
-                    } else { sendButton }
+                ComposerTextView(text: $model.draft, height: $height, placeholder: placeholder, enabled: editable,
+                                 onSend: { model.send() }, onPasteFiles: { urls in
+                    guard editable else { return false }
+                    model.addAttachments(urls); return true
+                }, mentions: model.mentionTargets, mentionMenu: mentionMenu,
+                                 // Focus can change inside a SwiftUI update, where state may not.
+                                 onFocus: { value in DispatchQueue.main.async { focused = value } })
+                    .frame(height: height)
+                    // With the text view's own 5 pt of line padding, the text
+                    // starts under the + glyph's left edge.
+                    .padding(.horizontal, 2)
+                    .accessibilityLabel("Message")
+                ViewThatFits(in: .horizontal) {
+                    toolbar(labels: true)
+                    toolbar(labels: false)
                 }
             }
-            .padding(.leading, 14).padding(.trailing, 7).padding(.vertical, 7)
+            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 8)
             .background(composerSurface)
             .overlay(alignment: .topLeading) {
                 ChatMentionList(menu: mentionMenu, model: model).padding(.leading, 6).alignmentGuide(.top) { $0[.bottom] + 6 }
             }
-            footer
+            // Anything the chat has to say about the last action: a refused
+            // update, an attachment that could not be read. Nothing is drawn
+            // while there is nothing to say.
+            if !model.notice.isEmpty {
+                Text(model.notice).font(HubTheme.Typography.detail).foregroundStyle(Semantic.accentOnSurface)
+                    .textSelection(.enabled).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).help(model.notice)
+            }
         }
-        .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 10)
         .confirmationDialog("Run tools without approval prompts?", isPresented: Binding(
             get: { yoloWorkspace != nil }, set: { if !$0 { yoloWorkspace = nil; yoloChatID = nil } }
         ), titleVisibility: .visible) {
@@ -1102,24 +1324,137 @@ private struct ChatComposer: View {
     }
 
     private var composerSurface: some View {
-        let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.panel, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.composer, style: .continuous)
         return shape.fill(hues.composerFill ?? Semantic.composerFill)
-            .overlay(shape.strokeBorder(
-                yolo ? Semantic.approvalYolo.opacity(0.38) : Semantic.composerRim,
-                lineWidth: 1 / max(displayScale, 1)))
+            .chatElevation()
+            .overlay(shape.strokeBorder(rim, lineWidth: 1))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: focused)
+    }
+
+    /// YOLO is the one mode worth marking on the composer itself: the outline
+    /// takes a faint red, the way TaskWraith tints full access. Otherwise the
+    /// rim is neutral, a step brighter while the text has the keyboard.
+    private var rim: Color {
+        if yolo { return Semantic.approvalYolo.opacity(focused ? 0.55 : 0.38) }
+        return focused ? Semantic.composerRimFocused : Semantic.composerRim
     }
 
     private var editable: Bool { model.connected && model.selectedID != nil }
-    /// YOLO is the one mode worth marking on the composer itself: the outline
-    /// takes a faint red, the way TaskWraith tints full access.
     private var yolo: Bool { model.selectedID != nil && model.approvalMode == "yolo" }
+    private var hasDraft: Bool {
+        !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty
+    }
 
     private var placeholder: String {
         guard model.selectedID != nil else { return "Start a new chat to begin" }
         guard model.connected else { return model.connectionError.isEmpty ? "Connecting…" : "Chat disconnected" }
         if model.team?.enabled == true { return "Message the Team, or @ a member…" }
-        guard let route = model.selectedRoute else { return "Choose a model above" }
+        guard let route = model.selectedRoute else { return "Choose a model below" }
         return "Message " + route.label + "…"
+    }
+
+    // MARK: Toolbar
+
+    private func toolbar(labels: Bool) -> some View {
+        HStack(spacing: 2) {
+            Button { model.chooseAttachments() } label: {
+                Image(systemName: "plus").font(.system(size: 14, weight: .medium)).foregroundStyle(Semantic.secondaryInk)
+                    .frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).modifier(ChatHoverFill()).disabled(!editable)
+            .help("Attach files or images").accessibilityLabel("Attach files or images")
+            if model.selectedID != nil {
+                if model.team?.enabled == true { teamPill(labels) } else { modelPill(labels) }
+            }
+            approvalModeMenu(labels)
+            Spacer(minLength: 8)
+            HStack(spacing: 8) {
+                contextRing
+                ChatTurnTime(model: model)
+                if model.busy {
+                    if hasDraft { interruptButton }
+                    stopButton
+                } else { sendButton }
+            }
+        }
+    }
+
+    /// A toolbar pill's content at one height, so words and glyph-only pills
+    /// line up and the hover wash has room around them.
+    private func pill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 5, content: content).lineLimit(1).padding(.horizontal, 7).frame(height: 26).contentShape(Rectangle())
+    }
+
+    /// The model and its reasoning effort; a click opens the picker. While a
+    /// turn runs, or a branch is changing, the model cannot change but is
+    /// still the one at work, so it shows as a plain label, as the approval
+    /// mode does, rather than as a dimmed control.
+    @ViewBuilder private func modelPill(_ labels: Bool) -> some View {
+        let route = model.selectedRoute
+        let name = route?.label ?? "Choose model"
+        // The account only where the provider has several; then the effort.
+        let details = [route.flatMap { model.hasSeveralAccounts($0.provider) && !$0.accountLabel.isEmpty ? $0.accountLabel : nil },
+                       model.selected.flatMap { $0.effort.isEmpty ? nil : ChatSharedEffort.title($0.effort) }].compactMap { $0 }
+        let locked = model.busy || model.branchBusy
+        let help = route.map { "\(model.providerTitle($0)) · \($0.accountLabel)" } ?? "Choose a model"
+        let label = pill {
+            ChatProviderIcon(presentation: route?.presentation)
+            if labels {
+                Text(name).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink)
+                if !details.isEmpty {
+                    Text(details.joined(separator: " · ")).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                }
+            }
+            if let speed = model.selected?.speed, !speed.isEmpty {
+                ChatSpeedGlyph(speed: speed).foregroundStyle(route?.accent ?? Semantic.secondaryInk)
+                    .accessibilityLabel(speed == "ultrafast" ? "Ultrafast" : "Fast")
+            }
+            if !locked {
+                Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+            }
+        }
+        if locked {
+            label.accessibilityElement(children: .ignore)
+                .accessibilityLabel("Model: " + ([name] + details).joined(separator: ", "))
+                .help(help + ". The model can change once the chat is idle.")
+        } else {
+            Button { showingModels = true; model.refresh() } label: { label }
+                .buttonStyle(.plain).modifier(ChatHoverFill())
+                .popover(isPresented: $showingModels, arrowEdge: .top) {
+                    ChatModelPicker(model: model) { showingModels = false }
+                }
+                .accessibilityLabel("Model").accessibilityValue(([name] + details).joined(separator: ", "))
+                .help(help)
+        }
+    }
+
+    /// A Team chat has no one model to pick: the pill counts the roster and
+    /// opens it in the inspector.
+    private func teamPill(_ labels: Bool) -> some View {
+        Button { model.inspectedAgentID = nil; model.showInspector(.agents) } label: {
+            pill {
+                Image(systemName: "person.3").font(.system(size: 11)).foregroundStyle(Semantic.ink)
+                if labels {
+                    Text("Team · \(model.team?.members.count ?? 0)").font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink)
+                }
+            }
+        }
+        .buttonStyle(.plain).modifier(ChatHoverFill())
+        .accessibilityLabel("Team · \(model.team?.members.count ?? 0)").help("Team members and progress")
+    }
+
+    /// The parent chat's context as a ring, wherever the header shows the
+    /// same figure in numbers. While a Team works each member has a ring of
+    /// its own up there, and this one would speak for none of them.
+    @ViewBuilder private var contextRing: some View {
+        let teamWorking = model.team.map { $0.enabled && (model.busy || $0.status == "working") } ?? false
+        if !teamWorking, let used = model.tokenUsage, let limit = model.contextLimit, limit > 0 {
+            let percent = Int((ChatContextRing.fraction(used: used, limit: limit) * 100).rounded())
+            ChatContextRing(used: used, limit: limit, accent: model.activeAccent, size: 14)
+                .frame(width: 18, height: 26).contentShape(Rectangle())
+                .help("\(percent)% of context used · \(tokenCount(used)) / \(tokenCount(limit))")
+                .accessibilityElement(children: .ignore).accessibilityLabel("Context used: \(percent)%")
+        }
     }
 
     private var sendButton: some View {
@@ -1147,34 +1482,19 @@ private struct ChatComposer: View {
             .help("Interrupt and send this update (Return)").accessibilityLabel("Interrupt and send update")
     }
 
-    /// The approval mode, any notice, and the turn clock. What is running
-    /// belongs to the activity strip above the composer, in a Team and in a
-    /// solo chat alike: a status line here repeated it, and it wrapped and
-    /// unwrapped as each tool started, moving the composer.
-    private var footer: some View {
-        HStack(alignment: .top) {
-            approvalModeMenu
-            if !model.notice.isEmpty {
-                Text(model.notice).font(HubTheme.Typography.detail).foregroundStyle(Semantic.accentOnSurface).textSelection(.enabled)
-            }
-            Spacer(minLength: 8)
-            ChatTurnTime(model: model)
-        }
-        .lineLimit(2).padding(.horizontal, 6).frame(minHeight: 16)
-    }
-
     /// A plain-styled menu, so the label keeps its dot and colour: AppKit's
     /// borderless menu flattens both to label grey. While a turn runs the mode
     /// cannot change, but it is still in force, so it shows as a plain label
-    /// in full colour rather than a dimmed control.
-    @ViewBuilder private var approvalModeMenu: some View {
+    /// in full colour rather than a dimmed control. What is running belongs
+    /// to the activity strip above the composer, never to a status word here.
+    @ViewBuilder private func approvalModeMenu(_ labels: Bool) -> some View {
         let modes = [("manual", "Manual"), ("accept_edits", "Accept Edits"), ("yolo", "YOLO")]
         let title = modes.first { $0.0 == model.approvalMode }?.1 ?? "Manual"
         let accent = ChatApprovalAccent.color(model.approvalMode)
         let help = "Manual asks for edits and commands. Accept Edits allows repository patches and asks for commands. YOLO runs tools without prompts."
-        let label = HStack(spacing: 5) {
+        let label = pill {
             Circle().fill(accent).frame(width: 6, height: 6)
-            Text(title).font(HubTheme.Typography.detail).foregroundStyle(accent)
+            if labels { Text(title).font(HubTheme.Typography.detail).foregroundStyle(accent) }
             if !model.busy {
                 Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(accent.opacity(0.7))
             }
@@ -1193,6 +1513,7 @@ private struct ChatComposer: View {
                 }
             } label: { label }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+            .modifier(ChatHoverFill())
             .disabled(model.selectedID == nil)
             .accessibilityLabel("Approval mode: " + title)
             .help(help)

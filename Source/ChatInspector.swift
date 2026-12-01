@@ -1,6 +1,8 @@
 import AppKit
 import SwiftUI
 
+private typealias Semantic = HubTheme.Semantic
+
 struct ChatInspector: View {
     @ObservedObject var model: ChatModel
     var browserStore: ChatBrowserStore? = nil
@@ -8,25 +10,61 @@ struct ChatInspector: View {
     var openTeamEditor: () -> Void = {}
     var body: some View {
         VStack(spacing: 0) {
-            // The inspector can be 290 pt wide; when every label will not fit,
+            // The inspector can be 260 pt wide; when every label will not fit,
             // only the selected tab keeps its label.
             ChatSharedInspectorTabs(items: ChatInspectorTab.allCases.map {
                 .init(id: $0.rawValue, label: $0.label, title: $0.title, icon: $0.icon, count: $0 == .processes ? model.runningProcessCount : 0)
             }, selected: model.inspectorTab.rawValue, accent: model.activeAccent) {
                 if let tab = ChatInspectorTab(rawValue: $0) { model.inspectorTab = tab }
             }
-            Divider()
+            Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
             switch model.inspectorTab {
             case .changes: ChatChangesPane(model: model)
             case .agents: ChatAgentsPane(model: model, openTeamEditor: openTeamEditor)
             case .side: ChatSidePane(model: model)
             case .processes: ChatProcessesPane(model: model)
             case .browser:
-                if browserInPane { Text("Browser is open in a workspace pane.").font(.caption).foregroundStyle(.secondary).padding() }
+                if browserInPane { ChatInspectorEmpty(icon: "globe", text: "Browser is open in a workspace pane.") }
                 else if let browserStore, let chat = model.selectedID { ChatBrowserPane(chatID: chat, store: browserStore) }
-                else { Text("Choose a chat to open its browser.").font(.caption).foregroundStyle(.secondary).padding() }
+                else { ChatInspectorEmpty(icon: "globe", text: "Choose a chat to open its browser.") }
             }
         }.frame(maxHeight: .infinity, alignment: .top)
+    }
+}
+
+/// A collapsible inspector section's title: a quiet chevron, then the name.
+struct ChatInspectorSectionLabel: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 6) {
+            configuration.icon.font(.system(size: 9, weight: .semibold)).foregroundStyle(Semantic.secondaryInk).frame(width: 10)
+            configuration.title.font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
+        }.contentShape(Rectangle())
+    }
+}
+
+/// An inspector tab with nothing to show: one quiet glyph and one line. A
+/// second, fainter line says what would appear here.
+private struct ChatInspectorEmpty: View {
+    var icon: String
+    var text: String
+    var detail = ""
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 28, weight: .light)).foregroundStyle(.tertiary).accessibilityHidden(true)
+            Text(text).font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk)
+            if !detail.isEmpty { Text(detail).font(.system(size: 11)).foregroundStyle(.tertiary) }
+        }.multilineTextAlignment(.center).padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Loading, as every inspector section says it: a small spinner and the words on one baseline.
+struct ChatInspectorLoading: View {
+    var text: String
+    var body: some View {
+        HStack(spacing: 6) {
+            ChatSharedSpinner(accent: Semantic.secondaryInk, size: 10).accessibilityHidden(true)
+            Text(text).font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk)
+        }
     }
 }
 
@@ -58,36 +96,39 @@ private struct ChatChangesPane: View {
 
     private var changesBody: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(summary)
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk)
                 Spacer()
-                if model.gitChangesLoading { ProgressView().controlSize(.mini) }
-                Button { model.refreshChanges() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.plain).disabled(model.gitChangesLoading).help("Refresh changes").accessibilityLabel("Refresh file changes")
-            }.padding(14)
-            if !model.inspectorNotice.isEmpty { inspectorEmpty(model.inspectorNotice) }
+                // The first read says so in the pane; only a refresh spins here.
+                if model.gitChangesLoading, model.gitChanges != nil { ChatSharedSpinner(accent: Semantic.secondaryInk, size: 10) }
+                Button { model.refreshChanges() } label: { Image(systemName: "arrow.clockwise").font(.system(size: 11)) }
+                    .buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
+                    .disabled(model.gitChangesLoading).help("Refresh changes").accessibilityLabel("Refresh file changes")
+            }.padding(.horizontal, 14).padding(.vertical, 10)
+            if !model.inspectorNotice.isEmpty { ChatInspectorEmpty(icon: "exclamationmark.circle", text: model.inspectorNotice) }
             else if let changes = model.gitChanges {
-                if changes.files.isEmpty && changes.commits.isEmpty { inspectorEmpty("No file changes.") }
+                if changes.files.isEmpty && changes.commits.isEmpty { ChatInspectorEmpty(icon: "plusminus", text: "No file changes.") }
                 else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
                             ForEach(changes.files) { file in
-                                fileDisclosure(id: "work:\(file.path)", path: file.path, oldPath: file.oldPath, added: file.added, deleted: file.deleted, binary: file.binary, diff: file.diff, showAuthor: true)
+                                fileDisclosure(id: "work:\(file.path)", path: file.path, oldPath: file.oldPath, status: file.status, added: file.added, deleted: file.deleted, binary: file.binary, diff: file.diff, showAuthor: true)
                             }
                             if !changes.commits.isEmpty {
                                 Text("Committed this turn")
-                                    .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                                    .padding(.top, changes.files.isEmpty ? 0 : 6)
+                                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+                                    .padding(.top, changes.files.isEmpty ? 0 : 8)
                                 ForEach(changes.commits) { commit in
                                     commitDisclosure(commit)
                                 }
                             }
-                            if changes.truncated { Text("Large changes are truncated.").font(.system(size: 11)).foregroundStyle(.secondary) }
-                        }.padding(.horizontal, 14).padding(.bottom, 14)
+                            if changes.truncated { Text("Large changes are truncated.").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk) }
+                        }.padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 14)
                     }
                 }
-            } else { inspectorEmpty(model.gitChangesLoading ? "Reading changes…" : "Choose a Git workspace.") }
+            } else if model.gitChangesLoading { ChatInspectorLoading(text: "Reading changes…").frame(maxWidth: .infinity, maxHeight: .infinity) }
+            else { ChatInspectorEmpty(icon: "folder", text: "Choose a Git workspace.") }
             Spacer(minLength: 0)
         }
         .task(id: "\(model.selectedID ?? "")|\(model.selected?.workspace ?? "")|\(model.connected)") {
@@ -130,37 +171,44 @@ private struct ChatChangesPane: View {
     @ViewBuilder private func commitDisclosure(_ commit: ChatCommit) -> some View {
         let added = commit.files.reduce(0) { $0 + $1.added }
         let deleted = commit.files.reduce(0) { $0 + $1.deleted }
-        DisclosureGroup(isExpanded: expansion(commit.id)) {
-            if commit.files.isEmpty {
-                Text(commit.truncated ? "File list truncated." : "No files in this commit.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).padding(.vertical, 4)
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(commit.files) { file in
-                        fileDisclosure(id: commit.hash + ":" + file.path, path: file.path, oldPath: file.oldPath, added: file.added, deleted: file.deleted, binary: file.binary, diff: file.diff, showAuthor: false)
+        let open = expansion(commit.id)
+        VStack(alignment: .leading, spacing: 8) {
+            Button { open.wrappedValue.toggle() } label: {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(commit.subject.isEmpty ? String(commit.hash.prefix(7)) : commit.subject)
+                            .font(.system(size: 12, weight: .medium)).foregroundStyle(Semantic.ink).lineLimit(1)
+                        Text(String(commit.hash.prefix(7)) + " · " + commit.author + " · " + commitWhen(commit.time))
+                            .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
                     }
-                }.padding(.top, 4)
-            }
-        } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(commit.subject.isEmpty ? String(commit.hash.prefix(7)) : commit.subject)
-                        .font(.system(size: 11.5)).lineLimit(1)
-                    Text(String(commit.hash.prefix(7)) + " · " + commit.author + " · " + commitWhen(commit.time))
-                        .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    ChatSharedLineCounts(added: added, deleted: deleted, secondary: Semantic.secondaryInk)
+                    Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+                        .rotationEffect(.degrees(open.wrappedValue ? 90 : 0))
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).help(commit.subject).accessibilityValue(open.wrappedValue ? "Expanded" : "Collapsed")
+            if open.wrappedValue {
+                if commit.files.isEmpty {
+                    Text(commit.truncated ? "File list truncated." : "No files in this commit.")
+                        .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(commit.files) { file in
+                            fileDisclosure(id: commit.hash + ":" + file.path, path: file.path, oldPath: file.oldPath, status: file.status, added: file.added, deleted: file.deleted, binary: file.binary, diff: file.diff, showAuthor: false)
+                        }
+                    }.padding(.leading, 10)
                 }
-                Spacer(minLength: 0)
-                Text("+\(added)").foregroundStyle(Color(nsColor: .systemGreen))
-                Text("−\(deleted)").foregroundStyle(Color(nsColor: .systemRed))
-            }.font(.system(size: 10.5, design: .monospaced))
+            }
         }
     }
 
-    @ViewBuilder private func fileDisclosure(id: String, path: String, oldPath: String?, added: Int, deleted: Int, binary: Bool, diff: String, showAuthor: Bool) -> some View {
-        ChatSharedDiffDisclosure(path: path, oldPath: oldPath, added: added, deleted: deleted, binary: binary, diff: diff, expanded: expansion(id)) {
+    @ViewBuilder private func fileDisclosure(id: String, path: String, oldPath: String?, status: String, added: Int, deleted: Int, binary: Bool, diff: String, showAuthor: Bool) -> some View {
+        ChatSharedDiffDisclosure(path: path, oldPath: oldPath, status: status, added: added, deleted: deleted, binary: binary, diff: diff,
+                                 ink: Semantic.ink, secondary: Semantic.secondaryInk, fill: Semantic.cardFill, rim: Semantic.hairline,
+                                 expanded: expansion(id)) {
             if showAuthor, let author = model.fileAuthor(path: path) {
                 ChatProviderIcon(presentation: model.presentation(for: author), size: 12)
-                if !author.name.isEmpty { Text(author.name).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1) }
+                if !author.name.isEmpty { Text(author.name).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1) }
             }
         }
     }
@@ -174,19 +222,21 @@ private struct ChatAgentsPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let selected {
+                let route = model.models.first { $0.route == selected.route && $0.account == selected.account }
                 HStack(spacing: 7) {
-                    Button { model.inspectedAgentID = nil } label: { Image(systemName: "chevron.left") }
-                        .buttonStyle(.plain).help("All subagents").accessibilityLabel("All subagents")
-                    ChatProviderIcon(presentation: model.models.first { $0.route == selected.route && $0.account == selected.account }?.presentation)
-                    Text(selected.label).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    Button { model.inspectedAgentID = nil } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold)).frame(width: 16, height: 20).contentShape(Rectangle())
+                    }.buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk).help("All subagents").accessibilityLabel("All subagents")
+                    ChatProviderIcon(presentation: route?.presentation, size: 16)
+                    Text(selected.label).font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink).lineLimit(1)
                     Spacer(minLength: 0)
-                    if selected.busy { ProgressView().controlSize(.mini) }
-                }.padding(14)
-                Text(selected.task).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(3).padding(.horizontal, 14).padding(.bottom, 8)
+                    if selected.busy { ChatSharedSpinner(accent: route?.accent ?? Semantic.secondaryInk) }
+                }.padding(.horizontal, 14).padding(.vertical, 10)
+                Text(selected.task).font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(3).padding(.horizontal, 14).padding(.bottom, 8)
                 InspectorTranscript(model: model, entries: selected.entries, busy: selected.busy, workspace: selected.workspace, userTitle: "Parent task")
-                if selected.truncated == true { Text("Recent activity shown; full transcript is saved.").font(.system(size: 10)).foregroundStyle(.secondary).padding(.horizontal, 14) }
+                if selected.truncated == true { Text("Recent activity shown; full transcript is saved.").font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 14) }
                 Text(selected.status.capitalized + (selected.readOnly == true ? " · Read only" : "") + (selected.changedFiles.isEmpty ? "" : " · \(selected.changedFiles.count) files changed"))
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary).padding(14)
+                    .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).padding(14)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
@@ -200,23 +250,28 @@ private struct ChatAgentsPane: View {
                             ChatBlackboardFilesSection(model: model, chat: chat)
                         }
                         if !model.agents.isEmpty {
-                        Button { showEarlierTasks.toggle() } label: {
-                            Label("Earlier delegated tasks · \(model.agents.count)", systemImage: showEarlierTasks ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
-                        }.buttonStyle(.plain).padding(8).accessibilityValue(showEarlierTasks ? "Expanded" : "Collapsed")
+                        Divider().padding(.horizontal, 14)
+                        HStack(spacing: 6) {
+                            Button { showEarlierTasks.toggle() } label: {
+                                Label("Earlier delegated tasks", systemImage: showEarlierTasks ? "chevron.down" : "chevron.right")
+                            }.buttonStyle(.plain).labelStyle(ChatInspectorSectionLabel()).accessibilityValue(showEarlierTasks ? "Expanded" : "Collapsed")
+                            Text("\(model.agents.count)").font(.system(size: 10.5)).monospacedDigit().foregroundStyle(Semantic.secondaryInk)
+                            Spacer(minLength: 0)
+                        }.padding(.horizontal, 14).padding(.top, 14).padding(.bottom, showEarlierTasks ? 4 : 14)
                         if showEarlierTasks { ForEach(model.agents) { agent in
+                            let route = model.models.first { $0.route == agent.route && $0.account == agent.account }
                             Button { model.inspectedAgentID = agent.id } label: {
                                 HStack(alignment: .top, spacing: 8) {
-                                    ChatProviderIcon(presentation: model.models.first { $0.route == agent.route && $0.account == agent.account }?.presentation)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(agent.label).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
-                                        Text(agent.task).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
-                                        Text(agent.status.capitalized).font(.system(size: 10)).foregroundStyle(.secondary)
+                                    ChatProviderIcon(presentation: route?.presentation, size: 16)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(agent.label).font(.system(size: 12, weight: .semibold)).foregroundStyle(Semantic.ink).lineLimit(1)
+                                        Text(agent.task).font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(2).multilineTextAlignment(.leading)
+                                        Text(agent.status.capitalized).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk)
                                     }
                                     Spacer(minLength: 0)
-                                    if agent.busy { ProgressView().controlSize(.mini).accessibilityHidden(true) }
-                                    else { Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary) }
-                                }.padding(8).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                    if agent.busy { ChatSharedSpinner(accent: route?.accent ?? Semantic.secondaryInk).accessibilityHidden(true) }
+                                    else { Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk).frame(height: 16) }
+                                }.padding(.horizontal, 14).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                         } }
                         }
@@ -282,13 +337,14 @@ private struct ChatSidePane: View {
                     .font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(3).padding(12)
             } else {
                 Spacer()
-                Text("A side conversation from this point.").font(.system(size: 12)).foregroundStyle(.secondary)
-                Text("Temporary · Read only").font(.system(size: 10.5)).foregroundStyle(.tertiary).padding(.top, 5)
+                Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 28, weight: .light)).foregroundStyle(.tertiary).accessibilityHidden(true)
+                Text("A side conversation from this point.").font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk).padding(.top, 8)
+                Text("Temporary · Read only").font(.system(size: 11)).foregroundStyle(.tertiary).padding(.top, 4)
                 Button("Fork conversation") {
                     if let route { model.openSideChat(choice: route.id, effort: effort ?? "") }
                 }.controlSize(.small).disabled(route == nil || model.sideOpening || !model.connected || model.selectedID == nil || model.branchBusy).padding(.top, 12)
-                if model.sideOpening { ProgressView().controlSize(.small).padding(10) }
-                if !model.sideNotice.isEmpty { Text(model.sideNotice).font(.system(size: 11)).foregroundStyle(.secondary).padding(12) }
+                if model.sideOpening { ChatInspectorLoading(text: "Opening…").padding(10) }
+                if !model.sideNotice.isEmpty { Text(model.sideNotice).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).multilineTextAlignment(.center).padding(12) }
                 Spacer()
             }
         }
@@ -355,14 +411,17 @@ private struct InspectorBottomKey: PreferenceKey {
 
 /// Parallel activity lives with its originating tool call. These quiet links
 /// reuse the existing inspector; they never create another composer or tab.
+/// They sit in the transcript column, so they follow its reading zoom.
 struct ChatParallelLanes: View {
     @ObservedObject var model: ChatModel
     var agentIDs: [String]
+    @Environment(\.chatTextStyle) private var textStyle
     private var agents: [ChatAgent] {
         agentIDs.compactMap { id in model.agents.first { $0.id == id } }
     }
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 125), alignment: .topLeading)], alignment: .leading, spacing: 9) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: textStyle.scaled(180)), alignment: .topLeading)], alignment: .leading,
+                  spacing: textStyle.scaled(9)) {
             ForEach(agents) { agent in lane(agent) }
         }
     }
@@ -371,28 +430,23 @@ struct ChatParallelLanes: View {
         return Button {
             model.inspectedAgentID = agent.id; model.showInspector(.agents)
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: textStyle.scaled(3)) {
                 HStack(spacing: 5) {
-                    ChatProviderIcon(presentation: route?.presentation, size: 12)
-                    Text(agent.label).font(.system(size: 10.5, weight: .medium)).lineLimit(1)
+                    ChatProviderIcon(presentation: route?.presentation, size: textStyle.scaled(13))
+                    Text(agent.label).font(textStyle.system(11.5, weight: .semibold)).foregroundStyle(Semantic.ink).lineLimit(1)
                     Spacer(minLength: 0)
-                    activity(agent)
+                    activity(agent, accent: route?.accent ?? Semantic.secondaryInk)
                 }
-                Text(agent.task).font(.system(size: 11.5)).lineLimit(2).foregroundStyle(.secondary)
+                Text(agent.task).font(textStyle.system(11.5)).lineLimit(2).foregroundStyle(Semantic.secondaryInk)
             }
             .padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }.buttonStyle(.plain).help(agent.task + " · " + agent.status + " · Read only")
             .accessibilityLabel(agent.label + ": " + agent.task + ", " + agent.status)
     }
-    @ViewBuilder private func activity(_ agent: ChatAgent) -> some View {
-        if agent.busy { ProgressView().controlSize(.mini).accessibilityHidden(true) }
+    @ViewBuilder private func activity(_ agent: ChatAgent, accent: Color) -> some View {
+        if agent.busy { ChatSharedSpinner(accent: accent, size: 10).accessibilityHidden(true) }
         else { Image(systemName: agent.status == "ready" ? "checkmark" : "exclamationmark.circle").font(.system(size: 10)).foregroundStyle(.secondary) }
     }
-}
-
-private func inspectorEmpty(_ text: String) -> some View {
-    Text(text).font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-        .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
 }
 
 /// Commands agents left running between turns. The worker owns the processes
@@ -406,38 +460,35 @@ private struct ChatProcessesPane: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Text(model.processes.isEmpty ? "Background Processes" : "\(running.count) running · \(finished.count) finished")
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Semantic.secondaryInk)
                 Spacer()
-                Button { model.clearFinishedProcesses() } label: { Image(systemName: "trash") }
+                Button { model.clearFinishedProcesses() } label: { Image(systemName: "trash").font(.system(size: 11)) }
                     .buttonStyle(.plain).disabled(finished.isEmpty || !model.connected)
                     .help("Clear finished processes").accessibilityLabel("Clear finished processes")
-                Button { model.refreshProcesses(userInitiated: true) } label: { Image(systemName: "arrow.clockwise") }
+                Button { model.refreshProcesses(userInitiated: true) } label: { Image(systemName: "arrow.clockwise").font(.system(size: 11)) }
                     .buttonStyle(.plain).disabled(!model.connected).help("Refresh processes").accessibilityLabel("Refresh background processes")
-            }.padding(14)
+            }.foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 14).padding(.vertical, 10)
             if !model.processesNotice.isEmpty {
-                Text(model.processesNotice).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(3)
+                Text(model.processesNotice).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).lineLimit(3)
                     .padding(.horizontal, 14).padding(.bottom, 8)
             }
             if model.processes.isEmpty {
-                VStack(spacing: 6) {
-                    Text("No background processes.").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Text("When an agent starts a server, watcher or long job in the background, it appears here.")
-                        .font(.system(size: 10.5)).foregroundStyle(.tertiary)
-                }.multilineTextAlignment(.center).padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+                ChatInspectorEmpty(icon: "terminal", text: "No background processes.",
+                                   detail: "When an agent starts a server, watcher or long job in the background, it appears here.")
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         ForEach(running) { row($0) }
                         if !finished.isEmpty {
-                            Text("Finished").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
-                                .padding(.top, running.isEmpty ? 0 : 6).accessibilityAddTraits(.isHeader)
+                            Text("Finished").font(.system(size: 11, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+                                .padding(.top, running.isEmpty ? 0 : 8).accessibilityAddTraits(.isHeader)
                         }
                         ForEach(finished) { row($0) }
-                    }.padding(.horizontal, 14).padding(.bottom, 14)
+                    }.padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 14)
                 }
             }
             Text("Background processes keep running between turns. They stop when you stop them here, delete this chat or quit Provider Hub.")
-                .font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(14)
+                .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).fixedSize(horizontal: false, vertical: true).padding(14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task(id: model.selectedID) { expanded = []; model.refreshProcesses() }
@@ -460,28 +511,25 @@ private struct ChatProcessesPane: View {
         let route = route(process)
         let owner = process.owner.isEmpty ? route?.label ?? "Agent" : process.owner
         return ChatSharedProcessRow(owner: owner, command: process.command, canStop: process.status == "running", stopDisabled: !model.connected,
+            fill: Semantic.cardFill, rim: Semantic.hairline,
             expanded: Binding(get: { expanded.contains(process.id) }, set: { value in
                 if value { expanded.insert(process.id) } else { expanded.remove(process.id) }
-            }), stop: { model.stopProcess(process.id) }, mark: { ChatProviderIcon(presentation: route?.presentation) },
-            status: { status(process, accent: route?.accent ?? model.activeAccent) }, detail: { detail(process) })
+            }), stop: { model.stopProcess(process.id) }, mark: { ChatProviderIcon(presentation: route?.presentation, size: 16) },
+            status: { status(process) }, detail: { detail(process) })
     }
-    @ViewBuilder private func status(_ process: ChatProcess, accent: Color) -> some View {
+    /// Running wears a green dot and its clock; a failure wears the red triangle and its exit code.
+    @ViewBuilder private func status(_ process: ChatProcess) -> some View {
         switch process.status {
         case "running":
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                HStack(spacing: 4) {
-                    Circle().fill(accent).frame(width: 6, height: 6).accessibilityHidden(true)
-                    Text(process.statusText(now: context.date)).foregroundStyle(.secondary)
-                }
-            }.font(.system(size: 10.5)).monospacedDigit().lineLimit(1).fixedSize()
+                ChatSharedStatusChip(label: process.statusText(now: context.date), mark: .dot, tone: ChatSharedPatchText.added, quiet: true,
+                                     ink: Semantic.ink, secondary: Semantic.secondaryInk)
+            }
         case "stopping":
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 10, height: 10).accessibilityHidden(true)
-                Text(process.statusText()).foregroundStyle(.secondary)
-            }.font(.system(size: 10.5)).lineLimit(1).fixedSize()
+            ChatSharedStatusChip(label: process.statusText(), mark: .spinner, ink: Semantic.ink, secondary: Semantic.secondaryInk)
         default:
-            Text(process.statusText()).font(.system(size: 10.5)).monospacedDigit().lineLimit(1).fixedSize()
-                .foregroundStyle(process.failed ? Color(nsColor: .systemRed) : .secondary)
+            ChatSharedStatusChip(label: process.statusText(), mark: process.failed ? .warning : .none,
+                                 tone: process.failed ? Semantic.contextCritical : nil, ink: Semantic.ink, secondary: Semantic.secondaryInk)
                 .help(stoppedHelp(process))
         }
     }
@@ -494,17 +542,19 @@ private struct ChatProcessesPane: View {
         }
     }
     private func detail(_ process: ChatProcess) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             Text("PID \(process.pid) · " + (process.workspace as NSString).abbreviatingWithTildeInPath)
-                .font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(process.workspace)
-            if process.truncated { Text("Earlier output not shown.").font(.system(size: 10.5)).foregroundStyle(.secondary) }
+                .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle).help(process.workspace)
+            if process.truncated { Text("Earlier output not shown.").font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk) }
+            // A code well in the window's own appearance, one step inside the card's corner.
             ScrollView {
                 Text(process.output.isEmpty ? (process.running ? "(no output yet)" : "(no output)") : process.output)
-                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Color.white.opacity(process.output.isEmpty ? 0.5 : 0.88))
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(process.output.isEmpty ? Semantic.secondaryInk : Semantic.ink)
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(10)
             }.defaultScrollAnchor(.bottom)
                 .frame(minHeight: 44, maxHeight: 220)
-                .background(Color.black.opacity(0.88), in: RoundedRectangle(cornerRadius: 6))
+                .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.cardFill))
+                .overlay(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).strokeBorder(Semantic.hairline, lineWidth: 0.5))
                 .accessibilityLabel("Output")
         }
     }
