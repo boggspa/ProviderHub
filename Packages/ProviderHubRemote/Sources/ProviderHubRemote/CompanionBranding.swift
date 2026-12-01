@@ -102,6 +102,45 @@ struct CompanionProviderMark: View {
     }
 }
 
+/// Provider Hub's own mark: the app icon's ghost and fan-out glyph on its
+/// tile, drawn from the icon's vector paths (Source/AppIcon.svg, in the
+/// tile's 848-unit space) so it is sharp at any size.
+struct CompanionBrandMark: View {
+    var size: CGFloat = 72
+
+    private static let ghost = ChatToolGlyph.svg(["M56 30H80L92 36L98 48V84H92L86 90L80 84L74 96L68 84L56 96L50 84H38V48L44 36Z",
+        "M50 84V104", "M68 84V104", "M86 90V104", "M51 54H61V68H51Z", "M75 54H85V68H75Z"])
+        .applying(CGAffineTransform(a: 7.45, b: 0, c: 0, d: 7.45, tx: -106, ty: -96))
+    private static let hub = CGAffineTransform(a: 0.5833, b: 0, c: 0, d: 0.5833, tx: 463, ty: 453)
+    private static let spokes = ChatToolGlyph.svg(["M300 246V138M346 272l94-54M346 328l94 54M300 354v108M254 328l-94 54M254 272l-94-54"],
+        circles: [(300, 300, 54)]).applying(hub)
+    private static let nodes = ChatToolGlyph.svg(["M214 214c48-48 124-48 172 0"],
+        circles: [(300, 104, 34), (476, 198, 34), (476, 402, 34), (300, 496, 34), (124, 402, 34), (124, 198, 34)]).applying(hub)
+
+    var body: some View {
+        Canvas { context, canvas in
+            context.scaleBy(x: canvas.width / 848, y: canvas.height / 848)
+            let shades = ["#30333B", "#20232A", "#14171E", "#493323", "#20232B"].map(CompanionTheme.accent)
+            let accent = CompanionTheme.accent("#FFB276"), badge = CGRect(x: 480, y: 470, width: 316, height: 316)
+            context.fill(Path(roundedRect: CGRect(x: 0, y: 0, width: 848, height: 848), cornerRadius: 198, style: .continuous),
+                with: .linearGradient(Gradient(stops: [.init(color: shades[0], location: 0), .init(color: shades[1], location: 0.54), .init(color: shades[2], location: 1)]),
+                                      startPoint: .zero, endPoint: CGPoint(x: 721, y: 848)))
+            context.stroke(Path(roundedRect: CGRect(x: 2, y: 2, width: 844, height: 844), cornerRadius: 196, style: .continuous),
+                with: .color(.white.opacity(0.14)), lineWidth: 3)
+            // The ghost keeps clear of the badge that overlaps its corner.
+            var behind = context
+            behind.clip(to: Path(ellipseIn: badge.insetBy(dx: -11, dy: -11)), options: .inverse)
+            behind.stroke(Self.ghost, with: .color(CompanionTheme.accent("#EDF3FA")), style: StrokeStyle(lineWidth: 24.2, lineCap: .round, lineJoin: .round))
+            context.fill(Path(ellipseIn: badge), with: .linearGradient(Gradient(colors: [shades[3], shades[4]]),
+                startPoint: badge.origin, endPoint: CGPoint(x: badge.minX + 253, y: badge.maxY)))
+            context.stroke(Path(ellipseIn: badge.insetBy(dx: 1.5, dy: 1.5)), with: .color(accent.opacity(0.28)), lineWidth: 2)
+            context.stroke(Self.spokes, with: .color(accent), style: StrokeStyle(lineWidth: 16.9, lineCap: .round, lineJoin: .round))
+            context.stroke(Self.nodes, with: .color(accent), style: StrokeStyle(lineWidth: 14, lineCap: .round, lineJoin: .round))
+        }.frame(width: size, height: size)
+            .accessibilityElement().accessibilityLabel("Provider Hub").accessibilityAddTraits(.isImage)
+    }
+}
+
 extension RemoteValue {
     var number: Double? { if case .number(let value) = self { return value }; return nil }
 }

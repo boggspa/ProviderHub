@@ -52,6 +52,16 @@ final class MentionTests: XCTestCase {
         XCTAssertEqual(tinted, ["@Sol"])
     }
 
+    /// Members' words interleave in a Team's transcript, so there the bubble
+    /// says who wrote it. A solo chat's bubble is only the message.
+    func testTheBubbleCarriesItsSpeakerLabelOnlyWhenGivenOne() {
+        func bubble(_ title: String?) -> String {
+            String(CompanionMentions.labelled(title: title, text: "@Sol go", mentions: [], accent: { _ in .red }, size: 13).characters)
+        }
+        XCTAssertEqual(bubble(nil), "@Sol go")
+        XCTAssertEqual(bubble("You"), "User: @Sol go")
+    }
+
     /// Uploads await the Mac several times, long enough for the Team to change.
     /// The send must carry the chips resolved when Send was pressed, so a
     /// rename makes the Mac refuse a stale tag instead of the phone dropping

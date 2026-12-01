@@ -26,7 +26,14 @@ struct CompanionMentionField: View {
 /// ceiling, as the vertical `TextField` it replaced did.
 enum MentionFieldHeight {
     static let minimum: CGFloat = 36
-    static let maximum: CGFloat = 140
+    /// Six lines of the body size, at whatever size the reader has set.
+    static var maximum: CGFloat {
+        #if os(iOS)
+        UIFontMetrics(forTextStyle: .body).scaledValue(for: 140)
+        #else
+        140
+        #endif
+    }
 
     static func clamp(_ fitted: CGFloat) -> CGFloat { min(max(fitted.rounded(.up), minimum), maximum) }
 }
@@ -255,6 +262,7 @@ struct MentionTextEditor: UIViewRepresentable {
         }
         context.coordinator.view = view
         menu.choose = { [weak coord = context.coordinator] target in coord?.accept(target, in: coord?.view) }
+        menu.begin = { [weak coord = context.coordinator] in coord?.beginTag() }
         return view
     }
 
@@ -278,6 +286,7 @@ struct MentionTextEditor: UIViewRepresentable {
             menu?.move(step); return true
         }
         menu.choose = { [weak coord = context.coordinator] target in coord?.accept(target, in: coord?.view) }
+        menu.begin = { [weak coord = context.coordinator] in coord?.beginTag() }
         context.coordinator.apply(view)
     }
 
@@ -328,6 +337,16 @@ struct MentionTextEditor: UIViewRepresentable {
             let selection = view.selectedRange
             let caret = selection.length == 0 && view.isEditable && view.markedTextRange == nil ? selection.location : nil
             parent.menu.update(text: view.text, caret: caret, members: parent.mentions)
+        }
+
+        /// The composer's @ button: an @ where a tag can start, typed as the
+        /// keyboard would type it, so the member list opens on it.
+        func beginTag() {
+            guard let view, view.isEditable else { return }
+            view.becomeFirstResponder()
+            let caret = view.selectedRange.location, string = view.text as NSString
+            let opens = caret == 0 || caret > string.length || [0x20, 0x09, 0x0A].contains(string.character(at: caret - 1))
+            view.insertText(opens ? "@" : " @")
         }
 
         func accept(_ target: CompanionMentionTarget, in view: UITextView?) {
@@ -388,6 +407,7 @@ struct MentionTextEditor: NSViewRepresentable {
         scroll.documentView = view
         context.coordinator.view = view
         menu.choose = { [weak coord = context.coordinator] target in coord?.accept(target) }
+        menu.begin = { [weak coord = context.coordinator] in coord?.beginTag() }
         return scroll
     }
 
@@ -408,6 +428,7 @@ struct MentionTextEditor: NSViewRepresentable {
         view.placeholder = placeholder
         view.isEditable = enabled
         menu.choose = { [weak coord = context.coordinator] target in coord?.accept(target) }
+        menu.begin = { [weak coord = context.coordinator] in coord?.beginTag() }
         context.coordinator.apply(view)
     }
 
@@ -460,6 +481,14 @@ struct MentionTextEditor: NSViewRepresentable {
             let selection = view.selectedRange()
             let caret = selection.length == 0 && view.isEditable && !view.hasMarkedText() ? selection.location : nil
             parent.menu.update(text: view.string, caret: caret, members: parent.mentions)
+        }
+
+        func beginTag() {
+            guard let view, view.isEditable else { return }
+            view.window?.makeFirstResponder(view)
+            let caret = view.selectedRange().location, string = view.string as NSString
+            let opens = caret == 0 || caret > string.length || [0x20, 0x09, 0x0A].contains(string.character(at: caret - 1))
+            view.insertText(opens ? "@" : " @", replacementRange: view.selectedRange())
         }
 
         func accept(_ target: CompanionMentionTarget) {

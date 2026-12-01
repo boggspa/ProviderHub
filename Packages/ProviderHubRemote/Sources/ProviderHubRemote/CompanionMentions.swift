@@ -83,13 +83,16 @@ enum CompanionMentions {
         return marked
     }
 
-    /// The user's bubble: a bold speaker label, then the message with its chips.
-    static func labelled(title: String, text: String, mentions: [CompanionMentionChip], accent: (String) -> Color, size: CGFloat) -> AttributedString {
+    /// The user's bubble: the message with its chips, after a bold speaker
+    /// label where one is given. A solo chat gives none, since nothing there
+    /// interleaves with the user's words.
+    static func labelled(title: String?, text: String, mentions: [CompanionMentionChip], accent: (String) -> Color, size: CGFloat) -> AttributedString {
+        let message = marked(text, mentions: mentions, accent: accent, size: size)
+        guard let title else { return message }
         var label = AttributedString(title == "You" ? "User:" : title + ":")
         label.inlinePresentationIntent = .stronglyEmphasized
         label.font = .system(size: size, weight: .bold)
-        guard !text.isEmpty else { return label }
-        return label + AttributedString(" ") + marked(text, mentions: mentions, accent: accent, size: size)
+        return text.isEmpty ? label : label + AttributedString(" ") + message
     }
 
     static func display(_ range: NSRange, in string: NSString) -> NSRange {
@@ -255,6 +258,8 @@ final class CompanionMentionMenu: ObservableObject {
     }
     @Published private(set) var state: State?
     var choose: ((CompanionMentionTarget) -> Void)?
+    /// Starts a tag at the caret, for the composer's @ button.
+    var begin: (() -> Void)?
     private var closedAt: Int?
 
     var current: CompanionMentionTarget? { state.map { $0.candidates[$0.selected] } }
@@ -320,21 +325,21 @@ struct CompanionMentionList: View {
         let brand = CompanionBranding.presentation(route: target.route, label: target.label, models: models)
         return Button { menu.choose?(target) } label: {
             HStack(spacing: 8) {
-                CompanionProviderMark(presentation: brand, size: 15)
-                Text(target.name).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(CompanionTheme.ink)
-                Text(brand.label.isEmpty ? target.route : brand.label).font(.system(size: 11.5)).foregroundStyle(CompanionTheme.secondary)
+                CompanionProviderMark(presentation: brand, size: 16)
+                Text(target.name).font(.subheadline.weight(.semibold)).foregroundStyle(CompanionTheme.ink)
+                Text(brand.label.isEmpty ? target.route : brand.label).font(.footnote).foregroundStyle(CompanionTheme.secondary)
                 Spacer(minLength: 8)
                 if selected {
                     Image(systemName: "return").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(CompanionTheme.secondary)
                 }
             }
             .lineLimit(1)
-            .padding(.horizontal, 8).frame(height: 28)
+            .padding(.horizontal, 10).frame(minHeight: 40)
             .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(selected ? CompanionMentionStyle.fill(brand.accent) : .clear))
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain).companionHover(cornerRadius: 7)
         .onHover { if $0 { menu.select(index) } }
         .accessibilityLabel("Address " + target.name + ", " + (brand.label.isEmpty ? target.route : brand.label))
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -346,9 +351,11 @@ struct CompanionMentionText: View {
     var mentions: [CompanionMentionChip]
     var models: [RemoteValue]
     var size: CGFloat
+    /// Whether the bubble opens with its speaker label: only in a Team's transcript.
+    var labelled = true
 
     var body: some View {
-        ChatSharedHexText(text: CompanionMentions.labelled(title: "You", text: text, mentions: mentions, accent: accent, size: size), size: size)
+        ChatSharedHexText(text: CompanionMentions.labelled(title: labelled ? "You" : nil, text: text, mentions: mentions, accent: accent, size: size), size: size)
     }
 
     private func accent(_ route: String) -> Color {

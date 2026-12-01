@@ -177,7 +177,7 @@ struct CompanionNewChat: View {
                     Text("The new chat starts with Manual approvals. Execution and files stay on your Mac.").font(.caption)
                 }
                 if !model.extendedControlsAvailable { Text("Update the Mac host to enable creating chats remotely.") }
-                if !notice.isEmpty { Text(notice).foregroundStyle(.red) }
+                if !notice.isEmpty { Text(notice).foregroundStyle(CompanionTheme.yolo) }
             }
             .navigationTitle("New chat")
             .toolbar {

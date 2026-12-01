@@ -62,13 +62,10 @@ struct CompanionRoutePicker: View {
                 }) { row, connection, size in
                     CompanionProviderMark(presentation: connection ? row.connectionPresentation : row.presentation, size: size)
                 }
-                .navigationTitle("Models")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
+                .navigationTitle("Models").companionInlineTitle()
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
         }
-        .presentationDetents([.height(500), .large])
+        .presentationDetents([.height(500), .large]).presentationDragIndicator(.visible)
         .onAppear { owner = model.selectedChatID }
     }
 }

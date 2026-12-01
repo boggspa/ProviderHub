@@ -1,22 +1,14 @@
 import SwiftUI
 
-/// The Mac footer's turn clock. A one-second refresh scoped to this label,
-/// never the transcript; it reads 00:00 between turns, as on the Mac.
+/// The Mac footer's turn clock, shown beside the stop button while a turn
+/// runs. A one-second refresh scoped to this label, never the transcript.
 struct CompanionTurnTime: View {
-    var startedAt: Date?
+    var startedAt: Date
     var body: some View {
-        Group {
-            if let startedAt {
-                TimelineView(.periodic(from: .now, by: 1)) { context in value(context.date.timeIntervalSince(startedAt)) }
-            } else { value(0) }
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let code = Self.timecode(context.date.timeIntervalSince(startedAt))
+            Text(code).monospacedDigit().fixedSize().accessibilityLabel("Turn time " + code)
         }.foregroundStyle(CompanionTheme.secondary)
-    }
-    private func value(_ elapsed: TimeInterval) -> some View {
-        let code = Self.timecode(elapsed)
-        return HStack(spacing: 6) {
-            Text("Turn time")
-            Text(code).monospacedDigit()
-        }.fixedSize().accessibilityElement(children: .ignore).accessibilityLabel("Turn time " + code)
     }
     static func timecode(_ elapsed: TimeInterval) -> String {
         let seconds = Int(min(max(0, elapsed), Double(Int.max / 2)))

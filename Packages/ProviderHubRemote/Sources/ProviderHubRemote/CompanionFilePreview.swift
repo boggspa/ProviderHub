@@ -79,7 +79,7 @@ struct CompanionFileTile: View {
                 }.frame(width: 108, height: 64).clipShape(RoundedRectangle(cornerRadius: 5))
                 Text(file["name"].text).font(.system(size: 10.5)).lineLimit(1).truncationMode(.middle)
                 Text(file["authorName"].text + " · " + ByteCountFormatter.string(fromByteCount: Int64(file["size"].int), countStyle: .file)).font(.system(size: 9.5)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
-                if !notice.isEmpty { Text(notice).font(.caption2).foregroundStyle(.red).lineLimit(2) }
+                if !notice.isEmpty { Text(notice).font(.caption2).foregroundStyle(CompanionTheme.yolo).lineLimit(2) }
             }.frame(width: 108).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(loading).accessibilityLabel("Preview " + file["name"].text)
         .task(id: chat + file["id"].text) {

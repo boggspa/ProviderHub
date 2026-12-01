@@ -22,32 +22,33 @@ import SwiftUI
     private var complete: Bool { question.questions.allSatisfy { !(drafts.answers[question.id]?[$0.id] ?? []).isEmpty } }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "questionmark.bubble").foregroundStyle(accent)
                 Text(question.asker + (pending ? " asks" : " asked")).font(.caption.weight(.semibold))
-                Spacer(minLength: 0)
+                Spacer(minLength: 8)
+                Text(pending ? (question.mode == "wait" ? "Waiting for you" : "Answer when ready") :
+                        question.status == "answered" ? "Answered" : question.status == "dismissed" ? "Dismissed · no answer sent" : "Cancelled · no answer sent")
+                    .font(.caption2).foregroundStyle(CompanionTheme.secondary)
             }
             ForEach(question.questions) { item in
                 VStack(alignment: .leading, spacing: 8) {
                     if !item.header.isEmpty { Text(item.header).font(.caption2.weight(.semibold)).foregroundStyle(accent) }
-                    Text(item.question).font(.callout).textSelection(.enabled)
+                    Text(item.question).font(.subheadline).textSelection(.enabled)
                     if pending { controls(item).disabled(!enabled) }
                     else if let values = question.answers[item.id], !values.isEmpty {
-                        Label(values.joined(separator: "; "), systemImage: "checkmark").font(.callout.weight(.medium)).foregroundStyle(accent)
+                        Label(values.joined(separator: "; "), systemImage: "checkmark").font(.subheadline.weight(.medium)).foregroundStyle(accent)
                     }
                 }
             }
             if pending {
                 HStack {
                     Button("Dismiss") { answer([:], true) }.buttonStyle(.plain).foregroundStyle(CompanionTheme.secondary)
+                        .padding(.vertical, 10).contentShape(Rectangle()).padding(.vertical, -10)
                     Spacer()
                     Button("Send answer") { answer(drafts.answers[question.id] ?? [:], false) }
-                        .buttonStyle(.borderedProminent).tint(accent).disabled(!complete)
-                }.font(.caption).disabled(!enabled)
+                        .fontWeight(.semibold).buttonStyle(.borderedProminent).tint(accent).disabled(!complete)
+                }.font(.subheadline).disabled(!enabled)
             }
-            Text(pending ? (question.mode == "wait" ? "Waiting for you" : "Answer when ready") :
-                    question.status == "answered" ? "Answered" : question.status == "dismissed" ? "Dismissed · no answer sent" : "Cancelled · no answer sent")
-                .font(.caption2).foregroundStyle(CompanionTheme.secondary)
         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
             .companionCard(cornerRadius: CompanionTheme.panelRadius, accent: accent)
             .onChange(of: question.status) { _, value in if value != "pending" { drafts.clear(question.id) } }
@@ -61,9 +62,12 @@ import SwiftUI
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 drafts.answers[question.id, default: [:]][item.id] = trimmed.isEmpty ? [] : [trimmed]
             }), axis: .vertical).lineLimit(2...6).textFieldStyle(.plain).padding(10)
-                .background(CompanionTheme.raised, in: RoundedRectangle(cornerRadius: 8)).accessibilityLabel("Your answer to " + item.question)
+                .background(CompanionTheme.raised, in: RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous))
+                .accessibilityLabel("Your answer to " + item.question)
             if !item.options.isEmpty {
-                Button("Back to options") { drafts.custom.remove(key); drafts.answers[question.id, default: [:]][item.id] = [] }.font(.caption)
+                Button("Back to options") { drafts.custom.remove(key); drafts.answers[question.id, default: [:]][item.id] = [] }
+                    .buttonStyle(.plain).font(.footnote).foregroundStyle(CompanionTheme.secondary)
+                    .padding(.leading, 12).padding(.vertical, 10).contentShape(Rectangle()).padding(.vertical, -6)
             }
         } else {
             ForEach(item.options) { option in
@@ -74,18 +78,24 @@ import SwiftUI
                         if selected { values.removeAll { $0 == option.label } } else { values.append(option.label) }
                     } else { values = [option.label] }
                     drafts.answers[question.id, default: [:]][item.id] = values
+                    CompanionHaptic.selection.play()
                 } label: {
-                    HStack(alignment: .top, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Image(systemName: item.multiSelect ? (selected ? "checkmark.square.fill" : "square") : (selected ? "largecircle.fill.circle" : "circle"))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(option.label).font(.callout.weight(.medium))
-                            if !option.description.isEmpty { Text(option.description).font(.caption).foregroundStyle(CompanionTheme.secondary) }
+                            .foregroundStyle(selected ? accent : CompanionTheme.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(option.label).font(.subheadline.weight(.medium))
+                            if !option.description.isEmpty { Text(option.description).font(.footnote).foregroundStyle(CompanionTheme.secondary) }
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.padding(8).background(selected ? accent.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain).foregroundStyle(selected ? accent : CompanionTheme.ink)
-                    .accessibilityLabel(option.label + (selected ? ", selected" : ""))
+                    }.padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 44)
+                        .background(selected ? accent.opacity(0.12) : CompanionTheme.raised, in: RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).companionHover(cornerRadius: CompanionTheme.blockRadius)
+                    .accessibilityLabel(option.label + (selected ? ", selected" : "")).accessibilityHint(option.description)
             }
-            Button("Other…") { drafts.custom.insert(key); drafts.answers[question.id, default: [:]][item.id] = [] }.font(.caption).tint(accent)
+            Button("Other…") { drafts.custom.insert(key); drafts.answers[question.id, default: [:]][item.id] = [] }
+                .buttonStyle(.plain).font(.footnote).foregroundStyle(accent)
+                .padding(.leading, 12).padding(.vertical, 10).contentShape(Rectangle()).padding(.vertical, -6)
         }
     }
 }

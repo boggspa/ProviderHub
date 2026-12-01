@@ -74,7 +74,7 @@ struct CompanionBlackboardSummary: View {
                     }
                 }.disabled(posting || bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bodyText.utf8.count > 1500)
             }.buttonStyle(.plain).font(.system(size: 11))
-            if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.red) }
+            if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(CompanionTheme.yolo) }
         }.task(id: model.selectedChatID) { model.control("blackboard") }
     }
 }

@@ -50,14 +50,14 @@ struct CompanionInspector: View {
                     .foregroundStyle(tab == .agents ? CompanionTheme.ink : CompanionTheme.secondary)
                 Spacer()
                 if model.extendedControlsAvailable {
-                    Button { blackboard = true } label: { Image(systemName: "pin").frame(width: 32, height: 32) }
-                        .buttonStyle(.plain).accessibilityLabel("Open Blackboard")
+                    Button { blackboard = true } label: { headerGlyph("pin") }
+                        .buttonStyle(.plain).companionHover().accessibilityLabel("Open Blackboard")
                 }
                 if tab == .agents {
                     Button(model.members.isEmpty ? "Set up" : "Edit") { editingTeam = true }.controlSize(.small).disabled(!connected)
                 } else {
-                    Button { if tab == .browser { refreshBrowserTabs() } else { model.refreshInspector(tab) } } label: { Image(systemName: "arrow.clockwise").frame(width: 32, height: 32) }
-                        .buttonStyle(.plain).accessibilityLabel("Refresh \(tab.title)")
+                    Button { if tab == .browser { refreshBrowserTabs() } else { model.refreshInspector(tab) } } label: { headerGlyph("arrow.clockwise") }
+                        .buttonStyle(.plain).companionHover().accessibilityLabel("Refresh \(tab.title)")
                 }
             }.padding(.horizontal, 14).padding(.top, 10)
             if !model.controlSurfaceAvailable {
@@ -395,6 +395,10 @@ struct CompanionInspector: View {
                 Text(entry["text"].text.isEmpty ? entry["summary"].text : entry["text"].text).font(.callout).textSelection(.enabled)
             }
         }
+    }
+    /// A 32-point glyph in the header row that takes a 44-point touch.
+    private func headerGlyph(_ name: String) -> some View {
+        Image(systemName: name).frame(width: 44, height: 44).contentShape(Rectangle()).padding(-6)
     }
     private func empty(_ title: String, _ message: String) -> some View {
         VStack(alignment: .leading, spacing: 6) { Text(title).font(.subheadline); Text(message).font(.caption).foregroundStyle(CompanionTheme.secondary) }

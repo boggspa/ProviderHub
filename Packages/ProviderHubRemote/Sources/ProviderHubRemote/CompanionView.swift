@@ -28,9 +28,11 @@ public final class CompanionModel: ObservableObject {
     @Published public var attachmentThumbnails: [String: Data] = [:]
     @Published var activityJumpID: String?
     @Published var activityJumpToken = 0
-    /// When the selected chat's open run began, for the footer's turn clock.
+    /// When the selected chat's open run began, for the composer's turn clock.
     @Published public private(set) var turnStartedAt: Date?
     private var turnChatID: String?
+    /// Snapshots received, so a refresh can tell when the one it asked for lands.
+    private var snapshots = 0
     var fileDownloads = Set<String>()
     public weak var link: CompanionLink?
     @Published public var pairingText = ""
@@ -99,6 +101,7 @@ public final class CompanionModel: ObservableObject {
                 if selectedChatID == chat && draft == text { draft = "" }
             }
             if message["method"] as? String == "session.snapshot" {
+                snapshots += 1
                 let saved = selectedChatID.flatMap { id in store.chats.contains(where: { $0.id == id }) ? id : nil }
                 let next = saved ?? store.selectedID ?? store.chats.first?.id
                 selectedChatID = next
@@ -193,6 +196,15 @@ public final class CompanionModel: ObservableObject {
         selectedChatID = id
         link?.send(RemoteCommand(method: "chat.select", requestId: UUID().uuidString, chat: id))
     }
+    /// Pull to refresh: asks the Mac for everything again, as a missed update
+    /// does, and returns when that snapshot lands or after a few seconds
+    /// without one.
+    @MainActor public func refreshSnapshot() async {
+        guard isConnected else { return }
+        let before = snapshots
+        connection.snapshot()
+        for _ in 0..<40 where snapshots == before { try? await Task.sleep(nanoseconds: 100_000_000) }
+    }
     private func requestControls(_ id: String) {
         guard controlSurfaceAvailable else { return }
         var command = RemoteCommand(method: "chat.control", requestId: UUID().uuidString, chat: id)
@@ -261,6 +273,7 @@ public struct CompanionView: View {
     @State private var showingPhotos = false
     #endif
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var viewWidth: CGFloat = 0
     @AppStorage("companionAppearance") private var appearance = "system"
     @AppStorage("companionSurface") private var surfaceStyle = "solid"
@@ -281,6 +294,16 @@ public struct CompanionView: View {
                     if model.isConnected && !model.extendedControlsAvailable {
                         Text("Update the Mac host to enable older messages, attachments, new chats and Blackboard.")
                             .font(.caption).foregroundStyle(.orange).padding(.horizontal, 18).padding(.bottom, 8)
+                    }
+                    // The connection only shows when it is missing, and then
+                    // as one quiet line: the chat stays readable under it.
+                    if model.selectedChat != nil, let phase = model.connectionPhase {
+                        HStack(spacing: 6) {
+                            if phase == "Connecting" { ProgressView().controlSize(.mini) }
+                            else { Circle().fill(CompanionTheme.secondary).frame(width: 6, height: 6) }
+                            Text(phase == "Connecting" ? "Connecting…" : "Offline").font(.caption)
+                        }.foregroundStyle(CompanionTheme.secondary).frame(maxWidth: .infinity).padding(.vertical, 5)
+                            .background(CompanionTheme.raised).accessibilityElement(children: .combine)
                     }
                     CompanionTheme.hairline.frame(height: 1)
                     // One sheet of paper from the header rule to the bottom
@@ -357,9 +380,11 @@ public struct CompanionView: View {
         }
         #endif
         .sheet(isPresented: $chatList) {
-            NavigationStack { sidebar.navigationTitle("Chats").toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Done") { chatList = false } }
-            } }.presentationDetents([.medium, .large])
+            NavigationStack {
+                CompanionChatList(model: model) { chatList = false }
+                    .navigationTitle("Chats").companionInlineTitle()
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { chatList = false } } }
+            }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $settings, onDismiss: {
             if scanAfterSettings { scanAfterSettings = false; scanning = true }
@@ -367,9 +392,9 @@ public struct CompanionView: View {
         .sheet(isPresented: Binding(get: { inspector && horizontalInspectorIsSheet }, set: { inspector = $0 })) {
             NavigationStack {
                 CompanionInspector(model: model, tab: $inspectorTab)
-                    .navigationTitle("Inspector")
+                    .navigationTitle("Inspector").companionInlineTitle()
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { inspector = false } } }
-            }.presentationDetents([.large])
+            }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
         }
         .confirmationDialog("Run tools without approval prompts?", isPresented: $showingPermissionConfirmation, titleVisibility: .visible) {
             Button("Use YOLO", role: .destructive) { model.configure(["approvalMode": .string("yolo")]) }
@@ -387,41 +412,34 @@ public struct CompanionView: View {
     }
 
     /// One row of controls with the chat's title between them, then the
-    /// chat's model (or Team) beneath. The connection only shows when it is
-    /// missing: an open, connected app needs no label saying so.
+    /// chat's model (or Team) beneath. An open, connected app needs no label
+    /// saying so; a missing connection has its own line under this one.
     private func header(wide: Bool) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 if !model.store.chats.isEmpty {
                     Button { if wide { railVisible.toggle() } else { chatList = true } } label: { Image(systemName: "sidebar.left").frame(width: 40, height: 40) }
-                        .accessibilityLabel(wide && railVisible ? "Hide chats" : "Show chats")
+                        .companionHover().accessibilityLabel(wide && railVisible ? "Hide chats" : "Show chats")
                         .keyboardShortcut("s", modifiers: [.command, .control])
                 }
                 if model.isConnected {
                     Button { creatingChat = true } label: { Image(systemName: "square.and.pencil").frame(width: 40, height: 40) }
-                        .accessibilityLabel("New chat").keyboardShortcut("n", modifiers: .command)
+                        .companionHover().accessibilityLabel("New chat").keyboardShortcut("n", modifiers: .command)
                 }
                 Text(model.selectedChat?.title ?? "")
                     .font(.headline).lineLimit(1).truncationMode(.tail)
                     .padding(.horizontal, 6).frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
-                if let phase = model.connectionPhase {
-                    HStack(spacing: 5) {
-                        if phase == "Connecting" { ProgressView().controlSize(.mini) }
-                        else { Circle().fill(CompanionTheme.secondary).frame(width: 6, height: 6) }
-                        Text(phase).font(.caption2)
-                    }.foregroundStyle(CompanionTheme.secondary).padding(.horizontal, 6).fixedSize()
-                }
                 if model.selectedChat != nil {
                     Button { inspector.toggle() } label: { Image(systemName: "sidebar.right").frame(width: 40, height: 40) }
-                        .accessibilityLabel(inspector ? "Hide inspector" : "Show inspector")
+                        .companionHover().accessibilityLabel(inspector ? "Hide inspector" : "Show inspector")
                         .keyboardShortcut("i", modifiers: [.command, .control])
                 }
                 Button { settings = true } label: { Image(systemName: "gearshape").frame(width: 40, height: 40) }
-                    .accessibilityLabel("Connection and appearance settings")
+                    .companionHover().accessibilityLabel("Connection and appearance settings")
             }.buttonStyle(.plain)
             if let chat = model.selectedChat {
-                chatControls(chat).padding(.horizontal, 8).padding(.bottom, 10)
+                chatControls(chat).padding(.horizontal, 6).padding(.bottom, 10)
             }
         }.padding(.horizontal, 10)
     }
@@ -460,8 +478,8 @@ public struct CompanionView: View {
                         let speed = model.configuration["speed"].text
                         if !speed.isEmpty { ChatSpeedGlyph(speed: speed).font(.caption).foregroundStyle(CompanionTheme.secondary) }
                         Image(systemName: "chevron.down").font(.system(size: 9))
-                    }
-                }.buttonStyle(.plain)
+                    }.padding(.horizontal, 6).padding(.vertical, 9).contentShape(Rectangle()).padding(.horizontal, -6).padding(.vertical, -9)
+                }.buttonStyle(.plain).companionHover()
                     .sheet(isPresented: $choosingModel) {
                         CompanionRoutePicker(model: model, initialSpeed: model.configuration["speed"].text,
                                              chooseSpeed: { [pendingSpeed] in pendingSpeed.value = $0 }) { row, effort in
@@ -488,50 +506,25 @@ public struct CompanionView: View {
         else { model.configure(["approvalMode": .string(mode)]) }
     }
 
+    /// The iPad's rail. A phone shows the same list in a sheet.
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Recents").font(.caption.weight(.semibold)).foregroundStyle(CompanionTheme.secondary)
-                .padding(.horizontal, 18).padding(.top, 22).padding(.bottom, 12)
-            ScrollView {
-                LazyVStack(spacing: 3) {
-                    ForEach(model.store.chats) { chat in
-                        Button {
-                            model.select(chat.id); chatList = false
-                        } label: {
-                            HStack(spacing: 10) {
-                                CompanionProviderMark(presentation: CompanionBranding.presentation(route: chat.route ?? "", label: chat.displayModel, models: model.models), size: 14)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(chat.title).font(.subheadline.weight(.medium)).lineLimit(1)
-                                    Text(chat.displayModel).font(.caption2).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                                if chat.pendingApproval { Image(systemName: "hand.raised.fill").font(.caption).foregroundStyle(CompanionTheme.secondary) }
-                                else if chat.active ?? chat.busy { ProgressView().controlSize(.mini).tint(chat.providerAccent) }
-                            }.padding(.horizontal, 12).padding(.vertical, 11)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(chat.id == model.selectedChatID ? CompanionTheme.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay(alignment: .leading) {
-                                    if chat.id == model.selectedChatID { RoundedRectangle(cornerRadius: 1).fill(chat.providerAccent).frame(width: 2).padding(.vertical, 9) }
-                                }
-                        }.buttonStyle(.plain)
-                    }
-                }.padding(.horizontal, 8).padding(.bottom, 12)
-            }
+        // A navigation stack of one screen: it is what gives the list its title and search field.
+        NavigationStack {
+            CompanionChatList(model: model).navigationTitle("Recents").companionInlineTitle()
         }.background(CompanionTheme.pane(.sidebar, surfaceStyle: surfaceStyle)).foregroundStyle(CompanionTheme.ink)
     }
 
     private var welcome: some View {
         ScrollView {
-            VStack(spacing: 20) {
-                Image(systemName: "desktopcomputer.and.iphone").font(.system(size: 38, weight: .light))
-                    .foregroundStyle(CompanionTheme.secondary).padding(.top, 60)
+            VStack(spacing: 22) {
+                CompanionBrandMark().padding(.top, 36)
                 VStack(spacing: 8) {
                     Text(model.isConnected ? "Your chats, here" : "Your Mac, within reach").font(.title2.weight(.semibold))
                     Text(model.isConnected ? "Start a chat here or on your Mac. It appears in both." : "Continue a conversation, check on work and answer approvals from your phone.")
                         .font(.callout).foregroundStyle(CompanionTheme.secondary).multilineTextAlignment(.center)
                 }
                 if model.isConnected { Button("New chat") { creatingChat = true }.buttonStyle(.borderedProminent) }
-                if !model.isConnected { pairingControls }
+                if !model.isConnected { pairingSteps; pairingControls }
                 if !model.isConnected && !["Not paired", "Disconnected"].contains(model.status) {
                     Text(model.status).font(.caption).foregroundStyle(CompanionTheme.secondary).multilineTextAlignment(.center)
                 }
@@ -539,18 +532,39 @@ public struct CompanionView: View {
         }
     }
 
+    /// What pairing takes, in the order it happens. Once the Mac's code has
+    /// been scanned the first step is behind and the code is on screen.
+    private var pairingSteps: some View {
+        let scanned = model.confirmCode != nil
+        return VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array([("Scan", "Open Devices in Provider Hub on your Mac and scan the QR code it shows."),
+                           ("Compare", "Check that the six-digit code is the same on both screens."),
+                           ("Approve", "Approve the pairing on your Mac.")].enumerated()), id: \.offset) { index, step in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Group {
+                        if index == 0 && scanned { Image(systemName: "checkmark").font(.caption2.weight(.bold)) }
+                        else { Text("\(index + 1)").font(.caption.weight(.semibold)).monospacedDigit() }
+                    }.foregroundStyle(CompanionTheme.secondary).frame(width: 24, height: 24).background(CompanionTheme.raised, in: Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(step.0).font(.subheadline.weight(.semibold))
+                        Text(step.1).font(.footnote).foregroundStyle(CompanionTheme.secondary)
+                    }
+                }.accessibilityElement(children: .combine).accessibilityLabel("Step \(index + 1), \(step.0). \(step.1)")
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
+    }
+
     private var pairingControls: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Away from home? Connect Tailscale on your iPhone and Mac to the same tailnet, then pair using the Mac’s Tailscale IP. Works over cellular and other Wi-Fi networks. Keep Provider Hub running on your Mac.")
-                .font(.caption).foregroundStyle(CompanionTheme.secondary)
             #if os(iOS)
             Button {
                 if settings { scanAfterSettings = true; settings = false }
                 else { scanning = true }
             } label: {
                 Label("Scan your Mac’s QR code", systemImage: "qrcode.viewfinder")
-                    .font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
-            }.buttonStyle(.borderedProminent).tint(CompanionTheme.ink).foregroundStyle(CompanionTheme.surface)
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(CompanionTheme.surface)
+                    .frame(maxWidth: .infinity, minHeight: 48).background(CompanionTheme.ink, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }.buttonStyle(.plain).companionHover(cornerRadius: 12)
             #endif
             DisclosureGroup("Use pairing text") {
                 VStack(spacing: 10) {
@@ -566,106 +580,152 @@ public struct CompanionView: View {
                     Text("Match this code and approve pairing on your Mac.").font(.caption).foregroundStyle(CompanionTheme.secondary)
                 }.frame(maxWidth: .infinity).padding(.top, 4)
             }
+            CompanionTheme.hairline.frame(height: 1)
+            Text("Away from home? Connect Tailscale on your iPhone and Mac to the same tailnet, then pair using the Mac’s Tailscale IP. Works over cellular and other Wi-Fi networks. Keep Provider Hub running on your Mac.")
+                .font(.caption).foregroundStyle(CompanionTheme.secondary)
         }.padding(16).companionCard(cornerRadius: CompanionTheme.panelRadius)
     }
 
+    /// The runtime frames an action as a line ending in a colon ("Run in
+    /// /folder:") and then the action itself. The frame reads as a caption and
+    /// the action sits in a well that hugs it, scrolling only when it is long.
     private func approvalStrip(_ approval: RemoteApproval) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
+        let parts = approval.summary.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        let framed = parts.count == 2 && parts[0].hasSuffix(":")
+        let well = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(CompanionTheme.manual)
                 Text("Approval needed").font(.subheadline.weight(.semibold))
                 Spacer()
-                if approval.chat != model.selectedChatID { Text(model.store.chats.first { $0.id == approval.chat }?.title ?? "Another chat").font(.caption).lineLimit(1) }
+                if approval.chat != model.selectedChatID {
+                    Text(model.store.chats.first { $0.id == approval.chat }?.title ?? "Another chat").font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                }
             }
-            ScrollView { Text(approval.summary).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                .frame(maxHeight: 90)
+            if framed { Text(parts[0]).font(.caption).foregroundStyle(CompanionTheme.secondary).textSelection(.enabled) }
+            ScrollView {
+                Text(framed ? String(parts[1]) : approval.summary).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            }.frame(maxHeight: 132).fixedSize(horizontal: false, vertical: true).background(CompanionTheme.cardFill, in: well)
             if !approval.detail.isEmpty {
-                DisclosureGroup("Action details") { ScrollView { Text(approval.detail).font(.system(.caption2, design: .monospaced)).textSelection(.enabled) }.frame(maxHeight: 100) }
-                    .font(.caption).tint(CompanionTheme.secondary)
+                DisclosureGroup("Action details") {
+                    ScrollView {
+                        Text(approval.detail).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                    }.frame(maxHeight: 120).fixedSize(horizontal: false, vertical: true).background(CompanionTheme.cardFill, in: well).padding(.top, 8)
+                }.font(.footnote).tint(CompanionTheme.secondary)
             }
-            HStack { Spacer(); Button("Deny") { model.decide(false) }.buttonStyle(.bordered).keyboardShortcut("d", modifiers: .command)
-                Button("Allow once") { model.decide(true) }.buttonStyle(.borderedProminent).tint(CompanionTheme.ink).foregroundStyle(CompanionTheme.surface)
-                    .keyboardShortcut("y", modifiers: .command) }
-                .disabled(!model.isConnected)
-        }.padding(14).companionCard(cornerRadius: CompanionTheme.panelRadius, accent: CompanionTheme.manual)
-            .padding(.horizontal, 14).padding(.bottom, 8)
+            HStack(spacing: 10) {
+                Button { CompanionHaptic.warning.play(); model.decide(false) } label: {
+                    Text("Deny").frame(maxWidth: .infinity, minHeight: 44).background(CompanionTheme.selection, in: well).contentShape(well)
+                }.companionHover(cornerRadius: CompanionTheme.blockRadius).keyboardShortcut("d", modifiers: .command)
+                Button { CompanionHaptic.success.play(); model.decide(true) } label: {
+                    Text("Allow once").foregroundStyle(CompanionTheme.surface)
+                        .frame(maxWidth: .infinity, minHeight: 44).background(CompanionTheme.ink, in: well).contentShape(well)
+                }.companionHover(cornerRadius: CompanionTheme.blockRadius).keyboardShortcut("y", modifiers: .command)
+            }.buttonStyle(.plain).font(.subheadline.weight(.semibold))
+                .disabled(!model.isConnected).opacity(model.isConnected ? 1 : 0.4)
+        }.padding(14).modifier(CompanionElevation(cornerRadius: CompanionTheme.panelRadius, rim: CompanionTheme.manual.opacity(0.4)))
+            .modifier(CompanionColumn()).padding(.bottom, 4)
     }
 
     private func composer(_ chat: RemoteChat) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !model.composeNotice.isEmpty { Text(model.composeNotice).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-            if !model.uploadProgress.isEmpty { Text(model.uploadProgress).font(.caption).foregroundStyle(CompanionTheme.secondary) }
-            if let files = model.attachmentDrafts[chat.id], !files.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack {
-                        ForEach(files) { file in
-                            HStack(spacing: 6) {
-                                Image(systemName: "paperclip")
-                                Text(file.name).lineLimit(1)
-                                Button { model.removeAttachment(file.id, chat: chat.id) } label: { Image(systemName: "xmark.circle.fill") }
-                                    .buttonStyle(.plain).accessibilityLabel("Remove \(file.name)").disabled(model.attachmentSending)
-                            }.font(.caption).padding(8).companionCard(cornerRadius: 8)
-                        }
-                    }
+            Group {
+                if !model.composeNotice.isEmpty { Text(model.composeNotice).foregroundStyle(CompanionTheme.yolo).textSelection(.enabled) }
+                if !model.uploadProgress.isEmpty { Text(model.uploadProgress) }
+                // A plain reconnect is already said under the header and by the
+                // placeholder; anything with a reason (an error, a pairing step)
+                // keeps it here.
+                if model.store.needsSnapshot || model.connectionPhase != nil && !["Connecting…", "Disconnected. Reconnecting…"].contains(model.status) {
+                    Text(model.store.needsSnapshot ? "Refreshing after a missed update…" : model.status).lineLimit(2)
+                } else if model.isConnected, let notice = model.store.notices.last {
+                    Text(notice).lineLimit(2)
                 }
-            }
-            // A plain reconnect is already said by the header and placeholder;
-            // anything with a reason (an error, a pairing step) keeps it here.
-            if model.store.needsSnapshot || model.connectionPhase != nil && !["Connecting…", "Disconnected. Reconnecting…"].contains(model.status) {
-                Text(model.store.needsSnapshot ? "Refreshing after a missed update…" : model.status)
-                    .font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(2)
-            } else if model.isConnected, let notice = model.store.notices.last {
-                Text(notice).font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(2)
-            }
-            HStack(alignment: .bottom, spacing: 10) {
-                if model.extendedControlsAvailable {
-                    Menu {
-                        Button("Attach files…") { importingFiles = true }
-                        #if os(iOS)
-                        Button { showingPhotos = true } label: { Label("Photo library", systemImage: "photo") }
-                        #endif
-                    } label: { Image(systemName: "plus").frame(width: 32, height: 40) }
-                        .disabled(model.attachmentSending).accessibilityLabel("Add attachment")
+            }.font(.caption).foregroundStyle(CompanionTheme.secondary).padding(.horizontal, 6)
+            // One card: the draft, then the tools that act on it. Nothing in
+            // it comes or goes with the keyboard, so raising it moves the card
+            // and changes nothing inside.
+            VStack(alignment: .leading, spacing: 0) {
+                if let files = model.attachmentDrafts[chat.id], !files.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack {
+                            ForEach(files) { file in
+                                HStack(spacing: 6) {
+                                    Image(systemName: "paperclip")
+                                    Text(file.name).lineLimit(1)
+                                    Button { model.removeAttachment(file.id, chat: chat.id) } label: {
+                                        Image(systemName: "xmark.circle.fill").frame(width: 28, height: 28).contentShape(Rectangle()).padding(-6)
+                                    }.buttonStyle(.plain).accessibilityLabel("Remove \(file.name)").disabled(model.attachmentSending)
+                                }.font(.caption).padding(8).background(CompanionTheme.raised, in: RoundedRectangle(cornerRadius: CompanionTheme.rowRadius, style: .continuous))
+                            }
+                        }.padding(.horizontal, 12)
+                    }.padding(.top, 12)
                 }
                 CompanionMentionField(text: $model.draft, placeholder: placeholder(chat),
                     enabled: model.isConnected && !model.store.needsSnapshot,
                     mentions: model.mentionTargets, menu: mentionMenu)
                     .accessibilityLabel("Message to \(chat.title)")
-                if model.runIsOpen && model.steeringAvailable && model.hasDraft {
-                    // Typing during a run makes an update, as on the Mac:
-                    // Send steers the turn with it and Stop stays one tap away.
-                    Button { model.stop() } label: {
-                        Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold)).foregroundStyle(CompanionTheme.ink)
-                            .frame(width: 30, height: 30).background(CompanionTheme.selection, in: Circle())
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(!model.isConnected)
-                        .keyboardShortcut(".", modifiers: .command).accessibilityLabel("Stop this chat")
-                    Button { model.sendDraft() } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 16, weight: .bold)).foregroundStyle(CompanionTheme.surface)
-                            .frame(width: 36, height: 36).background(CompanionTheme.ink, in: Circle()).padding(.vertical, 4)
-                    }.buttonStyle(.plain).disabled(!model.canSteer).opacity(model.canSteer ? 1 : 0.4)
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .accessibilityLabel("Send update").accessibilityHint("Interrupts the running turn with this message")
-                } else {
-                    Button { if model.runIsOpen { model.stop() } else { model.sendDraft() } } label: {
-                        Image(systemName: model.runIsOpen ? "stop.fill" : "arrow.up")
-                            .font(.system(size: 16, weight: .bold)).foregroundStyle(CompanionTheme.surface)
-                            .frame(width: 36, height: 36).background(CompanionTheme.ink, in: Circle()).padding(.vertical, 4)
-                    }.buttonStyle(.plain).disabled(!model.isConnected || !model.runIsOpen && !model.canSend)
-                        .opacity(!model.runIsOpen && !model.canSend ? 0.4 : 1)
-                        .keyboardShortcut(model.runIsOpen ? KeyboardShortcut(".", modifiers: .command) : KeyboardShortcut(.return, modifiers: .command))
-                        .accessibilityLabel(model.runIsOpen ? "Stop this chat" : "Send message")
-                }
-            }.padding(.horizontal, 14).padding(.vertical, 4)
+                    .padding(.horizontal, 14).padding(.top, 5)
+                HStack(spacing: 0) {
+                    if model.extendedControlsAvailable {
+                        Menu {
+                            Button("Attach files…") { importingFiles = true }
+                            #if os(iOS)
+                            Button { showingPhotos = true } label: { Label("Photo library", systemImage: "photo") }
+                            #endif
+                        } label: { Image(systemName: "plus").font(.system(size: 17, weight: .medium)).frame(width: 38, height: 38).contentShape(Rectangle()) }
+                            .companionHover().disabled(model.attachmentSending).accessibilityLabel("Add attachment")
+                    }
+                    if !model.mentionTargets.isEmpty {
+                        Button { mentionMenu.begin?() } label: {
+                            Image(systemName: "at").font(.system(size: 16, weight: .medium)).frame(width: 38, height: 38).contentShape(Rectangle())
+                        }.companionHover().disabled(!model.isConnected).accessibilityLabel("Mention a Team member")
+                    }
+                    approvalMenu
+                    if let status = restingStatus(chat) {
+                        Text(status).font(.footnote).foregroundStyle(status == "Request failed" ? CompanionTheme.yolo : CompanionTheme.secondary)
+                            .lineLimit(1).padding(.leading, 4)
+                    }
+                    Spacer(minLength: 8)
+                    if let started = model.turnStartedAt { CompanionTurnTime(startedAt: started).font(.footnote).padding(.trailing, 12) }
+                    if model.runIsOpen && model.steeringAvailable && model.hasDraft {
+                        // Typing during a run makes an update, as on the Mac:
+                        // Send steers the turn with it and Stop stays one tap away.
+                        Button { model.stop() } label: { composerGlyph("stop.fill", primary: false) }
+                            .disabled(!model.isConnected).keyboardShortcut(".", modifiers: .command).accessibilityLabel("Stop this chat")
+                            .padding(.trailing, 14)
+                        Button { CompanionHaptic.light.play(); model.sendDraft() } label: { composerGlyph("arrow.up", primary: true) }
+                            .disabled(!model.canSteer).opacity(model.canSteer ? 1 : 0.35)
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .accessibilityLabel("Send update").accessibilityHint("Interrupts the running turn with this message")
+                    } else {
+                        Button { if model.runIsOpen { model.stop() } else { CompanionHaptic.light.play(); model.sendDraft() } } label: {
+                            composerGlyph(model.runIsOpen ? "stop.fill" : "arrow.up", primary: true)
+                        }.disabled(!model.isConnected || !model.runIsOpen && !model.canSend)
+                            .opacity(!model.runIsOpen && !model.canSend ? 0.35 : 1)
+                            .keyboardShortcut(model.runIsOpen ? KeyboardShortcut(".", modifiers: .command) : KeyboardShortcut(.return, modifiers: .command))
+                            .accessibilityLabel(model.runIsOpen ? "Stop this chat" : "Send message")
+                    }
+                }.buttonStyle(.plain).padding(.leading, 5).padding(.trailing, 9).padding(.bottom, 8)
+            }
                 .overlay(alignment: .topLeading) {
                     CompanionMentionList(menu: mentionMenu, models: model.models, accent: chat.providerAccent)
-                        .padding(.leading, 46)
+                        .padding(.leading, 10)
                         .alignmentGuide(.top) { $0[.bottom] + 6 }
                 }
-                .companionCard(cornerRadius: 20, accent: model.approvalMode == "yolo" ? .red : chat.providerAccent)
-            footer
-        }.padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
+                // YOLO is the one mode worth marking on the composer itself.
+                .modifier(CompanionElevation(cornerRadius: sizeClass == .compact ? 22 : 16,
+                    rim: model.approvalMode == "yolo" ? CompanionTheme.yolo.opacity(0.38) : CompanionTheme.composerRim))
+        }.modifier(CompanionColumn()).padding(.top, 8).padding(.bottom, 10)
+    }
+
+    /// A 32-point circle whose touch target is the 44 points around it.
+    private func composerGlyph(_ symbol: String, primary: Bool) -> some View {
+        Image(systemName: symbol).font(.system(size: symbol == "stop.fill" ? 12 : 15, weight: .bold))
+            .foregroundStyle(primary ? CompanionTheme.surface : CompanionTheme.ink)
+            .frame(width: 32, height: 32).background(primary ? CompanionTheme.ink : CompanionTheme.selection, in: Circle())
+            .frame(width: 44, height: 44).contentShape(Rectangle()).padding(-6)
     }
 
     private func placeholder(_ chat: RemoteChat) -> String {
@@ -674,12 +734,26 @@ public struct CompanionView: View {
         return "Message " + chat.displayModel + "…"
     }
 
-    /// The approval mode, the chat's status and the turn clock, as on the
-    /// Mac. A Team leaves what is running to the activity strip above.
-    private var footer: some View {
-        let mode = model.approvalMode
-        return HStack(spacing: 6) {
-            Circle().fill(CompanionTheme.approvalColor(mode)).frame(width: 5, height: 5)
+    /// How the last turn of a solo chat ended, when it did not simply finish.
+    /// A run is the activity strip's to describe, in a Team and a solo chat
+    /// alike, and Ready is the absence of news.
+    private func restingStatus(_ chat: RemoteChat) -> String? {
+        guard !model.team["enabled"].flag, !model.runIsOpen, model.selectionBound else { return nil }
+        let status = model.store.selectedStatus
+        return status.isEmpty || status == "Ready" ? nil : status
+    }
+
+    /// The approval mode in its state colour, as the Mac's composer shows it.
+    /// It can change only between turns, but it is in force during one, so
+    /// then it is a label in full colour rather than a dimmed control.
+    @ViewBuilder private var approvalMenu: some View {
+        let mode = model.approvalMode, configurable = model.configurable
+        let label = HStack(spacing: 5) {
+            Circle().fill(CompanionTheme.approvalColor(mode)).frame(width: 6, height: 6)
+            Text(CompanionTheme.approvalLabel(mode)).font(.footnote.weight(.medium))
+            if configurable { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)) }
+        }.foregroundStyle(CompanionTheme.approvalColor(mode)).padding(.horizontal, 8).frame(height: 38).contentShape(Rectangle())
+        if configurable {
             Menu {
                 ForEach(["manual", "accept_edits", "yolo"], id: \.self) { option in
                     Button { choosePermission(option) } label: {
@@ -687,18 +761,10 @@ public struct CompanionView: View {
                         else { Text(CompanionTheme.approvalLabel(option)) }
                     }
                 }
-            } label: { HStack(spacing: 3) { Text(CompanionTheme.approvalLabel(mode)); Image(systemName: "chevron.down").font(.system(size: 8)) } }
-                .foregroundStyle(CompanionTheme.approvalColor(mode)).disabled(!model.configurable)
-                .accessibilityLabel("Change chat permissions")
-            if !model.team["enabled"].flag, let chat = model.selectedChat {
-                let status = model.selectionBound && !model.store.selectedStatus.isEmpty ? model.store.selectedStatus : chat.status
-                ChatSharedShimmerText(text: status.isEmpty ? (model.runIsOpen ? "Working…" : "Ready") : status,
-                    active: model.runIsOpen && model.store.approval == nil, accent: chat.providerAccent, base: CompanionTheme.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            CompanionTurnTime(startedAt: model.turnStartedAt)
-        }.font(.caption2).padding(.horizontal, 5)
+            } label: { label }.companionHover().accessibilityLabel("Change chat permissions")
+        } else {
+            label.accessibilityElement(children: .ignore).accessibilityLabel("Approval mode: " + CompanionTheme.approvalLabel(mode))
+        }
     }
 
     private var settingsSheet: some View {
@@ -718,8 +784,71 @@ public struct CompanionView: View {
                     Picker("Theme", selection: $appearance) { Text("System").tag("system"); Text("Light").tag("light"); Text("Dark").tag("dark") }
                     Picker("Surface", selection: $surfaceStyle) { Text("Solid").tag("solid"); Text("Glass").tag("glass") }
                 }
-            }.navigationTitle("Settings")
+            }.navigationTitle("Settings").companionInlineTitle()
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { settings = false } } }
-        }.presentationDetents([.medium, .large])
+        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+    }
+}
+
+/// The Mac's chats as its rail lists them: the provider's mark, the title, the
+/// model and how the chat stands, and one mark for a run, a wait or a failure.
+struct CompanionChatList: View {
+    @ObservedObject var model: CompanionModel
+    /// Called once a chat has been chosen, so a sheet can close.
+    var chosen: () -> Void = {}
+    @State private var query = ""
+    @AppStorage("companionSurface") private var surfaceStyle = "solid"
+
+    var body: some View {
+        let chats = query.isEmpty ? model.store.chats : model.store.chats.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        ScrollView {
+            LazyVStack(spacing: 2) {
+                ForEach(chats) { row($0) }
+                if chats.isEmpty && !query.isEmpty {
+                    Text("No chat titles match.").font(.footnote).foregroundStyle(CompanionTheme.secondary).padding(.top, 24)
+                }
+            }.padding(.horizontal, 8).padding(.vertical, 8)
+        }
+        // The field stays in view under the title. Collapsed to the system's
+        // search button, it opens wider than the iPad's rail and is cut off.
+        #if os(iOS)
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search chats")
+        #else
+        .searchable(text: $query, prompt: "Search chats")
+        #endif
+        .refreshable { await model.refreshSnapshot() }
+        .background(CompanionTheme.pane(.sidebar, surfaceStyle: surfaceStyle)).foregroundStyle(CompanionTheme.ink)
+    }
+
+    private func row(_ chat: RemoteChat) -> some View {
+        let selected = chat.id == model.selectedChatID
+        let shape = RoundedRectangle(cornerRadius: CompanionTheme.rowRadius, style: .continuous)
+        return Button { model.select(chat.id); chosen() } label: {
+            HStack(spacing: 10) {
+                CompanionProviderMark(presentation: CompanionBranding.presentation(route: chat.route ?? "", label: chat.displayModel, models: model.models), size: 16)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(chat.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                    // How the chat stands never gives way, as the Mac rail's age
+                    // does not: in a narrow rail the model truncates before it.
+                    HStack(spacing: 0) {
+                        Text(chat.displayModel).lineLimit(1)
+                        if let standing = chat.standing { Text(" · " + standing).fixedSize() }
+                    }.font(.caption).foregroundStyle(CompanionTheme.secondary)
+                }
+                Spacer(minLength: 0)
+                if chat.waiting {
+                    Image(systemName: "hand.raised.fill").font(.footnote).foregroundStyle(CompanionTheme.manual).accessibilityLabel("Waiting on you")
+                } else if chat.running {
+                    ProgressView().controlSize(.small).tint(chat.providerAccent).accessibilityLabel("Working")
+                } else if chat.status == "error" {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(CompanionTheme.yolo).accessibilityLabel("Failed")
+                }
+            }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .background(selected ? CompanionTheme.selection : .clear, in: shape)
+                .overlay(alignment: .leading) {
+                    if selected { RoundedRectangle(cornerRadius: 1).fill(chat.providerAccent).frame(width: 2).padding(.vertical, 9) }
+                }
+                .contentShape(shape)
+        }.buttonStyle(.plain).companionHover().accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

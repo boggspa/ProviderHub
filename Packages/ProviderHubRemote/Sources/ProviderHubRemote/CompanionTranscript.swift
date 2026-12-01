@@ -77,6 +77,10 @@ struct CompanionTranscript: View {
     private var liveEntryIDs: Set<String> {
         CompanionTranscriptState.liveEntryIDs(entries: entries, runIsOpen: runIsOpen, activities: activities)
     }
+    /// Members' words interleave in a Team's transcript, where an instruction
+    /// was once read as the previous member's. Only there does the user's
+    /// bubble carry its speaker label.
+    private var interleaved: Bool { teamEnabled || entries.contains { !$0.memberName.isEmpty } }
     private static func liveSpeakerIDs(_ outline: [ChatTranscriptSegment<RemoteTranscriptItem>], live: Set<String>) -> Set<String> {
         var result = Set<String>()
         var speaker: String?
@@ -99,6 +103,7 @@ struct CompanionTranscript: View {
         let segments = outline(live: live)
         let visible = ChatTranscriptSegment.visibleTail(segments, limit: visibleSegmentLimit, liveEntryIDs: live)
         let liveSpeakers = Self.liveSpeakerIDs(segments, live: live)
+        let labelled = interleaved
         return ScrollViewReader { proxy in
             ScrollView {
                 // Eager, not lazy: a lazy stack only estimates rows it has not
@@ -110,14 +115,17 @@ struct CompanionTranscript: View {
                     if entries.isEmpty && !hasOlder && !runIsOpen { invitation }
                     if hasOlder || segments.count > visibleSegmentLimit {
                         Button { showEarlier(segments: segments.count, firstVisible: visible.first?.id, proxy: proxy) } label: {
-                            HStack { if loadingOlder { ProgressView().controlSize(.small) }; Text(loadingOlder ? "Loading older messages…" : "Load earlier messages") }
-                        }.buttonStyle(.plain).font(.system(size: 12 * scale)).frame(maxWidth: .infinity).padding(.bottom, 16).disabled(loadingOlder)
+                            HStack(spacing: 6) { if loadingOlder { ProgressView().controlSize(.small) }; Text(loadingOlder ? "Loading older messages…" : "Load earlier messages") }
+                                .font(.system(size: 12 * scale)).foregroundStyle(CompanionTheme.secondary)
+                                .padding(.horizontal, 12).frame(minHeight: 32).background(CompanionTheme.raised, in: Capsule())
+                                .contentShape(Capsule())
+                        }.buttonStyle(.plain).companionHover(cornerRadius: 16).frame(maxWidth: .infinity).padding(.bottom, 16).disabled(loadingOlder)
                     }
                     ForEach(visible) { segment in
                         Group {
                             switch segment.content {
                             case .speaker(let item): speaker(item, live: liveSpeakers.contains(segment.id))
-                            case .entry(let item): row(item, live: live)
+                            case .entry(let item): row(item, live: live, labelled: labelled)
                             case .fold(let items): fold(items, live: live)
                             case .changes(let items): changes(items)
                             }
@@ -131,9 +139,9 @@ struct CompanionTranscript: View {
                     }
                     Color.clear.frame(height: 36 * scale).id(Self.bottomID)
                 }
-                .frame(maxWidth: 760 * scale).frame(maxWidth: .infinity)
-                .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 4)
-                .background(CompanionScrollProbe { placed($0, proxy: proxy) })
+                .modifier(CompanionColumn())
+                .padding(.top, 16)
+                .background(CompanionScrollProbe(following: followsLatest) { placed($0, proxy: proxy) })
             }
             .modifier(CompanionKeyboardDismissal())
             .onAppear { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
@@ -171,14 +179,17 @@ struct CompanionTranscript: View {
                 // After the page and fold have laid out.
                 DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
             }
-            .overlay(alignment: .bottomTrailing) {
+            .overlay(alignment: .bottom) {
                 if !followsLatest {
                     Button { followsLatest = true; proxy.scrollTo(Self.bottomID, anchor: .bottom) } label: {
-                        Label("Latest", systemImage: "arrow.down").font(.system(size: 13 * scale, weight: .medium))
-                            .padding(.horizontal, 12).padding(.vertical, 8).background(.regularMaterial, in: Capsule())
-                    }.buttonStyle(.plain).padding(12).accessibilityLabel("Go to latest activity")
+                        Image(systemName: "arrow.down").font(.system(size: 14, weight: .semibold)).foregroundStyle(CompanionTheme.ink)
+                            .frame(width: 36, height: 36).modifier(CompanionElevation(cornerRadius: 18))
+                            .frame(width: 44, height: 44).contentShape(Circle())
+                    }.buttonStyle(.plain).companionHover(cornerRadius: 22).padding(.bottom, 4)
+                        .accessibilityLabel("Go to latest activity").transition(.opacity)
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: followsLatest)
         }
     }
 
@@ -234,7 +245,7 @@ struct CompanionTranscript: View {
                 CompanionProviderMark(presentation: brand, size: 15 * scale)
             }
     }
-    @ViewBuilder private func row(_ item: RemoteTranscriptItem, live: Set<String>) -> some View {
+    @ViewBuilder private func row(_ item: RemoteTranscriptItem, live: Set<String>, labelled: Bool = false) -> some View {
         let entry = item.entry
         let brand = presentation(item)
         switch entry.role {
@@ -245,11 +256,12 @@ struct CompanionTranscript: View {
         case "user":
             VStack(alignment: .trailing, spacing: 6) {
                 attachmentStrip(entry)
-                HStack {
-                Spacer(minLength: 56 * scale)
-                CompanionMentionText(text: entry.text, mentions: entry.mentions, models: models, size: textSize)
-                    .padding(.horizontal, 13 * scale).padding(.vertical, 8 * scale)
-                    .background(RoundedRectangle(cornerRadius: 15 * scale, style: .continuous).fill(CompanionTheme.selection))
+                CompanionBubbleLayout {
+                    CompanionMentionText(text: entry.text, mentions: entry.mentions, models: models, size: textSize, labelled: labelled)
+                        .lineSpacing(textSize * 0.16)
+                        .companionCopyMenu(entry.text)
+                        .padding(.horizontal, 14 * scale).padding(.vertical, 9 * scale)
+                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(CompanionTheme.selection))
                 }
             }.accessibilityLabel("You: " + entry.text)
         case "assistant":
@@ -258,21 +270,24 @@ struct CompanionTranscript: View {
                 if ChatReplySources.isBlank(reply.body), live.contains(item.id) {
                     ChatSharedShimmerText(text: "Thinking…", active: runIsOpen, accent: brand.accent, base: CompanionTheme.secondary)
                         .font(.system(size: textSize))
-                } else { CompanionMessageText(text: reply.body, size: textSize).equatable() }
+                } else { CompanionMessageText(text: reply.body, size: textSize, streaming: live.contains(item.id)).equatable() }
                 if !reply.links.isEmpty {
                     HStack { ForEach(reply.links) { link in if let url = URL(string: link.url) { Link(link.title, destination: url).font(.system(size: 11 * scale)) } } }
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxWidth: .infinity, alignment: .leading).companionCopyMenu(entry.text)
         case "tool": tool(item, brand: brand, live: live)
         default:
-            Text(entry.text).font(.system(size: 11.5 * scale)).foregroundStyle(entry.isError ? .red : CompanionTheme.secondary).textSelection(.enabled)
+            Text(entry.text).font(.system(size: 11.5 * scale)).foregroundStyle(entry.isError ? CompanionTheme.yolo : CompanionTheme.secondary).textSelection(.enabled)
         }
     }
     private func tool(_ item: RemoteTranscriptItem, brand: CompanionPresentation, live liveIDs: Set<String>) -> some View {
         let live = liveIDs.contains(item.id) && item.detail == "Running…"
         let display = ChatToolDisplay.describe(tool: item.tool, summary: item.summary ?? item.text, live: live)
-        return VStack(alignment: .leading, spacing: 6 * scale) {
-            Button { withAnimation(.easeInOut(duration: 0.15)) { toggle(item.id) } } label: {
+        // Output nearly always ends in a newline, which a Text draws as an empty last line.
+        var text = item.detail ?? item.text
+        while text.last?.isNewline == true { text.removeLast() }
+        return VStack(alignment: .leading, spacing: 2 * scale) {
+            Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { toggle(item.id) } } label: {
                 HStack(spacing: 7 * scale) {
                     ChatToolGlyph(name: ChatToolDisplay.glyph(item.tool), size: 15 * scale).foregroundStyle(brand.accent)
                     ChatSharedShimmerText(text: display.verb, active: live, accent: brand.accent, base: CompanionTheme.ink)
@@ -282,17 +297,39 @@ struct CompanionTranscript: View {
                             .foregroundStyle(CompanionTheme.secondary).lineLimit(1).truncationMode(.middle)
                     }
                     Spacer(minLength: 0)
-                    if item.isError { Image(systemName: "exclamationmark.triangle").foregroundStyle(.red) }
-                    Image(systemName: "chevron.right").font(.system(size: 9 * scale)).rotationEffect(.degrees(expanded.contains(item.id) ? 90 : 0)).foregroundStyle(CompanionTheme.secondary)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
+                    if item.isError { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10 * scale)).foregroundStyle(CompanionTheme.yolo) }
+                    Image(systemName: "chevron.right").font(.system(size: 8.5 * scale, weight: .semibold)).rotationEffect(.degrees(expanded.contains(item.id) ? 90 : 0))
+                        .foregroundStyle(CompanionTheme.secondary).opacity(expanded.contains(item.id) ? 1 : 0.4)
+                }.padding(.horizontal, 6).padding(.vertical, 4 * scale)
+                    .contentShape(Rectangle()).padding(.horizontal, -6)
+            }.buttonStyle(.plain).companionHover()
+                .accessibilityValue(expanded.contains(item.id) ? "Expanded" : "Collapsed")
             if expanded.contains(item.id) {
                 if item.tool == "todo_write", let todos = ChatTodoChecklist.parse(item.detail ?? "") {
                     ChatSharedTodoChecklist(items: todos, scale: scale, accent: brand.accent, ink: CompanionTheme.ink, secondary: CompanionTheme.secondary)
-                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).companionCard(cornerRadius: 8, accent: brand.accent)
-                } else {
-                    ScrollView(.horizontal) { ChatSharedPatchText(text: item.detail ?? item.text, size: 11.5 * scale, ink: CompanionTheme.ink, secondaryInk: CompanionTheme.secondary) }
-                        .padding(10).companionCard(cornerRadius: 8, accent: brand.accent)
+                        .padding(10).frame(maxWidth: .infinity, alignment: .leading).companionCard(cornerRadius: CompanionTheme.blockRadius, accent: brand.accent)
+                } else if !text.isEmpty || display.command != nil {
+                    // The shared patch text stays one selectable Text; a recorded
+                    // patch only gains the bands behind its lines.
+                    let output = ChatSharedPatchText(text: text, size: 11.5 * scale, ink: CompanionTheme.ink, secondaryInk: CompanionTheme.secondary)
+                        .padding(.horizontal, 10)
+                        .background { if ChatPatchStats.count(text) != nil { CompanionDiffBands(text: text, limit: ChatSharedPatchText.lineLimit) } }
+                        .padding(.vertical, 10)
+                    VStack(alignment: .leading, spacing: 0) {
+                        // The row above shows one line of a command; here it is whole, over what it printed.
+                        if let command = display.command {
+                            Text("$ " + command).font(.system(size: 11.5 * scale, design: .monospaced)).foregroundStyle(CompanionTheme.secondary)
+                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8)
+                            if !text.isEmpty { CompanionTheme.hairline.frame(height: 1) }
+                        }
+                        if !text.isEmpty {
+                            ViewThatFits(in: .horizontal) {
+                                output
+                                ScrollView(.horizontal, showsIndicators: false) { output }
+                            }
+                        }
+                    }.clipShape(RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous))
+                        .companionCard(cornerRadius: CompanionTheme.blockRadius, accent: brand.accent)
                 }
             }
         }
@@ -309,15 +346,21 @@ struct CompanionTranscript: View {
             ink: CompanionTheme.ink, secondary: CompanionTheme.secondary, hairline: CompanionTheme.hairline,
             fill: CompanionTheme.cardFill, rim: CompanionTheme.cardRim) { _ in EmptyView() }
     }
-    private func attachmentStrip(_ entry: RemoteEntry) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack {
+    /// What a message brought with it, over its bubble and against the same
+    /// edge. A row too long for the column scrolls sideways.
+    @ViewBuilder private func attachmentStrip(_ entry: RemoteEntry) -> some View {
+        if !entry.attachments.isEmpty {
+            let files = HStack {
                 ForEach(entry.attachments) { file in
                     Label(file.name + " · " + ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file), systemImage: file.kind == "image" ? "photo" : "doc")
                         .font(.system(size: 11 * scale)).padding(8).companionCard(cornerRadius: 8)
                 }
             }
-        }.frame(height: entry.attachments.isEmpty ? 0 : nil)
+            ViewThatFits(in: .horizontal) {
+                files
+                ScrollView(.horizontal, showsIndicators: false) { files }
+            }
+        }
     }
     private func gap(_ spacing: ChatTranscriptSegment<RemoteTranscriptItem>.Spacing) -> CGFloat {
         switch spacing { case .none: return 0; case .speaker: return 26 * scale; case .header, .item: return 6 * scale }
@@ -330,19 +373,18 @@ struct CompanionTranscript: View {
         let summary = ChatToolFoldSummary.collect(items)
         return VStack(alignment: .leading, spacing: 4 * scale) {
             Button {
-                if reduceMotion { foldChoice[id] = !open }
-                else { withAnimation(.easeInOut(duration: 0.15)) { foldChoice[id] = !open } }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { foldChoice[id] = !open }
             } label: {
                 ChatSharedFoldHeader(summary: summary, live: live, open: open,
                     accent: items.first.map(presentation)?.accent ?? chat.providerAccent,
                     ink: CompanionTheme.ink, secondary: CompanionTheme.secondary, scale: scale)
                     .padding(.horizontal, 6).padding(.vertical, 4 * scale)
                     .contentShape(Rectangle()).padding(.horizontal, -6)
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).companionHover()
                 .accessibilityLabel((live ? "Working, " : "Worked, ") + summary.activity)
                 .accessibilityValue(open ? "Expanded" : "Collapsed")
             if open {
-                VStack(alignment: .leading, spacing: 2 * scale) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(items, id: \.id) { row($0, live: liveIDs).id($0.id) }
                 }.padding(.leading, 18 * scale)
                     .overlay(alignment: .leading) {
@@ -353,92 +395,366 @@ struct CompanionTranscript: View {
     }
 }
 
-/// Native selectable text on iOS, with the desktop's reading size and code cards.
-/// Equatable on its inputs, so a streaming update re-parses only the reply
-/// that changed rather than every reply on the page.
-private struct CompanionMessageText: View, Equatable {
-    let text: String
-    var size: CGFloat = 13
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(CompanionMarkdown.blocks(text).enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .code(let language, let source):
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !language.isEmpty { Text(language).font(.system(size: size * 0.81)).foregroundStyle(CompanionTheme.secondary) }
-                        ScrollView(.horizontal) { Text(source).font(.system(size: size, design: .monospaced)).textSelection(.enabled) }
-                    }.padding(12).companionCard(cornerRadius: 8)
-                case .heading(let level, let source):
-                    inline(source, size: headingSize(level)).font(.system(size: headingSize(level), weight: .semibold))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                case .paragraph(let source):
-                    inline(source, size: size).font(.system(size: size)).frame(maxWidth: .infinity, alignment: .leading)
-                case .table(let headers, let rows):
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            tableRow(headers, header: true)
-                            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in tableRow(row, header: false) }
-                        }.fixedSize(horizontal: true, vertical: false)
-                    }.companionCard(cornerRadius: 8)
-                }
-            }
-        }
+/// The user's bubble hugs its text up to 85% of the reading column and sits
+/// against the trailing edge.
+private struct CompanionBubbleLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let size = subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width.map { $0 * 0.85 }, height: proposal.height))
+        return CGSize(width: proposal.width ?? size.width, height: size.height)
     }
-
-    /// Selectable, with a swatch after each colour code; fenced code above
-    /// stays plain.
-    private func inline(_ source: String, size: CGFloat) -> some View {
-        ChatSharedHexText(text: (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(source), size: size)
-    }
-
-    private func headingSize(_ level: Int) -> CGFloat {
-        size * ([1: 1.55, 2: 1.38, 3: 1.24, 4: 1.14, 5: 1.07, 6: 1.0][level] ?? 1.0)
-    }
-
-    private func tableRow(_ cells: [String], header: Bool) -> some View {
-        HStack(alignment: .top, spacing: 0) {
-            ForEach(Array(cells.enumerated()), id: \.offset) { _, cell in
-                inline(cell, size: size).font(.system(size: size, weight: header ? .semibold : .regular))
-                    .frame(minWidth: 84, maxWidth: 220, alignment: .leading)
-                    .padding(.horizontal, 9).padding(.vertical, 7)
-                    .overlay(alignment: .trailing) { CompanionTheme.hairline.frame(width: 0.5) }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(header ? CompanionTheme.hairline.opacity(0.22) : Color.clear)
-        .overlay(alignment: .bottom) { CompanionTheme.hairline.frame(height: 0.5) }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let size = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width * 0.85, height: nil))
+        subviews[0].place(at: CGPoint(x: bounds.maxX, y: bounds.minY), anchor: .topTrailing, proposal: ProposedViewSize(size))
     }
 }
 
-/// Small, bounded block grammar for the companion. Inline emphasis and links
-/// use Foundation's Markdown parser; headings, tables and fenced code get
-/// native SwiftUI structure without a WebView or third-party dependency.
-/// Fences and table rows follow the desktop's ChatTableParser rules.
+/// A reply laid out as the Mac lays it out: headings that step down, lists
+/// that hang, quotes behind a bar, tables and fenced code. Equatable on its
+/// inputs, so a streaming update re-parses only the reply that changed rather
+/// than every reply on the page.
+private struct CompanionMessageText: View, Equatable {
+    let text: String
+    var size: CGFloat = 13
+    var streaming = false
+    var body: some View {
+        let blocks = CompanionMarkdown.blocks(text, streaming: streaming)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                view(block).padding(.top, index == 0 ? 0 : gap(blocks[index - 1], block))
+            }
+        }.lineSpacing(size * 0.16)
+    }
+
+    @ViewBuilder private func view(_ block: CompanionMarkdown.Block) -> some View {
+        switch block {
+        case .paragraph(let source): prose(source)
+        case .heading(let level, let source):
+            let scaled = size * (level == 1 ? 1.38 : level == 2 ? 1.2 : level == 3 ? 1.08 : 1)
+            inline(source, size: scaled).font(.system(size: scaled, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
+        case .item(let marker, let first, let content, let source):
+            // The marker ends a gap before the column the text hangs from, so
+            // wrapped lines and nested lists line up under the text above them.
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text(marker).font(.system(size: size)).monospacedDigit().foregroundStyle(CompanionTheme.secondary)
+                    .frame(minWidth: (content - first - CompanionMarkdown.markerGap) * size, alignment: .trailing).fixedSize()
+                    .padding(.trailing, CompanionMarkdown.markerGap * size)
+                prose(source)
+            }.padding(.leading, first * size).accessibilityElement(children: .combine)
+        case .continuation(let indent, let source): prose(source).padding(.leading, indent * size)
+        case .quote(let source):
+            prose(source).foregroundStyle(CompanionTheme.secondary).padding(.leading, 12)
+                .overlay(alignment: .leading) { RoundedRectangle(cornerRadius: 1).fill(CompanionTheme.secondary.opacity(0.45)).frame(width: 2) }
+        case .rule: CompanionTheme.hairline.frame(height: 1).accessibilityHidden(true)
+        case .table(let headers, let rows, let alignments): table(headers, rows, alignments)
+        case .code(let language, let source): CompanionCodeBlock(language: language, code: source, size: size)
+        }
+    }
+
+    /// Space above a block: list items sit close, a heading keeps more above
+    /// it than below, and everything else stands a paragraph apart.
+    private func gap(_ previous: CompanionMarkdown.Block, _ block: CompanionMarkdown.Block) -> CGFloat {
+        switch (previous, block) {
+        case (.item, .item): return size * 0.3
+        case (_, .heading): return size * 1.2
+        case (.heading, _): return size * 0.5
+        default: return size * 0.75
+        }
+    }
+
+    private func prose(_ source: String) -> some View {
+        inline(source, size: size).font(.system(size: size)).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Selectable, with a swatch after each colour code and inline code on a
+    /// soft chip; fenced code above stays plain.
+    private func inline(_ source: String, size: CGFloat) -> some View {
+        ChatSharedHexText(text: (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            .map(Self.chipped) ?? AttributedString(source), size: size)
+    }
+
+    private static func chipped(_ text: AttributedString) -> AttributedString {
+        var chipped = text
+        for range in text.runs.filter({ $0.inlinePresentationIntent?.contains(.code) == true }).map(\.range) {
+            chipped[range].backgroundColor = CompanionTheme.selection
+        }
+        return chipped
+    }
+
+    private func table(_ headers: [String], _ rows: [[String]], _ alignments: [CompanionMarkdown.Alignment]) -> some View {
+        let cells = [headers] + rows, columns = headers.count
+        func grid(natural: Bool) -> some View {
+            CompanionTableLayout(columns: columns, minimum: size * 5.5, maximum: size * 20, natural: natural) {
+                ForEach(0..<cells.count * columns, id: \.self) { index in
+                    let row = index / columns, column = index % columns
+                    inline(cells[row][column], size: size).font(.system(size: size, weight: row == 0 ? .semibold : .regular))
+                        .multilineTextAlignment(alignments[column].text)
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignments[column].frame)
+                        .background(row == 0 ? CompanionTheme.raised : .clear)
+                        .overlay(alignment: .top) { if row > 0 { CompanionTheme.hairline.frame(height: 1) } }
+                        .accessibilityAddTraits(row == 0 ? .isHeader : [])
+                }
+            }
+        }
+        let shape = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous)
+        return ViewThatFits(in: .horizontal) {
+            grid(natural: false)
+            ScrollView(.horizontal, showsIndicators: false) { grid(natural: true).fixedSize() }
+        }.clipShape(shape).overlay(shape.strokeBorder(CompanionTheme.hairline, lineWidth: 1))
+            .accessibilityElement(children: .contain).accessibilityLabel("Table, \(columns) columns, \(rows.count) rows")
+    }
+}
+
+/// A table sized by what it holds. A column's natural width is that of its
+/// widest cell among the header and the first rows, up to `maximum`. Offered
+/// more than the columns need, they share the room in proportion; offered
+/// less, they give up width and their text wraps, down to `minimum` or their
+/// natural width if that is smaller. The ideal width is those floors, so a
+/// table scrolls sideways only when even they cannot fit; `natural` makes it
+/// the natural width instead, for the table inside that scroll view.
+private struct CompanionTableLayout: Layout {
+    var columns: Int
+    var minimum: CGFloat
+    var maximum: CGFloat
+    var natural = false
+    struct Cache { var wanted: [CGFloat] = []; var widths: [CGFloat] = []; var heights: [CGFloat] = [] }
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+    func updateCache(_ cache: inout Cache, subviews: Subviews) { cache = Cache() }
+
+    private func measure(_ width: CGFloat?, _ subviews: Subviews, _ cache: inout Cache) {
+        if cache.wanted.isEmpty {
+            cache.wanted = (0..<columns).map { column in
+                stride(from: column, to: min(subviews.count, columns * 9), by: columns)
+                    .map { min(maximum, ceil(subviews[$0].sizeThatFits(.unspecified).width)) }.max() ?? minimum
+            }
+        }
+        let wanted = cache.wanted, floors = wanted.map { min($0, minimum) }
+        let most = wanted.reduce(0, +), least = floors.reduce(0, +)
+        let offered = width.flatMap { $0.isFinite ? $0 : nil } ?? (natural ? most : least)
+        let widths = offered >= most ? wanted.map { $0 * offered / most }
+            : offered > least ? zip(wanted, floors).map { $0 - ($0 - $1) * (most - offered) / (most - least) } : floors
+        guard widths != cache.widths else { return }
+        cache.widths = widths; cache.heights = []
+        for index in subviews.indices {
+            if index % widths.count == 0 { cache.heights.append(0) }
+            let fitted = subviews[index].sizeThatFits(ProposedViewSize(width: widths[index % widths.count], height: nil))
+            cache.heights[index / widths.count] = max(cache.heights[index / widths.count], ceil(fitted.height))
+        }
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        measure(proposal.width, subviews, &cache)
+        return CGSize(width: cache.widths.reduce(0, +), height: cache.heights.reduce(0, +))
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        measure(bounds.width, subviews, &cache)
+        var y = bounds.minY
+        for row in cache.heights.indices {
+            var x = bounds.minX
+            for column in cache.widths.indices {
+                subviews[row * cache.widths.count + column].place(at: CGPoint(x: x, y: y), anchor: .topLeading,
+                    proposal: ProposedViewSize(width: cache.widths[column], height: cache.heights[row]))
+                x += cache.widths[column]
+            }
+            y += cache.heights[row]
+        }
+    }
+}
+
+/// A fenced block: its language and a copy button over a hairline, then the
+/// code in the shared syntax colours. Lines never wrap; a block wider than the
+/// column scrolls sideways and fades at the edge it runs under.
+private struct CompanionCodeBlock: View {
+    let language: String
+    let code: String
+    let size: CGFloat
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var copied = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(language).font(.system(size: size * 0.85, weight: .medium)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+                Button {
+                    CompanionClipboard.copy(code)
+                    CompanionHaptic.light.play()
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { copied = true }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { copied = false } }
+                } label: {
+                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .contentTransition(.symbolEffect(.replace))
+                        .font(.system(size: size * 0.85, weight: .medium)).foregroundStyle(CompanionTheme.secondary)
+                        .padding(.horizontal, 12).frame(minHeight: 36).contentShape(Rectangle())
+                }.buttonStyle(.plain).companionHover().accessibilityLabel(copied ? "Copied" : "Copy code")
+            }.padding(.leading, 12)
+            CompanionTheme.hairline.frame(height: 1)
+            ViewThatFits(in: .horizontal) {
+                lines
+                ScrollView(.horizontal, showsIndicators: false) { lines.padding(.trailing, 14) }
+                    .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93), .init(color: .clear, location: 1)],
+                                         startPoint: .leading, endPoint: .trailing))
+            }
+        }
+        .background(CompanionTheme.cardFill).clipShape(shape).overlay(shape.strokeBorder(CompanionTheme.hairline, lineWidth: 1))
+        .accessibilityElement(children: .contain).accessibilityLabel(language.isEmpty ? "Code block" : "Code block, \(language)")
+    }
+
+    private var lines: some View {
+        let spacing = size * 0.14
+        return Text(CompanionCode.painted(code, language: language, dark: scheme == .dark))
+            .font(.system(size: size * 0.92, design: .monospaced)).lineSpacing(spacing).textSelection(.enabled).fixedSize()
+            .padding(.horizontal, 12).frame(maxWidth: .infinity, alignment: .leading)
+            .background { if CompanionCode.isDiff(language) { CompanionDiffBands(text: code, lineSpacing: spacing) } }
+            .padding(.vertical, 10)
+    }
+}
+
+/// Syntax colour for fenced code, built once per code, language and
+/// appearance. A reply lays out again on every streamed token, and the blocks
+/// it has finished should not be coloured again for it.
+enum CompanionCode {
+    private final class Painted: NSObject {
+        let text: AttributedString
+        init(_ text: AttributedString) { self.text = text }
+    }
+    private static let paintings: NSCache<NSString, Painted> = {
+        let cache = NSCache<NSString, Painted>()
+        cache.countLimit = 96
+        return cache
+    }()
+
+    static func isDiff(_ language: String) -> Bool { ["diff", "patch"].contains(language.lowercased()) }
+
+    static func painted(_ code: String, language: String, dark: Bool) -> AttributedString {
+        let key = "\(dark ? 1 : 0)\u{1F}\(language)\u{1F}\(code)" as NSString
+        if let known = paintings.object(forKey: key) { return known.text }
+        var text = AttributedString(code)
+        for token in ChatCodeHighlight.tokens(code, language: language) {
+            guard let range = Range(token.range, in: text) else { continue }
+            text[range].foregroundColor = colour(token.kind, dark: dark)
+        }
+        paintings.setObject(Painted(text), forKey: key)
+        return text
+    }
+
+    static func colour(_ kind: ChatCodeHighlight.Kind, dark: Bool) -> Color {
+        let rgb = ChatCodeHighlight.colour(kind, dark: dark)
+        return Color(.sRGB, red: Double(rgb >> 16 & 255) / 255, green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255, opacity: 1)
+    }
+
+    /// Each line of a diff as the shared highlighter reads it: added, removed
+    /// or, for context and headers, neither.
+    static func diffLines(_ text: String) -> [ChatCodeHighlight.Kind?] {
+        let tokens = ChatCodeHighlight.tokens(text, language: "diff")
+        var kinds: [ChatCodeHighlight.Kind?] = [], offset = 0, next = 0
+        // Split as the tokens are counted, in UTF-16, where a CRLF ends a line too.
+        for line in text.utf16.split(separator: 10, omittingEmptySubsequences: false) {
+            while next < tokens.count, tokens[next].range.location < offset { next += 1 }
+            let kind = next < tokens.count && tokens[next].range.location == offset ? tokens[next].kind : nil
+            kinds.append(kind == .added || kind == .removed ? kind : nil)
+            offset += line.count + 1
+        }
+        return kinds
+    }
+}
+
+/// Faint green and red behind a diff's added and removed lines. The text in
+/// front is one selectable Text of unwrapped lines, so each line takes an
+/// equal share of its height; `limit` is where that text stops and says how
+/// many lines it left out.
+struct CompanionDiffBands: View {
+    var text: String
+    var lineSpacing: CGFloat = 0
+    var limit: Int?
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        GeometryReader { geometry in
+            let all = CompanionCode.diffLines(text)
+            let kinds = limit.map { all.count > $0 ? Array(all.prefix($0)) + [nil] : all } ?? all
+            let pitch = (geometry.size.height + lineSpacing) / CGFloat(max(1, kinds.count))
+            ForEach([ChatCodeHighlight.Kind.added, .removed], id: \.self) { kind in
+                Path { path in
+                    for index in kinds.indices where kinds[index] == kind {
+                        path.addRect(CGRect(x: 0, y: CGFloat(index) * pitch - lineSpacing / 2, width: geometry.size.width, height: pitch))
+                    }
+                }.fill(CompanionCode.colour(kind, dark: scheme == .dark).opacity(scheme == .dark ? 0.14 : 0.10))
+            }
+        }.accessibilityHidden(true)
+    }
+}
+
+/// Small, bounded block grammar for the companion, reading what the desktop's
+/// ChatTableParser and ChatMarkdownBlocks read: fenced code, tables with
+/// their column alignment, ATX headings, bullet and numbered lists with their
+/// nesting, quotes and rules. Inline emphasis and links use Foundation's
+/// Markdown parser; the blocks get native SwiftUI structure without a WebView
+/// or third-party dependency.
 enum CompanionMarkdown {
+    enum Alignment: Equatable {
+        case leading, center, trailing
+        var frame: SwiftUI.Alignment { self == .trailing ? .topTrailing : self == .center ? .top : .topLeading }
+        var text: TextAlignment { self == .trailing ? .trailing : self == .center ? .center : .leading }
+    }
+
     enum Block: Equatable {
         case paragraph(String)
         case heading(Int, String)
-        case table([String], [[String]])
+        /// A list item: its marker as drawn, the column the marker's space
+        /// starts in and the column its text hangs from, then the text. The
+        /// columns are in ems of the reading size, as on the Mac.
+        case item(String, Double, Double, String)
+        /// A paragraph under a list item, hanging from that item's text column.
+        case continuation(Double, String)
+        case quote(String)
+        case rule
+        case table([String], [[String]], [Alignment])
         case code(String, String)
     }
 
-    static func blocks(_ source: String) -> [Block] {
+    /// A numbered marker's room, a bullet's, and the gap before the text, in ems.
+    static let orderedWidth = 1.9, bulletWidth = 1.4, markerGap = 0.45
+
+    private struct Level { let indent: Int; let content: Double; let bullet: Bool }
+    /// The prose block lines are joining: one block ends where the next kind begins.
+    private enum Open: Equatable { case paragraph, item(String, Double, Double), continuation(Double), quote }
+
+    /// While a reply streams its last line is still being written, so that
+    /// line cannot open a code block or join a table until its newline
+    /// arrives: unfinished Markdown stays readable as it is.
+    static func blocks(_ source: String, streaming: Bool = false) -> [Block] {
         guard source.utf8.count <= 256 * 1024 else { return [.paragraph(source)] }
         let lines = source.components(separatedBy: "\n").map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
-        var result: [Block] = [], prose: [String] = [], index = 0, tableCount = 0
+        func complete(_ index: Int) -> Bool { !streaming || index < lines.count - 1 }
+        var result: [Block] = [], index = 0, tableCount = 0
+        var open: Open?, text: [String] = [], levels: [Level] = []
         func flush() {
-            let value = prose.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty { result.append(.paragraph(value)) }
-            prose.removeAll(keepingCapacity: true)
+            defer { open = nil; text.removeAll(keepingCapacity: true) }
+            let value = text.joined(separator: "\n")
+            switch open {
+            case .paragraph:
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { result.append(.paragraph(trimmed)) }
+            case .item(let marker, let first, let content): result.append(.item(marker, first, content, value))
+            case .continuation(let indent): result.append(.continuation(indent, value))
+            case .quote: result.append(.quote(value))
+            case nil: break
+            }
+        }
+        func join(_ kind: Open, _ line: String) {
+            if open != kind { flush(); open = kind }
+            text.append(line)
         }
         while index < lines.count {
             let line = lines[index]
             // A backtick info string cannot hold backticks: ```x``` is inline code.
-            if let open = fence(line), open.marker == "~" || !open.info.contains("`") {
-                flush()
+            if let opener = fence(line), opener.marker == "~" || !opener.info.contains("`"), complete(index) {
+                flush(); levels = []
                 let indent = line.prefix(while: { $0 == " " }).count
-                let language = String(open.info.split(whereSeparator: { $0 == " " || $0 == "\t" }).first ?? "")
+                let language = String(opener.info.split(whereSeparator: { $0 == " " || $0 == "\t" }).first ?? "")
                 index += 1
                 var code: [String] = [], closed = false
                 while index < lines.count {
@@ -447,49 +763,105 @@ enum CompanionMarkdown {
                     // Only the opener's character, at least as many times and
                     // with nothing after it, closes the block; anything shorter
                     // or followed by text is part of the code.
-                    if let end = fence(body), end.marker == open.marker, end.count >= open.count, end.info.isEmpty {
+                    if let end = fence(body), end.marker == opener.marker, end.count >= opener.count, end.info.isEmpty {
                         closed = true; break
                     }
                     code.append(String(body.dropFirst(min(indent, body.prefix(while: { $0 == " " }).count))))
                 }
                 // An unfinished block keeps everything after its opener except
-                // the empty line a trailing newline leaves.
-                if !closed, code.last?.isEmpty == true { code.removeLast() }
+                // the empty line a trailing newline leaves and, while it
+                // streams, a closing fence that is only half typed.
+                if !closed, let last = code.last,
+                   last.isEmpty || (streaming && last.trimmingCharacters(in: .whitespaces).allSatisfy { $0 == opener.marker }) {
+                    code.removeLast()
+                }
                 result.append(.code(language, code.joined(separator: "\n")))
                 continue
             }
-            if let (level, heading) = heading(line) {
-                flush(); result.append(.heading(level, heading)); index += 1; continue
-            }
-            if tableCount < 16, index + 1 < lines.count,
+            if tableCount < 16, index + 1 < lines.count, complete(index + 1),
                let header = cells(lines[index]), let separators = cells(lines[index + 1]),
-               header.count <= 12, header.count == separators.count, separators.allSatisfy(isDelimiter) {
-                flush(); index += 2
+               header.count <= 12, header.count == separators.count, let alignments = alignments(separators) {
+                flush(); levels = []; index += 2
                 var rows: [[String]] = []
                 // A row wider than the header ends the table, as on the desktop,
                 // so its text stays visible instead of losing the extra cells.
-                while index < lines.count, rows.count < 128, let row = cells(lines[index]), row.count <= header.count {
+                while index < lines.count, rows.count < 128, complete(index), let row = cells(lines[index]), row.count <= header.count {
                     rows.append(row + Array(repeating: "", count: header.count - row.count))
                     index += 1
                 }
-                result.append(.table(header, rows)); tableCount += 1; continue
+                result.append(.table(header, rows, alignments)); tableCount += 1; continue
             }
-            if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { flush() }
-            else { prose.append(line) }
             index += 1
+            // A blank line ends a paragraph but keeps a list open; an
+            // unindented paragraph closes it. Nesting follows the leading
+            // indentation, a tab counting to the next four.
+            var indent = 0
+            for character in line {
+                if character == " " { indent += 1 } else if character == "\t" { indent += 4 - indent % 4 } else { break }
+            }
+            let value = line.drop { $0 == " " || $0 == "\t" }
+            guard !value.isEmpty else { flush(); continue }
+            if indent <= 3 {
+                let hashes = value.prefix { $0 == "#" }.count
+                if (1...6).contains(hashes), value.dropFirst(hashes).first.map({ $0 == " " || $0 == "\t" }) ?? true {
+                    flush(); levels = []
+                    var title = value.dropFirst(hashes).trimmingCharacters(in: .whitespaces)
+                    if title.allSatisfy({ $0 == "#" }) { title = "" }
+                    else if let close = title.range(of: #"\s+#+$"#, options: .regularExpression) { title.removeSubrange(close) }
+                    if !title.isEmpty { result.append(.heading(hashes, title)) }
+                    continue
+                }
+                let compact = value.filter { $0 != " " && $0 != "\t" }
+                if compact.count >= 3, let mark = compact.first, "-*_".contains(mark), compact.allSatisfy({ $0 == mark }) {
+                    flush(); levels = []
+                    result.append(.rule); continue
+                }
+                if value.first == ">" {
+                    levels = []
+                    let quoted = value.dropFirst()
+                    join(.quote, String(quoted.first == " " ? quoted.dropFirst() : quoted)); continue
+                }
+            }
+            if let (marker, ordered, rest) = listMarker(value) {
+                while let last = levels.last, last.indent >= indent { levels.removeLast() }
+                let parent = levels.last?.content ?? 0, content = parent + (ordered ? orderedWidth : bulletWidth)
+                // System fonts draw ◦ filled at text size; a dash reads as nested.
+                let symbol = ordered ? marker : levels.contains { $0.bullet } ? "–" : "•"
+                levels.append(Level(indent: indent, content: content, bullet: !ordered))
+                flush(); open = .item(symbol, parent, content); text = [rest]
+            } else if indent > 0 {
+                while let last = levels.last, last.indent >= indent { levels.removeLast() }
+                guard let owner = levels.last else { join(.paragraph, line); continue }
+                // Straight after its item the line is more of that item's
+                // text; after a blank line it is a paragraph of its own.
+                if case .item(_, _, let content) = open, content == owner.content { text.append(String(value)) }
+                else { join(.continuation(owner.content), String(value)) }
+            } else {
+                levels = []
+                join(.paragraph, line)
+            }
         }
         flush()
         return result.isEmpty ? [.paragraph(source)] : result
     }
 
-    private static func heading(_ line: String) -> (Int, String)? {
-        let count = line.prefix(while: { $0 == "#" }).count
-        guard (1...6).contains(count), line.dropFirst(count).first == " " else { return nil }
-        return (count, String(line.dropFirst(count)).trimmingCharacters(in: .whitespaces))
+    private static func listMarker(_ value: Substring) -> (String, Bool, String)? {
+        func spaced(_ rest: Substring) -> String? {
+            guard let first = rest.first, first == " " || first == "\t" else { return nil }
+            return String(rest.drop { $0 == " " || $0 == "\t" })
+        }
+        if let first = value.first, "-*+".contains(first) {
+            return spaced(value.dropFirst()).map { (String(first), false, $0) }
+        }
+        let digits = value.prefix { $0.isASCII && $0.isNumber }
+        guard (1...9).contains(digits.count) else { return nil }
+        let after = value.dropFirst(digits.count)
+        guard let delimiter = after.first, delimiter == "." || delimiter == ")" else { return nil }
+        return spaced(after.dropFirst()).map { (digits + String(delimiter), true, $0) }
     }
 
-    /// Four-space indentation is code, and quoted lines are outside this small
-    /// grammar.
+    /// Four-space indentation is code, and quoted lines are outside the fence
+    /// and table grammar.
     private static func unindented(_ line: String) -> Substring? {
         let spaces = line.prefix(while: { $0 == " " }).count
         guard spaces <= 3, !line.hasPrefix("\t") else { return nil }
@@ -539,9 +911,19 @@ enum CompanionMarkdown {
         return parts.isEmpty ? nil : parts
     }
 
-    private static func isDelimiter(_ cell: String) -> Bool {
-        let clean = cell.replacingOccurrences(of: ":", with: "")
-        return clean.count >= 3 && clean.allSatisfy { $0 == "-" }
+    /// A delimiter row: three or more dashes per cell, with a colon at either
+    /// end setting that column's alignment.
+    private static func alignments(_ cells: [String]) -> [Alignment]? {
+        var result: [Alignment] = []
+        for cell in cells {
+            var dashes = cell[...]
+            let leading = dashes.first == ":", trailing = dashes.last == ":"
+            if leading { dashes = dashes.dropFirst() }
+            if trailing, !dashes.isEmpty { dashes = dashes.dropLast() }
+            guard dashes.count >= 3, dashes.allSatisfy({ $0 == "-" }) else { return nil }
+            result.append(leading && trailing ? .center : trailing ? .trailing : .leading)
+        }
+        return result
     }
 }
 
@@ -578,12 +960,15 @@ struct CompanionScrollPlacement: Equatable {
 /// reach it on current releases, so the viewport is read where it lives. The
 /// probe never takes touches and adds no scroll view of its own.
 struct CompanionScrollProbe: UIViewRepresentable {
+    /// The reader is at the latest row and means to stay there.
+    var following: Bool
     let report: (CompanionScrollPlacement) -> Void
     func makeUIView(context: Context) -> Probe { Probe() }
-    func updateUIView(_ view: Probe, context: Context) { view.report = report; view.attach() }
+    func updateUIView(_ view: Probe, context: Context) { view.following = following; view.report = report; view.attach() }
     static func dismantleUIView(_ view: Probe, coordinator: ()) { view.detach() }
 
     final class Probe: UIView {
+        var following = false
         var report: (CompanionScrollPlacement) -> Void = { _ in }
         private weak var scroll: UIScrollView?
         private var observations: [NSKeyValueObservation] = []
@@ -624,9 +1009,25 @@ struct CompanionScrollProbe: UIViewRepresentable {
 
         private func measure() {
             guard let scroll else { return }
-            let offset = scroll.contentOffset.y, content = scroll.contentSize.height, viewport = scroll.bounds.height
-            let distance = content + scroll.adjustedContentInset.bottom - (offset + viewport)
+            let content = scroll.contentSize.height, viewport = scroll.bounds.height
             let previous = last
+            // The keyboard resizes the viewport inside its own animation. A
+            // viewport that follows the latest row goes to the end on that
+            // animation's curve, so the row rides up with the composer; left to
+            // the report below, it would be scrolled there afterwards, at once.
+            let end = max(-scroll.adjustedContentInset.top, content + scroll.adjustedContentInset.bottom - viewport)
+            if following, let previous, abs(previous.viewport - viewport) > 0.5, abs(end - scroll.contentOffset.y) > 0.5,
+               scroll.layer.animation(forKey: "bounds.origin") == nil,
+               let ride = scroll.layer.animation(forKey: "bounds.size")?.copy() as? CABasicAnimation {
+                ride.keyPath = "bounds.origin"
+                ride.fromValue = CGPoint(x: 0, y: scroll.contentOffset.y - end)
+                ride.toValue = CGPoint.zero
+                ride.delegate = nil
+                scroll.contentOffset.y = end
+                scroll.layer.add(ride, forKey: "bounds.origin")
+            }
+            let offset = scroll.contentOffset.y
+            let distance = content + scroll.adjustedContentInset.bottom - (offset + viewport)
             last = (offset, content, viewport)
             let resized = previous.map { abs($0.content - content) > 0.5 || abs($0.viewport - viewport) > 0.5 } ?? true
             let scrolled = !resized && previous.map { abs($0.offset - offset) > 0.5 } ?? false
@@ -639,6 +1040,7 @@ struct CompanionScrollProbe: UIViewRepresentable {
 /// The package also builds for macOS tests, where the Mac app's own
 /// transcript follows its viewport; nothing is observed here.
 struct CompanionScrollProbe: View {
+    var following: Bool
     let report: (CompanionScrollPlacement) -> Void
     var body: some View { Color.clear }
 }

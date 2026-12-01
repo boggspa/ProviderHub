@@ -77,6 +77,31 @@ final class PresentationTests: XCTestCase {
         XCTAssertFalse(store.entries.first?.isLive ?? true)
     }
 
+    /// Claude and Codex draw their alpha artwork, the spark and the cloud,
+    /// whether the mark comes from the bundled catalogue or from a
+    /// presentation the Mac sent. No provider names the app-icon squares the
+    /// artwork replaced.
+    func testClaudeAndCodexDrawTheirAlphaArtworkNeverTheAppIconSquares() {
+        let cloud = CompanionBranding.presentation(route: "codex/gpt-6.1-sol", label: "Sol").logo
+        XCTAssertEqual(cloud["light"].text, "provider-logos/provider-logo-codex-cloud.png")
+        XCTAssertEqual(cloud["scale"].number, 0.88)
+        XCTAssertEqual(cloud["template"], .bool(true))
+        XCTAssertEqual(cloud["tint"].text, "accent")
+        let spark = CompanionBranding.presentation(route: "claude/opus", label: "Opus").logo
+        XCTAssertEqual(spark["light"].text, "provider-logos/provider-logo-claude-spark.png")
+        XCTAssertEqual(spark["scale"].number, 1.15)
+        XCTAssertEqual(spark["template"], .null, "the spark keeps its own colour")
+        let squares = ["provider-logos/provider-logo-claude.png", "provider-logos/provider-logo-codex.png"]
+        for (provider, value) in CompanionBranding.catalogue["providers"].object {
+            XCTAssertFalse(squares.contains(value["logo"]["light"].text) || squares.contains(value["logo"]["dark"].text), provider)
+        }
+        let sent: RemoteValue = .object(["displayProvider": .string("Codex"), "accent": .string("#705AFF"), "modelLabel": .string("GPT 6.1 Sol"),
+            "logo": .object(["light": .string("provider-logos/provider-logo-codex-cloud.png"), "scale": .number(0.88), "template": .bool(true), "tint": .string("accent")])])
+        let host = CompanionBranding.presentation(route: "codex/gpt-6.1-sol", models: [.object(["route": .string("codex/gpt-6.1-sol"), "label": .string("Sol"), "presentation": sent])])
+        XCTAssertEqual(host.label, "GPT 6.1 Sol")
+        XCTAssertEqual(host.logo, sent["logo"], "what the Mac sent is drawn as sent: template, tint and scale")
+    }
+
     /// Inspector Blackboard tiles fill two rows column by column; a lone or odd
     /// last file makes a short column, never an empty row.
     func testBlackboardTilesFillTwoRowsColumnByColumn() {

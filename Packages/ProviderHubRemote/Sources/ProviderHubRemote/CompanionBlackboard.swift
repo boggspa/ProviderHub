@@ -62,12 +62,12 @@ struct CompanionBlackboard: View {
                         Text(files.map(\.name).joined(separator: ", ")).font(.caption)
                         Button("Pin attached files") { Task { @MainActor in await model.sendWithAttachments(toBlackboard: true) } }
                     }
-                    if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-                    if !model.composeNotice.isEmpty { Text(model.composeNotice).font(.caption).foregroundStyle(.red) }
+                    if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(CompanionTheme.yolo).textSelection(.enabled) }
+                    if !model.composeNotice.isEmpty { Text(model.composeNotice).font(.caption).foregroundStyle(CompanionTheme.yolo) }
                     if !model.uploadProgress.isEmpty { Text(model.uploadProgress).font(.caption) }
                 }.padding(14)
             }.background(CompanionTheme.surface).foregroundStyle(CompanionTheme.ink)
-            .navigationTitle("Blackboard").navigationBarTitleDisplayModeCompatible()
+            .navigationTitle("Blackboard").companionInlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) { Button { run("blackboard") } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Refresh Blackboard") }
@@ -81,7 +81,7 @@ struct CompanionBlackboard: View {
                         Picker("Category", selection: $category) { ForEach(categories, id: \.self) { Text($0.capitalized).tag($0) } }
                         TextField("Post", text: $bodyText, axis: .vertical).lineLimit(4...12)
                         Text("\(bodyText.utf8.count) / 1,500 bytes").font(.caption).foregroundStyle(CompanionTheme.secondary)
-                        if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(.red) }
+                        if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(CompanionTheme.yolo) }
                     }.navigationTitle("Pin a post")
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editing = false } }
@@ -115,15 +115,5 @@ struct CompanionBlackboard: View {
             catch { notice = error.localizedDescription }
             busy = false
         }
-    }
-}
-
-private extension View {
-    @ViewBuilder func navigationBarTitleDisplayModeCompatible() -> some View {
-        #if os(iOS)
-        navigationBarTitleDisplayMode(.inline)
-        #else
-        self
-        #endif
     }
 }

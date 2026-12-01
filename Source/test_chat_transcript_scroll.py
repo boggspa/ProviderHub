@@ -139,7 +139,7 @@ class TranscriptStackTests(unittest.TestCase):
         # In an eager stack the end spacer appears once and never disappears,
         # so following cannot be inferred from it; the viewport is observed.
         self.assertFalse(".onDisappear { followsLatest = false }" in transcript, "following is inferred from the end spacer again")
-        self.assertIn(".background(CompanionScrollProbe { placed($0, proxy: proxy) })", transcript)
+        self.assertIn(".background(CompanionScrollProbe(following: followsLatest) { placed($0, proxy: proxy) })", transcript)
 
 
 if __name__ == "__main__": unittest.main()

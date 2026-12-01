@@ -101,8 +101,7 @@ struct CompanionActivityStrip: View {
                             .accessibilityLabel(row.name + " " + row.description.verb + (row.description.subject.isEmpty ? "" : " " + row.description.subject))
                     }
                 }
-            }.padding(.horizontal, 20).padding(.vertical, 6 * scale)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxWidth: .infinity, alignment: .leading).modifier(CompanionColumn()).padding(.vertical, 6 * scale)
                 .accessibilityElement(children: .contain).accessibilityLabel("Live activity")
         }
     }

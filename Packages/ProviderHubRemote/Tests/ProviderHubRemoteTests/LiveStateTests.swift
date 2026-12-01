@@ -94,4 +94,51 @@ final class LiveStateTests: XCTestCase {
         XCTAssertEqual(stopped.map(\.title), ["Stopping"])
         XCTAssertEqual(stopped[0].participants.map(\.name), ["Sol", "Flash", "Luna", "Opus", "Ivy", "Nova"])
     }
+
+    /// The chat list carries each chat's raw status. Its row says in words
+    /// only what Ready and a spinner do not, and shows the hand for a chat
+    /// that waits on its person.
+    func testAChatRowReadsTheRawStatusTheListCarries() {
+        func chat(_ status: String, busy: Bool = false, approval: Bool = false, active: Bool? = nil) -> RemoteChat {
+            var chat = RemoteChat(id: status, title: status, status: status, busy: busy, pendingApproval: approval)
+            chat.active = active
+            return chat
+        }
+        XCTAssertEqual(["ready", "working", "needs_input", "stopped", "interrupted", "limit_reached", "error", "yielded"].map { chat($0).standing },
+                       [nil, nil, "Needs your answer", "Stopped", "Interrupted", "Limit reached", "Failed", nil])
+        XCTAssertEqual(chat("working", busy: true, approval: true).standing, "Needs approval", "an approval outranks the run it paused")
+        XCTAssertTrue(chat("working", busy: true, approval: true).waiting)
+        XCTAssertTrue(chat("needs_input").waiting)
+        XCTAssertFalse(chat("stopped").waiting)
+        XCTAssertTrue(chat("working", busy: true).running)
+        XCTAssertTrue(chat("ready", active: true).running, "a steer or a side chat counts, as on the Mac's rail")
+        XCTAssertFalse(chat("working", busy: true, active: false).running, "the Mac's own word wins over busy")
+    }
+
+    /// Pull to refresh asks the Mac for everything again and ends when that
+    /// snapshot lands, not on its few-second limit.
+    @MainActor
+    func testPullToRefreshAsksForASnapshotAndEndsWhenItLands() async {
+        final class Transport: CompanionTransport {
+            var asked = 0
+            var answer: () -> Void = {}
+            func connect(text: String) {}
+            func disconnect() {}
+            func snapshot() { asked += 1; answer() }
+            func send(_ command: RemoteCommand) {}
+        }
+        let suite = "companion-refresh-test-" + UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let transport = Transport()
+        let model = CompanionModel(preferences: preferences, transport: transport)
+        await model.refreshSnapshot()
+        XCTAssertEqual(transport.asked, 0, "there is no one to ask while the Mac is out of reach")
+        model.status = "Connected"
+        transport.answer = { DispatchQueue.main.async { model.receiveRemote(["method": "session.snapshot", "params": ["cursor": 1, "chats": []]]) } }
+        let started = Date()
+        await model.refreshSnapshot()
+        XCTAssertEqual(transport.asked, 1)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
 }
