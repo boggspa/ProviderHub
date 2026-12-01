@@ -42,6 +42,13 @@ jobs:
             Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/*.swift
           xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 5 -target arm64-apple-ios17.0-simulator \
             -module-name ProviderHubRemote -I "$RUNNER_TEMP" Packages/ProviderHubRemote/Sources/ProviderHubRemote/*.swift
+      # The Mac remote runs on Big Sur, so the shared core must keep its macOS 11
+      # floor: this triple makes the compiler reject anything newer.
+      - name: Core package builds for macOS 11 on Intel
+        run: swift build --package-path Packages/ProviderHubRemoteCore --triple x86_64-apple-macosx11.0 --scratch-path "$RUNNER_TEMP/providerhub-core-build"
+      # Its wire test pairs with the Python host through uv, set up above.
+      - name: Provider Hub Remote tests
+        run: swift test --package-path mac-remote --scratch-path "$RUNNER_TEMP/providerhub-remote-mac-build"
       - name: work_guard unit tests
         run: uv run python scripts/test_work_guard.py
       - name: runtime neutralizer unit tests

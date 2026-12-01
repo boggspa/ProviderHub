@@ -203,6 +203,11 @@ Control-Command-S shows chats and Control-Command-I the inspector.
 4. Reconnecting authenticates the stored identities and requests a fresh
    authoritative snapshot. Stop listening or revoke a phone in Mac settings.
 
+Another Mac pairs the same way through
+[Provider Hub Remote](../../mac-remote/README.md), pasting the pairing text.
+It connects with the client role `mac-remote`, and the Mac's paired-device
+list shows it with a laptop icon instead of a phone.
+
 The phone identity is stored in its device-only Keychain. The Mac identity and
 device allowlist are atomically stored in its private `remote.json` file with
 0600 permissions. No provider credential appears in this state or protocol.

@@ -228,6 +228,15 @@ The gateway binds to literal loopback, authenticates desktop requests, answers C
 
 Cerebras reasoning tool turns need replayable assistant reasoning. For Claude, the adapter returns a thinking block signed over the exact provider/model/account scope, reasoning, visible text, tool IDs/names, and arguments. The next Messages turn validates it before replaying the provider's reasoning field. Foreign or edited traces fail explicitly. Cerebras Messages streams are buffered until the complete signed block is available, while gateway ping events keep the connection active. For Codex, the Responses bridge additionally carries that authenticated thinking block in the encrypted reasoning envelope described above.
 
+**Provider Hub Remote**
+
+[`mac-remote/`](mac-remote/README.md) is a native Mac client for the chats
+running in Provider Hub on another Mac, for any Mac from macOS 11 Big Sur on,
+Intel or Apple silicon. It pairs through Remote access in Chat's Devices
+settings, over the same end-to-end encrypted channel as the iPhone companion,
+and the paired Mac lists it with a laptop icon. Build it with
+`bash mac-remote/build.sh`; its README covers pairing, building and checking.
+
 **Build and verification**
 
 From the repository root:

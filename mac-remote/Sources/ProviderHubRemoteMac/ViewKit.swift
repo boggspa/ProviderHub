@@ -1,0 +1,537 @@
+import AppKit
+
+// Small pieces every pane uses. Views here paint an opaque fill themselves;
+// nothing in the app asks for a layer, a blur or a shadow.
+
+extension NSRect {
+    /// The part of a dirty rect inside a view's bounds. From macOS 14 views
+    /// do not clip their drawing, and AppKit may ask for a rect that reaches
+    /// past them; an opaque fill of the whole rect would paint over siblings.
+    func within(_ bounds: NSRect) -> NSRect { intersection(bounds) }
+}
+
+/// A view with one opaque colour behind its subviews.
+class FillView: NSView {
+    var fill: NSColor { didSet { needsDisplay = true } }
+    init(_ fill: NSColor = Theme.surface) {
+        self.fill = fill
+        super.init(frame: .zero)
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isOpaque: Bool { true }
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        fill.setFill()
+        dirtyRect.within(bounds).fill()
+    }
+}
+
+/// A rounded card on the surface: one fill and a one-point rim.
+class CardView: NSView {
+    var fill = Theme.card { didSet { needsDisplay = true } }
+    var rim: NSColor? = Theme.rim { didSet { needsDisplay = true } }
+    var radius = Theme.Radius.card { didSet { needsDisplay = true } }
+    /// What shows through the rounded corners.
+    var behind = Theme.surface
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        behind.setFill()
+        dirtyRect.within(bounds).fill()
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+        fill.setFill()
+        path.fill()
+        if let rim {
+            rim.setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
+    }
+}
+
+/// A one-point rule.
+final class RuleView: NSView {
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 1) }
+    override func draw(_ dirtyRect: NSRect) {
+        Theme.hairline.setFill()
+        bounds.fill()
+    }
+}
+
+enum Make {
+    /// A label. `lines` of 0 wraps freely; 1 truncates.
+    static func label(_ text: String, _ font: NSFont = Theme.font(13), _ color: NSColor = Theme.ink, lines: Int = 1,
+                      selectable: Bool = false) -> NSTextField {
+        let field = lines == 1 ? NSTextField(labelWithString: text) : NSTextField(wrappingLabelWithString: text)
+        field.font = font
+        field.textColor = color
+        field.isSelectable = selectable
+        field.maximumNumberOfLines = lines
+        field.lineBreakMode = lines == 1 ? .byTruncatingTail : .byWordWrapping
+        field.cell?.truncatesLastVisibleLine = true
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    static func button(_ title: String, target: AnyObject?, action: Selector, prominent: Bool = false) -> NSButton {
+        let button = NSButton(title: title, target: target, action: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .regular
+        if prominent { button.keyEquivalent = "\r" }
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }
+
+    /// A borderless button that shows one symbol.
+    static func icon(_ symbol: String, size: CGFloat = 13, label: String, target: AnyObject?, action: Selector) -> NSButton {
+        let button = NSButton(image: Symbols.image(symbol, size: size, weight: .medium), target: target, action: action)
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.contentTintColor = Theme.secondaryInk
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        return button
+    }
+
+    static func stack(_ orientation: NSUserInterfaceLayoutOrientation, spacing: CGFloat, _ views: [NSView] = [],
+                      alignment: NSLayoutConstraint.Attribute? = nil) -> NSStackView {
+        let stack = NSStackView(views: views)
+        stack.orientation = orientation
+        stack.spacing = spacing
+        stack.alignment = alignment ?? (orientation == .vertical ? .leading : .centerY)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        return stack
+    }
+
+    /// A view that takes whatever room is left in a stack.
+    static func spacer() -> NSView {
+        let view = NSView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        view.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        return view
+    }
+
+    /// A TextKit 1 text view, built from its parts so it is TextKit 1 on every
+    /// macOS version; a plain NSTextView() is TextKit 2 from macOS 13.
+    static func textView<View: NSTextView>(_ type: View.Type = NSTextView.self, layoutManager: NSLayoutManager = NSLayoutManager()) -> View {
+        let storage = NSTextStorage()
+        let container = NSTextContainer(size: NSSize(width: 100, height: CGFloat.greatestFiniteMagnitude))
+        container.widthTracksTextView = true
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        // As wide as the scroll view it goes in, which has no size yet: it
+        // then tracks the scroll view's width exactly, and a selection at the
+        // end of a long line never scrolls the start of it out of sight.
+        let view = View(frame: NSRect(x: 0, y: 0, width: 0, height: 20), textContainer: container)
+        view.isVerticallyResizable = true
+        view.isHorizontallyResizable = false
+        view.autoresizingMask = [.width]
+        view.minSize = .zero
+        view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isAutomaticTextReplacementEnabled = false
+        view.usesFontPanel = false
+        view.usesRuler = false
+        return view
+    }
+}
+
+extension NSView {
+    /// Adds `child` and pins it to this view's edges.
+    func embed(_ child: NSView, insets: NSEdgeInsets = NSEdgeInsets()) {
+        child.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(child)
+        NSLayoutConstraint.activate([
+            child.leadingAnchor.constraint(equalTo: leadingAnchor, constant: insets.left),
+            child.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -insets.right),
+            child.topAnchor.constraint(equalTo: topAnchor, constant: insets.top),
+            child.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -insets.bottom),
+        ])
+    }
+}
+
+/// A vertical stack whose rows take its whole width, as a card's contents do.
+final class Column: NSStackView {
+    init(spacing: CGFloat, insets: NSEdgeInsets = NSEdgeInsets()) {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        self.spacing = spacing
+        edgeInsets = insets
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+    required init?(coder: NSCoder) { nil }
+
+    /// Appends the row, or puts it at `index`.
+    func add(_ view: NSView, at index: Int? = nil, fill: Bool = true) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        if let index { insertArrangedSubview(view, at: min(index, arrangedSubviews.count)) } else { addArrangedSubview(view) }
+        if fill { view.widthAnchor.constraint(equalTo: widthAnchor, constant: -(edgeInsets.left + edgeInsets.right)).isActive = true }
+    }
+
+    func removeAll() { arrangedSubviews.forEach { $0.removeFromSuperview() } }
+}
+
+/// Monospaced text in a well: the command an approval is asking about, or a
+/// background process's output. It takes the height of its text up to a
+/// limit, then scrolls; one that opens at the end shows the latest lines.
+final class CodeWell: NSView {
+    private let textView: NSTextView = Make.textView()
+    private let scroll = NSScrollView()
+    private var height: NSLayoutConstraint!
+    private let limit: CGFloat
+    private let fill: NSColor
+    private let rim: NSColor?
+    private let opensAtEnd: Bool
+    private var endPending = false
+    /// What shows through the rounded corners.
+    var behind = Theme.composerFill
+
+    init(limit: CGFloat, font: NSFont = Theme.mono(11.5), fill: NSColor = Theme.card, rim: NSColor? = nil, opensAtEnd: Bool = false) {
+        self.limit = limit
+        self.fill = fill
+        self.rim = rim
+        self.opensAtEnd = opensAtEnd
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.font = font
+        textView.textColor = Theme.ink
+        textView.drawsBackground = true
+        textView.backgroundColor = fill
+        textView.textContainerInset = NSSize(width: 2, height: 5)
+        scroll.documentView = textView
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = true
+        scroll.backgroundColor = fill
+        embed(scroll, insets: NSEdgeInsets(top: 3, left: 4, bottom: 3, right: 4))
+        height = heightAnchor.constraint(equalToConstant: 30)
+        height.isActive = true
+    }
+    required init?(coder: NSCoder) { nil }
+
+    var text: String {
+        get { textView.string }
+        set {
+            guard newValue != textView.string else { return }
+            textView.string = newValue
+            endPending = opensAtEnd
+            fit()
+        }
+    }
+
+    /// The colour of its words: secondary for a stand-in such as "(no output)".
+    var ink: NSColor {
+        get { textView.textColor ?? Theme.ink }
+        set { textView.textColor = newValue }
+    }
+
+    override var isOpaque: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        behind.setFill()
+        dirtyRect.within(bounds).fill()
+        let well = NSBezierPath(roundedRect: rim == nil ? bounds : bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
+        fill.setFill()
+        well.fill()
+        if let rim {
+            rim.setStroke()
+            well.lineWidth = 0.5
+            well.stroke()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        // Once its height has settled, so the end it scrolls to stays put.
+        if !fit(), endPending, scroll.frame.height > 0 {
+            endPending = false
+            textView.scrollToEndOfDocument(nil)
+        }
+    }
+
+    /// Sizes the well to its text; true when that changed its height.
+    @discardableResult private func fit() -> Bool {
+        guard let manager = textView.layoutManager, let container = textView.textContainer else { return false }
+        manager.ensureLayout(for: container)
+        let needed = ceil(manager.usedRect(for: container).height) + textView.textContainerInset.height * 2 + 6
+        let next = min(limit, max(needed, 26))
+        guard abs(height.constant - next) > 0.5 else { return false }
+        height.constant = next
+        return true
+    }
+}
+
+/// The one moving thing in the app: a small spinner beside a chat or a turn
+/// that is running. It is drawn, not layered, and every spinner on screen
+/// shares one ten-a-second timer that runs only while something is spinning.
+/// With Reduce Motion it stands still.
+final class Spinner {
+    static let shared = Spinner()
+    private(set) var phase = 0
+    private var timer: Timer?
+    private let hosts = NSHashTable<NSView>.weakObjects()
+    private var areas: [ObjectIdentifier: () -> NSRect] = [:]
+
+    /// `area` is the part of `host` the spinner occupies, in its coordinates.
+    func add(_ host: NSView, area: @escaping () -> NSRect) {
+        hosts.add(host)
+        areas[ObjectIdentifier(host)] = area
+        guard timer == nil, !Theme.reducesMotion else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+        timer.tolerance = 0.03
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func remove(_ host: NSView) {
+        hosts.remove(host)
+        areas[ObjectIdentifier(host)] = nil
+        if hosts.count == 0 { timer?.invalidate(); timer = nil }
+    }
+
+    private func tick() {
+        phase = (phase + 1) % 8
+        let live = hosts.allObjects
+        if live.isEmpty { timer?.invalidate(); timer = nil; areas.removeAll(); return }
+        for host in live where host.window?.occlusionState.contains(.visible) == true {
+            if let area = areas[ObjectIdentifier(host)] { host.setNeedsDisplay(area()) }
+        }
+    }
+
+    /// Eight spokes, the leading one solid and the rest fading behind it.
+    static func draw(in rect: NSRect, color: NSColor) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let size = min(rect.width, rect.height), centre = CGPoint(x: rect.midX, y: rect.midY)
+        let resolved = color.usingColorSpace(.sRGB) ?? color
+        context.saveGState()
+        context.setLineCap(.round)
+        context.setLineWidth(max(1.2, size * 0.13))
+        for spoke in 0..<8 {
+            let age = (spoke - shared.phase + 8) % 8
+            let angle = CGFloat(spoke) * .pi / 4
+            context.setStrokeColor(resolved.withAlphaComponent(1 - CGFloat(age) * 0.105).cgColor)
+            context.move(to: CGPoint(x: centre.x + cos(angle) * size * 0.26, y: centre.y + sin(angle) * size * 0.26))
+            context.addLine(to: CGPoint(x: centre.x + cos(angle) * size * 0.46, y: centre.y + sin(angle) * size * 0.46))
+            context.strokePath()
+        }
+        context.restoreGState()
+    }
+}
+
+/// A spinner as a view of its own, for places that are laid out rather than drawn.
+final class SpinnerView: NSView {
+    var color = Theme.secondaryInk { didSet { needsDisplay = true } }
+    var isSpinning = false {
+        didSet {
+            guard isSpinning != oldValue else { return }
+            if isSpinning { Spinner.shared.add(self) { [weak self] in self?.bounds ?? .zero } } else { Spinner.shared.remove(self) }
+            needsDisplay = true
+        }
+    }
+    override var intrinsicContentSize: NSSize { NSSize(width: 12, height: 12) }
+    override func draw(_ dirtyRect: NSRect) {
+        if isSpinning { Spinner.draw(in: bounds, color: color) }
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { Spinner.shared.remove(self) } else if isSpinning { Spinner.shared.add(self) { [weak self] in self?.bounds ?? .zero } }
+    }
+}
+
+/// A flat button that opens a menu under itself: the approval mode and the
+/// model in the composer. The menu is asked for when it opens, so it always
+/// shows the Mac's current choices.
+final class MenuButton: NSButton {
+    /// Returns nil when there is nothing to choose; the button is then a label.
+    var menuProvider: (() -> NSMenu?)?
+    /// Called instead of opening a menu, for a button that goes somewhere.
+    var onPress: (() -> Void)?
+
+    private var text = NSAttributedString()
+    private var marks: [NSImage] = []
+    private var chevron: NSImage?
+    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
+    private static let pad: CGFloat = 7, gap: CGFloat = 5, overlap: CGFloat = 5
+
+    init(label: String) {
+        super.init(frame: .zero)
+        isBordered = false
+        title = ""
+        setAccessibilityRole(.popUpButton)
+        setAccessibilityLabel(label)
+        toolTip = label
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.required, for: .horizontal)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    /// Marks first (several overlap, as a Team's members do), then the
+    /// words, then a small chevron when there is a menu behind it.
+    func show(_ string: String, color: NSColor, marks: [NSImage] = [], weight: NSFont.Weight = .regular, chevron: Bool = true) {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        text = NSAttributedString(string: string, attributes: [.font: Theme.font(11.5, weight), .foregroundColor: color, .paragraphStyle: style])
+        self.marks = marks
+        self.chevron = chevron ? Symbols.tinted("chevron.down", size: 7.5, weight: .bold, color: color) : nil
+        setAccessibilityValue(string)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    private var marksWidth: CGFloat {
+        guard let first = marks.first else { return 0 }
+        return first.size.width + CGFloat(marks.count - 1) * (first.size.width - Self.overlap)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        var width = Self.pad * 2 + marksWidth + ceil(text.size().width)
+        if !marks.isEmpty, text.length > 0 { width += Self.gap }
+        if let chevron { width += Self.gap + chevron.size.width }
+        return NSSize(width: ceil(width), height: 24)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered, chevron != nil || onPress != nil {
+            Theme.ink.withAlphaComponent(0.07).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.chip, yRadius: Theme.Radius.chip).fill()
+        }
+        var x = Self.pad
+        for (index, mark) in marks.enumerated() {
+            let rect = NSRect(x: x, y: bounds.midY - mark.size.height / 2, width: mark.size.width, height: mark.size.height)
+            mark.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            x += mark.size.width - (index < marks.count - 1 ? Self.overlap : 0)
+        }
+        if !marks.isEmpty, text.length > 0 { x += Self.gap }
+        var right = bounds.maxX - Self.pad
+        if let chevron {
+            chevron.draw(in: NSRect(x: right - chevron.size.width, y: bounds.midY - chevron.size.height / 2 + 0.5,
+                                    width: chevron.size.width, height: chevron.size.height),
+                         from: .zero, operation: .sourceOver, fraction: 0.75, respectFlipped: true, hints: nil)
+            right -= chevron.size.width + Self.gap
+        }
+        guard text.length > 0, right > x else { return }
+        let height = ceil(text.size().height)
+        text.draw(with: NSRect(x: x, y: bounds.midY - height / 2 - 0.5, width: right - x, height: height),
+                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+
+    override func mouseDown(with event: NSEvent) { press() }
+    override func accessibilityPerformPress() -> Bool { press(); return true }
+
+    private func press() {
+        if let onPress { onPress(); return }
+        guard let menu = menuProvider?() else { return }
+        menu.font = Theme.font(13)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: bounds.maxY + 6), in: self)
+        hovered = false
+    }
+}
+
+/// A text button drawn in the app's own look: filled with the ink for the
+/// action a card is asking for, a quiet wash for the one beside it.
+final class PillButton: NSButton {
+    var filled = false { didSet { needsDisplay = true } }
+    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
+
+    init(_ title: String, filled: Bool = false, target: AnyObject?, action: Selector) {
+        super.init(frame: .zero)
+        self.title = title
+        self.filled = filled
+        self.target = target
+        self.action = action
+        isBordered = false
+        font = Theme.font(12, .semibold)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        let width = NSAttributedString(string: title, attributes: [.font: font ?? Theme.font(12, .semibold)]).size().width
+        return NSSize(width: ceil(width) + 26, height: 26)
+    }
+    override var isEnabled: Bool { didSet { needsDisplay = true } }
+    override var title: String { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let alpha: CGFloat = isEnabled ? (isHighlighted ? 0.7 : hovered ? 0.88 : 1) : 0.4
+        let plate = NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
+        if filled {
+            Theme.ink.withAlphaComponent(alpha).setFill()
+        } else {
+            Theme.ink.withAlphaComponent(isHighlighted ? 0.16 : hovered ? 0.12 : 0.08).setFill()
+        }
+        plate.fill()
+        let label = NSAttributedString(string: title, attributes: [
+            .font: font ?? Theme.font(12, .semibold),
+            .foregroundColor: (filled ? Theme.surface : Theme.ink).withAlphaComponent(filled ? 1 : alpha)])
+        let size = label.size()
+        label.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2 - 0.5))
+    }
+}
+
+/// The composer's round Send and Stop buttons.
+final class RoundButton: NSButton {
+    var symbol = "arrow.up" { didSet { needsDisplay = true } }
+    /// A filled button is the main action; an unfilled one sits beside it.
+    var filled = true { didSet { needsDisplay = true } }
+
+    init(label: String, target: AnyObject?, action: Selector) {
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        isBordered = false
+        title = ""
+        setAccessibilityLabel(label)
+        toolTip = label
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(equalToConstant: 26).isActive = true
+        heightAnchor.constraint(equalToConstant: 26).isActive = true
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var isEnabled: Bool { didSet { needsDisplay = true } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let alpha: CGFloat = isEnabled ? (isHighlighted ? 0.75 : 1) : 0.35
+        let circle = NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1))
+        (filled ? Theme.ink : Theme.selection).withAlphaComponent(alpha).setFill()
+        circle.fill()
+        let image = Symbols.tinted(symbol, size: symbol == "stop.fill" ? 9 : 12, weight: .bold, color: filled ? Theme.composerFill : Theme.ink)
+        let rect = NSRect(x: bounds.midX - image.size.width / 2, y: bounds.midY - image.size.height / 2,
+                          width: image.size.width, height: image.size.height)
+        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true, hints: nil)
+    }
+}

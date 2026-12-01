@@ -1,0 +1,3 @@
+import ProviderHubRemoteMac
+
+RemoteApp.main()

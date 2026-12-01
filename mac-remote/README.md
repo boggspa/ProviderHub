@@ -1,0 +1,101 @@
+# Provider Hub Remote
+
+A native Mac client for the chats running in Provider Hub on another Mac. It
+lists that Mac's chats, shows a chat's transcript as it streams, and lets you
+reply, steer a running turn, stop it, allow or deny a tool call, answer a
+model's question, switch the model, reasoning and approval mode between turns,
+attach files, start a chat, and see the chat's changes, Team, to-dos,
+Blackboard and background processes. Provider Hub does all the work: models,
+provider keys, tools and files stay on that Mac. This app is a window onto it,
+over the same end-to-end encrypted channel the iPhone companion uses.
+
+It is written for a 2008 MacBook Pro running macOS 11 Big Sur through OpenCore
+Legacy Patcher, and runs on any Mac from Big Sur on, Intel or Apple silicon.
+
+## Requirements
+
+- macOS 11 or later.
+- A Mac running Provider Hub, reachable on the same local network or the
+  same tailnet, with Remote access turned on in its Devices settings.
+
+## Pairing
+
+1. In Provider Hub on the other Mac, choose Devices… from the settings menu
+   (the gear under the chat list). Under Remote access enter that Mac's LAN or
+   Tailscale address, click Enable, then click Copy pairing text.
+2. Get that text to this Mac (AirDrop, Notes, a message to yourself), open
+   Provider Hub Remote, paste it into the pairing field and click Connect.
+3. Both Macs show a six-digit code. If they match, click Codes match · Pair on
+   the Provider Hub Mac.
+
+The pairing is remembered. The app reconnects by itself when the other Mac
+wakes, when this one wakes, and when you bring the app forward. File >
+Connection… shows how the link stands; File > Forget This Mac… removes it.
+
+## Building
+
+```sh
+bash mac-remote/build.sh
+```
+
+This compiles the x86_64 and arm64 slices in release for the
+`x86_64-apple-macosx11.0` and `arm64-apple-macosx11.0` triples (so the
+compiler refuses any API newer than Big Sur), joins them with `lipo`, and
+assembles `mac-remote/Provider Hub Remote.app` (ignored by git):
+
+- the provider logos named by `Source/provider_branding.json`, compiled into
+  an asset catalogue with `actool`; that JSON file and `Source/AppIcon.icns`
+  are copied from the repository, which keeps the only copy;
+- run paths `/usr/lib/swift`, then `@executable_path/../Frameworks`; the
+  script fails if a toolchain or build path is left in the binary, or if a
+  library it loads through a run path is missing from the bundle;
+- the toolchain's back-deployed `libswift_Concurrency.dylib`, but only if the
+  binary links it. Today it does not: the app uses callbacks and dispatch
+  queues, never `async`/`await`, because Big Sur has no concurrency runtime.
+
+The app is signed ad hoc. Set `REMOTE_SIGN_IDENTITY` to a Developer ID
+Application identity to sign it, and any embedded library first, with the
+hardened runtime and a timestamp, ready to notarise.
+
+## Checking it
+
+```sh
+APP="mac-remote/Provider Hub Remote.app/Contents/MacOS/ProviderHubRemote"
+"$APP" --selftest                  # resources, then 500 streamed updates timed
+arch -x86_64 "$APP" --selftest     # the Intel slice, under Rosetta
+"$APP" --demo                      # the app with a built-in pretend Mac
+"$APP" --snapshot out.png --scenario team --appearance dark --pane todos
+swift test --package-path mac-remote
+```
+
+`--snapshot` draws one window off screen and writes it as a PNG. Scenarios are
+`chat`, `team`, `approval`, `pairing`, `connecting` and `welcome`, plus the
+`connection` and `new-chat` sheets over a chat; panes are `changes`, `team`,
+`todos`, `blackboard`, `side`, `processes` and `browser`; the size defaults to
+1120x720. The tests cover the Markdown reader, streamed edits
+against a full rebuild, the commands the app sends, and a live pairing and
+send against the real Python host (`Tests/remote_peer.py`, run with `uv`).
+
+## Why AppKit, opaque and plain
+
+The MacBook Pro this is for has a Core 2 Duo and a GeForce 9400M without
+Metal. Blur, vibrancy and layered animation cost it frames, so every view
+here paints one opaque colour, nothing uses `NSVisualEffectView`, and the only
+thing that moves is a small spinner beside running work (still with Reduce
+Motion). The transcript is one TextKit 1 text view: a streamed reply edits only
+the characters it changed, and the window redraws at most every 80 ms however
+fast the tokens arrive. The colours are the Mac app's own, composited once into
+opaque light and dark pairs.
+
+On macOS 26 the app asks for the compatibility design, so a new Mac shows the
+same opaque window as Big Sur instead of a glass toolbar.
+
+## Known limits
+
+- Side chats, the shared browser and editing a Team stay on the Provider Hub
+  Mac; their places in the inspector say so.
+- The Blackboard is read only here. Processes can be watched, not stopped.
+- Older messages load as you scroll up to them, or with the link above the
+  first one.
+- Each ad hoc build is a new app to the Keychain, which asks again before it
+  lets the rebuilt app use the pairing identity. A Developer ID build asks once.

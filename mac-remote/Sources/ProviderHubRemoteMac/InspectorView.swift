@@ -1,0 +1,1173 @@
+import AppKit
+import ProviderHubRemoteCore
+
+/// The inspector's panes, in the Mac's order, with To-dos and the Blackboard
+/// (sections of the Mac's Team pane) beside the Team.
+enum InspectorPane: String, CaseIterable {
+    case changes, team, todos, blackboard, side, processes, browser
+
+    var title: String {
+        switch self {
+        case .changes: return "Changes"
+        case .team: return "Team"
+        case .todos: return "To-dos"
+        case .blackboard: return "Blackboard"
+        case .side: return "Side Chat"
+        case .processes: return "Processes"
+        case .browser: return "Browser"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .changes: return "doc.text"
+        case .team: return "person.2"
+        case .todos: return "checkmark.circle"
+        case .blackboard: return "pin"
+        case .side: return "bubble.left.and.bubble.right"
+        case .processes: return "terminal"
+        case .browser: return "globe"
+        }
+    }
+
+    /// The panes the Mac keeps to itself: where to go instead.
+    var elsewhere: String? {
+        switch self {
+        case .side: return "Side chats open in Provider Hub on your Mac, from this chat’s inspector."
+        case .browser: return "The shared browser is in Provider Hub on your Mac, in this chat’s inspector."
+        default: return nil
+        }
+    }
+
+    /// The Mac answers these with fresh data only when asked, so they are
+    /// asked again every few seconds while they are on screen.
+    var polls: Bool { self == .changes || self == .processes }
+}
+
+/// What the inspector draws from: the selected chat's control panels.
+struct InspectorState: Equatable {
+    var chatID = ""
+    var connected = false
+    /// The Mac has bound this chat here and offers its inspector.
+    var ready = false
+    var extended = false
+    var team = RemoteValue.null
+    var changes = RemoteValue.null
+    var todos = RemoteValue.null
+    var processes = RemoteValue.null
+    var blackboard = RemoteValue.null
+    var models: [RemoteValue] = []
+    var route = ""
+    var label = ""
+
+    init() {}
+
+    init(_ model: RemoteModel) {
+        guard let chat = model.selectedChat else { return }
+        chatID = chat.id
+        connected = model.isConnected
+        ready = model.selectionBound && model.controlSurfaceAvailable
+        extended = model.extendedControlsAvailable
+        guard ready else { return }
+        let controls = model.store.controls
+        team = controls["team"] ?? .null
+        changes = controls["changes"] ?? .null
+        todos = controls["todos"] ?? .null
+        processes = controls["processes"] ?? .null
+        blackboard = controls["blackboard"] ?? .null
+        models = model.models
+        let choice = model.configuration["choice"].text
+        route = choice.isEmpty ? chat.route ?? "" : Branding.route(ofChoice: choice)
+        label = chat.displayModel
+    }
+
+    /// What one pane is drawn from, so a change elsewhere leaves it alone.
+    func inputs(_ pane: InspectorPane) -> [RemoteValue] {
+        switch pane {
+        case .changes: return [changes]
+        case .team: return [team, .array(models)]
+        case .todos: return [todos, team, .array(models)]
+        case .blackboard: return [blackboard, .array(models)]
+        case .processes: return [processes, team, .array(models)]
+        case .side, .browser: return []
+        }
+    }
+
+    /// A route's look, named as the Mac's catalogue names its model.
+    func brand(_ route: String, label: String? = nil) -> Presentation {
+        let named = models.first { $0["route"].text == route }?["label"].text
+        return Branding.presentation(route: route, label: label ?? named ?? self.label, models: models)
+    }
+
+    /// A member's look, from its route or, before it has run, its choice.
+    func brand(member: RemoteValue) -> Presentation {
+        let route = member["route"].text.isEmpty ? Branding.route(ofChoice: member["choice"].text) : member["route"].text
+        return brand(route, label: member["label"].text)
+    }
+}
+
+/// The selected chat's inspector: what changed, who is working, what is left
+/// to do, what the Team has pinned and what is running. Panes are rebuilt
+/// only when what they show changes; between those it draws nothing.
+final class InspectorView: FillView {
+    /// Called when a pane comes on screen or is refreshed, to ask the Mac for it.
+    var onShow: ((InspectorPane) -> Void)?
+    /// Runs a control that needs no answer, such as resuming a Team.
+    var onControl: ((String) -> Void)?
+    private(set) var pane = InspectorPane.changes
+
+    private let tabs = InspectorTabs()
+    private let summary = Make.label("", Theme.font(11.5), Theme.secondaryInk)
+    private lazy var refresh = Make.icon("arrow.clockwise", size: 11.5, label: "Refresh", target: self, action: #selector(refreshPane(_:)))
+    private let scroll = NSScrollView()
+    private let document = FillView()
+    private let column = Column(spacing: 8, insets: NSEdgeInsets(top: 4, left: 14, bottom: 18, right: 14))
+    private var state = InspectorState()
+    private var drawn: (pane: InspectorPane, chat: String, ready: Bool, width: CGFloat, inputs: [RemoteValue])?
+    /// What the reader has opened, by file path, commit, or process.
+    private var open = Set<String>()
+    private var poll: Timer?
+    /// Running processes on show, whose clocks move once a second.
+    private var clocks: [ProcessCard] = []
+    private var clock: Timer?
+
+    init() {
+        super.init(Theme.surface)
+        tabs.onSelect = { [weak self] in self?.show($0) }
+        tabs.translatesAutoresizingMaskIntoConstraints = false
+        refresh.contentTintColor = Theme.tertiaryInk
+        addSubview(tabs)
+        addSubview(summary)
+        addSubview(refresh)
+
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(column)
+        scroll.documentView = document
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = true
+        scroll.backgroundColor = Theme.surface
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(scroll)
+        let rule = RuleView()
+        rule.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rule)
+
+        NSLayoutConstraint.activate([
+            tabs.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            tabs.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            tabs.heightAnchor.constraint(equalToConstant: 30),
+            rule.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 8),
+            rule.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rule.trailingAnchor.constraint(equalTo: trailingAnchor),
+            summary.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
+            summary.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 15),
+            summary.trailingAnchor.constraint(lessThanOrEqualTo: refresh.leadingAnchor, constant: -8),
+            refresh.topAnchor.constraint(equalTo: rule.bottomAnchor, constant: 9),
+            refresh.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            refresh.widthAnchor.constraint(equalToConstant: 18),
+            refresh.heightAnchor.constraint(equalToConstant: 18),
+            scroll.topAnchor.constraint(equalTo: refresh.bottomAnchor, constant: 6),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            column.topAnchor.constraint(equalTo: document.topAnchor),
+            column.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            column.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            column.bottomAnchor.constraint(equalTo: document.bottomAnchor),
+        ])
+        tabs.selected = pane
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ next: InspectorPane) {
+        pane = next
+        tabs.selected = next
+        onShow?(next)
+        schedulePoll()
+        draw()
+    }
+
+    func update(_ model: RemoteModel) {
+        let next = InspectorState(model)
+        // A chat the Mac has just bound here is asked for this pane, as a
+        // newly chosen pane is.
+        let arrived = next.ready && (next.chatID != state.chatID || !state.ready)
+        if next.chatID != state.chatID {
+            open.removeAll()
+            scroll.contentView.scroll(to: .zero)
+        }
+        state = next
+        if arrived { onShow?(pane) }
+        draw()
+    }
+
+    override func layout() {
+        super.layout()
+        draw()
+    }
+
+    override func viewDidHide() { super.viewDidHide(); schedulePoll(); scheduleClock() }
+    override func viewDidUnhide() { super.viewDidUnhide(); schedulePoll(); draw(); scheduleClock() }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); schedulePoll(); scheduleClock() }
+
+    @objc private func refreshPane(_ sender: Any?) { onShow?(pane) }
+
+    private func schedulePoll() {
+        let wanted = pane.polls && window != nil && !isHiddenOrHasHiddenAncestor
+        guard wanted != (poll != nil) else { return }
+        poll?.invalidate(); poll = nil
+        guard wanted else { return }
+        let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] _ in
+            guard let self, self.window?.occlusionState.contains(.visible) == true else { return }
+            self.onShow?(self.pane)
+        }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        poll = timer
+    }
+
+    /// One timer for every running process's clock, and only while one shows.
+    private func scheduleClock() {
+        let wanted = !clocks.isEmpty && window != nil && !isHiddenOrHasHiddenAncestor
+        guard wanted != (clock != nil) else { return }
+        clock?.invalidate(); clock = nil
+        guard wanted else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, self.window?.occlusionState.contains(.visible) == true else { return }
+            let now = Date()
+            self.clocks.forEach { $0.tick(now) }
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        clock = timer
+    }
+
+    // MARK: Drawing the pane
+
+    /// The width a row's text has, inside the column's margins. A legacy
+    /// scroller's width is set aside whether it shows or not, so its coming
+    /// and going never changes the width and rebuilds the pane.
+    private var width: CGFloat {
+        let gutter = NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        return max(160, scroll.frame.width - gutter - column.edgeInsets.left - column.edgeInsets.right)
+    }
+
+    private func draw() {
+        guard !isHidden, scroll.frame.width > 0 else { return }
+        let key = (pane: pane, chat: state.chatID, ready: state.ready, width: width, inputs: state.inputs(pane))
+        if let drawn, drawn.pane == key.pane, drawn.chat == key.chat, drawn.ready == key.ready, drawn.width == key.width,
+           drawn.inputs == key.inputs { return }
+        drawn = key
+        column.removeAll()
+        clocks.removeAll()
+        defer { scheduleClock() }
+        refresh.isHidden = pane.elsewhere != nil || !state.ready
+        summary.stringValue = pane.title
+        if let elsewhere = pane.elsewhere {
+            add(text(elsewhere, Theme.font(12), Theme.secondaryInk))
+            return
+        }
+        guard state.ready else {
+            note(state.connected ? "Opening this chat…" : "Your Mac is offline",
+                 state.connected ? "Its details appear once your Mac has sent them." : "The inspector fills in again once it reconnects.")
+            return
+        }
+        switch pane {
+        case .changes: changes()
+        case .team: team()
+        case .todos: todos()
+        case .blackboard: blackboard()
+        case .processes: processes()
+        case .side, .browser: break
+        }
+    }
+
+    private func add(_ view: NSView, gap: CGFloat? = nil) {
+        column.add(view)
+        if let gap, let previous = column.arrangedSubviews.dropLast().last { column.setCustomSpacing(gap, after: previous) }
+    }
+
+    private func text(_ string: String, _ font: NSFont, _ color: NSColor, selectable: Bool = false) -> NSTextField {
+        wrapped(string, font, color, width: width, selectable: selectable)
+    }
+
+    private func note(_ title: String, _ detail: String) {
+        add(text(title, Theme.font(12.5, .medium), Theme.ink))
+        add(text(detail, Theme.font(11.5), Theme.secondaryInk), gap: 3)
+    }
+
+    private func caption(_ string: String) -> NSTextField { text(string, Theme.font(11, .semibold), Theme.secondaryInk) }
+
+    // MARK: Changes
+
+    private func changes() {
+        let files = state.changes["files"].rows, commits = state.changes["commits"].rows
+        guard state.changes != .null else {
+            summary.stringValue = "Changes"
+            note("Reading the checkout…", "Your Mac is listing what this chat has changed.")
+            return
+        }
+        let added = files.reduce(0) { $0 + $1["added"].int }, removed = files.reduce(0) { $0 + $1["deleted"].int }
+        var parts = [files.count == 1 ? "1 changed file" : "\(files.count) changed files"]
+        if !commits.isEmpty { parts.append(commits.count == 1 ? "1 commit this turn" : "\(commits.count) commits this turn") }
+        summary.stringValue = parts.joined(separator: " · ") + (added + removed > 0 ? "  +\(added) \u{2212}\(removed)" : "")
+        if files.isEmpty, commits.isEmpty { note("No file changes", "Refresh to inspect the selected chat’s checkout on your Mac.") }
+        for file in files { fileRow(file, key: "file|" + file["path"].text) }
+        if !commits.isEmpty { add(caption("Committed this turn"), gap: 14) }
+        for commit in commits {
+            let key = "commit|" + commit["hash"].text
+            let hash = String(commit["hash"].text.prefix(7)), subject = commit["subject"].text, author = commit["author"].text
+            let row = DisclosureRow(height: 40, label: "Commit \(hash), \(subject), by \(author)", open: open.contains(key)) { rect in
+                let style = NSMutableParagraphStyle()
+                style.lineBreakMode = .byTruncatingTail
+                NSAttributedString(string: subject, attributes: [.font: Theme.font(12, .medium), .foregroundColor: Theme.ink, .paragraphStyle: style])
+                    .draw(with: NSRect(x: rect.minX, y: rect.minY + 4, width: rect.width, height: 16), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+                let line = NSMutableAttributedString(string: hash, attributes: [.font: Theme.mono(10.5), .foregroundColor: Theme.secondaryInk, .paragraphStyle: style])
+                line.append(NSAttributedString(string: author.isEmpty ? "" : " · " + author, attributes: [.font: Theme.font(11), .foregroundColor: Theme.secondaryInk]))
+                line.draw(with: NSRect(x: rect.minX, y: rect.minY + 21, width: rect.width, height: 15), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+            }
+            row.onToggle = { [weak self] in self?.toggle(key) }
+            add(row)
+            if open.contains(key) { for file in commit["files"].rows { fileRow(file, key: key + "|" + file["path"].text) } }
+        }
+        if state.changes["truncated"].flag {
+            add(text("Showing a bounded preview. Full diffs stay on your Mac.", Theme.font(11), Theme.tertiaryInk), gap: 12)
+        }
+    }
+
+    private func fileRow(_ file: RemoteValue, key: String) {
+        let path = file["path"].text, status = file["status"].text, binary = file["binary"].flag
+        let added = file["added"].int, removed = file["deleted"].int
+        let letter = status.isEmpty && !file["oldPath"].text.isEmpty ? "R" : status == "?" ? "A" : String(status.prefix(1))
+        let tone: NSColor = letter == "A" ? Theme.added : letter == "D" || letter == "U" ? Theme.removed : Theme.secondaryInk
+        let change: String
+        switch letter {
+        case "A": change = "Added"
+        case "D": change = "Deleted"
+        case "R": change = "Renamed"
+        case "M": change = "Modified"
+        default: change = ""
+        }
+        let label = [path, change, binary ? "binary" : "\(added) added, \(removed) removed"].filter { !$0.isEmpty }.joined(separator: ", ")
+        let row = DisclosureRow(height: 26, label: label, open: open.contains(key)) { rect in
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingMiddle
+            if !letter.isEmpty {
+                let chip = NSRect(x: rect.minX, y: rect.midY - 8, width: 16, height: 16)
+                tone.withAlphaComponent(0.16).setFill()
+                NSBezierPath(roundedRect: chip, xRadius: 4, yRadius: 4).fill()
+                let mark = NSAttributedString(string: letter, attributes: [.font: Theme.font(9.5, .bold), .foregroundColor: tone])
+                let size = mark.size()
+                mark.draw(at: NSPoint(x: chip.midX - size.width / 2, y: chip.midY - size.height / 2))
+            }
+            let counts = NSMutableAttributedString()
+            if binary {
+                counts.append(NSAttributedString(string: "Binary", attributes: [.font: Theme.font(11), .foregroundColor: Theme.secondaryInk]))
+            } else {
+                // As the Mac counts lines: digits that line up, and a side
+                // with nothing to count goes quiet.
+                let digits = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+                counts.append(NSAttributedString(string: "+\(added)", attributes: [.font: digits, .foregroundColor: added > 0 ? Theme.added : Theme.tertiaryInk]))
+                counts.append(NSAttributedString(string: " \u{2212}\(removed)", attributes: [.font: digits, .foregroundColor: removed > 0 ? Theme.removed : Theme.tertiaryInk]))
+            }
+            let countWidth = ceil(counts.size().width)
+            counts.draw(at: NSPoint(x: rect.maxX - countWidth, y: rect.midY - counts.size().height / 2))
+            let name = NSMutableAttributedString(string: (path as NSString).lastPathComponent,
+                                                 attributes: [.font: Theme.font(12, .medium), .foregroundColor: Theme.ink, .paragraphStyle: style])
+            let folder = (path as NSString).deletingLastPathComponent
+            if !folder.isEmpty {
+                name.append(NSAttributedString(string: "  " + folder, attributes: [.font: Theme.font(11), .foregroundColor: Theme.tertiaryInk, .paragraphStyle: style]))
+            }
+            let left = rect.minX + (letter.isEmpty ? 0 : 23)
+            name.draw(with: NSRect(x: left, y: rect.midY - 8.5, width: max(0, rect.maxX - countWidth - 10 - left), height: 17),
+                      options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+        row.toolTip = path
+        row.onToggle = { [weak self] in self?.toggle(key) }
+        add(row, gap: 2)
+        guard open.contains(key) else { return }
+        let diff = file["diff"].text
+        if binary || diff.isEmpty {
+            add(text(binary ? "A binary file; its contents stay on your Mac." : "No textual diff was recorded for this file.",
+                     Theme.font(11), Theme.secondaryInk), gap: 2)
+        } else {
+            add(DiffView(diff, width: width), gap: 2)
+        }
+    }
+
+    private func toggle(_ key: String) {
+        if open.contains(key) { open.remove(key) } else { open.insert(key) }
+        drawn = nil
+        draw()
+    }
+
+    // MARK: Team
+
+    private func team() {
+        let members = state.team["members"].rows
+        let mode = state.team["execution"]["mode"].text
+        guard !members.isEmpty else {
+            summary.stringValue = "Team"
+            note("This chat works alone", "To make it a Team, add members in the Team inspector of Provider Hub on your Mac.")
+            return
+        }
+        let working = members.filter { $0["status"].text == "working" }.count
+        summary.stringValue = "\(members.count) members" + (working > 0 ? " · \(working) working" : "")
+        add(text(mode == "contribution" ? "One contribution each. Members can continue when more work is needed."
+                 : "Up to twelve members working independently on the same task.", Theme.font(11.5), Theme.secondaryInk))
+        if !state.team["enabled"].flag { add(text("The Team is off.", Theme.font(11.5), Theme.secondaryInk)) }
+        if ["stopped", "interrupted", "error", "limit_reached"].contains(state.team["status"].text), state.connected {
+            let resume = PillButton("Resume Team", target: self, action: #selector(resumeTeam(_:)))
+            column.add(resume, fill: false)
+        }
+        for member in members {
+            add(MemberCard(member, brand: state.brand(member: member), width: width), gap: 8)
+        }
+        add(text("To add, remove or change members, use the Team inspector in Provider Hub on your Mac.", Theme.font(11), Theme.tertiaryInk), gap: 12)
+    }
+
+    @objc private func resumeTeam(_ sender: Any?) { onControl?("team_resume") }
+
+    // MARK: To-dos
+
+    private func todos() {
+        guard let lists = TodoLists(state.todos), !lists.isEmpty else {
+            summary.stringValue = "To-dos"
+            note("No to-dos yet", "When a model plans its work, its list appears here.")
+            return
+        }
+        let done = lists.all.reduce(0) { $0 + $1.done }, total = lists.all.reduce(0) { $0 + $1.total }
+        summary.stringValue = "To-dos · \(done) of \(total) done"
+        let members = state.team["members"].rows
+        for lane in lists.all where !lane.items.isEmpty {
+            let shared = lane.id == lists.shared?.id
+            let member = members.first { $0["id"].text == lane.id }
+            let brand = member.map(state.brand(member:)) ?? state.brand(lane.route.isEmpty ? state.route : lane.route)
+            let name = !lane.name.isEmpty ? lane.name : shared ? "Shared" : brand.label
+            add(LaneCard(lane, name: name, brand: shared ? nil : brand, width: width), gap: 8)
+        }
+    }
+
+    // MARK: Blackboard
+
+    private func blackboard() {
+        guard state.extended else {
+            note("The Blackboard needs a newer Provider Hub", "Update Provider Hub on your Mac to see what the Team has pinned.")
+            return
+        }
+        let posts = state.blackboard["posts"].rows.sorted { $0["updated"].text > $1["updated"].text }
+        let limit = state.blackboard["limits"]["posts"].optionalInt ?? 48
+        summary.stringValue = "Blackboard · \(posts.count) of \(limit) posts"
+        add(text("Pinned facts, decisions and files every member can refer to. Posts are references, not verified facts.",
+                 Theme.font(11.5), Theme.secondaryInk))
+        if posts.isEmpty { note("Nothing pinned yet", "Posts a member or you pin on your Mac appear here.") }
+        for post in posts {
+            let mine = post["author"].text == "user"
+            add(PostCard(post, brand: mine ? nil : state.brand(post["route"].text, label: post["authorName"].text), width: width), gap: 8)
+        }
+        let files = state.blackboard["attachments"].rows
+        if !files.isEmpty {
+            add(caption("Attachments · \(files.count)"), gap: 14)
+            let names = files.map { file -> String in
+                let name = file["name"].text.isEmpty ? file["url"].text : file["name"].text
+                return file["authorName"].text.isEmpty ? name : name + " · " + file["authorName"].text
+            }
+            add(text(names.joined(separator: "\n"), Theme.font(11.5), Theme.ink, selectable: true), gap: 4)
+        }
+        add(text("To pin a post or attach a file, use the Blackboard in Provider Hub on your Mac.", Theme.font(11), Theme.tertiaryInk), gap: 12)
+    }
+
+    // MARK: Processes
+
+    private func processes() {
+        let rows = state.processes.rows
+        let running = rows.filter { ["running", "stopping"].contains($0["status"].text) }
+        summary.stringValue = rows.isEmpty ? "Processes" : [running.isEmpty ? nil : "\(running.count) running",
+                                                            rows.count > running.count ? "\(rows.count - running.count) finished" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+        guard !rows.isEmpty else {
+            note("No background processes", "Processes this chat and its Team start on your Mac appear here.")
+            return
+        }
+        let members = state.team["members"].rows
+        let finished = rows.filter { !["running", "stopping"].contains($0["status"].text) }
+        for (index, process) in (running + finished).enumerated() {
+            if index == running.count, !running.isEmpty { add(caption("Finished"), gap: 14) }
+            let member = members.first { $0["id"] == process["memberID"] && process["memberID"] != .null }
+            let brand = state.brand(process["route"].text.isEmpty ? state.route : process["route"].text)
+            let owner = member?["name"].text ?? brand.label
+            let key = "process|" + process["id"].text
+            let card = ProcessCard(process, owner: owner, brand: brand, open: open.contains(key))
+            card.onToggle = { [weak self] in self?.toggle(key) }
+            if card.isRunning { clocks.append(card) }
+            add(card, gap: index == 0 ? nil : 8)
+        }
+        add(text("Background processes keep running between turns. Stop them in Provider Hub on your Mac.", Theme.font(11), Theme.tertiaryInk), gap: 12)
+    }
+}
+
+// MARK: - Pieces
+
+/// The row of pane tabs. Every tab is a button; the selected one also says
+/// its name, and the others share what width is left.
+final class InspectorTabs: NSView {
+    var onSelect: ((InspectorPane) -> Void)?
+    var selected = InspectorPane.changes {
+        didSet { buttons.forEach { $0.isSelected = $0.pane == selected }; needsLayout = true }
+    }
+    private var buttons: [TabButton] = []
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        for pane in InspectorPane.allCases {
+            let button = TabButton(pane, target: self, action: #selector(choose(_:)))
+            buttons.append(button)
+            addSubview(button)
+        }
+        setAccessibilityRole(.tabGroup)
+        setAccessibilityLabel("Inspector")
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        guard let chosen = buttons.first(where: \.isSelected) else { return }
+        let wide = min(bounds.width * 0.45, chosen.fullWidth)
+        let narrow = (bounds.width - wide) / CGFloat(max(1, buttons.count - 1))
+        var x: CGFloat = 0
+        for button in buttons {
+            let width = button.isSelected ? wide : narrow
+            button.frame = NSRect(x: x.rounded(), y: 0, width: (x + width).rounded() - x.rounded(), height: bounds.height)
+            x += width
+        }
+    }
+
+    @objc private func choose(_ sender: TabButton) { onSelect?(sender.pane) }
+}
+
+private final class TabButton: NSButton {
+    let pane: InspectorPane
+    var isSelected = false {
+        didSet {
+            guard isSelected != oldValue else { return }
+            setAccessibilityValue(isSelected ? "selected" : "")
+            needsDisplay = true
+        }
+    }
+    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
+    private let icon: NSImage
+    private let label: NSAttributedString
+
+    init(_ pane: InspectorPane, target: AnyObject?, action: Selector) {
+        self.pane = pane
+        icon = Symbols.image(pane.symbol, size: 12.5, weight: .medium)
+        label = NSAttributedString(string: pane.title, attributes: [.font: Theme.font(12, .semibold)])
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        isBordered = false
+        title = ""
+        toolTip = pane.title
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(pane.title)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    /// Room for the symbol and the name side by side.
+    var fullWidth: CGFloat { 12 + icon.size.width + 6 + ceil(label.size().width) + 12 }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let plate = bounds.insetBy(dx: 2, dy: 1)
+        if isSelected || hovered || isHighlighted {
+            (isSelected ? Theme.selection : Theme.raised).setFill()
+            NSBezierPath(roundedRect: plate, xRadius: Theme.Radius.chip, yRadius: Theme.Radius.chip).fill()
+        }
+        let color = isSelected ? Theme.ink : Theme.secondaryInk
+        let tinted = NSImage(size: icon.size, flipped: false) { rect in
+            self.icon.draw(in: rect)
+            color.set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        let showsName = isSelected && bounds.width >= fullWidth - 1
+        let total = icon.size.width + (showsName ? 6 + ceil(label.size().width) : 0)
+        var x = (bounds.midX - total / 2).rounded()
+        tinted.draw(in: NSRect(x: x, y: bounds.midY - icon.size.height / 2, width: icon.size.width, height: icon.size.height),
+                    from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        guard showsName else { return }
+        x += icon.size.width + 6
+        let name = NSMutableAttributedString(attributedString: label)
+        name.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: name.length))
+        name.draw(at: NSPoint(x: x, y: bounds.midY - name.size().height / 2))
+    }
+}
+
+/// A row that opens what is under it: drawn, so a long list costs no layout,
+/// and a button, so the keyboard and VoiceOver reach it.
+final class DisclosureRow: NSButton {
+    var onToggle: (() -> Void)?
+    private let height: CGFloat
+    private let isOpen: Bool
+    private let paint: (NSRect) -> Void
+    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
+
+    init(height: CGFloat, label: String, open: Bool, paint: @escaping (NSRect) -> Void) {
+        self.height = height
+        self.isOpen = open
+        self.paint = paint
+        super.init(frame: .zero)
+        isBordered = false
+        title = ""
+        target = self
+        action = #selector(pressed(_:))
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityLabel(label)
+        setAccessibilityExpanded(open)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: height) }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered || isHighlighted {
+            Theme.raised.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: -6, dy: 0), xRadius: Theme.Radius.chip, yRadius: Theme.Radius.chip).fill()
+        }
+        paint(NSRect(x: 0, y: 0, width: bounds.width - 16, height: bounds.height))
+        Disclosure.draw(open: isOpen, centre: NSPoint(x: bounds.maxX - 5, y: min(bounds.midY, 13)), flipped: true)
+    }
+
+    @objc private func pressed(_ sender: Any?) { onToggle?() }
+}
+
+/// The chevron every disclosure draws: right when closed, down when open.
+enum Disclosure {
+    static func draw(open: Bool, centre: NSPoint, flipped: Bool, unit: CGFloat = 1, color: NSColor = Theme.tertiaryInk) {
+        let path = NSBezierPath()
+        let down: CGFloat = flipped ? 1 : -1
+        if open {
+            path.move(to: NSPoint(x: centre.x - 3.5 * unit, y: centre.y - 1.75 * unit * down))
+            path.line(to: NSPoint(x: centre.x, y: centre.y + 1.75 * unit * down))
+            path.line(to: NSPoint(x: centre.x + 3.5 * unit, y: centre.y - 1.75 * unit * down))
+        } else {
+            path.move(to: NSPoint(x: centre.x - 1.75 * unit, y: centre.y - 3.5 * unit))
+            path.line(to: NSPoint(x: centre.x + 1.75 * unit, y: centre.y))
+            path.line(to: NSPoint(x: centre.x - 1.75 * unit, y: centre.y + 3.5 * unit))
+        }
+        path.lineWidth = 1.3 * unit
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        color.setStroke()
+        path.stroke()
+    }
+}
+
+/// A unified diff in a well, one line per row with the added and removed
+/// lines washed in their colours. Long lines are cut, not wrapped, as in the
+/// Mac's inspector; the whole diff is a few hundred lines at most.
+private final class DiffView: NSView {
+    private let lines: [(String, NSColor, NSColor?)]
+    private let more: Int
+    private static let font = Theme.mono(10.5), lineHeight: CGFloat = 15, pad: CGFloat = 8, shown = 80
+
+    init(_ diff: String, width: CGFloat) {
+        let all = diff.components(separatedBy: "\n").map { line -> (String, NSColor, NSColor?) in
+            if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") || line.hasPrefix("index ") { return (line, Theme.secondaryInk, nil) }
+            if line.hasPrefix("@@") { return (line, Theme.secondaryInk, nil) }
+            if line.hasPrefix("+") { return (line, Theme.ink, Theme.added.withAlphaComponent(0.14)) }
+            if line.hasPrefix("-") { return (line, Theme.ink, Theme.removed.withAlphaComponent(0.14)) }
+            return (line, Theme.ink, nil)
+        }
+        lines = Array(all.prefix(Self.shown))
+        more = max(0, all.count - Self.shown)
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel("Diff")
+        setAccessibilityValue(diff)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(lines.count + (more > 0 ? 1 : 0)) * Self.lineHeight + Self.pad * 2)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let well = NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
+        Theme.card.setFill()
+        well.fill()
+        NSGraphicsContext.saveGraphicsState()
+        well.addClip()
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byClipping
+        var y = Self.pad
+        for (line, ink, wash) in lines {
+            if let wash {
+                wash.setFill()
+                NSRect(x: 0, y: y, width: bounds.width, height: Self.lineHeight).fill()
+            }
+            NSAttributedString(string: line.isEmpty ? " " : String(line.prefix(300)),
+                               attributes: [.font: Self.font, .foregroundColor: ink, .paragraphStyle: style])
+                .draw(with: NSRect(x: Self.pad, y: y + 1, width: bounds.width - Self.pad * 2, height: Self.lineHeight),
+                      options: [.usesLineFragmentOrigin])
+            y += Self.lineHeight
+        }
+        if more > 0 {
+            NSAttributedString(string: "… \(more) more lines", attributes: [.font: Self.font, .foregroundColor: Theme.tertiaryInk])
+                .draw(at: NSPoint(x: Self.pad, y: y + 1))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// A member's or a process's state as a small pill: a spinner while working,
+/// a hand when it waits on the user, a triangle when it failed. As on the
+/// Mac, a tinted pill's words are in ink on its tone; a quiet one, or one
+/// with no tone, keeps its words secondary.
+private final class StatusChip: NSView {
+    enum Mark { case none, spinner, check, hand, dot, warning }
+    private var label = NSAttributedString()
+    private let mark: Mark
+    private let tone: NSColor?
+    private let tinted: Bool
+    /// What it says; a running process's clock changes it each second.
+    var text: String {
+        didSet {
+            guard text != oldValue else { return }
+            setLabel()
+            invalidateIntrinsicContentSize()
+            needsDisplay = true
+        }
+    }
+
+    init(_ text: String, mark: Mark = .none, tone: NSColor? = nil, quiet: Bool = false) {
+        self.text = text
+        self.mark = mark
+        self.tone = tone
+        tinted = tone != nil && !quiet
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setLabel()
+    }
+    required init?(coder: NSCoder) { nil }
+
+    private func setLabel() {
+        label = NSAttributedString(string: text, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+                                                              .foregroundColor: tinted ? Theme.ink : Theme.secondaryInk])
+        setAccessibilityLabel(text)
+    }
+
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: ceil(label.size().width) + 16 + (mark == .none ? 0 : 13), height: 18)
+    }
+    private var markRect: NSRect { NSRect(x: 7, y: bounds.midY - 4.5, width: 9, height: 9) }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, mark == .spinner { Spinner.shared.add(self) { [weak self] in self?.markRect ?? .zero } }
+        else { Spinner.shared.remove(self) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        (tone ?? Theme.ink).withAlphaComponent(tone == nil ? 0.07 : tinted ? 0.18 : 0.12).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+        let color = tone ?? Theme.secondaryInk
+        switch mark {
+        case .none: break
+        case .spinner: Spinner.draw(in: markRect, color: color)
+        case .dot:
+            color.setFill()
+            NSBezierPath(ovalIn: markRect.insetBy(dx: 1.5, dy: 1.5)).fill()
+        case .check, .hand, .warning:
+            let name = mark == .check ? "checkmark" : mark == .hand ? "hand.raised.fill" : "exclamationmark.triangle.fill"
+            let image = Symbols.tinted(name, size: 8.5, weight: .bold, color: color)
+            image.draw(in: NSRect(x: markRect.midX - image.size.width / 2, y: markRect.midY - image.size.height / 2,
+                                  width: image.size.width, height: image.size.height),
+                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        label.draw(at: NSPoint(x: mark == .none ? 8 : 20, y: bounds.midY - label.size().height / 2))
+    }
+}
+
+/// A thin bar for how full a context window is, amber from 80% and red from
+/// 95%, with the counts beside it.
+private final class Meter: NSView {
+    private let fraction: CGFloat?
+    private let accent: NSColor
+    private let label: NSAttributedString
+
+    init(used: Int, limit: Int?, accent: NSColor) {
+        fraction = limit.flatMap { $0 > 0 ? min(1, max(0, CGFloat(used) / CGFloat($0))) : nil }
+        self.accent = accent
+        label = NSAttributedString(string: Self.tokens(used) + (limit.map { " / " + Self.tokens($0) } ?? " tokens"),
+                                   attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular), .foregroundColor: Theme.secondaryInk])
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityElement(true)
+        setAccessibilityRole(.levelIndicator)
+        setAccessibilityLabel("Context " + Theme.grouped(used) + (limit.map { " of " + Theme.grouped($0) } ?? "") + " tokens")
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 14) }
+
+    /// 172,900 as "172.9K", 950,000 as "950K", 1,000,000 as "1M".
+    static func tokens(_ count: Int) -> String {
+        func short(_ value: Double) -> String {
+            let text = String(format: "%.1f", value)
+            return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
+        }
+        if count >= 999_950 { return short(Double(count) / 1_000_000) + "M" }
+        if count >= 1_000 { return short(Double(count) / 1_000) + "K" }
+        return String(count)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let width = ceil(label.size().width)
+        label.draw(at: NSPoint(x: bounds.maxX - width, y: bounds.midY - label.size().height / 2))
+        guard let fraction else { return }
+        let track = NSRect(x: 0, y: bounds.midY - 1.5, width: max(0, bounds.width - width - 10), height: 3)
+        Theme.secondaryInk.withAlphaComponent(0.18).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 1.5, yRadius: 1.5).fill()
+        (fraction >= 0.95 ? Theme.failure : fraction >= 0.8 ? Theme.contextWarn : accent).setFill()
+        NSBezierPath(roundedRect: NSRect(x: track.minX, y: track.minY, width: max(3, track.width * fraction), height: 3),
+                     xRadius: 1.5, yRadius: 1.5).fill()
+    }
+}
+
+/// A label that wraps at `width`. NSTextField measures its height for that
+/// width, so it is set from the column rather than left to the label.
+private func wrapped(_ string: String, _ font: NSFont, _ color: NSColor, width: CGFloat, lines: Int = 0, selectable: Bool = false) -> NSTextField {
+    let label = Make.label(string, font, color, lines: lines, selectable: selectable)
+    label.preferredMaxLayoutWidth = width
+    if lines > 0 { label.toolTip = string }
+    return label
+}
+
+/// A card's top line: a mark, a name and whatever sits at the right.
+private func headerRow(_ mark: NSImage?, _ name: String, font: NSFont = Theme.font(13, .semibold), color: NSColor = Theme.ink,
+                       trailing: [NSView]) -> NSStackView {
+    let title = Make.label(name, font, color)
+    var views: [NSView] = []
+    if let mark {
+        let image = NSImageView(image: mark)
+        image.setContentHuggingPriority(.required, for: .horizontal)
+        views.append(image)
+    }
+    views.append(title)
+    views.append(Make.spacer())
+    return Make.stack(.horizontal, spacing: 6, views + trailing)
+}
+
+/// One Team member: who, on what model, how it stands, what it is for, what
+/// it does next, and how full its context is.
+private final class MemberCard: CardView {
+    init(_ member: RemoteValue, brand: Presentation, width: CGFloat) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let status = member["status"].text, stopping = member["memberStoppedByUser"].flag
+        let pending = member["pendingChange"] != .null
+        let chip: StatusChip
+        if pending { chip = StatusChip("Applying…", mark: .spinner) } else {
+            switch status {
+            case "working": chip = stopping ? StatusChip("Stopping…", mark: .spinner) : StatusChip("Working", mark: .spinner, tone: brand.accent)
+            case "done": chip = StatusChip("Done", mark: .check, tone: Theme.added, quiet: true)
+            case "needs_input": chip = StatusChip("Needs input", mark: .hand, tone: Theme.contextWarn)
+            case "limit_reached": chip = StatusChip("Limit reached", mark: .dot, tone: Theme.contextWarn)
+            case "error": chip = StatusChip("Failed", mark: .warning, tone: Theme.failure)
+            default: chip = StatusChip(status.isEmpty ? "Ready" : status.replacingOccurrences(of: "_", with: " ").capitalized)
+            }
+        }
+        if status == "working", !pending, !stopping { rim = brand.accent.withAlphaComponent(0.55) }
+        let inner = width - 24
+        let column = Column(spacing: 3, insets: NSEdgeInsets(top: 10, left: 12, bottom: 11, right: 12))
+        column.add(headerRow(ProviderMark.image(brand, size: 14), member["name"].text, trailing: [chip]))
+        let effort = member["effort"].text
+        let model = [member["label"].text.isEmpty ? brand.label : member["label"].text, effort.isEmpty ? "" : Effort.title(effort)]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        column.add(Make.label(model, Theme.font(11), Theme.secondaryInk))
+        if let change = member["pendingChange"]["label"].text.nilIfEmpty {
+            column.add(Make.label("→ " + change, Theme.font(11), Theme.secondaryInk))
+        }
+        var gap = true
+        func line(_ string: String, _ font: NSFont, _ color: NSColor, lines: Int) {
+            let label = wrapped(string, font, color, width: inner, lines: lines, selectable: true)
+            if gap, let last = column.arrangedSubviews.last { column.setCustomSpacing(8, after: last); gap = false }
+            column.add(label)
+        }
+        if let responsibility = member["responsibility"].text.nilIfEmpty { line(responsibility, Theme.font(12), Theme.ink, lines: 3) }
+        if status == "error", let failure = member["failureReason"].text.nilIfEmpty {
+            line(failure, Theme.font(11.5), Theme.failure, lines: 2)
+        } else if status != "done", let next = member["nextStep"].text.nilIfEmpty {
+            line(next, Theme.font(11.5), Theme.secondaryInk, lines: 2)
+        }
+        if status != "done", let wait = member["waitReason"].text.nilIfEmpty { line(wait, Theme.font(11), Theme.secondaryInk, lines: 2) }
+        if let used = member["usage"].optionalInt {
+            if let last = column.arrangedSubviews.last { column.setCustomSpacing(9, after: last) }
+            column.add(Meter(used: used, limit: member["context"].optionalInt, accent: brand.accent))
+        }
+        embed(column)
+    }
+    required init?(coder: NSCoder) { nil }
+}
+
+/// One to-do list: whose it is, how far along, and each item.
+private final class LaneCard: CardView {
+    init(_ lane: TodoLists.Lane, name: String, brand: Presentation?, width: CGFloat) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        rim = nil
+        let count = Make.label("\(lane.done)/\(lane.total)", NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium), Theme.secondaryInk)
+        count.setContentCompressionResistancePriority(.required, for: .horizontal)
+        count.setContentHuggingPriority(.required, for: .horizontal)
+        let mark = brand.map { ProviderMark.image($0, size: 14) } ?? Symbols.tinted("person.2", size: 11, color: Theme.secondaryInk)
+        let column = Column(spacing: 5, insets: NSEdgeInsets(top: 10, left: 12, bottom: 11, right: 12))
+        column.add(headerRow(mark, name, font: Theme.font(12.5, .semibold), trailing: [count]))
+        let bar = ProgressBar(fraction: lane.total > 0 ? CGFloat(lane.done) / CGFloat(lane.total) : 0, tone: brand?.accent ?? Theme.secondaryInk)
+        column.add(bar)
+        column.setCustomSpacing(9, after: bar)
+        let text = NSMutableAttributedString()
+        let style = NSMutableParagraphStyle()
+        style.paragraphSpacing = 4
+        style.headIndent = 17
+        style.tabStops = [NSTextTab(textAlignment: .left, location: 17, options: [:])]
+        for (index, item) in lane.items.enumerated() {
+            let done = item.status == .completed, doing = item.status == .inProgress
+            if index > 0 { text.append(NSAttributedString(string: "\n")) }
+            text.append(NSAttributedString(string: (done ? "✓" : doing ? "◐" : "○") + "\t",
+                                           attributes: [.font: Theme.font(11.5), .foregroundColor: done ? Theme.added : doing ? Theme.ink : Theme.tertiaryInk]))
+            var attributes: [NSAttributedString.Key: Any] = [.font: Theme.font(12, doing ? .medium : .regular),
+                                                             .foregroundColor: done ? Theme.secondaryInk : Theme.ink]
+            if done { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue; attributes[.strikethroughColor] = Theme.tertiaryInk }
+            text.append(NSAttributedString(string: item.content, attributes: attributes))
+            if !item.owner.isEmpty {
+                text.append(NSAttributedString(string: "  " + item.owner, attributes: [.font: Theme.font(10.5), .foregroundColor: Theme.tertiaryInk]))
+            }
+        }
+        text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
+        let items = NSTextField(labelWithAttributedString: text)
+        items.isSelectable = true
+        items.maximumNumberOfLines = 0
+        items.lineBreakMode = .byWordWrapping
+        items.preferredMaxLayoutWidth = width - 24
+        items.translatesAutoresizingMaskIntoConstraints = false
+        column.add(items)
+        embed(column)
+        setAccessibilityLabel("\(name), \(lane.done) of \(lane.total) done")
+    }
+    required init?(coder: NSCoder) { nil }
+}
+
+private final class ProgressBar: NSView {
+    private let fraction: CGFloat
+    private let tone: NSColor
+    init(fraction: CGFloat, tone: NSColor) {
+        self.fraction = min(1, max(0, fraction))
+        self.tone = tone
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+    required init?(coder: NSCoder) { nil }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 3) }
+    override func draw(_ dirtyRect: NSRect) {
+        Theme.secondaryInk.withAlphaComponent(0.18).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 1.5, yRadius: 1.5).fill()
+        guard fraction > 0 else { return }
+        tone.setFill()
+        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: max(3, bounds.width * fraction), height: bounds.height), xRadius: 1.5, yRadius: 1.5).fill()
+    }
+}
+
+/// One Blackboard post: who pinned it, its key and kind, what it says and
+/// what it quotes.
+private final class PostCard: CardView {
+    private static let dates = ISO8601DateFormatter()
+
+    init(_ post: RemoteValue, brand: Presentation?, width: CGFloat) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let inner = width - 22
+        let category = post["category"].text
+        let tint: NSColor
+        switch category {
+        case "decision": tint = Theme.approvalManual
+        case "fact": tint = Theme.added
+        case "risk": tint = Theme.contextWarn
+        case "do-not-repeat": tint = Theme.failure
+        default: tint = Theme.secondaryInk
+        }
+        let kind = Make.label(category == "do-not-repeat" ? "Do not repeat" : category.capitalized, Theme.font(10, .semibold), tint)
+        kind.setContentCompressionResistancePriority(.required, for: .horizontal)
+        kind.setContentHuggingPriority(.required, for: .horizontal)
+        let key = Make.label(post["key"].text, Theme.mono(10.5), Theme.secondaryInk)
+        key.lineBreakMode = .byTruncatingMiddle
+        let mark = brand.map { ProviderMark.image($0, size: 11) } ?? Symbols.tinted("person.fill", size: 9, color: Theme.ink)
+        let author = headerRow(mark, post["authorName"].text, font: Theme.font(11, .semibold), color: brand?.accent ?? Theme.ink, trailing: [kind])
+        author.insertArrangedSubview(key, at: 2)
+        author.setCustomSpacing(8, after: author.arrangedSubviews[1])
+        let column = Column(spacing: 5, insets: NSEdgeInsets(top: 9, left: 11, bottom: 10, right: 11))
+        column.add(author)
+        column.add(wrapped(post["body"].text, Theme.font(12), Theme.ink, width: inner, selectable: true))
+        let excerpt = post["quote"]["excerpt"].text
+        if !excerpt.isEmpty {
+            let source = [post["quote"]["author"].text, post["quote"]["kind"].text].filter { !$0.isEmpty }.joined(separator: " · ")
+            let quote = QuoteView(source: source, excerpt: excerpt, width: inner)
+            column.add(quote)
+        }
+        if let updated = Self.dates.date(from: post["updated"].text) {
+            column.add(Make.label(Theme.relativeTime(updated.timeIntervalSince1970), Theme.font(10), Theme.tertiaryInk))
+        }
+        embed(column)
+    }
+    required init?(coder: NSCoder) { nil }
+}
+
+/// A quoted excerpt with a bar beside it.
+private final class QuoteView: NSView {
+    init(source: String, excerpt: String, width: CGFloat) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let column = Column(spacing: 2, insets: NSEdgeInsets(top: 1, left: 10, bottom: 1, right: 0))
+        if !source.isEmpty { column.add(Make.label(source, Theme.font(10.5), Theme.secondaryInk)) }
+        column.add(wrapped(excerpt, Theme.mono(10.5), Theme.secondaryInk, width: width - 10, lines: 3, selectable: true))
+        embed(column)
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        Theme.selection.setFill()
+        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: 2.5, height: bounds.height), xRadius: 1.25, yRadius: 1.25).fill()
+    }
+}
+
+/// A background process: whose, how it stands and for how long, the command,
+/// and when opened the end of what it printed.
+private final class ProcessCard: CardView {
+    var onToggle: (() -> Void)?
+    private let process: RemoteValue
+    private let chip: StatusChip
+    /// A running process's chip carries a clock, which `tick` moves on.
+    let isRunning: Bool
+
+    init(_ process: RemoteValue, owner: String, brand: Presentation, open: Bool) {
+        self.process = process
+        let status = process["status"].text
+        isRunning = status == "running"
+        let code = process["code"].optionalInt ?? 0
+        let elapsed = Self.elapsed(process, now: Date())
+        func timed(_ label: String) -> String { elapsed.map { label + " · " + $0 } ?? label }
+        // The Mac's words for each state; a negative exit code is the signal
+        // that ended it outside Provider Hub.
+        switch status {
+        case "running": chip = StatusChip(timed("Running"), mark: .dot, tone: Theme.added, quiet: true)
+        case "stopping": chip = StatusChip("Stopping…", mark: .spinner)
+        case "stopped": chip = StatusChip(timed("Stopped"))
+        case "exited" where code < 0: chip = StatusChip(timed("Failed (signal \(-code))"), mark: .warning, tone: Theme.failure)
+        case "exited" where code != 0: chip = StatusChip(timed("Failed (exit \(code))"), mark: .warning, tone: Theme.failure)
+        case "exited": chip = StatusChip(timed("Completed"))
+        default: chip = StatusChip(status.isEmpty ? "Unknown" : status.capitalized)
+        }
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        let command = process["command"].text
+        let row = DisclosureRow(height: 44, label: "\(owner): \(command), \(status)", open: open) { rect in
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingMiddle
+            NSAttributedString(string: command, attributes: [.font: Theme.mono(11.5), .foregroundColor: Theme.ink, .paragraphStyle: style])
+                .draw(with: NSRect(x: rect.minX, y: rect.minY + 24, width: rect.width, height: 16), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
+        row.onToggle = { [weak self] in self?.onToggle?() }
+        row.toolTip = command
+        let header = PassThrough()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        header.embed(headerRow(ProviderMark.image(brand, size: 14), owner, font: Theme.font(12, .semibold), trailing: [chip]))
+        let column = Column(spacing: 6, insets: NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 10))
+        column.add(row)
+        if open {
+            if let pid = process["pid"].optionalInt, pid > 0 { column.add(Make.label("PID \(pid)", Theme.font(10.5), Theme.secondaryInk)) }
+            if process["truncated"].flag { column.add(Make.label("Earlier output not shown.", Theme.font(10.5), Theme.secondaryInk)) }
+            // As on the Mac: a well in the window's own colour, one step
+            // inside the card, that opens on the latest output.
+            let output = process["output"].text
+            let well = CodeWell(limit: 220, font: Theme.mono(11), fill: Theme.surface, rim: Theme.hairline, opensAtEnd: true)
+            well.behind = fill
+            well.text = output.isEmpty ? (isRunning || status == "stopping" ? "(no output yet)" : "(no output)") : output
+            if output.isEmpty { well.ink = Theme.secondaryInk }
+            column.add(well)
+        }
+        embed(column)
+        // The header sits on the row's first line, above it, so the whole
+        // card opens and closes the output.
+        addSubview(header)
+        NSLayoutConstraint.activate([
+            header.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -18),
+            header.topAnchor.constraint(equalTo: row.topAnchor, constant: 2),
+        ])
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func tick(_ now: Date) {
+        guard isRunning, let elapsed = Self.elapsed(process, now: now) else { return }
+        chip.text = "Running · " + elapsed
+    }
+
+    /// How long a process ran or has been running, counted as the Mac
+    /// counts it. Nothing when the Mac sent no start time.
+    private static func elapsed(_ process: RemoteValue, now: Date) -> String? {
+        guard let started = process["started"].number, started > 0 else { return nil }
+        let end = process["ended"].number ?? (["running", "stopping"].contains(process["status"].text) ? now.timeIntervalSince1970 : started)
+        let seconds = Int(max(0, min(end - started, Double(Int.max / 2))))
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3600 { return "\(seconds / 60)m \(seconds % 60)s" }
+        return "\(seconds / 3600)h \((seconds / 60) % 60)m"
+    }
+}
+
+/// Shows its subviews and lets every click through to what is beneath.
+private final class PassThrough: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}

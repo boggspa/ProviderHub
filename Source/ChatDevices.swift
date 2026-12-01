@@ -51,7 +51,7 @@ struct ChatDevicesSettings: View {
                                 Text("Choose Scan QR code in the iOS companion, then compare the code shown on both devices.")
                                     .font(.caption).foregroundStyle(.secondary)
                                 Button("Copy pairing text") { copyBootstrap() }
-                                Text("For Tailscale, this QR code must contain the Mac’s Tailscale IP. You can also copy the pairing text to your phone.")
+                                Text("For Tailscale, this QR code must contain the Mac’s Tailscale IP. You can also copy the pairing text to your phone. On another Mac, paste it into Provider Hub Remote.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                         }
@@ -72,7 +72,11 @@ struct ChatDevicesSettings: View {
                     Section("Paired devices") {
                         ForEach(Array(devices.enumerated()), id: \.offset) { _, device in
                             if device["revoked"] as? Bool != true, let identity = device["identity"] as? String {
-                                HStack {
+                                HStack(spacing: 10) {
+                                    // A Mac paired through Provider Hub Remote reports its kind; phones and tablets predate the field.
+                                    Image(systemName: device["kind"] as? String == "mac-remote" ? "laptopcomputer" : "iphone")
+                                        .font(.system(size: 17)).foregroundStyle(.secondary).frame(width: 24)
+                                        .accessibilityHidden(true)
                                     VStack(alignment: .leading) {
                                         Text(device["label"] as? String ?? "Device")
                                         Text(String(identity.prefix(8)) + " · " + (device["connected"] as? Bool == true ? "Connected" : "Offline"))

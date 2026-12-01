@@ -1,0 +1,166 @@
+import AppKit
+import ProviderHubRemoteCore
+
+/// Everything the middle pane shows, worked out from the model once per refresh.
+struct CenterState {
+    var transcript: TranscriptSnapshot?
+    var composer = ComposerState()
+    var connected = false
+    var approval: RemoteApproval?
+    /// The chat an approval belongs to when it is not the one on screen.
+    var approvalElsewhere: String?
+    var questions: [RemoteQuestion] = []
+    var accent = Theme.secondaryInk
+    var notice: String?
+    var noticeIsFailure = false
+    var noticeClosable = false
+    /// Shown instead of a transcript when no chat is selected.
+    var emptyTitle = ""
+    var emptyDetail = ""
+}
+
+/// The middle pane: the transcript, then whatever is waiting on the user,
+/// then the composer. The cards and the composer keep to the transcript's
+/// reading column.
+final class CenterView: FillView {
+    let transcript = TranscriptView(frame: .zero)
+    let composer = ComposerView()
+    let approval = ApprovalCard()
+    let notice = NoticeBar()
+    let drafts = QuestionDrafts()
+    var onAnswer: ((RemoteQuestion, [String: [String]], Bool) -> Void)?
+    var onFiles: (([URL]) -> Void)?
+
+    private let dock = FillView()
+    private let column = Column(spacing: 8)
+    private let cards = Column(spacing: 8)
+    private let cardScroll = NSScrollView()
+    private let emptyTitle = Make.label("", Theme.font(15, .semibold), Theme.ink)
+    private let emptyDetail = Make.label("", Theme.font(12.5), Theme.secondaryInk, lines: 0)
+    private var questionCards: [QuestionCard] = []
+    private var columnWidth: NSLayoutConstraint!
+    private var canAttach = false
+
+    init() {
+        super.init(Theme.surface)
+        transcript.translatesAutoresizingMaskIntoConstraints = false
+        dock.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(transcript)
+        addSubview(dock)
+        dock.addSubview(column)
+
+        // The cards take the height they need, up to half the pane; past that
+        // they scroll, so a long question never squeezes the transcript out.
+        cards.add(approval)
+        cards.add(notice)
+        cardScroll.documentView = cards
+        cardScroll.hasVerticalScroller = true
+        cardScroll.autohidesScrollers = true
+        cardScroll.borderType = .noBorder
+        cardScroll.drawsBackground = true
+        cardScroll.backgroundColor = Theme.surface
+        cardScroll.verticalScrollElasticity = .none
+        cardScroll.translatesAutoresizingMaskIntoConstraints = false
+        column.add(cardScroll)
+        column.add(composer.mentionList, fill: false)
+        column.add(composer)
+
+        emptyTitle.alignment = .center
+        emptyDetail.alignment = .center
+        addSubview(emptyTitle)
+        addSubview(emptyDetail)
+
+        columnWidth = column.widthAnchor.constraint(lessThanOrEqualToConstant: Theme.column)
+        let wide = column.widthAnchor.constraint(equalTo: dock.widthAnchor, constant: -Theme.margin * 2)
+        wide.priority = .defaultHigh
+        let natural = cardScroll.heightAnchor.constraint(equalTo: cards.heightAnchor)
+        natural.priority = .defaultHigh
+        let roomy = transcript.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        roomy.priority = NSLayoutConstraint.Priority(900)
+        NSLayoutConstraint.activate([
+            transcript.topAnchor.constraint(equalTo: topAnchor),
+            transcript.leadingAnchor.constraint(equalTo: leadingAnchor),
+            transcript.trailingAnchor.constraint(equalTo: trailingAnchor),
+            transcript.bottomAnchor.constraint(equalTo: dock.topAnchor),
+            roomy,
+            dock.leadingAnchor.constraint(equalTo: leadingAnchor),
+            dock.trailingAnchor.constraint(equalTo: trailingAnchor),
+            dock.bottomAnchor.constraint(equalTo: bottomAnchor),
+            column.centerXAnchor.constraint(equalTo: dock.centerXAnchor),
+            column.topAnchor.constraint(equalTo: dock.topAnchor, constant: 6),
+            column.bottomAnchor.constraint(equalTo: dock.bottomAnchor, constant: -14),
+            columnWidth, wide,
+            cards.topAnchor.constraint(equalTo: cardScroll.contentView.topAnchor),
+            cards.leadingAnchor.constraint(equalTo: cardScroll.contentView.leadingAnchor),
+            cards.trailingAnchor.constraint(equalTo: cardScroll.contentView.trailingAnchor),
+            natural,
+            cardScroll.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, multiplier: 0.5),
+            composer.mentionList.widthAnchor.constraint(equalToConstant: 280),
+            emptyTitle.centerXAnchor.constraint(equalTo: centerXAnchor),
+            emptyTitle.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -16),
+            emptyDetail.topAnchor.constraint(equalTo: emptyTitle.bottomAnchor, constant: 6),
+            emptyDetail.centerXAnchor.constraint(equalTo: centerXAnchor),
+            emptyDetail.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
+            emptyDetail.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -40),
+        ])
+        registerForDraggedTypes([.fileURL])
+    }
+    required init?(coder: NSCoder) { nil }
+
+    var zoom: CGFloat = 1 {
+        didSet {
+            guard zoom != oldValue else { return }
+            columnWidth.constant = (Theme.column * zoom).rounded()
+            transcript.zoom = zoom
+        }
+    }
+
+    func update(_ state: CenterState) {
+        let chosen = state.transcript != nil
+        transcript.isHidden = !chosen
+        dock.isHidden = !chosen
+        emptyTitle.isHidden = chosen
+        emptyDetail.isHidden = chosen
+        emptyTitle.stringValue = state.emptyTitle
+        emptyDetail.stringValue = state.emptyDetail
+        transcript.show(state.transcript)
+        guard chosen else { return }
+        canAttach = state.composer.canAttach
+        composer.update(state.composer)
+        approval.update(state.approval, elsewhere: state.approvalElsewhere, enabled: state.connected)
+        notice.update(state.notice, failure: state.noticeIsFailure, closable: state.noticeClosable)
+        show(state.questions, accent: state.accent, enabled: state.connected)
+        cardScroll.isHidden = cards.arrangedSubviews.allSatisfy(\.isHidden)
+    }
+
+    /// One card per pending question, between the approval and the notice.
+    /// Cards are rebuilt only when the questions themselves change, so a
+    /// half-chosen answer survives everything else that refreshes the pane.
+    private func show(_ questions: [RemoteQuestion], accent: NSColor, enabled: Bool) {
+        if questionCards.map(\.question) != questions {
+            questionCards.forEach { $0.removeFromSuperview() }
+            questionCards = questions.map { question in
+                QuestionCard(question, accent: accent, drafts: drafts) { [weak self] answers, dismiss in
+                    self?.onAnswer?(question, answers, dismiss)
+                }
+            }
+            for (index, card) in questionCards.enumerated() { cards.add(card, at: 1 + index) }
+        }
+        questionCards.forEach { $0.enabled = enabled }
+    }
+
+    // MARK: Dropped files
+
+    private func files(_ sender: NSDraggingInfo) -> [URL] {
+        guard canAttach, !dock.isHidden else { return [] }
+        return (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { files(sender).isEmpty ? [] : .copy }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { files(sender).isEmpty ? [] : .copy }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = files(sender)
+        guard !urls.isEmpty else { return false }
+        onFiles?(urls)
+        return true
+    }
+}
