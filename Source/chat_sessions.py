@@ -1,7 +1,8 @@
 """One JSONL worker, independently owned chats, and bounded live requests.
 
 Selection is a view cursor. It never changes the chat owned by a running
-ChatService. There is no idle timer, scheduler, or process per saved chat.
+ChatService. There is no idle timer or process per saved chat; one thread
+watches the due times of scheduled messages (chat_schedule).
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import time
 from chat_runtime import ChatService, GatewayClient
 from chat_processes import ProcessRegistry
 import chat_execution
+import chat_schedule
 from chat_team import live_editable as live_team_edit
 from chat_tools import ChatToolRunner
 from chat_workspaces import ChatWorkspaces
@@ -193,7 +195,10 @@ class ChatHost:
         self._requests = ResourceGate(MAX_ACTIVE_REQUESTS)
         self._writers = {}
         self.processes = ProcessRegistry(self.publish_processes)
-        self.headers = {row["id"]: {key: row.get(key) for key in HEADER_KEYS} for row in store.headers()}
+        # Saved metadata rows carry each chat's scheduled-message clock, so the
+        # scheduler knows every due time without loading a transcript.
+        self.headers = {row["id"]: {**{key: row.get(key) for key in HEADER_KEYS}, **chat_schedule.header(row)}
+                        for row in store.headers()}
         self.workspaces = SharedWorkspaces(store.root, (row["workspace"] for row in self.headers.values()))
         self.models = []
         self.preferences = {"webSearch": True}
@@ -212,6 +217,7 @@ class ChatHost:
         self.capabilities = ChatCapabilities(store.root, self.emit)
         from chat_peers import ChatPeers
         self.peers = ChatPeers(store.root / "peers")
+        self.scheduler = chat_schedule.Scheduler(self)
 
     def emit(self, event):
         self._emit(event)
@@ -411,7 +417,7 @@ class ChatHost:
     def record(self, chat):
         # Headers contain no transcript, image payload, or provider reasoning.
         with self._metadata:
-            self.headers[chat["id"]] = {key: chat.get(key) for key in HEADER_KEYS}
+            self.headers[chat["id"]] = {**{key: chat.get(key) for key in HEADER_KEYS}, **chat_schedule.header(chat)}
 
     def publish_summaries(self):
         summaries = self.session_store.headers()
@@ -473,6 +479,10 @@ class ChatHost:
 
     def session_event(self, service, event):
         kind = event.get("event")
+        if kind in {"state", "branch_state", "catalogue"}:
+            # A turn ending, an update landing, a branch operation finishing or
+            # the model list arriving can each clear a scheduled message's wait.
+            self.scheduler.wake()
         if kind == "ready" and self._initializing: return
         if kind == "state" and event.get("status") is not None: service.display_status = event["status"]
         if kind == "catalogue":
@@ -539,6 +549,7 @@ class ChatHost:
             if service.chat:
                 self.sessions[service.chat["id"]] = service
                 self.view_id = service.chat["id"]
+                chat_schedule.publish(service)
             self.publish_summaries()
         finally:
             self._initializing = False
@@ -546,6 +557,8 @@ class ChatHost:
         self.capabilities.publish()
         if self.peers.notice:
             self.emit({"event": "notice", "message": self.peers.notice})
+        # Messages that fell due while no Host ran go first, in due order.
+        self.scheduler.start()
 
     def welcome(self):
         """Republish current state for a newly attached client; nothing changes.
@@ -561,7 +574,9 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             try: service = self.session(self.view_id)
             except (OSError, ValueError, KeyError, TypeError): service = None
         if service is not None:
-            with service._mutex: service.publish()
+            with service._mutex:
+                service.publish()
+                chat_schedule.publish(service)
         else:
             with self._output: self.emit({"event": "selected", "id": None, "entries": [], "usage": None})
         self.capabilities.publish()
@@ -587,11 +602,14 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         return set().union(*self.subscriptions.values()) if self.subscriptions else set()
 
     def prune(self, keep=None):
+        # A chat whose scheduled message is waiting for its turn stays loaded,
+        # so each retry is a check rather than another read of its transcript.
         for identifier, service in list(self.sessions.items()):
             if (identifier not in {self.view_id, keep} | self.watched_chats() and not self.active(service) and identifier not in self.sides
                     and not service._git_working and not (service.thread and service.thread.is_alive())
                     and not (service.restart_thread and service.restart_thread.is_alive())
-                    and not any(item.get("question", {}).get("status") == "pending" for item in service.chat["entries"])):
+                    and not any(item.get("question", {}).get("status") == "pending" for item in service.chat["entries"])
+                    and not chat_schedule.waiting(service.chat)):
                 self.sessions.pop(identifier, None)
 
     def workspace_busy(self, workspace, *, excluding=None, branch_only=False):
@@ -630,6 +648,14 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         action = command.get("command")
         identifier = command.get("chat") or (command.get("id") if action != "approve" else self.view_id)
         service = self.sessions.get(identifier)
+        if action in chat_schedule.COMMANDS:
+            # The bank answers for itself: the composer keeps its draft, and a
+            # loaded chat's list is resent so the client shows what is true.
+            if service is not None and service.chat:
+                chat_schedule.publish(service, request=command.get("request"), notice=str(error))
+            else:
+                self.emit({"event": "scheduled", "chat": identifier, "request": command.get("request"), "notice": str(error)})
+            return
         if action in {"processes", "stop_process", "clear_processes"}:
             # The tab's own notice: a chat error would reset the composer.
             if identifier is not None: self.publish_processes(identifier, str(error))
@@ -660,8 +686,12 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         if identifier is not None and action not in {"select", "create", "refresh"}: event["chat"] = identifier
         with self._output: self.emit(event)
 
-    def handle(self, command):
+    def handle(self, command, *, scheduled=None):
+        """Run one command. `scheduled` is the due time of a message the
+        scheduler is delivering; no wire command can carry it."""
         action = command.get("command")
+        if "_scheduled" in command:
+            raise ValueError("Only Chat's scheduler can deliver a scheduled message.")
         if action in {"shutdown", "stop_all"}:
             if action == "shutdown": self.shutdown()
             else: self.stop_all()
@@ -731,8 +761,10 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                                    "entries": copy.deepcopy(service.chat["entries"]), "usage": service.chat.get("usage"),
                                    **self.state(service)})
                     # The snapshot is this chat's only transcript copy; its
-                    # helper, Side Chat and Team state follow for the inspector.
+                    # helper, Side Chat and Team state follow for the inspector,
+                    # and its scheduled messages, even none, replace any older list.
                     service.publish_inspector()
+                    chat_schedule.publish(service)
                     self.publish_remote_configuration(service)
             self.prune()
             return
@@ -749,6 +781,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                 if not service.chat.get("team"): self.emit({"event": "team", "chat": identifier, "team": None})
                 if not service.side: self.emit({"event": "side", "chat": identifier, "side": None})
                 if not service.chat.get("todos"): self.emit({"event": "todos", "chat": identifier, "todos": None})
+                chat_schedule.publish(service)
                 self.publish_remote_configuration(service)
                 self.publish_processes(identifier)
                 service._last_remote_activity = None
@@ -822,6 +855,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             for service in list(self.sessions.values()): service.models = self.models
             self.publish_workspaces()
             self.publish_summaries()
+            self.scheduler.wake()
             return
         if action in {"attach_workspace", "detach_workspace"}:
             identifier = command.get("chat") or command.get("id") or self.view_id
@@ -840,6 +874,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             with service._mutex:
                 with self._output: self.view_id = identifier
                 service.publish()
+                chat_schedule.publish(service)
             self.prune()
             return
         if action == "create" or action == "configure" and not (command.get("chat") or command.get("id") or self.view_id):
@@ -884,12 +919,16 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                         with next_service._mutex:
                             with self._output: self.view_id = rows[0]["id"]
                             next_service.publish()
+                            chat_schedule.publish(next_service)
                         return
                     except (OSError, ValueError, KeyError, TypeError):
                         self.emit({"event": "notice", "message": "Chat deleted. Choose another readable saved chat."})
                 self.emit({"event": "selected", "id": None, "entries": [], "busy": False, "approval": None})
             return
         service = self.session(identifier)
+        if action in chat_schedule.COMMANDS:
+            # Banking never waits for, or touches, the running turn.
+            return chat_schedule.handle(self, service, command)
         if action == "team_task_user":
             import chat_todos
             with service._mutex:
@@ -945,7 +984,8 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         if action == "stop": service.display_status = "Stopping…"
         self._replacing = (service, old_id) if action == "configure" else None
         try:
-            service.handle({**command, **({"id": identifier} if action != "approve" else {})})
+            service.handle({**command, **({"id": identifier} if action != "approve" else {}),
+                            **({"_scheduled": scheduled} if scheduled is not None else {})})
             if service.chat["id"] != old_id:
                 self.sessions.pop(old_id, None)
                 self.sessions[service.chat["id"]] = service
@@ -973,6 +1013,8 @@ the same publication `initialize` and `select` perform, ending with `ready`.
     def shutdown(self, timeout=10):
         if self.closing: return
         self.closing = True
+        # Banked messages stay saved; the next Host delivers what fell due meanwhile.
+        self.scheduler.stop()
         try:
             self.wake_waiters()
             services = self.all_services()

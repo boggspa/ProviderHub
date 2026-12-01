@@ -38,6 +38,7 @@ import chat_execution
 import chat_context
 import chat_processes
 import chat_reactions
+import chat_schedule
 import chat_team
 import chat_todos
 import chat_questions
@@ -388,7 +389,10 @@ opaque thinking/signatures are kept intact and are never rendered as text.
 
     def save(self, chat):
         target = self.path(chat["id"])
-        metadata = {key: value for key, value in chat.items() if key not in {"entries", "messages", "archives", "pending_update", "agents", "team"}}
+        metadata = {key: value for key, value in chat.items() if key not in {"entries", "messages", "archives", "pending_update", "agents", "team", "scheduled"}}
+        # Scheduled messages are rows of their own; the first line keeps only
+        # their count and next due time, which is all a starting Host reads.
+        metadata.update(chat_schedule.header(chat))
         rows = [{"type": "metadata", "value": metadata}]
         rows += [{"type": "entry", "value": value} for value in chat["entries"]]
         rows += [{"type": "message", "value": value} for value in chat["messages"]]
@@ -399,6 +403,7 @@ opaque thinking/signatures are kept intact and are never rendered as text.
             rows += [{"type": "team_member", "value": member} for member in chat["team"]["members"]]
         if chat.get("pending_update"):
             rows.append({"type": "pending_update", "value": chat["pending_update"]})
+        rows += [{"type": "scheduled", "value": value} for value in chat.get("scheduled", [])]
         temp = self.root / ("." + uuid.uuid4().hex + ".tmp")
         try:
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -434,6 +439,10 @@ opaque thinking/signatures are kept intact and are never rendered as text.
         chat_team.load_journal(self, chat)
         pending = [row["value"] for row in rows[1:] if row.get("type") == "pending_update"]
         if pending: chat["pending_update"] = pending[-1]
+        # A live chat derives the list's clock from its rows; never keep a stale copy.
+        for key in chat_schedule.HEADER: chat.pop(key, None)
+        scheduled = [row["value"] for row in rows[1:] if row.get("type") == "scheduled"]
+        if scheduled: chat["scheduled"] = scheduled
         return chat
 
     def all(self):
@@ -837,30 +846,37 @@ class ChatService:
             self._delegations += count
             self.chat["delegationsThisTurn"] = self._delegations
 
-    def prepare_update(self, command):
+    def prepare_update(self, command, *, root=None):
+        """A message as Send takes it. `root` is where attachment copies go; a
+        scheduled message keeps its own until it is sent."""
         text = command.get("text", "")
         inputs = command.get("attachments", [])
-        if not isinstance(text, str) or (not text.strip() and not inputs) or len(text) > MAX_TEXT:
-            raise ValueError("Enter a message of at most 100,000 characters.")
         request = command.get("request")
         if request is not None and (not isinstance(request, str) or not request or len(request) > 128):
             raise ValueError("Invalid message submission identity.")
+        tagged = self.check_text(text, command.get("mentions"), inputs)
+        attached, blocks = prepare_attachments(inputs, root or self.store.root / self.chat["id"], vision=self.choice().get("vision") is not False)
+        visible = entry("user", text, self.chat["route"], attachments=attached, workspace=self.chat["workspace"])
+        if request is not None: visible["clientRequest"] = request
+        if tagged: visible["mentions"] = tagged
+        # Only the Host's scheduler sets this (ChatHost.handle refuses it from a client).
+        if command.get("_scheduled") is not None: visible["scheduledFor"] = command["_scheduled"]
+        content = [{"type": "text", "text": text if text.strip() else "Please review the attached files."}, *blocks]
+        return {"entry": visible, "content": content}
+
+    def check_text(self, text, chips, attached):
+        """A message's text and @tags by Send's rules; returns the tags it keeps."""
+        if not isinstance(text, str) or (not text.strip() and not attached) or len(text) > MAX_TEXT:
+            raise ValueError("Enter a message of at most 100,000 characters.")
         team = self.chat["team"] if chat_team.enabled(self.chat) else None
         # Only the composer decides what is a tag: the chips it drew are the
         # routing record, and a message without chips is for the whole Team.
         # Chips drawn from an outdated roster are refused before any attachment
         # is kept, and the current roster is resent so the tints correct.
-        chips = command.get("mentions")
-        try: tagged = chat_team.claimed(team, text, [] if chips is None else chips)
+        try: return chat_team.claimed(team, text, [] if chips is None else chips)
         except ValueError:
             chat_team.publish(self)
             raise
-        attached, blocks = prepare_attachments(inputs, self.store.root / self.chat["id"], vision=self.choice().get("vision") is not False)
-        visible = entry("user", text, self.chat["route"], attachments=attached, workspace=self.chat["workspace"])
-        if request is not None: visible["clientRequest"] = request
-        if tagged: visible["mentions"] = tagged
-        content = [{"type": "text", "text": text if text.strip() else "Please review the attached files."}, *blocks]
-        return {"entry": visible, "content": content}
 
     @staticmethod
     def apply_pending_update(chat):
@@ -1043,7 +1059,10 @@ class ChatService:
                 raise ValueError("Choose Manual, Accept Edits, or YOLO.")
             settings_only = (("effort" in command or "approvalMode" in command or "speed" in command)
                              and "choice" not in command and "workspace" not in command)
-            if self.chat and not self.chat["entries"] and not self.chat.get("team") and not self.side and not settings_only:
+            # An unused chat is replaced by a fresh one, unless it holds
+            # scheduled messages: they and their copied files belong to it.
+            if (self.chat and not self.chat["entries"] and not self.chat.get("team") and not self.side
+                    and not settings_only and not self.chat.get("scheduled")):
                 old_id = self.chat["id"]
                 self.create(choice["id"], folder, effort, mode, speed); self.store.delete(old_id); self.publish()
             elif self.chat and settings_only:

@@ -180,6 +180,126 @@ This is PR 1 of the reconnect work. A cursor-consistent snapshot with an
 ordered replay window and durable command receipts (so a reconnecting client
 can ask whether its send, approval or answer was accepted) is PR 2.
 
+## Scheduled messages
+
+A chat can bank up to 20 messages, each with a due time
+([chat_schedule.py](../Source/chat_schedule.py)). Banking, changing or
+cancelling one never touches the running turn, the composer draft or the
+transcript. At its due time the Host sends it exactly as the composer's Send
+would at that moment: `send` when the chat is idle (a new turn), `steer` when
+it is busy (a solo turn is interrupted with it as the update; a Team takes it
+at a member boundary). Whether the chat is selected, subscribed, loaded, or
+watched by any client does not matter.
+
+Only the user (cancel, change, send now) or deleting the chat removes a banked
+message. Sends and updates before or after it, Stop, Retry, a model, workspace
+or Team change, a detaching client and a Host restart leave it as it is. No
+Host operation copies a saved chat into a new one: Side Chats and helpers are
+built fresh, and a workspace change that opens a new chat leaves banked
+messages with the original chat. An unused chat that holds banked messages is
+changed in place instead of being replaced, so they keep their chat.
+
+### Commands
+
+Each names its chat with `chat` (or `id`) and may carry `request`, which the
+answering `scheduled` event echoes.
+
+| Command | Fields | Effect |
+| --- | --- | --- |
+| `schedule` | `text`, `attachments`, `mentions` exactly as `send`; `due` (epoch seconds) | Banks a message, checked by Send's own rules now and again at delivery. Attachments are copied into the chat now, under their own names, so the originals may change or disappear. Returns `{"scheduled": <id>}` to an in-process caller (the companion's ack). |
+| `schedule_edit` | `scheduled` (item ID); `due` and/or `text`, `mentions` | Changes the time and/or text. Any change returns a `waiting` or `failed` message to `scheduled`; one whose due time has passed goes at the next pass. New text without `mentions` is for the whole Team, as with Send. Attachments are kept. |
+| `schedule_cancel` | `scheduled` | Removes it and its copied files. |
+| `schedule_send` | `scheduled` | Sends it now as an ordinary Send (no `scheduledFor`). It is refused exactly as Send would be (the previous update still interrupting, the running-chat limit, a branch operation, a model that left the catalogue) and then stays banked unchanged. This is also how a `failed` message is retried. |
+
+Refusals, all as `ValueError` messages: `due` must be later than now and at
+most 366 days ahead; text at most 100,000 characters and empty only with
+attachments; at most 20 banked per chat, failed ones included; attachments as
+`send` (up to 8 files, 8 MiB each, 20 MiB in all, images only for models that
+take them); `@` tags drawn from the current Team roster; an unknown
+`scheduled` ID is "already sent or cancelled". A refusal is answered with a
+`scheduled` event carrying `notice` and `request`, plus the current list when
+the chat is loaded, so the composer keeps its draft.
+
+### Event, items and states
+
+`{"event": "scheduled", "chat", "scheduled": [item, …], "request"?, "notice"?}`
+is the chat's whole banked list in delivery order; a client replaces its copy.
+It follows every change (bank, edit, cancel, send now, delivery, a message
+starting or stopping to wait) and every first picture of a chat, even an empty
+list: after `selected` (select, welcome, startup, the selection after a
+delete), inside `subscribe` after the chat's `snapshot`, and in
+`remote_inspect`.
+
+| Item field | Value |
+| --- | --- |
+| `id` | 32 hex characters |
+| `text` | the message text |
+| `attachments` | `[{id, name, path, kind, size}]`, the banked copies (`path` is private to this Mac) |
+| `mentions` | `[{id, name, route, start, length}]` as `send` carries them (UTF-16 offsets) |
+| `due`, `created` | epoch seconds |
+| `state` | `scheduled`, `waiting` or `failed` |
+| `reason` | empty while `scheduled`; otherwise why it waits or failed, ready to show |
+
+- `scheduled`: not due yet.
+- `waiting`: due, but the chat cannot take it at this moment: the previous
+  update is still interrupting the turn, the Host is at its running-chat
+  limit, a branch operation holds the checkout, or the model list has not
+  arrived from the gateway. It keeps its place (later messages of that chat
+  wait behind it) and goes at the first moment it can.
+- `failed`: a refusal that will not clear by itself (the chat's model left the
+  catalogue, an invalid Team roster, tags for members who left, an attachment
+  the model cannot take). It is not tried again until the user changes it or
+  sends it now.
+
+`chats` rows carry `scheduledCount` and `scheduledNext` (the earliest due time
+of a message that has not failed, or null when every banked message failed)
+while the chat holds banked messages; both are absent otherwise.
+
+The delivered user entry records `scheduledFor` (the due time, epoch seconds)
+beside `time` (when it arrived), so a client can show "Scheduled 18:00" and
+notice lateness. Its `clientRequest` is the banked item's ID, also on a
+message sent now, which has no `scheduledFor`. Both are optional fields: older
+clients decode the entry unchanged.
+
+### Delivery rules
+
+- Due times are wall clock. The Mac can sleep through one, and a monotonic wait
+  does not advance during sleep, so the scheduler compares `time.time()` after
+  waits of at most 30 seconds. A message that fell due during sleep or while
+  no Host ran goes at the first opportunity after wake or start. One pass
+  sends every due message in due order across all chats (ties by creation).
+- A waiting message is tried again when a state change can clear its refusal
+  (a chat's `state`, `branch_state`, a catalogue load or `refresh`), and at
+  least every 30 seconds. It is never retried in a loop.
+- The scheduler thread never changes a chat. It hands one delivery pass at a
+  time to the serial command owner (`dispatch_event`), and the pass delivers
+  through `ChatHost.handle(command, scheduled=due)`, a Python keyword no wire
+  command can carry. A command with a `_scheduled` field is refused: "Only
+  Chat's scheduler can deliver a scheduled message."
+- Banked messages are rows of their own in the chat's file
+  (`{"type": "scheduled", "value": item}`); its metadata line keeps only
+  `scheduledCount` and `scheduledNext`. That line is what a starting Host
+  reads, so it knows every due time without loading a transcript. The send's
+  own save drops the delivered message in the same write, so a crash can
+  neither lose nor repeat it.
+- While the Host shuts down nothing is delivered; banked messages stay saved
+  and the next Host sends what fell due in the meantime. The stdio worker and
+  the persistent Host both run the scheduler.
+
+### Companion
+
+Extension 6 (`controls.extensionVersion`) adds `remote_schedule` (`text`,
+`uploads`, `mentions`, `due`; staged uploads are copied when the message is
+banked, and the ack result is `{"scheduled": <id>}`), `schedule_edit`,
+`schedule_cancel` and `schedule_send` (fields as above, `scheduled` exactly 32
+hex characters), and the `scheduled` panel: the item list without `path`,
+each item within its own share of a 16,000-byte panel, with `truncated: true`
+when its text was cut. A shortened text must not be saved back over the
+original. Chat rows also carry `updated` (last activity, whole epoch seconds)
+and the two scheduling fields; projected entries carry `scheduledFor`. Older
+companions keep working: they store an unknown panel without showing it and
+ignore unknown row and entry fields.
+
 ## Native browser surface
 
 A browser action needs an attached desktop. With none attached it fails before
@@ -245,5 +365,9 @@ hellos, superseding windows, the stdio worker exclusion; stale and unexpected
 socket files and a symlinked Host directory; and the gateway outliving a
 killed, restarted and shut-down Host. `Source/test_gateway_service.py` covers
 the shared detached gateway, the authenticated stop and the idle refusal.
+`Source/test_chat_schedule.py` drives scheduled messages with an injected
+clock: idle, busy, solo and Team delivery, restart and overdue start,
+ordering, waiting and failure, the four commands and their limits, a forged
+delivery, attachments, and the companion actions and panel.
 They were run on Linux for this change; the repository's CI runs the
 Python suite on macOS. The Swift side is not part of this change.

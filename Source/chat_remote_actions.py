@@ -8,7 +8,8 @@ from chat_team import MAX_MEMBERS
 
 GLOBAL = {"remote_options", "remote_models", "remote_create"}
 ACTIONS = GLOBAL | {"remote_history", "remote_upload_begin", "remote_upload_chunk", "remote_upload_finish",
-                    "remote_upload_drop", "remote_send", "remote_board_attach", "remote_attachment_read", "remote_attachment_thumbnail"}
+                    "remote_upload_drop", "remote_send", "remote_schedule", "remote_board_attach", "remote_attachment_read",
+                    "remote_attachment_thumbnail"}
 
 
 def activity(service):
@@ -187,6 +188,18 @@ def handle(host, command):
         # The normal prepare_update path has copied/validated every original.
         for token in command.get("uploads", []): files.drop(chat, token)
         return True, {}
+    if action == "remote_schedule":
+        # Banked like a send: the host checks it and copies every original now,
+        # so the staged upload is not needed at the due time.
+        payload = {"command": "schedule", "id": chat, "chat": chat, "text": command.get("text", ""),
+                   "attachments": files.inputs(chat, command.get("uploads", [])), "due": command.get("due"),
+                   "request": command.get("request")}
+        if "mentions" in command:
+            from chat_remote import mention_chips
+            payload["mentions"] = mention_chips(command.get("mentions"))
+        result = host.handle(payload)
+        for token in command.get("uploads", []): files.drop(chat, token)
+        return True, result
     if action == "remote_board_attach":
         tokens = command.get("uploads", [])
         inputs = files.inputs(chat, tokens)

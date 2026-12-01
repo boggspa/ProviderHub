@@ -587,7 +587,7 @@ class SourceTests(unittest.TestCase):
         package = self.ROOT.parent / "Packages/ProviderHubRemote/Sources/ProviderHubRemote"
         self.assertIn('CompanionTodoLists(model.store.controls["todos"])', (package / "CompanionInspector.swift").read_text())
         self.assertIn('item.tool == "todo_write", let todos = ChatTodoChecklist.parse', (package / "CompanionTranscript.swift").read_text())
-        self.assertIn('"extensionVersion": 5', (self.ROOT / "chat_remote.py").read_text())
+        self.assertIn('"extensionVersion": 6', (self.ROOT / "chat_remote.py").read_text())
 
 
 if __name__ == "__main__":

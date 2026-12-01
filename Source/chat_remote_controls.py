@@ -101,6 +101,23 @@ def project(event, entry_projector):
                      "shared": listed(shared, ("id", "name", "done", "total", "updated", "revision")) if shared else None}
         return {"event": "control", "chat": event.get("chat"), "panel": "todos", "value": value,
                 "notice": str(event.get("notice") or "")[:500]}
+    elif kind == "scheduled":
+        # Every banked message keeps its identity, time and state in its own
+        # share of the frame. Text is cut last and marked, so a phone never
+        # saves a shortened copy over the original; Mac paths never cross.
+        rows = [row for row in (event.get("scheduled") or [])[:20] if isinstance(row, dict)]
+        share, value = 16000 // max(1, len(rows)), []
+        for row in rows:
+            text = row.get("text") if isinstance(row.get("text"), str) else ""
+            item = bounded({**pick(row, ("id", "due", "created", "state", "reason")),
+                            "attachments": [pick(file, ("id", "name", "kind", "size")) for file in (row.get("attachments") or [])[:8] if isinstance(file, dict)],
+                            "text": text,
+                            "mentions": [pick(chip, ("id", "name", "route", "start", "length")) for chip in (row.get("mentions") or [])[:72] if isinstance(chip, dict)]},
+                           share)
+            item["truncated"] = item.get("text") != text
+            value.append(item)
+        return {"event": "control", "chat": event.get("chat"), "panel": "scheduled", "value": value,
+                "notice": str(event.get("notice") or "")[:500]}
     elif kind == "remote_history":
         return {"event": "history", "chat": event.get("chat"), "before": event.get("before"), "request": event.get("request"),
                 "entries": event.get("entries", []), "hasMore": event.get("hasMore", False)}
@@ -205,6 +222,8 @@ COMMANDS = {
     "remote_attachment_thumbnail": ("attachment",),
     "remote_upload_chunk": ("upload", "offset", "data"), "remote_upload_finish": ("upload",), "remote_upload_drop": ("upload",),
     "remote_send": ("text", "uploads", "mentions", "steer"), "remote_board_attach": ("uploads",),
+    "remote_schedule": ("text", "uploads", "mentions", "due"), "schedule_edit": ("scheduled", "due", "text", "mentions"),
+    "schedule_cancel": ("scheduled",), "schedule_send": ("scheduled",),
     "blackboard": (), "blackboard_post": ("key", "body", "category", "quote"),
     "blackboard_remove": ("post",), "blackboard_attach": ("url", "title"), "blackboard_detach": ("attachment",),
     "remote_inspect": (), "inspect_git": (), "processes": (), "clear_processes": (),
@@ -223,11 +242,16 @@ def command(params, request_id):
     if not isinstance(action, str) or action not in COMMANDS: raise ValueError("Unsupported control action")
     if action not in {"remote_options", "remote_models", "remote_create"} and (not isinstance(chat, str) or not re.fullmatch(r"[0-9a-f]{32}", chat)): raise ValueError("Exact chat required")
     if not isinstance(args, dict) or set(args) - set(COMMANDS[action]): raise ValueError("Unexpected control fields")
-    byte_limit = 180000 if action in {"configure_team", "remote_send"} else 32000
+    byte_limit = 180000 if action in {"configure_team", "remote_send", "remote_schedule", "schedule_edit"} else 32000
     if len(json.dumps(args, ensure_ascii=False).encode()) > byte_limit: raise ValueError("Control request too large")
     if action == "remote_create" and (not isinstance(args.get("choice"), str) or not isinstance(args.get("workspace"), str)): raise ValueError("Choose a model and Mac workspace")
     if action == "remote_history" and (not isinstance(args.get("before"), str) or len(args["before"]) > 128): raise ValueError("History cursor required")
-    if action in {"remote_send", "remote_board_attach"}:
+    if action in {"schedule_edit", "schedule_cancel", "schedule_send"} and (not isinstance(args.get("scheduled"), str) or not re.fullmatch(r"[0-9a-f]{32}", args["scheduled"])): raise ValueError("Exact scheduled message required")
+    if action == "schedule_edit" and "mentions" in args:
+        # The same chip checks as a phone send, before the host sees them.
+        from chat_remote import mention_chips
+        args = {**args, "mentions": mention_chips(args["mentions"])}
+    if action in {"remote_send", "remote_board_attach", "remote_schedule"}:
         uploads = args.get("uploads", [])
         if not isinstance(uploads, list) or len(uploads) > 8 or any(not isinstance(u, str) or not re.fullmatch(r"[0-9a-f]{32}", u) for u in uploads): raise ValueError("Invalid attachment handles")
         if "steer" in args and not isinstance(args["steer"], bool): raise ValueError("Steer must be true or false")

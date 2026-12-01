@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import base64
 import copy
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -512,6 +513,9 @@ def project_entry(entry, fallback="legacy"):
     if mentions: row["mentions"] = mentions
     timestamp = entry.get("time")
     if type(timestamp) in (int, float) and 0 <= timestamp < 10_000_000_000: row["time"] = timestamp
+    # A scheduled message's due time; `time` is when it arrived.
+    scheduled = entry.get("scheduledFor")
+    if type(scheduled) in (int, float) and 0 <= scheduled < 10_000_000_000: row["scheduledFor"] = scheduled
     question = entry.get("question")
     if row["role"] == "question" and isinstance(question, dict):
         from chat_questions import validate
@@ -558,6 +562,12 @@ def project_event(event):
                 "approvalMode": row.get("approvalMode") if row.get("approvalMode") in {"manual", "accept_edits", "yolo"} else "manual",
                 "route": str(row.get("route") or "")[:160],
             }
+            # Last activity, as the Mac rail shows it ("2 hr ago"), in whole seconds.
+            try: projected["updated"] = int(datetime.fromisoformat(row["updated"]).timestamp())
+            except (KeyError, TypeError, ValueError): pass
+            # The list's clock: present only while the chat holds scheduled messages.
+            for key in ("scheduledCount", "scheduledNext"):
+                if type(row.get(key)) in (int, float): projected[key] = row[key]
             length = len(json.dumps(projected, ensure_ascii=False).encode("utf8"))
             if size + length > 32000: break
             rows.append(projected); size += length
@@ -612,7 +622,9 @@ class MacBridge:
         self.session = Session("mac", self.identity, session_id, self._trust)
         self.session.on_app = self._on_app
         # Extension 5: the phone may steer a running turn with chat.steer.
-        self.view = {"chats": [], "selected": None, "approval": None, "controls": {"version": 1, "extensionVersion": 5}}
+        # Extension 6: scheduled messages (remote_schedule, schedule_edit,
+        # schedule_cancel, schedule_send and the scheduled panel).
+        self.view = {"chats": [], "selected": None, "approval": None, "controls": {"version": 1, "extensionVersion": 6}}
         self.pending_pairing = None
         self.hold_pairing = False
         self.selected_chat = None
@@ -1339,7 +1351,7 @@ class RemoteServer:
             try:
                 for bridge in (self.bridge, *self.connections.values()):
                     bridge.view = {"chats": [], "selected": None, "approval": None,
-                                   "controls": {"version": 1, "extensionVersion": 5}}
+                                   "controls": {"version": 1, "extensionVersion": 6}}
                     bridge.log.clear()
                 refresh()
             finally:
