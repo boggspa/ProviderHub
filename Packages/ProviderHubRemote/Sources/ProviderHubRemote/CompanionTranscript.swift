@@ -263,6 +263,7 @@ struct CompanionTranscript: View {
                         .padding(.horizontal, 14 * scale).padding(.vertical, 9 * scale)
                         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(CompanionTheme.selection))
                 }
+                CompanionScheduledMeta(entry: entry, size: textSize)
             }.accessibilityLabel("You: " + entry.text)
         case "assistant":
             let reply = ChatReplySources.split(entry.text)

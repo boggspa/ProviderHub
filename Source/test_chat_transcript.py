@@ -959,7 +959,7 @@ import Foundation
         self.assertIn(".accessibilityLabel(title)", user)
         # The Mac transcript asks for it while a Team is on and over turns a
         # Team took before it went off.
-        window = (Path(__file__).parent / "ChatWindow.swift").read_text()
+        window = (Path(__file__).parent / "ChatTranscript.swift").read_text()
         self.assertIn(".environment(\\.chatLabelsUser, labelsUser)", window)
         self.assertIn("model.team?.enabled == true || model.entries.contains { $0.memberName?.isEmpty == false }", window)
 

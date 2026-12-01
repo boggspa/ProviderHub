@@ -120,7 +120,7 @@ class TranscriptStackTests(unittest.TestCase):
         return text.split(start, 1)[1].split(end, 1)[0]
 
     def test_mac_transcript_is_an_eager_paged_stack(self):
-        transcript = self.section("Source/ChatWindow.swift", "struct ChatTranscript: View", "private struct ErrorRow")
+        transcript = self.section("Source/ChatTranscript.swift", "struct ChatTranscript: View", "private struct ErrorRow")
         self.assertFalse("LazyVStack" in transcript, "the Chat transcript went lazy again")
         self.assertIn("return VStack(alignment: .leading, spacing: 0)", transcript)
         self.assertIn("visibleTail(segments, limit: visibleSegmentLimit", transcript)
