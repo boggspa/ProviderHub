@@ -6,6 +6,8 @@ from effort_map import (
     DEEPSEEK_EFFORT_ALIASES,
     EFFORT_ORDER,
     MISTRAL_EFFORT_ALIASES,
+    MISTRAL_GLM_EFFORTS,
+    MISTRAL_LARGE_4_EFFORTS,
     MISTRAL_NARROW_EFFORTS,
     MISTRAL_REASONING_EFFORTS,
     cap_high_end,
@@ -14,11 +16,12 @@ from effort_map import (
     map_effort,
     mistral_effort_modes,
     mistral_ladder_for_model,
+    mistral_wire_effort,
     ollama_effort_modes,
 )
-from providers import discover, prepare_request
+from providers import ProviderError, discover, prepare_request
 from test_providers import text_prompt
-from protocol import translate_request
+from protocol import BridgeError, translate_request
 from test_bridge import config, prompt
 from codex_catalogue import project_codex
 from hub_config import defaults, project_catalogue
@@ -108,6 +111,28 @@ class EffortMapUnitTests(unittest.TestCase):
             mistral_effort_modes("Mistral Large 3", True),
             list(MISTRAL_NARROW_EFFORTS),
         )
+        # Native forced-thinking GLM 5.3/5.4 ladder: Low | High | Max (no Off).
+        for identifier in (
+            "zai-glm-5-3", "zai-glm-5-3-flash", "zai-glm-5-4", "zai-glm-5-4-flash",
+            "glm-5-3", "glm-5-4", "zai-glm-5", "zai-glm-latest",
+            "glm-5-latest", "glm-5-latest-short", "mistral/zai-glm-5-4",
+            "GLM 5.3", "GLM 5.4", "GLM 5.4 (Mistral Hosted)",
+        ):
+            with self.subTest(identifier=identifier):
+                self.assertEqual(
+                    mistral_effort_modes(identifier, True),
+                    list(MISTRAL_GLM_EFFORTS),
+                )
+        # Native forced-thinking Mistral Large 4 ladder: Low | Medium | High (no Off).
+        for identifier in (
+            "mistral-large-4", "mistral-large-4-0", "mistral-large-4-0-a",
+            "mistral-large-latest", "mistral/mistral-large-4", "Mistral Large 4",
+        ):
+            with self.subTest(identifier=identifier):
+                self.assertEqual(
+                    mistral_effort_modes(identifier, True),
+                    list(MISTRAL_LARGE_4_EFFORTS),
+                )
         # Non-reasoning models advertise no ladder at all.
         self.assertEqual(mistral_effort_modes("mistral-large-2512", False), [])
         self.assertEqual(mistral_effort_modes("mistral-large-2512", None), [])
@@ -118,6 +143,8 @@ class EffortMapUnitTests(unittest.TestCase):
         # widen a narrow model.
         full = list(MISTRAL_REASONING_EFFORTS)
         narrow = list(MISTRAL_NARROW_EFFORTS)
+        glm = list(MISTRAL_GLM_EFFORTS)
+        large4 = list(MISTRAL_LARGE_4_EFFORTS)
         self.assertEqual(
             mistral_ladder_for_model(
                 "version-a", True,
@@ -128,6 +155,12 @@ class EffortMapUnitTests(unittest.TestCase):
             full)
         self.assertEqual(
             mistral_ladder_for_model("opaque-id", True, ("glm-5-2",)), full)
+        self.assertEqual(
+            mistral_ladder_for_model("opaque-id", True, ("zai-glm-5-4",)), glm)
+        self.assertEqual(
+            mistral_ladder_for_model("opaque-id", True, ("zai-glm-5-3",)), glm)
+        self.assertEqual(
+            mistral_ladder_for_model("opaque-id", True, ("mistral-large-4-0-a",)), large4)
         self.assertEqual(
             mistral_ladder_for_model("mistral-medium-2604", True), full)
         self.assertEqual(
@@ -178,6 +211,90 @@ class EffortTransportTests(unittest.TestCase):
                 "mistral-medium-2508", spec,
             )
             self.assertEqual(plan["body"]["reasoning_effort"], expected)
+
+    def test_mistral_glm_5_4_and_5_3_send_native_efforts_and_forbid_none(self):
+        spec = {"reasoning": True, "effort_modes": list(MISTRAL_GLM_EFFORTS)}
+        for model_id in ("zai-glm-5-4", "zai-glm-5-3"):
+            for requested, expected in (
+                (None, "high"),
+                ("minimal", "low"), ("low", "low"),
+                ("medium", "high"), ("high", "high"),
+                ("xhigh", "max"), ("max", "max"), ("ultra", "max"),
+            ):
+                with self.subTest(model=model_id, requested=requested):
+                    payload = text_prompt() if requested is None else text_prompt(output_config={"effort": requested})
+                    plan = prepare_request("mistral", {}, "key", payload, model_id, spec)
+                    self.assertEqual(plan["body"]["reasoning_effort"], expected)
+            for payload in (
+                text_prompt(output_config={"effort": "none"}),
+                text_prompt(thinking={"type": "disabled"}),
+            ):
+                with self.assertRaises(ProviderError):
+                    prepare_request("mistral", {}, "key", payload, model_id, spec)
+        # protocol.translate_request (Claude Messages path) enforces the same rules.
+        cfg = config()
+        cfg["_model_specs"]["test-model"]["effort_modes"] = list(MISTRAL_GLM_EFFORTS)
+        for requested, expected in (("low", "low"), ("medium", "high"), ("high", "high"), ("xhigh", "max"), ("max", "max")):
+            result, _ = translate_request(prompt(output_config={"effort": requested}), cfg)
+            self.assertEqual(result["reasoning_effort"], expected)
+        for payload in (prompt(output_config={"effort": "none"}), prompt(thinking={"type": "disabled"})):
+            with self.assertRaises(BridgeError):
+                translate_request(payload, cfg)
+
+    def test_mistral_large_4_sends_native_efforts_and_forbids_none(self):
+        spec = {"reasoning": True, "effort_modes": list(MISTRAL_LARGE_4_EFFORTS)}
+        for requested, expected in (
+            (None, "high"),
+            ("minimal", "low"), ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"), ("xhigh", "high"), ("max", "high"), ("ultra", "high"),
+        ):
+            with self.subTest(requested=requested):
+                payload = text_prompt() if requested is None else text_prompt(output_config={"effort": requested})
+                plan = prepare_request("mistral", {}, "key", payload, "mistral-large-4", spec)
+                self.assertEqual(plan["body"]["reasoning_effort"], expected)
+        for payload in (
+            text_prompt(output_config={"effort": "none"}),
+            text_prompt(thinking={"type": "disabled"}),
+        ):
+            with self.assertRaises(ProviderError):
+                prepare_request("mistral", {}, "key", payload, "mistral-large-4", spec)
+        cfg = config()
+        cfg["_model_specs"]["test-model"]["effort_modes"] = list(MISTRAL_LARGE_4_EFFORTS)
+        for requested, expected in (("low", "low"), ("medium", "medium"), ("high", "high"), ("max", "high")):
+            result, _ = translate_request(prompt(output_config={"effort": requested}), cfg)
+            self.assertEqual(result["reasoning_effort"], expected)
+        for payload in (prompt(output_config={"effort": "none"}), prompt(thinking={"type": "disabled"})):
+            with self.assertRaises(BridgeError):
+                translate_request(payload, cfg)
+
+    def test_mistral_discovery_picks_up_glm_5_4_with_vision_and_native_efforts(self):
+        def transport(_plan):
+            return {"data": [{
+                "id": "zai-glm-5-4",
+                "name": "zai-glm-5-4",
+                "max_context_length": 1048576,
+                "aliases": ["zai-glm-5-4", "zai-glm-latest"],
+                "capabilities": {
+                    "completion_chat": True,
+                    "function_calling": True,
+                    "vision": True,
+                    "reasoning": True,
+                },
+            }]}
+
+        discovered = discover("mistral", {}, "key", transport=transport)
+        model, = discovered["models"]
+        self.assertEqual(model["id"], "zai-glm-5-4")
+        self.assertEqual(model["context"], 1048576)
+        self.assertTrue(model["vision"])
+        self.assertTrue(model["tools"])
+        self.assertEqual(model["effort_modes"], ["low", "high", "max"])
+        projected = project_catalogue("mistral", discovered, defaults(SLOTS, "zai-glm-5-4"))
+        self.assertEqual(projected[0]["display_name"], "GLM 5.4")
+        self.assertEqual(projected[0]["effort_modes"], ["low", "high", "max"])
+        self.assertEqual(mistral_wire_effort("max", projected[0]["effort_modes"]), "max")
+        self.assertIsNone(mistral_wire_effort("none", projected[0]["effort_modes"]))
 
     def test_deepseek_ultra_maps_to_max(self):
         spec = {"reasoning": True, "effort_modes": ["none", "low", "high", "max"]}

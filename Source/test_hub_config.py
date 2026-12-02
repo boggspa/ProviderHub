@@ -4,7 +4,12 @@ import re
 import unittest
 
 from branding import BrandingError
-from effort_map import MISTRAL_NARROW_EFFORTS, MISTRAL_REASONING_EFFORTS
+from effort_map import (
+    MISTRAL_GLM_EFFORTS,
+    MISTRAL_LARGE_4_EFFORTS,
+    MISTRAL_NARROW_EFFORTS,
+    MISTRAL_REASONING_EFFORTS,
+)
 from hub_config import (
     CHAT_SOURCE_PROVIDERS,
     CLAUDE_LADDER_PREFIX,
@@ -656,6 +661,21 @@ class CataloguePresentationTests(unittest.TestCase):
              "display_name": "GLM 5.2", "context": 262144,
              "tools": True, "vision": True, "reasoning": True,
              "effort_modes": ["none", "high"]},
+            # Stale 5-position / narrow bytes for native-ladder models:
+            # GLM 5.3/5.4 normalize to low/high/max and Large 4 to low/medium/high.
+            {"id": "zai-glm-5-3", "canonical_id": "zai-glm-5-3",
+             "display_name": "GLM 5.3", "context": 1048576,
+             "tools": True, "vision": False, "reasoning": True,
+             "effort_modes": ["none", "low", "medium", "high", "max"]},
+            {"id": "zai-glm-5-4", "canonical_id": "zai-glm-5-4",
+             "display_name": "GLM 5.4", "context": 1048576,
+             "tools": True, "vision": True, "reasoning": True,
+             "effort_modes": ["none", "low", "medium", "high", "max"]},
+            {"id": "mistral-large-4", "canonical_id": "mistral-large-4",
+             "display_name": "Mistral Large 4",
+             "billing_model_name": "mistral-large-4-0-a", "context": 1048576,
+             "tools": True, "vision": True, "reasoning": True,
+             "effort_modes": ["none", "high"]},
             # An opaque raw ID is rescued by its canonical and billing names.
             {"id": "version-a", "canonical_id": "mistral-medium",
              "display_name": "version-a",
@@ -682,10 +702,16 @@ class CataloguePresentationTests(unittest.TestCase):
             "mistral", {"source": "provider_api", "models": rows}, settings)}
         full = list(MISTRAL_REASONING_EFFORTS)
         narrow = list(MISTRAL_NARROW_EFFORTS)
+        glm = list(MISTRAL_GLM_EFFORTS)
+        large4 = list(MISTRAL_LARGE_4_EFFORTS)
         for model_id in ("mistral-medium-2604", "mistral-small-2603", "glm-5-2",
                          "version-a"):
             with self.subTest(model_id=model_id):
                 self.assertEqual(by_id[model_id], full)
+        for model_id in ("zai-glm-5-3", "zai-glm-5-4"):
+            with self.subTest(model_id=model_id):
+                self.assertEqual(by_id[model_id], glm)
+        self.assertEqual(by_id["mistral-large-4"], large4)
         for model_id in ("mistral-large-2512", "codestral-2508"):
             with self.subTest(model_id=model_id):
                 self.assertEqual(by_id[model_id], narrow)

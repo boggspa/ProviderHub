@@ -21,7 +21,7 @@ from provider_registry import (
 )
 from catalogue import image_input_blocked
 from chat_tool_order import repair_openai_tool_order
-from effort_map import CEREBRAS_EFFORT_ALIASES, DEEPSEEK_EFFORT_ALIASES, EFFORT_ORDER, MISTRAL_EFFORT_ALIASES, cap_high_end, map_effort, mistral_effort_modes, nearest_effort, ollama_effort_aliases
+from effort_map import CEREBRAS_EFFORT_ALIASES, DEEPSEEK_EFFORT_ALIASES, EFFORT_ORDER, MISTRAL_EFFORT_ALIASES, cap_high_end, map_effort, mistral_effort_modes, mistral_wire_effort, nearest_effort, ollama_effort_aliases
 from fast_models import CLAUDE_FAST_BETA, OPENAI_ULTRAFAST_MODELS, requested_speed, supports_fast_toggle
 from gemini_provider import GeminiError, prepare_request as gemini_prepare_request
 from openrouter_provider import OpenRouterError, finalize as openrouter_finalize, normalize_messages as openrouter_controls
@@ -761,25 +761,10 @@ def _chat_effort(provider_id: str, payload: dict, model_spec: dict, upstream_mod
     requested = output_config.get("effort")
     if provider_id == "mistral":
         supported = list(model_spec.get("effort_modes") or []) or mistral_effort_modes(upstream_model or "", model_spec.get("reasoning"))
-        if disabled:
-            requested = "none"
-        if requested is None:
-            return "high" if "high" in supported else (supported[-1] if supported else None)
-        if "high" in supported and set(supported) <= {"none", "high"}:
-            # These models expose an on/off switch. Every positive fallback
-            # means thinking on; preserve Off only when it is supported.
-            normalized = nearest_effort(requested, supported)
-            if normalized is None:
-                raise ProviderError("Unsupported Mistral reasoning effort.")
-            return normalized
-        normalized = map_effort(requested, supported, MISTRAL_EFFORT_ALIASES)
-        if normalized is None:
-            normalized = cap_high_end(MISTRAL_EFFORT_ALIASES.get(requested), supported)
-        if normalized is None:
-            normalized = nearest_effort(requested, supported)
-        if normalized is None and (requested == "none" or requested not in EFFORT_ORDER):
+        normalized = mistral_wire_effort(requested, supported, disabled=disabled)
+        if normalized is None and (disabled or requested == "none" or (requested is not None and requested not in EFFORT_ORDER)):
             raise ProviderError("Unsupported Mistral reasoning effort.")
-        if normalized is None:
+        if normalized is None and requested is not None:
             return "high" if "high" in supported else (supported[-1] if supported else None)
         return normalized
     if provider_id == "cerebras":

@@ -18,7 +18,7 @@ from hub_config import claude_catalogue_rows, claude_picker_rows, claude_routes
 from model_names import friendly_model_name
 from catalogue import fits_desktop_baseline
 from claude_context import claude_context_spec
-from effort_map import MISTRAL_EFFORT_ALIASES, MISTRAL_REASONING_EFFORTS, cap_high_end, map_effort, mistral_effort_modes
+from effort_map import MISTRAL_EFFORT_ALIASES, MISTRAL_REASONING_EFFORTS, cap_high_end, map_effort, mistral_effort_modes, mistral_wire_effort
 from chat_tool_order import repair_openai_tool_order
 
 
@@ -321,16 +321,11 @@ def model_catalog(settings: dict):
 def model_effort(payload: dict, spec: dict):
     if not spec.get("reasoning"):
         return None
-    if (payload.get("thinking") or {}).get("type") == "disabled":
-        return "none"
+    disabled = (payload.get("thinking") or {}).get("type") == "disabled"
     requested = (payload.get("output_config") or {}).get("effort")
     supported = list(spec.get("effort_modes") or []) or mistral_effort_modes(spec.get("id") or "", spec.get("reasoning"))
-    if requested is None:
-        return "high" if "high" in supported else (supported[-1] if supported else None)
-    normalized = map_effort(requested, supported, MISTRAL_EFFORT_ALIASES)
-    if normalized is None:
-        normalized = cap_high_end(MISTRAL_EFFORT_ALIASES.get(requested), supported)
-    if normalized is None:
+    normalized = mistral_wire_effort(requested, supported, disabled=disabled)
+    if normalized is None and (disabled or requested is not None):
         raise BridgeError("Unsupported effort value. Use Claude's standard effort control.")
     return normalized
 
