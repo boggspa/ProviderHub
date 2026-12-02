@@ -132,6 +132,15 @@ class ControlTests(unittest.TestCase):
                 host.handle(command({"chat": chat, "action": "remote_inspect", "arguments": {}}, "inspect"))
                 configuration = next(e for e in reversed(events) if e["event"] == "remote_configuration")
                 self.assertEqual(configuration["choice"], host.models[0]["id"])
+                # The context ring on the companions reads the last request's input tokens.
+                self.assertIn("usage", configuration)
+                host.sessions[chat].chat["usage"] = 172_900
+                host.publish_remote_configuration(host.sessions[chat])
+                configuration = next(e for e in reversed(events) if e["event"] == "remote_configuration")
+                self.assertEqual(configuration["usage"], 172_900)
+                from chat_remote_controls import project
+                projected = project(configuration, lambda entry: entry)
+                self.assertEqual(projected["value"]["usage"], 172_900)
                 host.handle(command({"chat": chat, "action": "configure", "arguments": {"approvalMode": "accept_edits", "expectedWorkspace": configuration["workspace"]}}, "permissions"))
                 self.assertEqual(host.sessions[chat].chat["approvalMode"], "accept_edits")
                 members = [{"name": "Lead", "choice": host.models[0]["id"]}, {"name": "Peer", "choice": host.models[1]["id"]}]

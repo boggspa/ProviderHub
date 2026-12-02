@@ -463,7 +463,7 @@ class ChatHost:
                        "approvalMode": chat.get("approvalMode", "manual"),
                        "workspace": chat["workspace"], "busy": self.active(service),
                        "runBusy": service.busy, "interrupting": self.state(service)["interrupting"],
-                       "status": self.state(service)["status"]})
+                       "status": self.state(service)["status"], "usage": chat.get("usage")})
 
     def publish_remote_activity(self, service):
         if not self.remote or (service.chat or {}).get("id") not in self.remote.selections.values(): return

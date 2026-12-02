@@ -170,7 +170,7 @@ def project(event, entry_projector):
     elif kind == "plugins":
         panel, value = "browserEnabled", event.get("browserUse") is True
     elif kind == "remote_configuration":
-        panel, value = "configuration", pick(event, ("choice", "effort", "speed", "approvalMode", "workspace", "busy", "runBusy", "interrupting", "status"))
+        panel, value = "configuration", pick(event, ("choice", "effort", "speed", "approvalMode", "workspace", "busy", "runBusy", "interrupting", "status", "usage"))
     elif kind == "side_delta":
         return {"event": "side_delta", "chat": event.get("chat"), "side": event.get("side"),
                 "id": event.get("id"), "text": str(event.get("text") or "")[:4000],
