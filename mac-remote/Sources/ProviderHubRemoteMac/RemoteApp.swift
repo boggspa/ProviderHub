@@ -47,6 +47,12 @@ public enum RemoteApp {
 /// The transcript's: `rows` (an error, a notice, a running call),
 /// `rows-team` (a parked member, a checkpoint), `history` (a chat far longer
 /// than one page) and `history-short` (the quiet row waiting for the page before).
+/// Tasks, from a Mac with Tasks (extension 7): `tasks` (the board),
+/// `tasks-expanded` (the Kamino Team opened out), `tasks-task` (an Inbox task
+/// being given to that Team), `tasks-new-team` (the New Team sheet),
+/// `tasks-team-pane` (Code's Team pane with the Team's task board),
+/// `tasks-archive` (finished tasks), `tasks-held` (a held task's words being
+/// edited) and `tasks-truncated` (a board the Mac cut to fit).
 /// `--glass off` (the default) draws the opaque surfaces; `--glass on` draws
 /// the glass over a stand-in for the blurred desktop, since a window drawn off
 /// screen has no desktop behind it; `--glass flat` draws the glass's own
@@ -56,7 +62,9 @@ enum Snapshot {
         usage: --snapshot <out.png> [--scenario chat|team|approval|pairing|connecting|welcome|connection|new-chat
                                                 |picker-solo|picker-team|picker-six|picker-off|picker-error|picker-run
                                                 |sched-one|sched-three|sched-later|sched-list|context
-                                                |rows|rows-team|history|history-short]
+                                                |rows|rows-team|history|history-short
+                                                |tasks|tasks-expanded|tasks-task|tasks-new-team|tasks-team-pane
+                                                |tasks-archive|tasks-held|tasks-truncated]
                [--appearance dark|light] [--size 1120x720] [--pane changes|team|todos|blackboard|files|side|processes|browser]
                [--glass off|on|flat]
 
@@ -117,12 +125,25 @@ enum Snapshot {
         if scenario == "sched-later" { model.setDraft(Fixtures.laterDraft) }
         let controller = MainWindowController(model: model, preferences: preferences, size: size, fixed: true)
         if let section { controller.reveal(section) } else if let pane { controller.show(pane) }
+        else if scenario == "tasks-team-pane" { controller.show(.team) }
+        if scenario.hasPrefix("tasks"), scenario != "tasks-team-pane" { controller.setTasksMode(true) }
+        if scenario == "tasks-expanded" || scenario == "tasks-truncated" { controller.tasks.board.expand(Fixtures.kamino) }
+        if scenario == "tasks-archive" { controller.tasks.board.showArchive(Fixtures.archiveRows()) }
         guard let window = controller.window else { return 1 }
         window.appearance = app.appearance
         // Far off any screen: nothing appears, and the window still lays out and draws.
         window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
         window.orderFrontRegardless()
         if let sheet = sheets[scenario] { controller.perform(sheet, with: nil) }
+        if scenario == "tasks-new-team" { controller.newTeam(nil) }
+        if scenario == "tasks-task", let task = model.board?.inbox.first(where: { $0.id == Fixtures.seamTask }) {
+            var draft = TaskSheet.draft(editing: task)
+            draft.team = Fixtures.kamino
+            controller.openTask(draft)
+        }
+        if scenario == "tasks-held", let team = model.board?.team(Fixtures.water), let task = team.tasks.first(where: \.isHeld) {
+            controller.openTask(TaskSheet.draft(editingHeld: task, team: team.chat))
+        }
         if glass == "on", let root = window.contentView { SnapshotBackdrop.add(to: root) }
         if glass == "on", let sheet = window.attachedSheet?.contentView { SnapshotBackdrop.add(to: sheet) }
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
@@ -143,7 +164,10 @@ enum Snapshot {
             guard let view = panel.contentView else { return 1 }
             return write(view, to: path)
         }
-        guard let frame = (window.attachedSheet ?? window).contentView?.superview else { return 1 }
+        guard let frame = (window.attachedSheet ?? window).contentView?.superview else {
+            FileHandle.standardError.write(Data("no window to draw\n".utf8))
+            return 1
+        }
         return write(frame, to: path)
     }
 
@@ -151,7 +175,10 @@ enum Snapshot {
     private static func write(_ view: NSView, to path: String) -> Int32 {
         view.layoutSubtreeIfNeeded()
         view.displayIfNeeded()
-        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return 1 }
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            FileHandle.standardError.write(Data("nothing to draw: the view is \(view.bounds.size)\n".utf8))
+            return 1
+        }
         view.cacheDisplay(in: view.bounds, to: bitmap)
         guard let png = bitmap.representation(using: .png, properties: [:]) else { return 1 }
         do { try png.write(to: URL(fileURLWithPath: path)) } catch {

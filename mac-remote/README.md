@@ -16,6 +16,23 @@ Hub does all the work: models, provider keys, tools and files stay on that
 Mac. This app is a window onto it, over the same end-to-end encrypted channel
 the iPhone companion uses.
 
+When that Mac's Provider Hub has the Tasks board, a Code / Tasks switch heads
+the rail (⌘1 and ⌘2, View > Code and View > Tasks). Tasks shows the Inbox in
+the rail and every Team's card on the board: who works on what, the tasks no
+member holds yet, progress, and an approval answered on the card, with a limit
+on how many Teams the board runs at once and Open in Code to go to the Team's
+chat. Drag an Inbox task onto a Team's card or one of its lanes to give it to
+that Team, or a Team's task onto another lane to move it; a right click does
+the same from a menu, and on a task given but not yet posted also edits it,
+sends the Team's held tasks now, takes it back or deletes it. A card opens
+out into the Team's lanes; the rail's Archive lists finished tasks. New task (⌘N in Tasks) writes a task, with screenshots,
+files and links, for the Inbox or straight to a Team and one of its members;
+New Team (⇧⌘N) makes a Team from the same roster picker, with its folders and
+approval mode. In Code, the inspector's Team section shows the chat's Team
+tasks: Unassigned with + Task, then each member's under its card, with each
+task's status and pins in its menu; Chat > Show on Tasks Board (or the Team
+section) puts the chat on the board or takes it off.
+
 It is written for a 2008 MacBook Pro running macOS 11 Big Sur through OpenCore
 Legacy Patcher, and runs on any Mac from Big Sur on, Intel or Apple silicon.
 
@@ -109,7 +126,12 @@ rows on screen while the quiet row waits for the page before). `--glass off`
 (the default) draws the opaque window; `--glass on` draws the glass over a
 stand-in for the desktop, which a window drawn off screen does not have; and
 `--glass flat` draws the glass as it looks where the blur comes out as one
-solid colour.
+solid colour. The Tasks scenarios are a Mac with Tasks: `tasks` (the board),
+`tasks-expanded` (one Team opened out), `tasks-task` (an Inbox task given to a
+Team), `tasks-new-team` (the New Team sheet), `tasks-team-pane` (Code's
+Team pane with the chat's Team tasks), `tasks-archive` (finished tasks),
+`tasks-held` (a held task's words being edited) and `tasks-truncated` (a
+board the Mac cut to fit).
 
 The tests cover the Markdown reader, streamed edits against a full rebuild, the
 transcript's rows and the paging of earlier ones, the commands the app sends,

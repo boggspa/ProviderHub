@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ])
         let file = menu("File", [
             item("New Chat…", #selector(MainWindowController.newChat(_:)), "n"),
+            item("New Team…", #selector(MainWindowController.newTeam(_:)), "n", [.command, .shift]),
             item("Attach Files…", #selector(MainWindowController.attachFiles(_:)), "a", [.command, .shift]),
             .separator(),
             item("Connection…", #selector(MainWindowController.showConnection(_:))),
@@ -117,6 +118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .separator(), find,
         ])
         let view = menu("View", [
+            item("Code", #selector(MainWindowController.showCode(_:)), "1"),
+            item("Tasks", #selector(MainWindowController.showTasks(_:)), "2"),
+            .separator(),
             item("Hide Sidebar", #selector(MainWindowController.toggleSidebar(_:)), "s", [.command, .control]),
             item("Hide Inspector", #selector(MainWindowController.toggleInspector(_:)), "i", [.command, .control]),
             .separator(),
@@ -134,6 +138,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .separator(),
             item("Allow Once", #selector(MainWindowController.allowOnce(_:)), "y"),
             item("Deny", #selector(MainWindowController.deny(_:)), "d"),
+            .separator(),
+            item("Show on Tasks Board", #selector(MainWindowController.toggleBoard(_:))),
             .separator(),
             item("Next Chat", #selector(MainWindowController.nextChat(_:)), "\t", .control),
             item("Previous Chat", #selector(MainWindowController.previousChat(_:)), "\t", [.control, .shift]),

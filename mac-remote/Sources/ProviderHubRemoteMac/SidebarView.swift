@@ -133,11 +133,15 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
     var onConnection: (() -> Void)?
     /// New chat, in a folder or (nil) the one on screen.
     var onNewChat: ((String?) -> Void)?
+    /// The Code / Tasks switch was used: true for Tasks.
+    var onMode: ((Bool) -> Void)?
 
     /// Room at the top for the window's traffic lights.
     static let chromeTop: CGFloat = 38
 
     private let backdrop = GlassBackdrop(.pane)
+    /// Code / Tasks, at the rail's head while the Mac has Tasks.
+    let modes = ModeSwitch()
     private let newChat = RailAction(symbol: "square.and.pencil", title: "New chat", hint: "⌘N")
     private let searchRow = RailAction(symbol: "magnifyingglass", title: "Search", hint: "⇧⌘F")
     private let searchField = RailSearchField()
@@ -166,7 +170,9 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
         searchField.isHidden = true
         footer.target = self
         footer.action = #selector(connection(_:))
-        [newChat, searchRow, searchField, footer].forEach(addSubview)
+        modes.isHidden = true
+        modes.onChange = { [weak self] in self?.onMode?($0) }
+        [modes, newChat, searchRow, searchField, footer].forEach(addSubview)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("rail"))
         column.resizingMask = .autoresizingMask
@@ -203,6 +209,10 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
         let width = bounds.width
         backdrop.frame = bounds
         var y = Self.chromeTop
+        if !modes.isHidden {
+            modes.frame = NSRect(x: 12, y: y, width: width - 24, height: 24)
+            y += 32
+        }
         newChat.frame = NSRect(x: 6, y: y, width: width - 12, height: 30)
         y += 32
         searchRow.frame = NSRect(x: 6, y: y, width: width - 12, height: 30)
@@ -211,6 +221,14 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
         let foot: CGFloat = 60
         footer.frame = NSRect(x: 8, y: bounds.height - foot + 8, width: width - 16, height: 44)
         scroll.frame = NSRect(x: 0, y: y + 2, width: width, height: max(0, bounds.height - foot - y - 2))
+    }
+
+    /// Shows or hides the Code / Tasks switch: only a Mac with Tasks has one.
+    func showModes(_ shown: Bool) {
+        guard modes.isHidden == shown else { return }
+        modes.isHidden = !shown
+        modes.tasks = false
+        resizeSubviews(withOldSize: bounds.size)
     }
 
     func update(chats: [RemoteChat], selected: String?, models: [RemoteValue], connection: ConnectionSummary) {
@@ -587,7 +605,7 @@ private final class RailCell: NSView {
 
 /// New chat and Search: a glyph in the rows' mark column, the name, and the
 /// shortcut as a quiet hint, on a wash under the pointer.
-private final class RailAction: NSControl {
+final class RailAction: NSControl {
     var onPress: (() -> Void)?
     private let symbol: String, title: String, hint: String
     private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }

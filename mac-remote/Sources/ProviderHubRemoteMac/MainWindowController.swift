@@ -18,6 +18,32 @@ private final class RootView: FillView {
     }
 }
 
+/// The window's Tasks part: the Inbox rail where the chats rail sits, a
+/// hairline, then the board.
+final class TasksPane: FillView {
+    let rail = TasksRail()
+    let board = TasksBoardView()
+    private let divider = FillView(Theme.Pane.hairline)
+    var railWidth: CGFloat = 252 { didSet { if railWidth != oldValue { resizeSubviews(withOldSize: bounds.size) } } }
+    var railHidden = false { didSet { if railHidden != oldValue { resizeSubviews(withOldSize: bounds.size) } } }
+
+    init() {
+        super.init(Theme.pane)
+        [rail, divider, board].forEach(addSubview)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        let side = railHidden ? 0 : railWidth
+        rail.isHidden = railHidden
+        divider.isHidden = railHidden
+        rail.frame = NSRect(x: 0, y: 0, width: side, height: bounds.height)
+        divider.frame = NSRect(x: side, y: 0, width: railHidden ? 0 : 1, height: bounds.height)
+        let left = railHidden ? 0 : side + 1
+        board.frame = NSRect(x: left, y: 0, width: max(0, bounds.width - left), height: bounds.height)
+    }
+}
+
 /// The one window: the Mac's chats, the selected chat and its inspector. It
 /// owns no state of its own beyond where the panes sit; everything shown is
 /// read from the model, at most once every 80 milliseconds.
@@ -30,6 +56,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private let center = CenterView()
     private let inspector = InspectorView()
     private let pairing = PairingView()
+    /// Tasks (⌘2): the Inbox and the board, in place of the chats.
+    let tasks = TasksPane()
+    private(set) var tasksMode = false
+    private(set) var taskSheet: TaskSheet?
+    private(set) var teamSheet: TeamSheet?
+    private(set) lazy var teamTask = TeamTaskPopover(model: model)
     private var connectionSheet: (window: NSWindow, view: PairingView)?
     private var newChatSheet: NewChatSheet?
     private lazy var refresher = Coalescer { [weak self] in self?.refresh() }
@@ -94,6 +126,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         split.addSubview(center)
         split.addSubview(inspector)
         root.addSubview(split)
+        root.addSubview(tasks)
+        tasks.isHidden = true
         root.addSubview(pairing)
         root.resizeSubviews(withOldSize: root.bounds.size)
 
@@ -177,6 +211,142 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         inspector.onShow = { [weak self] in self?.ask(for: $0) }
         inspector.onControl = { [weak self] in self?.model.control($0, $1) }
         inspector.onEditTeam = { [weak self] in self?.roster.show(from: $0) }
+        inspector.onAddTeamTask = { [weak self] in self?.teamTask.show(from: $0) }
+        inspector.onMoveTeamTask = { [weak self] task, owner in
+            self?.model.moveTeamTask(task, to: owner) { refusal in if let refusal { self?.say(refusal) } }
+        }
+        inspector.onTasksCommand = { [weak self] command in
+            self?.model.tasks(command) { refusal in if let refusal { self?.say(refusal) } }
+        }
+        inspector.onTeamTaskStatus = { [weak self] task, status in
+            self?.model.setTeamTaskStatus(task, status) { refusal in if let refusal { self?.say(refusal) } }
+        }
+        inspector.onPinTeamTask = { [weak self] task, pin in
+            self?.model.pinToTeamTask(task, pin) { refusal in if let refusal { self?.say(refusal) } }
+        }
+        inspector.onEditHeldTask = { [weak self] task in
+            guard let self, let chat = self.model.selectedChatID else { return }
+            self.openTask(TaskSheet.draft(editingHeld: task, team: chat))
+        }
+        inspector.onBoardChange = { [weak self] on in self?.setOnBoard(on) }
+        wireTasks()
+    }
+
+    /// The Tasks part: the switch, the Inbox, the board and its sheets.
+    private func wireTasks() {
+        sidebar.onMode = { [weak self] in self?.setTasksMode($0) }
+        let rail = tasks.rail, board = tasks.board
+        rail.onMode = { [weak self] in self?.setTasksMode($0) }
+        rail.onNewTask = { [weak self] in self?.openTask(nil) }
+        rail.onNewTeam = { [weak self] in self?.newTeam(nil) }
+        rail.onArchive = { [weak self] in self?.openArchive() }
+        rail.onOpen = { [weak self] in self?.openTask(TaskSheet.draft(editing: $0)) }
+        rail.onDelete = { [weak self] task in self?.confirmDelete(task, team: nil) }
+        rail.onConnection = { [weak self] in self?.showConnection(nil) }
+        board.onToggleRail = { [weak self] in self?.toggleSidebar(nil) }
+        board.onNewTask = { [weak self] team in
+            var draft = TaskDraft()
+            draft.team = team
+            draft.workspace = team.flatMap { self?.model.board?.team($0)?.folders.first?.path }
+            self?.openTask(draft)
+        }
+        board.onOpenInCode = { [weak self] chat in
+            self?.model.select(chat)
+            self?.setTasksMode(false)
+        }
+        board.onDecide = { [weak self] team, allow in
+            self?.model.boardApprove(team, allow: allow) { refusal in if let refusal { self?.tell(refusal) } }
+        }
+        board.onLimit = { [weak self] in self?.boardAction(RemoteTasksCommand.boardLimit($0)) }
+        board.onAssign = { [weak self] team, task, owner in
+            guard owner != task.owner else { return }
+            self?.boardAction(RemoteTasksCommand.assign(team: team.chat, task: task.id, owner: owner, expectedOwner: task.owner))
+        }
+        board.onTakeBack = { [weak self] team, task in self?.boardAction(RemoteTasksCommand.takeBack(task: task.id, team: team.chat)) }
+        board.onDelete = { [weak self] team, task in self?.confirmDelete(task, team: team.chat) }
+        board.onGive = { [weak self] task, team, owner in self?.boardAction(RemoteTasksCommand.give(task: task, team: team, owner: owner)) }
+        board.onEdit = { [weak self] team, task in self?.openTask(TaskSheet.draft(editingHeld: task, team: team.chat)) }
+        board.onSendNow = { [weak self] team in self?.boardAction(RemoteTasksCommand.sendNow(team: team.chat)) }
+        board.onRemove = { [weak self] team in self?.boardAction(RemoteTasksCommand.boardRemove(team: team.chat)) }
+    }
+
+    /// The archive, read fresh from the Mac each time it opens.
+    func openArchive() {
+        guard model.isConnected, model.tasksAvailable else { return }
+        let board = tasks.board
+        board.showArchive([], loading: true)
+        model.loadArchive { [weak self] result in
+            switch result {
+            case .success(let rows): if board.archive != nil { board.showArchive(rows) }
+            case .failure(let error):
+                board.showArchive(nil)
+                self?.tell(error.message)
+            }
+        }
+    }
+
+    /// Show on Tasks Board, or Remove from Board, for the chat on screen.
+    private func setOnBoard(_ on: Bool) {
+        guard let chat = model.selectedChatID else { return }
+        model.setOnBoard(on, chat: chat) { [weak self] refusal in if let refusal { self?.say(refusal) } }
+    }
+
+    /// Chat ▸ Show on Tasks Board / Remove from Tasks Board.
+    @objc func toggleBoard(_ sender: Any?) {
+        guard let on = model.selectedOnBoard else { return }
+        setOnBoard(!on)
+    }
+
+    private func boardAction(_ command: RemoteCommand) {
+        model.tasks(command) { [weak self] refusal in if let refusal { self?.tell(refusal) } }
+    }
+
+    /// A refusal from the board, said over the board as the Mac's alert says it.
+    private func tell(_ refusal: String) {
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Provider Hub couldn’t do that"
+        alert.informativeText = refusal
+        alert.addButton(withTitle: "OK")
+        alert.beginSheetModal(for: window)
+    }
+
+    /// Deleting a task cannot be undone, so it is asked first.
+    private func confirmDelete(_ task: RemoteTaskItem, team: String?) {
+        guard let window, window.attachedSheet == nil, model.isConnected else { return }
+        let alert = NSAlert()
+        alert.messageText = "Delete “\(task.title)”?"
+        alert.informativeText = "The task and the files that came with it are deleted from your Mac. This can’t be undone."
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.boardAction(RemoteTasksCommand.delete(task: task.id, team: team))
+        }
+    }
+
+    /// Code (false) or Tasks (true), from the switch or ⌘1 and ⌘2.
+    func setTasksMode(_ on: Bool) {
+        let next = on && model.tasksAvailable
+        sidebar.modes.tasks = false
+        tasks.rail.modes.tasks = true
+        guard next != tasksMode else { return }
+        tasksMode = next
+        roster.close()
+        schedule.close()
+        teamTask.close()
+        if next { model.refreshTasks() }
+        refresh()
+        if !next, !split.isHidden { center.composer.focus() }
+    }
+
+    /// The task sheet: a new task (perhaps for one Team), or an Inbox task to edit.
+    func openTask(_ draft: TaskDraft?) {
+        guard let window, window.attachedSheet == nil, model.isConnected, model.tasksAvailable else { return }
+        let sheet = TaskSheet(model: model, draft: draft ?? TaskDraft())
+        taskSheet = sheet
+        window.beginSheet(sheet.window) { [weak self] _ in self?.taskSheet = nil }
     }
 
     /// Shows the Mac's refusal of something asked from a panel that has gone.
@@ -197,10 +367,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         // once. After that a wait is a reconnect and the chats stay on screen,
         // unless the Mac wants the code compared again.
         let pairs = !model.isPaired || model.awaitingApproval || !model.isConnected && !model.hasConnected
-        if pairing.isHidden == pairs || split.isHidden != pairs {
+        if tasksMode, !model.tasksAvailable { tasksMode = false }
+        let showsTasks = !pairs && tasksMode
+        if pairing.isHidden == pairs || split.isHidden != (pairs || showsTasks) || tasks.isHidden == showsTasks {
             pairing.isHidden = !pairs
-            split.isHidden = pairs
-            if !pairs { center.composer.focus() }
+            split.isHidden = pairs || showsTasks
+            tasks.isHidden = !showsTasks
+            if !pairs, !showsTasks { center.composer.focus() }
         }
         if pairs { pairing.update(state) }
         if let sheet = connectionSheet {
@@ -209,10 +382,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
         let chat = pairs ? nil : model.selectedChat
         // Hidden in the title bar, but the Window menu and Mission Control name it.
-        window.title = chat?.title ?? "Provider Hub Remote"
+        window.title = showsTasks ? "Tasks" : chat?.title ?? "Provider Hub Remote"
         guard !pairs else {
             roster.close()
             schedule.close()
+            teamTask.close()
             return
         }
         if localNoticeChat != model.selectedChatID { localNotice = "" }
@@ -220,7 +394,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         var connection = ConnectionSummary(tone: .offline, title: "Offline", detail: state.host)
         if model.isConnected { connection.tone = .connected; connection.title = "Connected" }
         else if model.connectionPhase == "Connecting" { connection.tone = .connecting; connection.title = "Connecting…" }
+        sidebar.showModes(model.tasksAvailable)
         sidebar.update(chats: model.store.chats, selected: model.selectedChatID, models: model.models, connection: connection)
+        if showsTasks {
+            let board = model.board
+            tasks.rail.update(inbox: board?.inbox ?? [], connected: model.isConnected, connection: connection)
+            tasks.board.update(BoardState(board: board, models: model.models, connected: model.isConnected, available: model.tasksAvailable,
+                                          railVisible: !sidebarHidden))
+        }
+        taskSheet?.update()
+        teamSheet?.update()
+        teamTask.update()
         center.update(centerState(chat), header: headerState(chat))
         followGit()
         inspector.update(model)
@@ -380,6 +564,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         if short > 0, side > 0 { side -= min(short, side - Self.sidebarRange.lowerBound) }
 
         sidebar.isHidden = sidebarHidden
+        tasks.railHidden = sidebarHidden
+        tasks.railWidth = sidebarHidden ? tasks.railWidth : min(max(sidebarWidth, Self.sidebarRange.lowerBound), Self.sidebarRange.upperBound)
         inspector.isHidden = !showsInspector
         sidebar.frame = NSRect(x: 0, y: 0, width: side, height: height)
         center.frame = NSRect(x: side + sideDivider, y: 0, width: max(0, total - side - sideDivider - info - infoDivider), height: height)
@@ -444,6 +630,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         switch menuItem.action {
         case #selector(toggleSidebar(_:)): menuItem.title = sidebar.isHidden ? "Show Sidebar" : "Hide Sidebar"
         case #selector(toggleInspector(_:)): menuItem.title = inspector.isHidden ? "Show Inspector" : "Hide Inspector"
+        case #selector(showCode(_:)): menuItem.state = tasksMode ? .off : .on
+        case #selector(showTasks(_:)): menuItem.state = tasksMode ? .on : .off
+        case #selector(newChat(_:)): menuItem.title = tasksMode ? "New Task…" : "New Chat…"
+        case #selector(toggleBoard(_:)): menuItem.title = model.selectedOnBoard == true ? "Remove from Tasks Board" : "Show on Tasks Board"
         case #selector(toggleGlass(_:)):
             menuItem.state = Glass.isOn ? .on : .off
             // Reduce Transparency turns glass off for as long as it is on.
@@ -454,16 +644,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     }
 
     private func allows(_ action: Selector) -> Bool {
-        let showsChats = !split.isHidden
+        let showsChats = !split.isHidden, showsTasks = !tasks.isHidden
         switch action {
-        case #selector(toggleSidebar(_:)), #selector(toggleInspector(_:)): return showsChats
+        case #selector(toggleSidebar(_:)): return showsChats || showsTasks
+        case #selector(toggleInspector(_:)): return showsChats
+        case #selector(showCode(_:)), #selector(showTasks(_:)): return (showsChats || showsTasks) && model.tasksAvailable
+        case #selector(newTeam(_:)): return (showsChats || showsTasks) && model.isConnected && model.tasksAvailable
+        case #selector(toggleBoard(_:)): return showsChats && model.isConnected && model.selectedOnBoard != nil
         case #selector(zoomIn(_:)): return showsChats && zoom < Self.zooms[Self.zooms.count - 1]
         case #selector(zoomOut(_:)): return showsChats && zoom > Self.zooms[0]
         case #selector(actualSize(_:)): return showsChats && zoom != 1
         case #selector(stopChat(_:)): return showsChats && model.isConnected && model.selectedChat != nil && model.runIsOpen
         case #selector(allowOnce(_:)), #selector(deny(_:)): return approvalOnScreen
         case #selector(nextChat(_:)), #selector(previousChat(_:)): return showsChats && model.store.chats.count > 1
-        case #selector(newChat(_:)): return showsChats && model.isConnected && model.extendedControlsAvailable
+        case #selector(newChat(_:)):
+            return showsTasks ? model.isConnected : showsChats && model.isConnected && model.extendedControlsAvailable
         case #selector(searchChats(_:)): return showsChats
         case #selector(attachFiles(_:)): return showsChats && model.isConnected && model.extendedControlsAvailable && model.selectedChat != nil
         case #selector(findInTranscript(_:)): return showsChats && model.selectedChat != nil
@@ -522,7 +717,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     @objc func previousChat(_ sender: Any?) { model.selectNeighbour(-1) }
     @objc func findInTranscript(_ sender: Any?) { center.transcript.performFind(sender) }
 
-    @objc func newChat(_ sender: Any?) { openNewChat(in: nil) }
+    /// ⌘N: a new chat in Code, a new task in Tasks.
+    @objc func newChat(_ sender: Any?) { if tasksMode { openTask(nil) } else { openNewChat(in: nil) } }
+
+    @objc func showCode(_ sender: Any?) { setTasksMode(false) }
+    @objc func showTasks(_ sender: Any?) { setTasksMode(true) }
+
+    /// ⇧⌘N: the New Team sheet, from Code or Tasks.
+    @objc func newTeam(_ sender: Any?) {
+        guard let window, window.attachedSheet == nil, model.isConnected, model.tasksAvailable else { return }
+        roster.close()
+        schedule.close()
+        let sheet = TeamSheet(model: model, presets: preferences)
+        teamSheet = sheet
+        window.beginSheet(sheet.window) { [weak self] _ in self?.teamSheet = nil }
+    }
 
     /// The New Chat sheet, in a folder from the rail or the one on screen.
     private func openNewChat(in folder: String?) {

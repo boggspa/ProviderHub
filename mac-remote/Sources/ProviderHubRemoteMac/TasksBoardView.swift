@@ -1,0 +1,1313 @@
+import AppKit
+import ProviderHubRemoteCore
+
+// The Tasks part of the window, as the Mac's Tasks tab draws it
+// (ChatTasksBoard.swift): one card per Team in even columns, or one Team
+// opened out into lanes. Cards and lanes are drawn, not laid out, so a board
+// of a dozen Teams costs no auto layout; only their buttons are views.
+
+// MARK: - Drawing helpers
+
+/// Text measured and drawn in a box, wrapped to a number of lines.
+enum TaskText {
+    static func lineHeight(_ font: NSFont) -> CGFloat { ceil(NSLayoutManager().defaultLineHeight(for: font)) }
+
+    static func width(_ text: String, _ font: NSFont) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: font]).width)
+    }
+
+    /// The height `text` takes at `width`, at most `lines` lines.
+    static func height(_ text: String, _ font: NSFont, width: CGFloat, lines: Int) -> CGFloat {
+        guard !text.isEmpty, width > 4 else { return 0 }
+        // Counted in whole lines of the height `draw` gives each, so the box
+        // it is drawn in always holds the last of them.
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byWordWrapping
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: style]
+        let bound = (text as NSString).boundingRect(with: NSSize(width: width, height: 10_000), options: [.usesLineFragmentOrigin], attributes: attributes)
+        let one = ("Xg" as NSString).boundingRect(with: NSSize(width: 10_000, height: 10_000), options: [.usesLineFragmentOrigin], attributes: attributes)
+        let count = max(1, Int((bound.height / max(1, one.height)).rounded()))
+        return lineHeight(font) * CGFloat(min(count, lines))
+    }
+
+    static func draw(_ text: String, _ font: NSFont, _ color: NSColor, in rect: NSRect, lines: Int = 1, middle: Bool = false) {
+        guard rect.width > 4, !text.isEmpty else { return }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = lines == 1 ? (middle ? .byTruncatingMiddle : .byTruncatingTail) : .byWordWrapping
+        // Drawn lines run a fraction of a point past the layout manager's
+        // line height; under half a line more holds them and never a whole extra one.
+        let box = NSRect(x: rect.minX, y: rect.minY, width: rect.width,
+                         height: min(rect.height, lineHeight(font) * CGFloat(lines)) + lineHeight(font) * 0.4)
+        NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
+            .draw(with: box, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+/// The pieces every card, lane and sheet draws.
+enum TaskPaint {
+    /// A seat's look: its route, or before it has run, its chosen model's.
+    static func brand(_ seat: RemoteBoardSeat, models: [RemoteValue]) -> Presentation {
+        let route = seat.route.isEmpty ? Branding.route(ofChoice: seat.choice) : seat.route
+        return Branding.presentation(route: route, label: modelLabel(seat, models: models), models: models)
+    }
+
+    /// The catalogue's name for a seat's model: its choice's, else its route's.
+    static func modelLabel(_ seat: RemoteBoardSeat, models: [RemoteValue]) -> String {
+        let route = seat.route.isEmpty ? Branding.route(ofChoice: seat.choice) : seat.route
+        return (models.first { $0["id"].text == seat.choice } ?? models.first { $0["route"].text == route })?["label"].text ?? ""
+    }
+
+    /// A task's state mark, centred on `centre`.
+    static func glyph(_ status: String, accent: NSColor? = nil, centre: NSPoint, size: CGFloat = 11) {
+        let image = Symbols.tinted(TaskStatus.symbol(status), size: size, color: TaskStatus.color(status, accent: accent))
+        image.draw(in: NSRect(x: centre.x - image.size.width / 2, y: centre.y - image.size.height / 2, width: image.size.width, height: image.size.height),
+                   from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    static func symbol(_ name: String, size: CGFloat, color: NSColor, centre: NSPoint) {
+        let image = Symbols.tinted(name, size: size, color: color)
+        image.draw(in: NSRect(x: centre.x - image.size.width / 2, y: centre.y - image.size.height / 2, width: image.size.width, height: image.size.height),
+                   from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    /// A folder chip; returns its width.
+    @discardableResult
+    static func folder(_ name: String, at origin: NSPoint, draw: Bool = true) -> CGFloat {
+        let font = Theme.font(11)
+        let width = 6 + 12 + 4 + min(140, TaskText.width(name, font)) + 6
+        guard draw else { return width }
+        let rect = NSRect(x: origin.x, y: origin.y, width: width, height: 20)
+        Theme.raised.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+        symbol("folder", size: 9.5, color: Theme.secondaryInk, centre: NSPoint(x: rect.minX + 12, y: rect.midY))
+        TaskText.draw(name, font, Theme.secondaryInk, in: NSRect(x: rect.minX + 22, y: rect.midY - 7.5, width: width - 28, height: 15))
+        return width
+    }
+
+    static let approvalTitles = [("manual", "Manual"), ("accept_edits", "Accept Edits"), ("yolo", "YOLO")]
+    static func approvalTitle(_ mode: String) -> String { approvalTitles.first { $0.0 == mode }?.1 ?? "Manual" }
+
+    /// The approval mode as the composer's pill shows it, its colour on the
+    /// dot; quiet unless it is YOLO. Drawn ending at `right`; returns its width.
+    @discardableResult
+    static func approval(_ mode: String, right: CGFloat, middle: CGFloat) -> CGFloat {
+        let title = approvalTitle(mode), font = Theme.font(11)
+        let width = 6 + 5 + TaskText.width(title, font)
+        let accent = Theme.approvalColor(mode)
+        accent.setFill()
+        NSBezierPath(ovalIn: NSRect(x: right - width, y: middle - 3, width: 6, height: 6)).fill()
+        TaskText.draw(title, font, mode == "yolo" ? accent : Theme.secondaryInk, in: NSRect(x: right - width + 11, y: middle - 7.5, width: width, height: 15))
+        return width
+    }
+
+    /// A Team's marks as the composer's roster chip draws them: one plate per
+    /// seat, a working seat ringed in its accent. Returns the width.
+    @discardableResult
+    static func stack(_ seats: [RemoteBoardSeat], models: [RemoteValue], at origin: NSPoint, size: CGFloat, draw: Bool = true) -> CGFloat {
+        let shown = Array(seats.prefix(5)), step = (size * 0.62).rounded()
+        let width = shown.isEmpty ? 0 : size + CGFloat(shown.count - 1) * step
+        guard draw else { return width + (seats.count > 5 ? 20 : 0) }
+        for (index, seat) in shown.enumerated().reversed() {
+            let rect = NSRect(x: origin.x + CGFloat(index) * step, y: origin.y, width: size, height: size)
+            let brand = brand(seat, models: models)
+            Theme.composerFill.setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            let rim = NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5))
+            rim.lineWidth = seat.isWorking ? 1.5 : 1
+            (seat.isWorking ? brand.accent : Theme.composerRim).setStroke()
+            rim.stroke()
+            let mark = (size * 0.62).rounded()
+            ProviderMark.draw(brand, in: NSRect(x: rect.midX - mark / 2, y: rect.midY - mark / 2, width: mark, height: mark))
+        }
+        if seats.count > 5 {
+            TaskText.draw("+\(seats.count - 5)", Theme.font(10.5), Theme.secondaryInk,
+                          in: NSRect(x: origin.x + width + 4, y: origin.y + size / 2 - 7, width: 20, height: 14))
+            return width + 20
+        }
+        return width
+    }
+
+    /// The Team's one state in a capsule: working in its first working
+    /// member's accent, waiting on the user in the approval blue, failed in
+    /// red, queued and idle quietly. Drawn ending at `right`; returns its
+    /// rect, so a spinner can be redrawn in it.
+    @discardableResult
+    static func state(_ team: RemoteBoardTeam, models: [RemoteValue], right: CGFloat, middle: CGFloat, draw: Bool = true) -> NSRect {
+        let (label, tone, mark) = stateLook(team, models: models)
+        let font = Theme.font(11, .medium)
+        let width = 8 + (mark.isEmpty ? 0 : 15) + TaskText.width(label, font) + 8
+        let rect = NSRect(x: right - width, y: middle - 10, width: width, height: 20)
+        guard draw else { return rect }
+        (tone?.withAlphaComponent(0.16) ?? Theme.raised).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10).fill()
+        var x = rect.minX + 8
+        if mark == "spinner" {
+            Spinner.draw(in: NSRect(x: x, y: middle - 5.5, width: 11, height: 11), color: tone ?? Theme.secondaryInk)
+            x += 15
+        } else if !mark.isEmpty {
+            symbol(mark, size: 9.5, color: tone ?? Theme.secondaryInk, centre: NSPoint(x: x + 5.5, y: middle))
+            x += 15
+        }
+        TaskText.draw(label, font, tone == nil ? Theme.secondaryInk : Theme.ink, in: NSRect(x: x, y: middle - 7.5, width: rect.maxX - x - 4, height: 15))
+        return rect
+    }
+
+    static func stateLook(_ team: RemoteBoardTeam, models: [RemoteValue]) -> (label: String, tone: NSColor?, mark: String) {
+        switch team.state {
+        case .working:
+            let seat = team.members.first(where: \.isWorking)
+            return ("Working", seat.map { brand($0, models: models).accent } ?? Theme.secondaryInk, "spinner")
+        case .needsApproval: return ("Needs approval", Theme.approvalManual, "hand.raised.fill")
+        case .failed: return ("Failed", Theme.failure, "exclamationmark.triangle.fill")
+        case .queued: return ("Queued", nil, "")
+        case .idle: return team.finished ? ("Done", Theme.added, "checkmark") : ("Idle", nil, "")
+        }
+    }
+
+    /// "1 of 3 done · 2m", or what a queued Team waits for.
+    static func progress(_ team: RemoteBoardTeam, now: Date = Date()) -> String {
+        let count = team.tasks.isEmpty ? "No tasks yet" : "\(team.done) of \(team.tasks.count) done"
+        let when = team.state == .queued ? "starts when a slot frees" : team.updated.map { ChatRailTime.short(Date(timeIntervalSince1970: $0), now: now) } ?? ""
+        return when.isEmpty ? count : count + " · " + when
+    }
+}
+
+/// "Open in Code ↗": the way from the board to the thread where a Team works.
+final class OpenInCodeButton: NSButton {
+    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
+    init(team name: String, target: AnyObject?, action: Selector) {
+        super.init(frame: .zero)
+        self.target = target; self.action = action
+        isBordered = false
+        title = ""
+        toolTip = "Open \(name)'s thread in Code"
+        setAccessibilityLabel("Open \(name) in Code")
+    }
+    required init?(coder: NSCoder) { nil }
+    static let size = NSSize(width: 96, height: 22)
+    override var intrinsicContentSize: NSSize { Self.size }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered {
+            Theme.raised.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        }
+        let text = NSAttributedString(string: "Open in Code ↗", attributes: [.font: Theme.font(11), .foregroundColor: Theme.secondaryInk])
+        let size = text.size()
+        text.draw(at: NSPoint(x: bounds.maxX - 6 - size.width, y: (bounds.height - size.height) / 2))
+    }
+}
+
+// MARK: - A Team's card
+
+/// A Team on the board: its marks, name and state; its folders and approval
+/// mode; each member with the task in hand; what is left unassigned; the
+/// approval it waits on, answered here; its progress and the way to Code.
+final class TeamCard: NSView {
+    let team: RemoteBoardTeam
+    private let models: [RemoteValue]
+    var onExpand: (() -> Void)?
+    var onOpen: (() -> Void)?
+    var onDecide: ((Bool) -> Void)?
+    /// Remove from Board, from the card's menu.
+    var onRemove: (() -> Void)?
+    /// An Inbox task dropped on the card is given to the Team.
+    private(set) lazy var drops = TaskDropState(self)
+    private lazy var deny = PillButton("Deny", target: self, action: #selector(denyPressed(_:)))
+    private lazy var allow = PillButton("Allow once", filled: true, target: self, action: #selector(allowPressed(_:)))
+    private lazy var open = OpenInCodeButton(team: team.title, target: self, action: #selector(openPressed(_:)))
+    private var stateRect = NSRect.zero
+
+    init(_ team: RemoteBoardTeam, models: [RemoteValue]) {
+        self.team = team
+        self.models = models
+        super.init(frame: .zero)
+        for view in [deny, allow, open] as [NSView] { view.translatesAutoresizingMaskIntoConstraints = true; addSubview(view) }
+        let asks = Self.showsApproval(team)
+        deny.isHidden = !asks; allow.isHidden = !asks
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(team.title)
+        if team.state == .working { Spinner.shared.add(self) { [weak self] in self?.stateRect ?? .zero } }
+        _ = drops
+    }
+    required init?(coder: NSCoder) { nil }
+    deinit { Spinner.shared.remove(self) }
+
+    override var isFlipped: Bool { true }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { drops.entered(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { drops.entered(sender) }
+    override func draggingExited(_ sender: NSDraggingInfo?) { drops.exited() }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { drops.perform(sender) }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu(title: team.title)
+        let remove = NSMenuItem(title: "Remove from Board", action: #selector(removePressed(_:)), keyEquivalent: "")
+        remove.target = self
+        remove.toolTip = "The chat and its tasks stay as they are in Code."
+        menu.addItem(remove)
+        return menu
+    }
+    @objc private func removePressed(_ sender: Any?) { onRemove?() }
+
+    private static let pad: CGFloat = 14
+    private static func showsApproval(_ team: RemoteBoardTeam) -> Bool { team.state == .needsApproval && team.approval != nil }
+
+    // The approval's heading and the action, as Code's docked card says them.
+    private static func approvalParts(_ approval: RemoteBoardApproval) -> (heading: String, command: String) {
+        let lines = approval.summary.components(separatedBy: "\n")
+        let first = lines.first ?? ""
+        if first.hasPrefix("Run in "), lines.count > 1 {
+            let folder = folderLabel(String(first.dropFirst(7)).trimmingCharacters(in: CharacterSet(charactersIn: ": ")))
+            return ("asks to run in " + folder, lines.dropFirst().joined(separator: "\n"))
+        }
+        return ("asks: " + first.trimmingCharacters(in: CharacterSet(charactersIn: ":")), approval.summary)
+    }
+
+    /// The card's height at `width`, which the board's columns balance on.
+    static func height(_ team: RemoteBoardTeam, width: CGFloat) -> CGFloat {
+        var y = pad + 20 + 8 + 20 + 12
+        y += CGFloat(max(1, team.members.count)) * 19 + CGFloat(max(0, team.members.count - 1)) * 7
+        let unassigned = team.unassigned.count
+        if unassigned > 0 { y += 14 + 14 + CGFloat(min(2, unassigned)) * 21 + (unassigned > 2 ? 18 : 0) }
+        if showsApproval(team), let approval = team.approval {
+            let command = approvalParts(approval).command
+            y += 12 + 1 + 12 + 16 + 8 + TaskText.height(command, Theme.mono(11), width: width - pad * 2 - 18, lines: 3) + 14 + 8 + 26
+        }
+        y += 12 + 22 + pad
+        return ceil(y)
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        let footer = bounds.height - Self.pad - 22
+        open.frame = NSRect(x: bounds.width - Self.pad - OpenInCodeButton.size.width + 6, y: footer, width: OpenInCodeButton.size.width, height: 22)
+        let buttons = footer - 12 - 26
+        let allowWidth = allow.intrinsicContentSize.width, denyWidth = deny.intrinsicContentSize.width
+        allow.frame = NSRect(x: bounds.width - Self.pad - allowWidth, y: buttons, width: allowWidth, height: 26)
+        deny.frame = NSRect(x: allow.frame.minX - 8 - denyWidth, y: buttons, width: denyWidth, height: 26)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.Radius.card, yRadius: Theme.Radius.card)
+        Theme.card.setFill()
+        shape.fill()
+        shape.lineWidth = team.state == .needsApproval ? 1 : 0.5
+        (team.state == .needsApproval ? Theme.approvalManual.withAlphaComponent(0.45) : Theme.hairline).setStroke()
+        shape.stroke()
+
+        let pad = Self.pad, inner = bounds.width - pad * 2
+        var y = pad
+        // Marks, name and state.
+        let stackWidth = TaskPaint.stack(team.members, models: models, at: NSPoint(x: pad, y: y), size: 20)
+        stateRect = TaskPaint.state(team, models: models, right: bounds.width - pad, middle: y + 10)
+        TaskText.draw(team.title, Theme.font(13, .semibold), Theme.ink,
+                      in: NSRect(x: pad + stackWidth + 8, y: y + 2, width: stateRect.minX - 6 - (pad + stackWidth + 8), height: 17))
+        y += 28
+        // Folders, then the approval mode.
+        let approvalWidth = TaskPaint.approval(team.approvalMode, right: bounds.width - pad, middle: y + 10)
+        var x = pad
+        for (index, folder) in team.folders.prefix(2).enumerated() {
+            let width = TaskPaint.folder(folder.name, at: .zero, draw: false)
+            guard x + width < bounds.width - pad - approvalWidth - 10 else { break }
+            TaskPaint.folder(folder.name, at: NSPoint(x: x, y: y))
+            x += width + 6
+            if index == 1, team.folders.count > 2 {
+                TaskText.draw("+\(team.folders.count - 2)", Theme.font(11), Theme.secondaryInk, in: NSRect(x: x, y: y + 2.5, width: 30, height: 15))
+            }
+        }
+        y += 20 + 12
+        // Each member with the task in hand.
+        if team.members.isEmpty {
+            TaskText.draw("No members yet", Theme.font(12), Theme.secondaryInk, in: NSRect(x: pad, y: y + 1.5, width: inner, height: 16))
+            y += 19
+        }
+        for (index, seat) in team.members.enumerated() {
+            if index > 0 { y += 7 }
+            memberRow(seat, y: y)
+            y += 19
+        }
+        // What is left for whoever is free.
+        let unassigned = team.unassigned
+        if !unassigned.isEmpty {
+            y += 14
+            TaskText.draw("Unassigned · \(unassigned.count)", Theme.font(11, .semibold), Theme.secondaryInk, in: NSRect(x: pad, y: y, width: inner, height: 14))
+            y += 14
+            for task in unassigned.prefix(2) {
+                y += 6
+                TaskPaint.glyph(task.status, centre: NSPoint(x: pad + 7, y: y + 7.5))
+                TaskText.draw(task.title, Theme.font(12), Theme.secondaryInk, in: NSRect(x: pad + 22, y: y, width: inner - 22, height: 15))
+                y += 15
+            }
+            if unassigned.count > 2 {
+                y += 3
+                TaskText.draw("\(unassigned.count - 2) more", Theme.font(11), Theme.secondaryInk, in: NSRect(x: pad + 22, y: y, width: inner - 22, height: 15))
+                y += 15
+            }
+        }
+        // The approval it waits on.
+        if Self.showsApproval(team), let approval = team.approval {
+            y += 12
+            NSRect(x: pad, y: y, width: inner, height: 1).paint(Theme.hairline)
+            y += 13
+            let parts = Self.approvalParts(approval)
+            var left = pad
+            if let seat = team.members.first(where: { $0.name == approval.member }) {
+                ProviderMark.draw(TaskPaint.brand(seat, models: models), in: NSRect(x: left, y: y + 1.5, width: 13, height: 13))
+                left += 19
+                let name = NSAttributedString(string: seat.name, attributes: [.font: Theme.font(12, .semibold), .foregroundColor: Theme.ink])
+                name.draw(at: NSPoint(x: left, y: y))
+                left += ceil(name.size().width) + 6
+            }
+            TaskText.draw(parts.heading, Theme.font(12), Theme.secondaryInk, in: NSRect(x: left, y: y, width: bounds.width - pad - left, height: 16))
+            y += 16 + 8
+            let commandHeight = TaskText.height(parts.command, Theme.mono(11), width: inner - 18, lines: 3)
+            let well = NSRect(x: pad, y: y, width: inner, height: commandHeight + 14)
+            Theme.raised.setFill()
+            NSBezierPath(roundedRect: well, xRadius: Theme.Radius.row, yRadius: Theme.Radius.row).fill()
+            TaskText.draw(parts.command, Theme.mono(11), Theme.ink, in: well.insetBy(dx: 9, dy: 7), lines: 3)
+        }
+        // Progress, and the way to Code.
+        let footer = bounds.height - pad - 22
+        TaskText.draw(TaskPaint.progress(team), Theme.font(11), Theme.secondaryInk,
+                      in: NSRect(x: pad, y: footer + 3.5, width: inner - OpenInCodeButton.size.width, height: 15))
+        drops.drawRing(in: bounds, radius: Theme.Radius.card)
+    }
+
+    /// The member, then the task it holds, or why it stopped, or what it last
+    /// finished; then how many more it has queued.
+    private func memberRow(_ seat: RemoteBoardSeat, y: CGFloat) {
+        let pad = Self.pad
+        let brand = TaskPaint.brand(seat, models: models)
+        ProviderMark.draw(brand, in: NSRect(x: pad, y: y + 2.5, width: 14, height: 14))
+        TaskText.draw(seat.name, Theme.font(12, .medium), Theme.ink, in: NSRect(x: pad + 22, y: y + 1.5, width: 58, height: 16))
+        let held = team.tasks(of: seat.id).filter { !$0.done }
+        let current = held.first { $0.status == "in_progress" } ?? held.first { $0.status == "blocked" || $0.status == "paused" } ?? held.first
+        let finished = team.tasks(of: seat.id).filter(\.done).max { ($0.completedAt ?? $0.updated ?? 0) < ($1.completedAt ?? $1.updated ?? 0) }
+        let more = max(0, held.count - 1)
+        let moreWidth: CGFloat = more > 0 ? 24 : 0
+        let x = pad + 22 + 58 + 8, width = bounds.width - pad - moreWidth - x
+        if seat.status == "error", !seat.failure.isEmpty {
+            TaskPaint.symbol("exclamationmark.triangle.fill", size: 9.5, color: Theme.failure, centre: NSPoint(x: x + 6, y: y + 9.5))
+            TaskText.draw(seat.failure, Theme.font(12), Theme.failure, in: NSRect(x: x + 18, y: y + 1.5, width: width - 18, height: 16))
+        } else if let task = current ?? finished {
+            TaskPaint.glyph(task.status, accent: seat.isWorking ? brand.accent : nil, centre: NSPoint(x: x + 6, y: y + 9.5))
+            TaskText.draw(task.title, Theme.font(12), task.status == "in_progress" ? Theme.ink : Theme.secondaryInk,
+                          in: NSRect(x: x + 18, y: y + 1.5, width: width - 18, height: 16))
+        } else {
+            TaskText.draw("No task yet", Theme.font(12), Theme.secondaryInk, in: NSRect(x: x, y: y + 1.5, width: width, height: 16))
+        }
+        if more > 0 {
+            TaskText.draw("+\(more)", NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular), Theme.secondaryInk,
+                          in: NSRect(x: bounds.width - pad - 20, y: y + 2.5, width: 20, height: 14))
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onExpand?() }
+    }
+    override func accessibilityPerformPress() -> Bool { onExpand?(); return true }
+
+    @objc private func denyPressed(_ sender: Any?) { onDecide?(false) }
+    @objc private func allowPressed(_ sender: Any?) { onDecide?(true) }
+    @objc private func openPressed(_ sender: Any?) { onOpen?() }
+
+    /// For tests: what the card says, row by row.
+    var shown: [String] {
+        var rows = [team.title + " · " + TaskPaint.stateLook(team, models: models).label]
+        for seat in team.members {
+            let held = team.tasks(of: seat.id).filter { !$0.done }
+            rows.append(seat.name + ": " + (seat.status == "error" && !seat.failure.isEmpty ? seat.failure : held.first?.title ?? "No task yet"))
+        }
+        if !team.unassigned.isEmpty { rows.append("Unassigned · \(team.unassigned.count)") }
+        if !deny.isHidden { rows.append("Deny | Allow once") }
+        rows.append(TaskPaint.progress(team))
+        return rows
+    }
+}
+
+// MARK: - One Team opened out
+
+/// A lane of the opened-out Team: Unassigned, or one member with its tasks
+/// grouped by state. Its task cards take a right click to reassign them.
+final class TaskLane: NSView, NSDraggingSource {
+    enum Kind: Equatable { case unassigned, member(RemoteBoardSeat) }
+    let kind: Kind
+    private let team: RemoteBoardTeam
+    private let models: [RemoteValue]
+    /// Only a member's tasks, without the lane's card or its member heading:
+    /// the inspector's Team section, under that member's own card.
+    let bare: Bool
+    var onAddTask: (() -> Void)?
+    /// A task moved to a member ("" for Unassigned), taken back to the Inbox, or deleted.
+    var onAssign: ((RemoteTaskItem, String) -> Void)?
+    var onTakeBack: ((RemoteTaskItem) -> Void)?
+    var onDelete: ((RemoteTaskItem) -> Void)?
+    /// A held task's words, edited in the task sheet.
+    var onEdit: ((RemoteTaskItem) -> Void)?
+    /// Post the Team's held tasks now.
+    var onSendNow: (() -> Void)?
+    /// The inspector's: a task's status set, or context pinned to it.
+    var onStatus: ((RemoteTaskItem, String) -> Void)?
+    var onPin: ((RemoteTaskItem, TaskPin) -> Void)?
+    /// What the inspector offers to pin: the chat's Blackboard posts and files, and its to-dos.
+    var pins: [TaskPin] = []
+    /// Status and pins are the chat's own controls: only the inspector offers them.
+    var annotates = false
+    /// A task dropped here: given to this lane's member, or moved to it.
+    private(set) lazy var drops = TaskDropState(self)
+    private var pressed: (point: NSPoint, task: RemoteTaskItem)?
+    private lazy var add = TextButton("Task", symbol: "plus", inset: 4, target: self, action: #selector(addPressed(_:)))
+    /// "+ Task", for a popover to hang from.
+    var addButton: NSView { add }
+    private var taskRects: [(NSRect, RemoteTaskItem)] = []
+
+    init(_ kind: Kind, team: RemoteBoardTeam, models: [RemoteValue], bare: Bool = false) {
+        self.kind = kind; self.team = team; self.models = models; self.bare = bare
+        super.init(frame: .zero)
+        if kind == .unassigned {
+            add.translatesAutoresizingMaskIntoConstraints = true
+            add.toolTip = "Write a task for this Team"
+            addSubview(add)
+        }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        if case .member(let seat) = kind { setAccessibilityLabel(seat.name) } else { setAccessibilityLabel("Unassigned tasks") }
+        _ = drops
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+
+    /// The member this lane stands for: its id, or "" for Unassigned.
+    var owner: String { if case .member(let seat) = kind { return seat.id }; return "" }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { drops.entered(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { drops.entered(sender) }
+    override func draggingExited(_ sender: NSDraggingInfo?) { drops.exited() }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { drops.perform(sender) }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .withinApplication ? .move : []
+    }
+
+    // An open task can be dragged onto another lane of its Team.
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if taskRects.isEmpty { measure(width: bounds.width, draw: false) }
+        pressed = taskRects.first { $0.0.contains(point) && $0.1.isOpen }.map { (point, $0.1) }
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let pressed, let rect = taskRects.first(where: { $0.1.id == pressed.task.id })?.0 else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard hypot(point.x - pressed.point.x, point.y - pressed.point.y) > 4 else { return }
+        self.pressed = nil
+        TaskDrag(pressed.task, team: team.chat).begin(from: self, rect: rect, event: event)
+    }
+    override func mouseUp(with event: NSEvent) { pressed = nil }
+
+    private static let pad: CGFloat = 12
+    private static let note = "Members take these as they finish their own. Drag one onto a member to assign it."
+
+    private var groups: [(String, [RemoteTaskItem])] {
+        switch kind {
+        case .unassigned: return [("", team.unassigned)]
+        case .member(let seat):
+            let rows = team.tasks(of: seat.id)
+            return [("In progress", rows.filter { $0.status == "in_progress" }),
+                    ("Needs attention", rows.filter { $0.status == "blocked" || $0.status == "paused" }),
+                    ("Queued", rows.filter { $0.status == "pending" }),
+                    ("Completed", rows.filter(\.done))].filter { !$0.1.isEmpty }
+        }
+    }
+
+    private static func taskHeight(_ task: RemoteTaskItem, width: CGFloat) -> CGFloat {
+        if task.done { return 26 }
+        var height = 7 + max(15, TaskText.height(task.title, Theme.font(12, .medium), width: width - 16 - 18, lines: 3))
+        if !task.detail.isEmpty { height += 4 + TaskText.height(task.detail, Theme.font(11), width: width - 16 - 18, lines: 2) }
+        if !task.references.isEmpty || task.pins > 0 { height += 4 + 14 }
+        return ceil(height + 7)
+    }
+
+    static func height(_ kind: Kind, team: RemoteBoardTeam, width: CGFloat, bare: Bool = false) -> CGFloat {
+        let lane = TaskLane(kind, team: team, models: [], bare: bare)
+        return lane.measure(width: width)
+    }
+
+    /// Lays the lane out at `width`; draws when `draw` is set.
+    @discardableResult
+    private func measure(width: CGFloat, draw: Bool = false) -> CGFloat {
+        let pad = bare ? 0 : Self.pad, inner = width - pad * 2
+        var y = pad
+        taskRects = []
+        if bare, case .member = kind {
+            // Under the member's card: its tasks, or nothing at all.
+            guard !groups.isEmpty else { return 0 }
+        } else {
+        switch kind {
+        case .unassigned:
+            if draw {
+                TaskText.draw("Unassigned · \(team.unassigned.count)", Theme.font(12, .semibold), Theme.ink, in: NSRect(x: pad, y: y + 2, width: inner - 50, height: 16))
+            }
+            y += 20 + 8
+            if team.unassigned.isEmpty {
+                if draw { TaskText.draw("Nothing waiting.", Theme.font(10.5), Theme.secondaryInk, in: NSRect(x: pad, y: y, width: inner, height: 14)) }
+                y += 14 + 8
+            }
+        case .member(let seat):
+            let brand = TaskPaint.brand(seat, models: models)
+            if draw {
+                ProviderMark.draw(brand, in: NSRect(x: pad, y: y + 1, width: 16, height: 16))
+                let label = BoardMemberChip.look(seat)
+                let chipWidth = 8 + TaskText.width(label.0, Theme.font(10.5, .medium)) + 8
+                let chip = NSRect(x: width - pad - chipWidth, y: y, width: chipWidth, height: 18)
+                (label.1?.withAlphaComponent(0.16) ?? Theme.raised).setFill()
+                NSBezierPath(roundedRect: chip, xRadius: 9, yRadius: 9).fill()
+                TaskText.draw(label.0, Theme.font(10.5, .medium), label.1 ?? Theme.secondaryInk, in: chip.insetBy(dx: 8, dy: 2))
+                TaskText.draw(seat.name, Theme.font(13, .semibold), Theme.ink, in: NSRect(x: pad + 22, y: y + 1, width: chip.minX - pad - 28, height: 17))
+                let model = TaskPaint.modelLabel(seat, models: models)
+                TaskText.draw(model, Theme.font(11), Theme.secondaryInk, in: NSRect(x: pad, y: y + 21, width: inner, height: 15))
+                if seat.status == "error", !seat.failure.isEmpty {
+                    TaskText.draw(seat.failure, Theme.font(11), Theme.failure, in: NSRect(x: pad, y: y + 38, width: inner, height: 30), lines: 2)
+                }
+            }
+            y += 38
+            if seat.status == "error", !seat.failure.isEmpty { y += TaskText.height(seat.failure, Theme.font(11), width: inner, lines: 2) + 4 }
+            if draw { NSRect(x: pad, y: y + 2, width: inner, height: 1).paint(Theme.hairline) }
+            y += 12
+            if groups.isEmpty {
+                if draw { TaskText.draw("No tasks yet", Theme.font(10.5), Theme.secondaryInk, in: NSRect(x: pad, y: y, width: inner, height: 14)) }
+                y += 14 + 4
+            }
+        }
+        }
+        let accent: NSColor? = { if case .member(let seat) = kind, seat.isWorking { return TaskPaint.brand(seat, models: models).accent }; return nil }()
+        for (title, rows) in groups {
+            if !title.isEmpty {
+                if draw { TaskText.draw(title, Theme.font(10, .semibold), Theme.secondaryInk, in: NSRect(x: pad, y: y, width: inner, height: 13)) }
+                y += 13 + 6
+            }
+            for task in rows {
+                let height = Self.taskHeight(task, width: inner)
+                let rect = NSRect(x: pad, y: y, width: inner, height: height)
+                taskRects.append((rect, task))
+                if draw { drawTask(task, in: rect, accent: title == "In progress" ? accent : nil) }
+                y += height + 6
+            }
+            y += 4
+        }
+        if bare, case .member = kind { return ceil(max(0, y - 10)) }
+        if kind == .unassigned {
+            let height = TaskText.height(Self.note, Theme.font(10.5), width: inner, lines: 3)
+            if draw { TaskText.draw(Self.note, Theme.font(10.5), Theme.secondaryInk, in: NSRect(x: pad, y: y, width: inner, height: height), lines: 3) }
+            y += height
+        }
+        return ceil(y + pad)
+    }
+
+    private func drawTask(_ task: RemoteTaskItem, in rect: NSRect, accent: NSColor?) {
+        let shape = NSBezierPath(roundedRect: rect.insetBy(dx: 0.25, dy: 0.25), xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
+        let tone = task.done ? nil : TaskStatus.tone(task.status)
+        if !task.done { Theme.raised.setFill(); shape.fill() }
+        if let tone { tone.withAlphaComponent(0.10).setFill(); shape.fill() }
+        shape.lineWidth = 0.5
+        (tone?.withAlphaComponent(0.55) ?? Theme.secondaryInk.withAlphaComponent(task.done ? 0.12 : 0.2)).setStroke()
+        shape.stroke()
+        let left = rect.minX + 8 + 18, width = rect.width - 16 - 18
+        if task.done {
+            TaskPaint.glyph(task.status, centre: NSPoint(x: rect.minX + 14, y: rect.midY))
+            TaskText.draw(task.title, Theme.font(12), Theme.secondaryInk, in: NSRect(x: left, y: rect.midY - 8, width: width, height: 16))
+            return
+        }
+        var y = rect.minY + 7
+        TaskPaint.glyph(task.status, accent: accent, centre: NSPoint(x: rect.minX + 14, y: y + 8))
+        let titleHeight = max(15, TaskText.height(task.title, Theme.font(12, .medium), width: width, lines: 3))
+        TaskText.draw(task.title, Theme.font(12, .medium), Theme.ink, in: NSRect(x: left, y: y, width: width, height: titleHeight), lines: 3)
+        y += titleHeight
+        if !task.detail.isEmpty {
+            let height = TaskText.height(task.detail, Theme.font(11), width: width, lines: 2)
+            TaskText.draw(task.detail, Theme.font(11), Theme.secondaryInk, in: NSRect(x: left, y: y + 4, width: width, height: height), lines: 2)
+            y += 4 + height
+        }
+        if !task.references.isEmpty || task.pins > 0 {
+            TaskMeta.draw(task, at: NSPoint(x: left, y: y + 4), width: width, showsAge: false)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if bare, case .member = kind {
+            measure(width: bounds.width, draw: true)
+            drops.drawRing(in: bounds, radius: Theme.Radius.row)
+            return
+        }
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.Radius.card, yRadius: Theme.Radius.card)
+        Theme.card.setFill()
+        shape.fill()
+        var working: NSColor?
+        if case .member(let seat) = kind, seat.isWorking { working = TaskPaint.brand(seat, models: models).accent }
+        shape.lineWidth = working == nil ? 0.5 : 1
+        (working?.withAlphaComponent(0.55) ?? Theme.hairline).setStroke()
+        shape.stroke()
+        measure(width: bounds.width, draw: true)
+        drops.drawRing(in: bounds, radius: Theme.Radius.card)
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        let size = add.intrinsicContentSize
+        add.frame = NSRect(x: bounds.width - Self.pad - size.width + 4, y: Self.pad, width: size.width, height: 20)
+    }
+
+    // A task's menu: who holds it, and for one given from the board and not
+    // yet posted, back to the Inbox or away.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        if taskRects.isEmpty { measure(width: bounds.width, draw: false) }
+        guard let task = taskRects.first(where: { $0.0.contains(point) })?.1 else { return nil }
+        return menu(for: task)
+    }
+
+    func menu(for task: RemoteTaskItem) -> NSMenu {
+        let menu = NSMenu(title: task.title)
+        let assign = NSMenuItem(title: "Assign to", action: nil, keyEquivalent: "")
+        let people = NSMenu(title: "Assign to")
+        for (id, name) in [("", "Unassigned")] + team.members.map({ ($0.id, $0.name) }) {
+            let item = NSMenuItem(title: name, action: #selector(assignChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = [task.id, id]
+            item.state = task.owner == id ? .on : .off
+            people.addItem(item)
+        }
+        assign.submenu = people
+        menu.addItem(assign)
+        if annotates {
+            let status = NSMenuItem(title: "Status", action: nil, keyEquivalent: "")
+            let states = NSMenu(title: "Status")
+            for state in TaskStatus.order {
+                let item = NSMenuItem(title: TaskStatus.label(state), action: #selector(statusChosen(_:)), keyEquivalent: "")
+                item.target = self; item.representedObject = [task.id, state]; item.state = task.status == state ? .on : .off
+                states.addItem(item)
+            }
+            status.submenu = states
+            menu.addItem(status)
+            let pin = NSMenuItem(title: task.pins > 0 ? "Pin (\(task.pins) pinned)" : "Pin", action: nil, keyEquivalent: "")
+            let choices = NSMenu(title: "Pin")
+            var kind = ""
+            for (index, choice) in pins.enumerated() {
+                if choice.kind != kind {
+                    if !kind.isEmpty { choices.addItem(.separator()) }
+                    kind = choice.kind
+                    let heading = NSMenuItem(title: choice.heading, action: nil, keyEquivalent: "")
+                    heading.isEnabled = false
+                    choices.addItem(heading)
+                }
+                let item = NSMenuItem(title: choice.label, action: #selector(pinChosen(_:)), keyEquivalent: "")
+                item.target = self; item.representedObject = [task.id, "\(index)"]
+                choices.addItem(item)
+            }
+            if pins.isEmpty {
+                let none = NSMenuItem(title: "Nothing to pin: open the To-dos or the Blackboard first", action: nil, keyEquivalent: "")
+                none.isEnabled = false
+                choices.addItem(none)
+            }
+            pin.submenu = choices
+            pin.toolTip = "Links context to the task so whoever holds it next starts from it. Unpin in Provider Hub on your Mac."
+            menu.addItem(pin)
+        }
+        if task.isHeld, task.status == "pending" {
+            menu.addItem(.separator())
+            let edit = NSMenuItem(title: "Edit Task…", action: #selector(editChosen(_:)), keyEquivalent: "")
+            edit.target = self; edit.representedObject = task.id
+            menu.addItem(edit)
+            let send = NSMenuItem(title: "Send Held Tasks Now", action: #selector(sendNowChosen(_:)), keyEquivalent: "")
+            send.target = self
+            send.toolTip = "Posts every task given to this Team and not yet sent, without waiting for the board."
+            menu.addItem(send)
+            let back = NSMenuItem(title: "Take Back to Inbox", action: #selector(takeBackChosen(_:)), keyEquivalent: "")
+            back.target = self; back.representedObject = task.id
+            menu.addItem(back)
+            let delete = NSMenuItem(title: "Delete Task", action: #selector(deleteChosen(_:)), keyEquivalent: "")
+            delete.target = self; delete.representedObject = task.id
+            menu.addItem(delete)
+        }
+        return menu
+    }
+
+    private func task(_ id: Any?) -> RemoteTaskItem? { team.tasks.first { $0.id == id as? String } }
+    @objc private func statusChosen(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2, let task = task(pair[0]) else { return }
+        onStatus?(task, pair[1])
+    }
+    @objc private func pinChosen(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2, let task = task(pair[0]),
+              let index = Int(pair[1]), pins.indices.contains(index) else { return }
+        onPin?(task, pins[index])
+    }
+    @objc private func editChosen(_ sender: NSMenuItem) { if let task = task(sender.representedObject) { onEdit?(task) } }
+    @objc private func sendNowChosen(_ sender: Any?) { onSendNow?() }
+
+    @objc private func assignChosen(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2, let task = team.tasks.first(where: { $0.id == pair[0] }) else { return }
+        onAssign?(task, pair[1])
+    }
+    @objc private func takeBackChosen(_ sender: NSMenuItem) {
+        if let task = team.tasks.first(where: { $0.id == sender.representedObject as? String }) { onTakeBack?(task) }
+    }
+    @objc private func deleteChosen(_ sender: NSMenuItem) {
+        if let task = team.tasks.first(where: { $0.id == sender.representedObject as? String }) { onDelete?(task) }
+    }
+    @objc private func addPressed(_ sender: Any?) { onAddTask?() }
+
+    /// For tests: the lane's tasks as listed.
+    var listed: [String] { groups.flatMap { $0.1.map(\.title) } }
+}
+
+/// A member's state as the inspector's chip says it.
+enum BoardMemberChip {
+    static func look(_ seat: RemoteBoardSeat) -> (String, NSColor?) {
+        switch seat.status {
+        case "working": return ("Working", Theme.contextWarn)
+        case "error": return ("Failed", Theme.failure)
+        case "needs_input": return ("Needs input", Theme.contextWarn)
+        case "queued": return ("Queued", nil)
+        case "done", "complete", "completed": return ("Done", Theme.added)
+        case "": return ("Idle", nil)
+        default: return (seat.status.prefix(1).uppercased() + seat.status.dropFirst().replacingOccurrences(of: "_", with: " "), nil)
+        }
+    }
+}
+
+/// A task's references as quiet counts, then the folder it is about and its age.
+enum TaskMeta {
+    static func text(_ task: RemoteTaskItem, showsWorkspace: Bool = false, showsAge: Bool = true, now: Date = Date()) -> String {
+        [showsWorkspace ? task.workspace?.name : nil,
+         showsAge ? task.updated.map { ChatRailTime.short(Date(timeIntervalSince1970: $0), now: now) } : nil].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func draw(_ task: RemoteTaskItem, at origin: NSPoint, width: CGFloat, showsWorkspace: Bool = false, showsAge: Bool = true) {
+        var x = origin.x
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        let images = task.images, others = task.references.count - images
+        for (symbol, count) in [("photo", images), ("link", others), ("pin", task.pins)] where count > 0 {
+            TaskPaint.symbol(symbol, size: 9.5, color: Theme.secondaryInk, centre: NSPoint(x: x + 6, y: origin.y + 7))
+            TaskText.draw("\(count)", font, Theme.secondaryInk, in: NSRect(x: x + 14, y: origin.y, width: 20, height: 14))
+            x += 14 + TaskText.width("\(count)", font) + 8
+        }
+        let place = text(task, showsWorkspace: showsWorkspace, showsAge: showsAge)
+        TaskText.draw(place, Theme.font(11), Theme.secondaryInk, in: NSRect(x: x, y: origin.y, width: origin.x + width - x, height: 14))
+    }
+}
+
+// MARK: - The board
+
+/// What the Tasks part's header and pane show and do.
+struct BoardState: Equatable {
+    var board: RemoteTasksBoard?
+    var models: [RemoteValue] = []
+    var connected = false
+    var available = false
+    var railVisible = true
+}
+
+/// The board's pane: the header band on glass, then every Team's card in
+/// even columns on the transcript's paper, or one Team opened out.
+final class TasksBoardView: FillView {
+    var onToggleRail: (() -> Void)?
+    var onNewTask: ((_ team: String?) -> Void)?
+    var onOpenInCode: ((String) -> Void)?
+    var onDecide: ((RemoteBoardTeam, Bool) -> Void)?
+    var onLimit: ((Int?) -> Void)?
+    var onAssign: ((RemoteBoardTeam, RemoteTaskItem, String) -> Void)?
+    var onTakeBack: ((RemoteBoardTeam, RemoteTaskItem) -> Void)?
+    var onDelete: ((RemoteBoardTeam, RemoteTaskItem) -> Void)?
+    /// An Inbox task dropped on a Team or one of its lanes: task, Team, member ("" for anyone).
+    var onGive: ((String, String, String) -> Void)?
+    var onEdit: ((RemoteBoardTeam, RemoteTaskItem) -> Void)?
+    var onSendNow: ((RemoteBoardTeam) -> Void)?
+    var onRemove: ((RemoteBoardTeam) -> Void)?
+    /// The archive asked for again (the header's back closes it).
+    var onArchiveRefresh: (() -> Void)?
+    /// The Team opened out, if any.
+    private(set) var expanded: String?
+    /// The archive on show: nil while the board shows; empty rows while loading or empty.
+    private(set) var archive: (rows: [RemoteArchivedTask], loading: Bool)?
+    /// The folder the board is narrowed to.
+    private(set) var folder: String?
+
+    let header = TasksHeader()
+    private let scroll = NSScrollView()
+    private let document = FlippedView()
+    private var state = BoardState()
+    private var drawnKey: (BoardState, String?, String?, CGFloat)?
+
+    init() {
+        super.init(Theme.paper)
+        scroll.documentView = document
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = true
+        scroll.backgroundColor = Theme.paper
+        addSubview(scroll)
+        addSubview(header)
+        header.onToggleRail = { [weak self] in self?.onToggleRail?() }
+        header.onBack = { [weak self] in self?.expand(nil) }
+        header.onFolder = { [weak self] in self?.folder = $0; self?.rebuild(force: true) }
+        header.onLimit = { [weak self] in self?.onLimit?($0) }
+        header.onNewTask = { [weak self] in self?.onNewTask?(nil) }
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func update(_ next: BoardState) {
+        state = next
+        if let expanded, next.board?.team(expanded) == nil { self.expanded = nil }
+        header.update(next, expanded: expanded.flatMap { next.board?.team($0) }, folder: folder, archive: archive != nil)
+        rebuild()
+    }
+
+    /// Opens one Team out, or (nil) goes back to the board; either leaves the archive.
+    func expand(_ chat: String?) {
+        expanded = chat
+        archive = nil
+        header.update(state, expanded: chat.flatMap { state.board?.team($0) }, folder: folder, archive: archive != nil)
+        scroll.contentView.scroll(to: .zero)
+        rebuild(force: true)
+    }
+
+    /// Shows the archive: `rows` newest first, or nil to go back to the board.
+    func showArchive(_ rows: [RemoteArchivedTask]?, loading: Bool = false) {
+        archive = rows.map { ($0, loading) }
+        if rows != nil { expanded = nil }
+        header.update(state, expanded: nil, folder: folder, archive: archive != nil)
+        scroll.contentView.scroll(to: .zero)
+        rebuild(force: true)
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        // As Code's header: 36 high, its controls on the traffic lights' row.
+        header.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 36)
+        scroll.frame = NSRect(x: 0, y: 36, width: bounds.width, height: max(0, bounds.height - 36))
+        rebuild()
+    }
+
+    private func rebuild(force: Bool = false) {
+        let width = scroll.contentSize.width
+        guard width > 0 else { return }
+        if !force, let drawn = drawnKey, drawn.0 == state, drawn.1 == expanded, drawn.2 == folder, drawn.3 == width { return }
+        drawnKey = (state, expanded, folder, width)
+        document.subviews.forEach { $0.removeFromSuperview() }
+        var height: CGFloat
+        if let archive {
+            height = layoutArchive(archive.rows, loading: archive.loading, width: width)
+        } else if let board = state.board, let chat = expanded, let team = board.team(chat) {
+            height = layoutTeam(team, width: width)
+        } else if let board = state.board {
+            height = layoutBoard(board, width: width)
+        } else {
+            height = layoutEmpty(width: width)
+        }
+        height = max(height, scroll.contentSize.height)
+        document.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    }
+
+    private func layoutEmpty(width: CGFloat) -> CGFloat {
+        let title = state.available ? (state.connected ? "Loading the board…" : "Your Mac is offline") : "Tasks needs a newer Provider Hub"
+        let detail = state.available ? "Teams and the tasks you give them appear here." : "Update Provider Hub on your Mac to give tasks to Teams from here."
+        let column = Column(spacing: 6)
+        column.add(Make.label(title, Theme.font(15, .semibold), Theme.ink), fill: false)
+        column.add(Make.label(detail, Theme.font(12), Theme.secondaryInk, lines: 0), fill: false)
+        column.alignment = .centerX
+        column.translatesAutoresizingMaskIntoConstraints = true
+        column.frame = NSRect(x: 20, y: 120, width: width - 40, height: 60)
+        document.addSubview(column)
+        return 240
+    }
+
+    private func layoutBoard(_ board: RemoteTasksBoard, width: CGFloat) -> CGFloat {
+        let teams = board.ordered(in: folder)
+        guard !teams.isEmpty else {
+            let label = Make.label(board.teams.isEmpty ? "No Teams yet. New Team (⇧⌘N) makes one, in a Code thread of its name." : "No Team works in that folder.",
+                                   Theme.font(12), Theme.secondaryInk, lines: 0)
+            label.translatesAutoresizingMaskIntoConstraints = true
+            label.frame = NSRect(x: 20, y: 24, width: width - 40, height: 40)
+            document.addSubview(label)
+            return 100
+        }
+        let columns = max(1, min(4, Int((width - 40 + 16) / (300 + 16))))
+        let cardWidth = floor((width - 40 - CGFloat(columns - 1) * 16) / CGFloat(columns))
+        var heights = Array(repeating: CGFloat(20), count: columns)
+        for team in teams {
+            let column = heights.indices.min { heights[$0] < heights[$1] } ?? 0
+            let height = TeamCard.height(team, width: cardWidth)
+            let card = TeamCard(team, models: state.models)
+            card.frame = NSRect(x: 20 + CGFloat(column) * (cardWidth + 16), y: heights[column], width: cardWidth, height: height)
+            card.onExpand = { [weak self] in self?.expand(team.chat) }
+            card.onOpen = { [weak self] in self?.onOpenInCode?(team.chat) }
+            card.onDecide = { [weak self] in self?.onDecide?(team, $0) }
+            card.onRemove = { [weak self] in self?.onRemove?(team) }
+            card.drops.accepts = { $0.team == nil }
+            card.drops.onDrop = { [weak self] in self?.onGive?($0.task, team.chat, "") }
+            document.addSubview(card)
+            heights[column] += height + 16
+        }
+        var bottom = (heights.max() ?? 0) + 4
+        // A board the Mac cut to fit says so, quietly, under the cards.
+        if board.truncated || teams.contains(where: \.truncated) {
+            bottom = addNote(Self.truncatedNote, y: bottom, width: width)
+        }
+        return bottom
+    }
+
+    static let truncatedNote = "Some lists are shortened to fit. Provider Hub on your Mac shows them in full."
+
+    private func addNote(_ text: String, y: CGFloat, width: CGFloat) -> CGFloat {
+        let note = Make.label(text, Theme.font(11), Theme.secondaryInk, lines: 0)
+        note.translatesAutoresizingMaskIntoConstraints = true
+        note.frame = NSRect(x: 20, y: y + 4, width: width - 40, height: TaskText.height(text, Theme.font(11), width: width - 40, lines: 3) + 4)
+        note.setAccessibilityIdentifier("truncated")
+        document.addSubview(note)
+        return note.frame.maxY + 16
+    }
+
+    /// The archive: finished tasks, newest first, each with its Team, who
+    /// finished it and when. Companions read it; the Mac keeps and clears it.
+    private func layoutArchive(_ rows: [RemoteArchivedTask], loading: Bool, width: CGFloat) -> CGFloat {
+        var y: CGFloat = 20
+        let intro = rows.isEmpty
+            ? (loading ? "Loading the archive…" : "Nothing finished yet. Tasks a Team completes come here.")
+            : "Finished tasks, newest first. Provider Hub on your Mac keeps the latest 500."
+        let label = Make.label(intro, Theme.font(12), Theme.secondaryInk, lines: 0)
+        label.translatesAutoresizingMaskIntoConstraints = true
+        label.frame = NSRect(x: 20, y: y, width: width - 40, height: 18)
+        document.addSubview(label)
+        y += 30
+        for row in rows {
+            let view = ArchiveRow(row, width: min(760, width - 40))
+            view.frame = NSRect(x: 20, y: y, width: min(760, width - 40), height: view.height)
+            document.addSubview(view)
+            y += view.height + 4
+        }
+        return y + 16
+    }
+
+    private func layoutTeam(_ team: RemoteBoardTeam, width: CGFloat) -> CGFloat {
+        let identity = TeamIdentity(team, models: state.models)
+        identity.frame = NSRect(x: 20, y: 20, width: width - 40, height: TeamIdentity.height)
+        identity.onOpen = { [weak self] in self?.onOpenInCode?(team.chat) }
+        document.addSubview(identity)
+        let lanes: [TaskLane.Kind] = [.unassigned] + team.members.map { .member($0) }
+        let columns = max(1, min(lanes.count, Int((width - 40 + 12) / (196 + 12))))
+        let laneWidth = floor((width - 40 - CGFloat(columns - 1) * 12) / CGFloat(columns))
+        let top = 20 + TeamIdentity.height + 18
+        var heights = Array(repeating: top, count: columns)
+        for kind in lanes {
+            let column = heights.indices.min { heights[$0] < heights[$1] } ?? 0
+            let height = TaskLane.height(kind, team: team, width: laneWidth)
+            let lane = TaskLane(kind, team: team, models: state.models)
+            lane.frame = NSRect(x: 20 + CGFloat(column) * (laneWidth + 12), y: heights[column], width: laneWidth, height: height)
+            lane.onAddTask = { [weak self] in self?.onNewTask?(team.chat) }
+            lane.onAssign = { [weak self] task, owner in self?.onAssign?(team, task, owner) }
+            lane.onTakeBack = { [weak self] in self?.onTakeBack?(team, $0) }
+            lane.onDelete = { [weak self] in self?.onDelete?(team, $0) }
+            lane.onEdit = { [weak self] in self?.onEdit?(team, $0) }
+            lane.onSendNow = { [weak self] in self?.onSendNow?(team) }
+            // An Inbox task is given to this lane's member; one of the Team's own moves to it.
+            let owner = lane.owner
+            lane.drops.accepts = { drag in drag.team == nil || drag.team == team.chat && drag.owner != owner }
+            lane.drops.onDrop = { [weak self] drag in
+                guard let self else { return }
+                if drag.team == nil { self.onGive?(drag.task, team.chat, owner); return }
+                if let task = team.tasks.first(where: { $0.id == drag.task }) { self.onAssign?(team, task, owner) }
+            }
+            document.addSubview(lane)
+            heights[column] += height + 12
+        }
+        var bottom = (heights.max() ?? 0) + 8
+        if team.truncated { bottom = addNote(Self.truncatedNote, y: bottom, width: width) }
+        return bottom
+    }
+
+    // MARK: Test access
+
+    var cards: [TeamCard] { document.subviews.compactMap { $0 as? TeamCard } }
+    var archived: [String] { document.subviews.compactMap { ($0 as? ArchiveRow)?.row.title } }
+    var notes: [String] { document.subviews.compactMap { $0.accessibilityIdentifier() == "truncated" ? ($0 as? NSTextField)?.stringValue : nil } }
+    var lanes: [TaskLane] { document.subviews.compactMap { $0 as? TaskLane } }
+}
+
+/// A plain flipped container.
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// The opened-out Team's identity: marks, name, state, the way to Code; then
+/// its folders, approval mode, work mode and progress.
+final class TeamIdentity: NSView {
+    static let height: CGFloat = 58
+    private let team: RemoteBoardTeam
+    private let models: [RemoteValue]
+    var onOpen: (() -> Void)?
+    private lazy var open = OpenInCodeButton(team: team.title, target: self, action: #selector(openPressed(_:)))
+    private var stateRect = NSRect.zero
+
+    init(_ team: RemoteBoardTeam, models: [RemoteValue]) {
+        self.team = team; self.models = models
+        super.init(frame: .zero)
+        open.translatesAutoresizingMaskIntoConstraints = true
+        addSubview(open)
+        if team.state == .working { Spinner.shared.add(self) { [weak self] in self?.stateRect ?? .zero } }
+    }
+    required init?(coder: NSCoder) { nil }
+    deinit { Spinner.shared.remove(self) }
+    override var isFlipped: Bool { true }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        open.frame = NSRect(x: bounds.width - OpenInCodeButton.size.width + 6, y: 1, width: OpenInCodeButton.size.width, height: 22)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let stackWidth = TaskPaint.stack(team.members, models: models, at: NSPoint(x: 0, y: 0), size: 24)
+        let title = NSAttributedString(string: team.title, attributes: [.font: Theme.font(17, .semibold), .foregroundColor: Theme.ink])
+        let titleWidth = min(ceil(title.size().width), bounds.width - stackWidth - 260)
+        TaskText.draw(team.title, Theme.font(17, .semibold), Theme.ink, in: NSRect(x: stackWidth + 10, y: 1, width: titleWidth, height: 22))
+        let chip = TaskPaint.state(team, models: models, right: 0, middle: 12, draw: false)
+        stateRect = TaskPaint.state(team, models: models, right: stackWidth + 10 + titleWidth + 10 + chip.width, middle: 12)
+        var x: CGFloat = 0
+        for folder in team.folders {
+            let width = TaskPaint.folder(folder.name, at: .zero, draw: false)
+            guard x + width < bounds.width - 260 else { break }
+            TaskPaint.folder(folder.name, at: NSPoint(x: x, y: 36))
+            x += width + 6
+        }
+        x += 4
+        let mode = TaskPaint.approvalTitle(team.approvalMode)
+        let approvalWidth = 11 + TaskText.width(mode, Theme.font(11))
+        TaskPaint.approval(team.approvalMode, right: x + approvalWidth, middle: 46)
+        x += approvalWidth + 10
+        TaskText.draw(team.mode == "task" ? "Task mode" : "One contribution each", Theme.font(11), Theme.secondaryInk,
+                      in: NSRect(x: x, y: 38.5, width: 160, height: 15))
+        let done = "\(team.done) of \(team.tasks.count) done"
+        let doneWidth = TaskText.width(done, Theme.font(11))
+        TaskText.draw(done, NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular), Theme.secondaryInk,
+                      in: NSRect(x: bounds.width - doneWidth - 2, y: 38.5, width: doneWidth + 2, height: 15))
+    }
+
+    @objc private func openPressed(_ sender: Any?) { onOpen?() }
+}
+
+/// The board's header, as Code's chat header: the rail toggle, the title or
+/// the way back, and the folder filter on the left; on the right what needs
+/// the user, what failed, what works and waits, and how many Teams may run.
+final class TasksHeader: FillView {
+    var onToggleRail: (() -> Void)?
+    var onBack: (() -> Void)?
+    var onFolder: ((String?) -> Void)?
+    var onLimit: ((Int?) -> Void)?
+    var onNewTask: (() -> Void)?
+
+    private let backdrop = GlassBackdrop(.bar)
+    private lazy var railButton = GlyphButton("sidebar.left", size: 13, weight: .regular, side: 24, label: "Hide the Inbox", target: self, action: #selector(toggleRail(_:)))
+    private lazy var newTask = GlyphButton("square.and.pencil", size: 13, weight: .regular, side: 24, label: "New task (⌘N)", target: self, action: #selector(newTaskPressed(_:)))
+    private lazy var back = TextButton("Teams", symbol: "chevron.left", inset: 6, target: self, action: #selector(backPressed(_:)))
+    private let title = Make.label("Teams", Theme.font(13, .semibold), Theme.ink)
+    private lazy var filter = TextButton("All workspaces", symbol: "folder", inset: 6, target: self, action: #selector(showFilter(_:)))
+    private let summary = Make.label("", Theme.font(11), Theme.secondaryInk)
+    private lazy var limit = TextButton("", inset: 6, target: self, action: #selector(showLimit(_:)))
+    private var state = BoardState()
+    private var folders: [RemoteFolder] = []
+
+    init() {
+        super.init(Theme.pane)
+        backdrop.install(in: self)
+        for view in [railButton, newTask, back, title, filter, summary, limit] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(view)
+        }
+        filter.toolTip = "Show only the Teams that work in one folder"
+        filter.setAccessibilityLabel("Show Teams working in")
+        back.toolTip = "Back to every Team"
+        back.setAccessibilityLabel("Back to the board")
+        railButton.toolTip = "Inbox (⌃⌘S)"
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Tasks header")
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    func update(_ next: BoardState, expanded: RemoteBoardTeam?, folder: String?, archive: Bool = false) {
+        state = next
+        folders = next.board?.folders ?? []
+        railButton.setAccessibilityLabel(next.railVisible ? "Hide the Inbox" : "Show the Inbox")
+        newTask.isHidden = next.railVisible
+        back.isHidden = expanded == nil && !archive
+        title.stringValue = archive ? "Archive" : "Teams"
+        title.isHidden = expanded != nil
+        filter.isHidden = expanded != nil || archive || next.board == nil
+        filter.title = folder.map(folderLabel) ?? "All workspaces"
+        summary.attributedStringValue = Self.summary(next.board)
+        limit.isHidden = next.board == nil
+        if let board = next.board { limit.title = board.limit.map { "Up to \($0) at once" } ?? "\(board.running) running" }
+        limit.toolTip = next.board?.limit == nil
+            ? "No limit: the board starts every Team that has tasks. Choose a limit to queue the rest, first come first served."
+            : "How many Teams the board starts at once. The rest wait for a free slot, first come first served. Runs you start in Code are never held."
+        needsLayout = true
+        resizeSubviews(withOldSize: bounds.size)
+        needsDisplay = true
+    }
+
+    /// "1 needs you  1 failed  2 working · 1 queued", marks in their tones.
+    static func summary(_ board: RemoteTasksBoard?) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        guard let board else { return out }
+        let font = Theme.font(11), ink = Theme.ink, quiet = Theme.secondaryInk
+        func mark(_ symbol: String, _ tone: NSColor, _ text: String) {
+            let attachment = NSTextAttachment()
+            attachment.image = Symbols.tinted(symbol, size: 10, color: tone)
+            out.append(NSAttributedString(attachment: attachment))
+            out.append(NSAttributedString(string: " " + text + "   ", attributes: [.font: font, .foregroundColor: ink]))
+        }
+        let needs = board.count(.needsApproval), failed = board.count(.failed), working = board.count(.working), queued = board.count(.queued)
+        if needs > 0 { mark("hand.raised.fill", Theme.approvalManual, needs == 1 ? "1 needs you" : "\(needs) need you") }
+        if failed > 0 { mark("exclamationmark.triangle.fill", Theme.failure, "\(failed) failed") }
+        let counts = [working > 0 && board.limit != nil ? "\(working) working" : nil, queued > 0 ? "\(queued) queued" : nil].compactMap { $0 }
+        if !counts.isEmpty { out.append(NSAttributedString(string: counts.joined(separator: " · "), attributes: [.font: font, .foregroundColor: quiet])) }
+        return out
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        backdrop.frame = bounds
+        let middle = HeaderView.rowHeight / 2, row = middle - 11
+        var x: CGFloat = state.railVisible ? 10 : 80
+        railButton.frame = NSRect(x: x, y: row, width: 24, height: 22)
+        x += 28
+        if !newTask.isHidden { newTask.frame = NSRect(x: x, y: row, width: 24, height: 22); x += 28 }
+        x += 4
+        func place(_ view: NSView, _ width: CGFloat) {
+            view.frame = NSRect(x: x, y: row, width: width, height: 22)
+            x += width + 6
+        }
+        if !back.isHidden { place(back, back.intrinsicContentSize.width) }
+        if !title.isHidden {
+            place(title, ceil(TaskText.width(title.stringValue, Theme.font(13, .semibold))) + 6)
+            title.frame = NSRect(x: title.frame.minX, y: middle - 9, width: title.frame.width, height: 18)
+        }
+        if !filter.isHidden { place(filter, filter.intrinsicContentSize.width) }
+        var right = bounds.width - 10
+        if !limit.isHidden {
+            let width = limit.intrinsicContentSize.width + 12
+            limit.frame = NSRect(x: right - width, y: row, width: width, height: 22)
+            right -= width + 8
+        }
+        let summaryWidth = min(ceil(summary.attributedStringValue.size().width) + 4, max(0, right - x - 8))
+        summary.frame = NSRect(x: right - summaryWidth, y: middle - 8, width: summaryWidth, height: 16)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        NSRect(x: 0, y: bounds.maxY - 1, width: bounds.width, height: 1).paint(Theme.Pane.hairline)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 { HeaderView.doubleClickTitleBar(window); return }
+        window?.performDrag(with: event)
+    }
+
+    @objc private func toggleRail(_ sender: Any?) { onToggleRail?() }
+    @objc private func backPressed(_ sender: Any?) { onBack?() }
+    @objc private func newTaskPressed(_ sender: Any?) { onNewTask?() }
+
+    @objc private func showFilter(_ sender: NSView) {
+        let menu = NSMenu(title: "Show Teams working in")
+        let all = NSMenuItem(title: "All workspaces", action: #selector(folderChosen(_:)), keyEquivalent: "")
+        all.target = self
+        menu.addItem(all)
+        menu.addItem(.separator())
+        for folder in folders {
+            let item = NSMenuItem(title: folder.name, action: #selector(folderChosen(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = folder.path; item.toolTip = folder.path
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+    @objc private func folderChosen(_ sender: NSMenuItem) { onFolder?(sender.representedObject as? String) }
+
+    @objc private func showLimit(_ sender: NSView) {
+        guard let board = state.board else { return }
+        let menu = NSMenu(title: "Teams the board starts at once")
+        let heading = NSMenuItem(title: "Teams the board starts at once", action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        menu.addItem(heading)
+        let none = NSMenuItem(title: "No limit", action: #selector(limitChosen(_:)), keyEquivalent: "")
+        none.target = self; none.state = board.limit == nil ? .on : .off
+        menu.addItem(none)
+        for count in board.limitChoices.compactMap({ $0 }) {
+            let item = NSMenuItem(title: "\(count)", action: #selector(limitChosen(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = count; item.state = board.limit == count ? .on : .off
+            item.isEnabled = state.connected
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let note = NSMenuItem(title: "Provider Hub runs at most \(board.ceiling) chats at once, with or without a limit.", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        menu.addItem(note)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+    @objc private func limitChosen(_ sender: NSMenuItem) { onLimit?(sender.representedObject as? Int) }
+
+    // MARK: Test access
+    var shown: (title: String, summary: String, limit: String, filter: String) {
+        (back.isHidden ? title.stringValue : "< Teams", summary.attributedStringValue.string.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: "\u{FFFC} ", with: ""), limit.isHidden ? "" : limit.title, filter.isHidden ? "" : filter.title)
+    }
+}
+
+/// A finished task in the archive: its title, then its Team, who finished
+/// it and when; its description, if it had one, on one quiet line.
+final class ArchiveRow: NSView {
+    let row: RemoteArchivedTask
+    let height: CGFloat
+
+    init(_ row: RemoteArchivedTask, width: CGFloat) {
+        self.row = row
+        height = row.detail.isEmpty ? 44 : 60
+        super.init(frame: .zero)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel(row.title + ", " + Self.meta(row))
+        toolTip = row.detail.isEmpty ? nil : row.detail
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+
+    static func meta(_ row: RemoteArchivedTask, now: Date = Date()) -> String {
+        [row.team.isEmpty ? nil : row.team, row.ownerName.isEmpty ? nil : row.ownerName,
+         row.completedAt.map { ChatRailTime.short(Date(timeIntervalSince1970: $0), now: now) }].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
+        Theme.card.setFill()
+        shape.fill()
+        shape.lineWidth = 0.5
+        Theme.hairline.setStroke()
+        shape.stroke()
+        TaskPaint.glyph("completed", centre: NSPoint(x: 18, y: 16))
+        let width = bounds.width - 34 - 12
+        TaskText.draw(row.title, Theme.font(13, .medium), Theme.ink, in: NSRect(x: 34, y: 8, width: width, height: 17))
+        var y: CGFloat = 26
+        if !row.detail.isEmpty {
+            TaskText.draw(row.detail.replacingOccurrences(of: "\n", with: " "), Theme.font(11.5), Theme.secondaryInk, in: NSRect(x: 34, y: y, width: width, height: 15))
+            y += 16
+        }
+        TaskText.draw(Self.meta(row), Theme.font(11), Theme.secondaryInk, in: NSRect(x: 34, y: y, width: width, height: 14))
+    }
+}

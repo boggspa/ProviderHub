@@ -81,6 +81,10 @@ struct InspectorState: Equatable {
     var todos = RemoteValue.null
     var processes = RemoteValue.null
     var blackboard = RemoteValue.null
+    /// The chat's Team task board (`teamTasks`), from a Mac with Tasks.
+    var teamTasks = RemoteValue.null
+    /// The chat is a Team on the Tasks board; nil without Tasks or before the board arrives.
+    var onBoard: Bool?
     var models: [RemoteValue] = []
     var route = ""
     var label = ""
@@ -102,6 +106,8 @@ struct InspectorState: Equatable {
         todos = controls["todos"] ?? .null
         processes = controls["processes"] ?? .null
         blackboard = controls["blackboard"] ?? .null
+        teamTasks = controls["teamTasks"] ?? .null
+        onBoard = model.selectedOnBoard
         models = model.models
         let choice = model.configuration["choice"].text
         route = choice.isEmpty ? chat.route ?? "" : Branding.route(ofChoice: choice)
@@ -113,7 +119,8 @@ struct InspectorState: Equatable {
     func inputs(_ pane: InspectorPane) -> [RemoteValue] {
         switch pane {
         case .changes: return [changes]
-        case .team: return [team, todos, blackboard, .array(models), .bool(editable), .bool(extended), .bool(connected)]
+        case .team: return [team, todos, blackboard, teamTasks, onBoard.map(RemoteValue.bool) ?? .null, .array(models), .bool(editable),
+                            .bool(extended), .bool(connected)]
         case .processes: return [processes, team, .array(models)]
         case .side, .browser: return []
         }
@@ -123,6 +130,15 @@ struct InspectorState: Equatable {
     func brand(_ route: String, label: String? = nil) -> Presentation {
         let named = models.first { $0["route"].text == route }?["label"].text
         return Branding.presentation(route: route, label: label ?? named ?? self.label, models: models)
+    }
+
+    /// The Team task board as the board's lanes draw it: this chat as a
+    /// Team, with the panel's members and rows. Nil without one.
+    var taskTeam: RemoteBoardTeam? {
+        guard let board = RemoteTeamTasks(teamTasks), board.enabled || !board.tasks.isEmpty else { return nil }
+        // Core's board Team, made from the panel's own members and rows: one row shape serves both.
+        return RemoteBoardTeam(.object(["chat": .string(chatID), "title": .string(label), "enabled": .bool(board.enabled),
+                                  "members": teamTasks["members"], "tasks": teamTasks["tasks"]]))
     }
 
     /// A member's look, from its route or, before it has run, its choice.
@@ -145,6 +161,19 @@ final class InspectorView: FillView {
     var onEditTeam: ((NSView) -> Void)?
     /// Stop Team in the Team section: stops the chat's run, every member's.
     var onStopTeam: (() -> Void)?
+    /// "+ Task" on the Team's Unassigned card, from that button.
+    var onAddTeamTask: ((NSView) -> Void)?
+    /// A Team task moved to another member ("" unassigns), from its menu.
+    var onMoveTeamTask: ((RemoteTaskItem, String) -> Void)?
+    /// A held task taken back to the Inbox or deleted: a board command.
+    var onTasksCommand: ((RemoteCommand) -> Void)?
+    /// A Team task's status set, or context pinned to it.
+    var onTeamTaskStatus: ((RemoteTaskItem, String) -> Void)?
+    var onPinTeamTask: ((RemoteTaskItem, TaskPin) -> Void)?
+    /// A held task's words, to edit in the task sheet.
+    var onEditHeldTask: ((RemoteTaskItem) -> Void)?
+    /// Show on Tasks Board (true) or Remove from Board (false), for this chat.
+    var onBoardChange: ((Bool) -> Void)?
     private(set) var pane = InspectorPane.changes
 
     private let tabs = InspectorTabs()
@@ -509,6 +538,7 @@ final class InspectorView: FillView {
             stop = button
         }
         guard header(.team, trailing: stop) else { return }
+        boardLine()
         guard !members.isEmpty else {
             add(text("Add members with Edit, or from the model chip in the composer.", Theme.font(11.5), Theme.secondaryInk), gap: 10)
             return
@@ -522,16 +552,71 @@ final class InspectorView: FillView {
         }
         let control = state.connected && state.ready && state.team["enabled"].flag
         let needsInput = members.contains { $0["status"].text == "needs_input" }
+        // The Team's task board, as the Mac's inspector: Unassigned first,
+        // then each member's tasks under its card.
+        let tasks = state.taskTeam
+        if let tasks { add(taskLane(.unassigned, tasks), gap: 10) }
+        defer {
+            if tasks != nil, RemoteTeamTasks(state.teamTasks)?.truncated == true {
+                add(text(TasksBoardView.truncatedNote, Theme.font(11), Theme.tertiaryInk), gap: 10)
+            }
+        }
         for member in members {
             add(MemberCard(member, brand: state.brand(member: member), width: width, canControl: control, needsInput: needsInput) { [weak self] start in
                 self?.onControl?(start ? "team_member_start" : "team_member_stop", ["member": member["id"]])
             }, gap: 8)
+            if let tasks, let seat = tasks.members.first(where: { $0.id == member["id"].text }),
+               TaskLane.height(.member(seat), team: tasks, width: width, bare: true) > 0 {
+                add(taskLane(.member(seat), tasks), gap: 6)
+            }
         }
         if ["stopped", "interrupted", "error", "limit_reached"].contains(state.team["status"].text), state.connected {
             let resume = PillButton("Resume Team", target: self, action: #selector(resumeTeam(_:)))
             column.add(resume, fill: false)
             if let last = column.arrangedSubviews.dropLast().last { column.setCustomSpacing(12, after: last) }
         }
+    }
+
+    /// Whether the chat is on the Tasks board, and the way on or off it.
+    private func boardLine() {
+        guard let onBoard = state.onBoard, state.connected else { return }
+        let words = Make.label(onBoard ? "On the Tasks board." : "Not on the Tasks board.", Theme.font(11.5), Theme.secondaryInk)
+        let button = TextButton(onBoard ? "Remove from Board" : "Show on Tasks Board", symbol: onBoard ? nil : "plus", inset: 6,
+                                target: self, action: #selector(boardPressed(_:)))
+        button.toolTip = onBoard ? "The chat and its tasks stay as they are." : "The board runs this chat's Team when it has tasks, within its limit."
+        button.identifier = NSUserInterfaceItemIdentifier(onBoard ? "remove" : "add")
+        add(Make.stack(.horizontal, spacing: 6, [words, Make.spacer(), button]), gap: 8)
+    }
+    @objc private func boardPressed(_ sender: NSButton) { onBoardChange?(sender.identifier?.rawValue == "add") }
+
+    /// One of the Team task board's lanes, sized to the pane's width.
+    private func taskLane(_ kind: TaskLane.Kind, _ team: RemoteBoardTeam) -> TaskLane {
+        let bare = kind != .unassigned
+        let lane = TaskLane(kind, team: team, models: state.models, bare: bare)
+        lane.translatesAutoresizingMaskIntoConstraints = false
+        lane.heightAnchor.constraint(equalToConstant: TaskLane.height(kind, team: team, width: width, bare: bare)).isActive = true
+        let live = state.connected && state.ready
+        lane.onAddTask = { [weak self, weak lane] in if live, let lane { self?.onAddTeamTask?(lane.addButton) } }
+        lane.onAssign = { [weak self] task, owner in
+            guard live, owner != task.owner else { return }
+            self?.onMoveTeamTask?(task, owner)
+        }
+        lane.onTakeBack = { [weak self] in if live { self?.onTasksCommand?(RemoteTasksCommand.takeBack(task: $0.id, team: team.chat)) } }
+        lane.onDelete = { [weak self] in if live { self?.onTasksCommand?(RemoteTasksCommand.delete(task: $0.id, team: team.chat)) } }
+        lane.onSendNow = { [weak self] in if live { self?.onTasksCommand?(RemoteTasksCommand.sendNow(team: team.chat)) } }
+        lane.onEdit = { [weak self] in if live { self?.onEditHeldTask?($0) } }
+        // Status and pins are this chat's own controls, as on the Mac's inspector.
+        lane.annotates = true
+        lane.pins = TaskPin.choices(blackboard: state.blackboard, todos: state.todos)
+        lane.onStatus = { [weak self] task, status in if live, status != task.status { self?.onTeamTaskStatus?(task, status) } }
+        lane.onPin = { [weak self] task, pin in if live { self?.onPinTeamTask?(task, pin) } }
+        // A task dragged from another lane of this Team moves here.
+        let owner = lane.owner
+        lane.drops.accepts = { drag in live && drag.team == team.chat && drag.owner != owner }
+        lane.drops.onDrop = { [weak self] drag in
+            if let task = team.tasks.first(where: { $0.id == drag.task }) { self?.onMoveTeamTask?(task, owner) }
+        }
+        return lane
     }
 
     @objc private func resumeTeam(_ sender: Any?) { onControl?("team_resume", [:]) }

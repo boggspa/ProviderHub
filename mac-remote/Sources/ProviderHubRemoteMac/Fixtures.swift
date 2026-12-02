@@ -343,6 +343,131 @@ enum Fixtures {
                 files: [["id": "f1", "name": "importer-notes.md", "kind": "file", "size": 2048]], now: now)]
     }
 
+    // MARK: Tasks
+
+    static func hex(_ pair: String) -> String { String(repeating: pair, count: 16) }
+    static let kamino = team
+    static let release = hex("70"), gateway = hex("71"), parity = hex("72"), water = hex("73"), docs = hex("74")
+    /// The Inbox task the `tasks-task` sheet edits.
+    static let seamTask = hex("e1")
+
+    private static func seat(_ id: String, _ name: String, _ route: String, _ status: String, failure: String = "") -> [String: Any] {
+        ["id": id, "name": name, "choice": route + "|", "route": route, "status": status, "failure": failure]
+    }
+    private static func row(_ id: String, _ title: String, owner: String = "", ownerName: String = "", status: String = "pending",
+                            delivery: Any = "sent", detail: String = "", references: [[String: Any]] = [], updated: Double, pins: Int? = nil) -> [String: Any] {
+        var row: [String: Any] = ["id": id, "title": title, "owner": owner, "ownerName": ownerName, "status": status, "source": "user",
+                                  "delivery": delivery, "detail": detail, "references": references, "updated": updated]
+        if let pins { row["pins"] = pins }
+        if status == "completed" { row["completedAt"] = updated }
+        return row
+    }
+    private static func folder(_ path: String) -> [String: Any] { ["path": path, "name": (path as NSString).lastPathComponent] }
+
+    /// The board as the Tasks agent's mocks draw it: a Team waiting on an
+    /// approval, one failed, two working, one queued behind the limit of
+    /// three, one done; four tasks in the Inbox.
+    static func board(now: Date = Date()) -> [String: Any] {
+        let t = now.timeIntervalSince1970
+        let sol = "codex/gpt-6.1-sol", opus = "claude/opus", medium = "mistral/mistral-medium"
+        func team(_ chat: String, _ title: String, _ state: String, folders: [String], mode: String = "manual", members: [[String: Any]],
+                  tasks: [[String: Any]], approval: Any = NSNull(), failure: String = "", wait: String = "", updated: Double) -> [String: Any] {
+            ["chat": chat, "title": title, "state": state, "waitReason": wait, "failure": failure, "approvalMode": mode, "mode": "task",
+             "enabled": true, "busy": state == "working", "held": tasks.filter { $0["delivery"] as? String == "held" }.count,
+             "folders": folders.map(folder), "members": members, "approval": approval, "counts": [String: Any](), "tasks": tasks, "updated": updated]
+        }
+        let release = team(Self.release, "Release 0.5.72", "needsApproval", folders: [hubWorkspace],
+            members: [seat("r1", "Opus", opus, "needs_input"), seat("r2", "Sol", sol, "queued")],
+            tasks: [row(hex("a1"), "Notarise and staple the build", owner: "r1", ownerName: "Opus", status: "in_progress", updated: t - 120),
+                    row(hex("a2"), "Write the release notes", owner: "r2", ownerName: "Sol", updated: t - 600),
+                    row(hex("a3"), "Bump the version lines", owner: "r1", ownerName: "Opus", status: "completed", updated: t - 1800)],
+            approval: ["id": hex("a9"), "summary": "Run in \(hubWorkspace):\nSource/build.sh --release && xcrun notarytool submit build/ProviderHub.zip --wait",
+                       "detail": "Source/build.sh --release && xcrun notarytool submit build/ProviderHub.zip --wait", "member": "Opus"],
+            updated: t - 60)
+        let gateway = team(Self.gateway, "Gateway keepalives", "failed", folders: [hubWorkspace],
+            members: [seat("g1", "Sol", sol, "error", failure: "The provider refused the request (402): not enough balance."), seat("g2", "Medium", medium, "queued")],
+            tasks: [row(hex("b1"), "Send a comment keepalive every 15 s", owner: "g1", ownerName: "Sol", status: "blocked", updated: t - 900),
+                    row(hex("b2"), "Run Codex's idle watchdog test", owner: "g2", ownerName: "Medium", updated: t - 900)],
+            failure: "The provider refused the request (402): not enough balance.", updated: t - 900)
+        let kamino = team(Self.kamino, "Kamino renderer", "working", folders: [workspace, "/Users/x/Developer/msh-tools"], mode: "accept_edits",
+            members: [seat("m1", "Sol", sol, "working"), seat("m2", "Opus", opus, "working"), seat("m3", "Medium", medium, "queued")],
+            tasks: [row(hex("c1"), "Read the sun direction from the sky file", owner: "m1", ownerName: "Sol", status: "in_progress", detail: "The prototype hard-codes the light. Read it from the sky file, as the original does.", updated: t - 60),
+                    row(hex("c2"), "Review the importer patch", owner: "m2", ownerName: "Opus", status: "in_progress", detail: "Check the quaternion order change against the msh readers.", updated: t - 90),
+                    row(hex("c3"), "Document the msh rotation convention", owner: "m3", ownerName: "Medium", detail: "A short note in msh-tools for whoever touches the importer next.", updated: t - 300),
+                    row(hex("c4"), "Capture Kamino at dusk", detail: "Same camera as the original game's loading screen.", updated: t - 400),
+                    row(hex("c5"), "Check the water shader against −8 m", updated: t - 500),
+                    row(hex("c6"), "Convert quaternions to simd order", owner: "m1", ownerName: "Sol", status: "completed", updated: t - 3000),
+                    row(hex("c7"), "Read the msh placement format", owner: "m1", ownerName: "Sol", status: "completed", updated: t - 3600),
+                    row(hex("c8"), "Review the placement change", owner: "m2", ownerName: "Opus", status: "completed", updated: t - 3300)],
+            updated: t - 60)
+        let parity = team(Self.parity, "Remote client parity", "working", folders: [hubWorkspace], mode: "accept_edits",
+            members: [seat("p1", "Opus", opus, "working"), seat("p2", "Sol", sol, "queued")],
+            tasks: [row(hex("d1"), "Match the Team pane on the 2008 MacBook Pro", owner: "p1", ownerName: "Opus", status: "in_progress", updated: t - 180),
+                    row(hex("d2"), "Check Big Sur's text rendering in the transcript", delivery: "held", updated: t - 200),
+                    row(hex("d3"), "Port the glass header", owner: "p2", ownerName: "Sol", status: "completed", updated: t - 4000),
+                    row(hex("d4"), "Give the rail the Mac's rows", owner: "p2", ownerName: "Sol", updated: t - 4100)],
+            updated: t - 180)
+        let water = team(Self.water, "Water shader", "queued", folders: [workspace],
+            members: [seat("w1", "Medium", medium, "queued")],
+            tasks: [row(hex("e2"), "Match the water tint to the reference", owner: "w1", ownerName: "Medium", delivery: "held", updated: t - 700),
+                    row(hex("e3"), "Add foam where the platforms meet the water", delivery: "held", updated: t - 700)],
+            wait: "The board starts up to 3 Teams at once.", updated: t - 700)
+        let docs = team(Self.docs, "Docs sweep", "idle", folders: [hubWorkspace],
+            members: [seat("s1", "Medium", medium, "done"), seat("s2", "Sol", sol, "done")],
+            tasks: [row(hex("f1"), "Refresh the quick-start screenshots", owner: "s1", ownerName: "Medium", status: "completed", updated: t - 7200),
+                    row(hex("f2"), "Check every link on providerhub.dev", owner: "s2", ownerName: "Sol", status: "completed", updated: t - 7000)],
+            updated: t - 7000)
+        func inbox(_ id: String, _ title: String, _ detail: String, _ path: String?, _ references: [[String: Any]], _ age: Double) -> [String: Any] {
+            ["id": id, "title": title, "detail": detail, "workspace": path.map(folder) ?? NSNull(), "references": references, "updated": t - age]
+        }
+        return ["version": 1, "limit": 3, "ceiling": 16, "running": 3, "archived": 37,
+                "inbox": [inbox(seamTask, "Fix the seam where the sky dome meets the horizon",
+                                "On Kamino a thin bright line shows where the sky dome meets the water, most visible at dusk. The first screenshot is the original game, the second our build. Match the original: no line, and the haze blends into the water.",
+                                workspace, [["id": hex("01"), "kind": "image", "name": "kamino-original.png", "size": 412_000],
+                                            ["id": hex("02"), "kind": "image", "name": "kamino-build.png", "size": 398_000],
+                                            ["id": hex("03"), "kind": "link", "name": "Sky dome horizon band", "url": "https://github.com/example/msh-tools/issues/41"]], 58 * 60),
+                          inbox(hex("e4"), "Profile transcript scrolling on the 2008 MacBook Pro", "", hubWorkspace,
+                                [["id": hex("04"), "kind": "link", "name": "Instruments trace", "url": "https://example.com/trace"]], 3 * 3600),
+                          inbox(hex("e5"), "Add Kimi K3 to the Claude CLI catalogue", "", hubWorkspace, [], 26 * 3600),
+                          inbox(hex("e6"), "Write the Tasks tab announcement", "", nil, [], 2 * 86400 + 600)],
+                "teams": [release, gateway, kamino, parity, water, docs], "request": NSNull(), "created": NSNull()]
+    }
+
+    /// The archive as `remote_tasks_archive` answers: finished tasks, newest first.
+    static func archive(now: Date = Date()) -> [[String: Any]] {
+        let t = now.timeIntervalSince1970
+        func row(_ id: String, _ chat: String, _ team: String, _ title: String, _ owner: String, _ ago: Double, detail: String = "") -> [String: Any] {
+            ["id": hex(id), "chat": chat, "team": team, "title": title, "detail": detail, "owner": "", "ownerName": owner, "source": "user",
+             "completedAt": t - ago]
+        }
+        return [row("f2", docs, "Docs sweep", "Check every link on providerhub.dev", "Sol", 2 * 3600),
+                row("f1", docs, "Docs sweep", "Refresh the quick-start screenshots", "Medium", 2 * 3600 + 400,
+                    detail: "Light and dark, at 1440 by 900, from the current build."),
+                row("c6", kamino, "Kamino renderer", "Convert quaternions to simd order", "Sol", 26 * 3600),
+                row("d3", parity, "Remote client parity", "Port the glass header", "Sol", 3 * 86400),
+                row("a3", release, "Release 0.5.72", "Bump the version lines", "Opus", 4 * 86400)]
+    }
+
+    /// The archive's rows as Core reads them.
+    static func archiveRows(now: Date = Date()) -> [RemoteArchivedTask] {
+        let data = (try? JSONSerialization.data(withJSONObject: ["rows": archive(now: now)])) ?? Data()
+        return RemoteArchivedTask.rows((try? JSONDecoder().decode(RemoteValue.self, from: data)) ?? .null)
+    }
+
+    /// The Team chat's own task board, as `remote_inspect` sends it to a Mac
+    /// with Tasks: the board's Kamino rows with their details.
+    static func teamTasks(now: Date = Date()) -> [String: Any] {
+        let kamino = (board(now: now)["teams"] as? [[String: Any]])?.first { $0["chat"] as? String == team } ?? [:]
+        var rows = kamino["tasks"] as? [[String: Any]] ?? []
+        if let index = rows.firstIndex(where: { $0["id"] as? String == hex("c4") }) {
+            rows[index]["detail"] = "Same camera as the original's loading screen, so the two line up."
+            rows[index]["references"] = [["id": hex("05"), "kind": "image", "name": "loading-screen.png", "size": 220_000]]
+        }
+        if let index = rows.firstIndex(where: { $0["id"] as? String == hex("c1") }) { rows[index]["pins"] = 2 }
+        return ["version": 1, "enabled": true, "onBoard": true, "held": 0, "counts": [String: Any](),
+                "members": (kamino["members"] as? [[String: Any]] ?? []).map { $0.filter { $0.key != "failure" } }, "tasks": rows]
+    }
+
     /// What `sched-later` has in the composer.
     static let laterDraft = "Check whether the sun direction survived the importer change."
 
@@ -365,6 +490,17 @@ enum Fixtures {
                                                                                             "minutes": 60, "tokens": 4_000_000])])]
         case "sched-one", "sched-later": return [snapshot(solo, busy: false, extra: ["scheduled": [three()[0]]])]
         case "sched-three", "sched-list": return [snapshot(solo, busy: true, extra: ["scheduled": three()])]
+        case "tasks", "tasks-expanded", "tasks-task", "tasks-new-team", "tasks-team-pane", "tasks-archive", "tasks-held":
+            // A Mac with Tasks (extension 7): the board, and the Team chat's task board.
+            return [snapshot(team, busy: true, extra: ["extensionVersion": 7, "tasks": board(), "teamTasks": teamTasks()])]
+        case "tasks-truncated":
+            // The Kamino Team's lists cut to fit the frame, as the Mac marks them.
+            var cut = board()
+            var teams = cut["teams"] as? [[String: Any]] ?? []
+            if let index = teams.firstIndex(where: { $0["chat"] as? String == kamino }) { teams[index]["truncated"] = true }
+            cut["teams"] = teams
+            cut["truncated"] = true
+            return [snapshot(team, busy: true, extra: ["extensionVersion": 7, "tasks": cut, "teamTasks": teamTasks()])]
         case "context":
             // The chat once the Mac sends its token use, which hosts so far
             // do not: the ring before the turn time, as the Mac draws it.
@@ -398,6 +534,8 @@ final class DemoHost: RemoteTransport {
     private var banked: [String: [[String: Any]]] = [:]
     /// Teams configured from here, by chat, over the fixtures' own.
     private var teams: [String: [String: Any]] = [:]
+    /// The Tasks board, changed by what the remote asks of it.
+    private var board = Fixtures.board()
 
     init() {
         for chat in [Fixtures.solo, Fixtures.team, Fixtures.idle, Fixtures.other] { entries[chat] = Fixtures.entries(chat) }
@@ -421,6 +559,7 @@ final class DemoHost: RemoteTransport {
                                      approvalMode: setting?.mode ?? (chat == Fixtures.idle ? "accept_edits" : "manual"))
         panels["scheduled"] = banked[chat] ?? []
         if let team = teams[chat] { panels["team"] = team }
+        panels["teamTasks"] = teamTasks(chat)
         return panels
     }
 
@@ -439,8 +578,9 @@ final class DemoHost: RemoteTransport {
     private func chats() -> [[String: Any]] { Fixtures.chats(approval: approval != nil, busy: busy) }
 
     private func sendSnapshot() {
-        var controls: [String: Any] = ["version": 1, "extensionVersion": 6, "models": Fixtures.models,
-                                       "options": ["version": 2, "workspaces": [["path": Fixtures.workspace, "name": "BF2-Rework"]]]]
+        var controls: [String: Any] = ["version": 1, "extensionVersion": 7, "models": Fixtures.models,
+                                       "options": ["version": 2, "workspaces": [["path": Fixtures.workspace, "name": "BF2-Rework"],
+                                                                                ["path": Fixtures.hubWorkspace, "name": "Provider Hub"]]]]
         for (key, value) in panels(selected) where key != "blackboard" { controls[key] = value }
         var params: [String: Any] = ["cursor": cursor, "chats": chats(),
             "selected": ["id": selected, "busy": busy.contains(selected), "status": busy.contains(selected) ? "Running" : "Ready",
@@ -506,8 +646,19 @@ final class DemoHost: RemoteTransport {
         let arguments = command.arguments ?? [:]
         switch command.action {
         case "remote_inspect":
-            for panel in ["configuration", "team", "todos", "activity", "scheduled"] { control(panel, chat) }
+            for panel in ["configuration", "team", "todos", "activity", "scheduled", "teamTasks"] { control(panel, chat) }
             ack(command)
+        case "team_task_user":
+            ack(command, error: teamTaskUser(chat, arguments))
+            control("teamTasks", chat)
+            sendBoard()
+        default:
+            if !tasksAction(command, arguments) { perform2(command, chat: chat, arguments: arguments) }
+        }
+    }
+
+    private func perform2(_ command: RemoteCommand, chat: String, arguments: [String: RemoteValue]) {
+        switch command.action {
         case "remote_schedule":
             let item: [String: Any] = ["id": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
                 "text": arguments["text"]?.text ?? "", "due": arguments["due"]?.number ?? Date().timeIntervalSince1970,
@@ -587,6 +738,197 @@ final class DemoHost: RemoteTransport {
         case "remote_create": ack(command, error: "The demo host has no workspaces to create a chat in.")
         default: ack(command)
         }
+    }
+
+    // MARK: Tasks
+
+    private var teamRows: [[String: Any]] {
+        get { board["teams"] as? [[String: Any]] ?? [] }
+        set { board["teams"] = newValue }
+    }
+    private var inboxRows: [[String: Any]] {
+        get { board["inbox"] as? [[String: Any]] ?? [] }
+        set { board["inbox"] = newValue }
+    }
+
+    private func sendBoard() {
+        cursor += 1
+        onMessage?(["method": "session.delta", "params": ["cursor": cursor, "event": ["event": "control", "chat": NSNull(), "panel": "tasks",
+                                                                                     "value": board, "notice": ""]]])
+    }
+
+    /// A chat's Team task board: the board's rows for a Team on it.
+    private func teamTasks(_ chat: String) -> Any {
+        guard let team = teamRows.first(where: { $0["chat"] as? String == chat }) else { return NSNull() }
+        return ["version": 1, "enabled": true, "onBoard": true, "held": team["held"] ?? 0, "counts": [String: Any](),
+                "members": team["members"] ?? [Any](), "tasks": team["tasks"] ?? [Any]()]
+    }
+
+    private func newID() -> String { counter += 1; return String(format: "%032x", counter) }
+
+    /// Changes one Team's task rows; the refusal, or nil.
+    private func editTasks(_ chat: String, _ change: (inout [[String: Any]], [[String: Any]]) -> String?) -> String? {
+        guard let index = teamRows.firstIndex(where: { $0["chat"] as? String == chat }) else { return "Choose a Team on the board." }
+        var rows = teamRows
+        var tasks = rows[index]["tasks"] as? [[String: Any]] ?? []
+        if let refusal = change(&tasks, rows[index]["members"] as? [[String: Any]] ?? []) { return refusal }
+        rows[index]["tasks"] = tasks
+        rows[index]["updated"] = Date().timeIntervalSince1970
+        teamRows = rows
+        return nil
+    }
+
+    private func teamTaskUser(_ chat: String, _ arguments: [String: RemoteValue]) -> String? {
+        editTasks(chat) { tasks, members in
+            if let title = arguments["title"]?.text, arguments["task"] == nil {
+                tasks.append(["id": newID(), "title": title, "owner": "", "ownerName": "", "status": "pending", "source": "user",
+                              "delivery": NSNull(), "detail": "", "references": [Any](), "updated": Date().timeIntervalSince1970])
+                return nil
+            }
+            guard let index = tasks.firstIndex(where: { $0["id"] as? String == arguments["task"]?.text }) else { return "That task is no longer on this Team." }
+            guard (tasks[index]["owner"] as? String ?? "") == arguments["expectedOwner"]?.text ?? "" else { return "Someone else moved that task first." }
+            if let owner = arguments["owner"]?.text {
+                tasks[index]["owner"] = owner
+                tasks[index]["ownerName"] = members.first { $0["id"] as? String == owner }?["name"] as? String ?? ""
+            }
+            if let state = arguments["status"]?.text { tasks[index]["status"] = state }
+            if arguments["pin"] != nil { tasks[index]["pins"] = (tasks[index]["pins"] as? Int ?? 0) + 1 }
+            return nil
+        }
+    }
+
+    /// The board's actions; false for any other control.
+    private func tasksAction(_ command: RemoteCommand, _ arguments: [String: RemoteValue]) -> Bool {
+        let now = Date().timeIntervalSince1970
+        var refusal: String?
+        var result: [String: Any] = [:]
+        switch command.action {
+        case "remote_tasks": result = ["version": 1]
+        case "task_upload_begin": result = ["offset": 0]
+        case "task_upload_chunk":
+            let data = Data(base64Encoded: arguments["data"]?.text ?? "") ?? Data()
+            result = ["offset": (arguments["offset"]?.int ?? 0) + data.count]
+        case "task_upload_finish", "task_upload_drop": break
+        case "task_create":
+            let id = newID()
+            let references: [[String: Any]] = (arguments["uploads"]?.rows ?? []).enumerated().map { ["id": $1.text, "kind": "image", "name": "Screenshot \($0 + 1)"] }
+                + (arguments["links"]?.rows ?? []).map { ["id": newID(), "kind": "link", "name": $0["name"].text, "url": $0["url"].text] }
+            let path = arguments["workspace"]?.text ?? ""
+            var row: [String: Any] = ["id": id, "title": arguments["title"]?.text ?? "", "detail": arguments["detail"]?.text ?? "",
+                                      "references": references, "updated": now]
+            if let team = arguments["team"]?.text, !team.isEmpty {
+                let owner = arguments["owner"]?.text ?? ""
+                refusal = editTasks(team) { tasks, members in
+                    row["owner"] = owner
+                    row["ownerName"] = members.first { $0["id"] as? String == owner }?["name"] as? String ?? ""
+                    row["status"] = "pending"; row["source"] = "user"; row["delivery"] = "held"
+                    tasks.append(row)
+                    return nil
+                }
+            } else {
+                row["workspace"] = path.isEmpty ? NSNull() : ["path": path, "name": (path as NSString).lastPathComponent]
+                inboxRows.insert(row, at: 0)
+            }
+            result = ["task": id]
+        case "task_update" where !(arguments["team"]?.text ?? "").isEmpty:
+            refusal = editTasks(arguments["team"]?.text ?? "") { tasks, _ in
+                guard let index = tasks.firstIndex(where: { $0["id"] as? String == arguments["task"]?.text }),
+                      tasks[index]["delivery"] as? String == "held" else { return "That task has already gone to the Team." }
+                if let title = arguments["title"]?.text { tasks[index]["title"] = title }
+                if let detail = arguments["detail"]?.text { tasks[index]["detail"] = detail }
+                tasks[index]["updated"] = now
+                return nil
+            }
+        case "task_update":
+            if let index = inboxRows.firstIndex(where: { $0["id"] as? String == arguments["task"]?.text }) {
+                var rows = inboxRows
+                rows[index]["title"] = arguments["title"]?.text ?? ""
+                rows[index]["detail"] = arguments["detail"]?.text ?? ""
+                rows[index]["updated"] = now
+                inboxRows = rows
+            } else { refusal = "This task is no longer in the Inbox." }
+        case "task_give":
+            if let index = inboxRows.firstIndex(where: { $0["id"] as? String == arguments["task"]?.text }) {
+                var row = inboxRows[index]
+                let owner = arguments["owner"]?.text ?? ""
+                refusal = editTasks(arguments["team"]?.text ?? "") { tasks, members in
+                    row["owner"] = owner
+                    row["ownerName"] = members.first { $0["id"] as? String == owner }?["name"] as? String ?? ""
+                    row["status"] = "pending"; row["source"] = "user"; row["delivery"] = "held"; row["updated"] = now
+                    row.removeValue(forKey: "workspace")
+                    tasks.append(row)
+                    return nil
+                }
+                if refusal == nil { inboxRows.remove(at: index) }
+            } else { refusal = "This task is no longer in the Inbox." }
+        case "task_take_back":
+            var taken: [String: Any]?
+            refusal = editTasks(arguments["team"]?.text ?? "") { tasks, _ in
+                guard let index = tasks.firstIndex(where: { $0["id"] as? String == arguments["task"]?.text }),
+                      tasks[index]["delivery"] as? String == "held" else { return "That task has already gone to the Team." }
+                taken = tasks.remove(at: index)
+                return nil
+            }
+            if var row = taken {
+                row["workspace"] = ["path": Fixtures.workspace, "name": "BF2-Rework"]
+                row["updated"] = now
+                inboxRows.insert(row, at: 0)
+            }
+        case "task_delete":
+            if let team = arguments["team"]?.text, !team.isEmpty {
+                refusal = editTasks(team) { tasks, _ in tasks.removeAll { $0["id"] as? String == arguments["task"]?.text }; return nil }
+            } else {
+                inboxRows.removeAll { $0["id"] as? String == arguments["task"]?.text }
+            }
+        case "task_assign":
+            refusal = teamTaskUser(arguments["team"]?.text ?? "", arguments)
+        case "board_limit":
+            board["limit"] = arguments["limit"].flatMap { $0 == .null ? nil : $0.int } ?? NSNull()
+        case "board_approve":
+            var rows = teamRows
+            if let index = rows.firstIndex(where: { $0["chat"] as? String == arguments["team"]?.text }), rows[index]["approval"] is [String: Any] {
+                rows[index]["approval"] = NSNull()
+                rows[index]["state"] = "working"
+                teamRows = rows
+                result = ["allow": arguments["allow"]?.flag ?? false]
+            } else { refusal = "That approval was already answered." }
+        case "team_create":
+            let chat = newID()
+            let members: [[String: Any]] = (arguments["members"]?.rows ?? []).enumerated().map { index, row in
+                let model = Fixtures.models.first { $0["id"] as? String == row["choice"].text }
+                return ["id": "n\(index + 1)", "name": row["name"].text, "choice": row["choice"].text,
+                        "route": model?["route"] as? String ?? "", "status": "", "failure": ""]
+            }
+            let folders: [[String: Any]] = (arguments["folders"]?.rows ?? []).map { ["path": $0.text, "name": ($0.text as NSString).lastPathComponent] }
+            teamRows.append(["chat": chat, "title": arguments["name"]?.text ?? "", "state": "idle", "waitReason": "", "failure": "",
+                             "approvalMode": arguments["approvalMode"]?.text ?? "manual", "mode": "task", "enabled": true, "busy": false, "held": 0,
+                             "folders": folders, "members": members, "approval": NSNull(), "counts": [String: Any](), "tasks": [Any](), "updated": now])
+            result = ["chat": chat]
+        case "task_send_now":
+            refusal = editTasks(arguments["team"]?.text ?? "") { tasks, _ in
+                for index in tasks.indices where tasks[index]["delivery"] as? String == "held" { tasks[index]["delivery"] = "sent" }
+                return nil
+            }
+        case "board_remove":
+            teamRows.removeAll { $0["chat"] as? String == arguments["team"]?.text }
+        case "board_add":
+            let chat = arguments["team"]?.text ?? ""
+            if !teamRows.contains(where: { $0["chat"] as? String == chat }), let row = chats().first(where: { $0["id"] as? String == chat }) {
+                let route = row["route"] as? String ?? ""
+                teamRows.append(["chat": chat, "title": row["title"] ?? "", "state": "idle", "waitReason": "", "failure": "",
+                                 "approvalMode": row["approvalMode"] ?? "manual", "mode": "task", "enabled": true, "busy": false, "held": 0,
+                                 "folders": [["path": row["workspace"] ?? "", "name": ((row["workspace"] as? String ?? "") as NSString).lastPathComponent]],
+                                 "members": [["id": "b1", "name": row["modelLabel"] ?? "", "choice": route + "|", "route": route, "status": "", "failure": ""]],
+                                 "approval": NSNull(), "counts": [String: Any](), "tasks": [Any](), "updated": now])
+            }
+        case "remote_tasks_archive": result = ["rows": Fixtures.archive()]
+        default: return false
+        }
+        ack(command, result: result, error: refusal)
+        let action = command.action ?? ""
+        if !action.hasPrefix("task_upload") { sendBoard() }
+        if action != "remote_tasks", !action.hasPrefix("task_upload") { control("teamTasks", selected) }
+        return true
     }
 
     private func append(_ chat: String, _ row: [String: Any]) {

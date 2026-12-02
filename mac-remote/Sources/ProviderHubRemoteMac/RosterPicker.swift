@@ -13,6 +13,9 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
     var onClose: (() -> Void)?
     /// A modal prompt is up: the popover must not close under it.
     var onModal: ((Bool) -> Void)?
+    /// The button's word when the picker serves a sheet of its own (New
+    /// Team's "Create Team"); nil uses the roster's own.
+    var commitTitle: String?
 
     static let size = NSSize(width: 540, height: 592)
 
@@ -149,7 +152,7 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         status.stringValue = state.text
         status.textColor = state.warning ? Theme.failure : Theme.secondaryInk
         status.toolTip = state.text
-        commitButton.title = ChatRoster.commitTitle(seats, roster: roster)
+        commitButton.title = commitTitle ?? ChatRoster.commitTitle(seats, roster: roster)
         commitButton.tint = choices.first { $0.id == seat?.choice }?.presentation(models: models).accent ?? Theme.approvalManual
         commitButton.isEnabled = !disabled && problem == nil && !blocked && !pending
         spinner.isSpinning = pending
@@ -534,7 +537,12 @@ final class TextButton: NSButton {
                                                        .foregroundColor: Theme.secondaryInk.withAlphaComponent(isEnabled ? 0.6 : 0.25)])
     }
     override var intrinsicContentSize: NSSize {
-        NSSize(width: ceil(text.size().width) + inset * 2 + (symbol == nil ? 0 : 14), height: font.map { $0.pointSize < 12 ? 22 : 26 } ?? 26)
+        NSSize(width: ceil(text.size().width) + inset * 2 + symbolStep, height: font.map { $0.pointSize < 12 ? 22 : 26 } ?? 26)
+    }
+    /// The symbol and its gap: 14 points, more for a wide glyph such as a folder.
+    private var symbolStep: CGFloat {
+        guard let symbol else { return 0 }
+        return max(14, ceil(Symbols.tinted(symbol, size: 11, weight: .semibold, color: Theme.secondaryInk).size.width) + 4)
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -557,7 +565,7 @@ final class TextButton: NSButton {
             let image = Symbols.tinted(symbol, size: 11, weight: .semibold, color: Theme.secondaryInk)
             image.draw(in: NSRect(x: x, y: bounds.midY - image.size.height / 2, width: image.size.width, height: image.size.height),
                        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-            x += 14
+            x += symbolStep
         }
         let string = text
         string.draw(at: NSPoint(x: x, y: bounds.midY - string.size().height / 2))

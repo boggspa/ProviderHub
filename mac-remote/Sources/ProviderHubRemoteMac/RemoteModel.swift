@@ -76,6 +76,10 @@ public final class RemoteModel {
     private var lastAttempt = Date.distantPast
     /// The Mac's workspaces and model catalogue are asked for once per connection.
     private var optionsRequested = false
+    /// The Tasks board as the Mac last sent it (the global `tasks` panel). Kept
+    /// here, since the store drops chat-less panels it does not know when
+    /// another chat is selected.
+    private(set) var tasksPanel: RemoteValue = .null
 
     static let pairingKey = "remote-bootstrap", connectedKey = "remote-reached"
 
@@ -138,7 +142,7 @@ public final class RemoteModel {
     public var members: [RemoteValue] { team["members"].rows }
     public var models: [RemoteValue] { fullModelCatalogue.isEmpty ? store.controls["models"]?.rows ?? [] : fullModelCatalogue }
     public var workspaces: [RemoteValue] { store.controls["options"]?["workspaces"].rows ?? [] }
-    private var extensionVersion: Int { store.controls["extensionVersion"]?.int ?? 0 }
+    var extensionVersion: Int { store.controls["extensionVersion"]?.int ?? 0 }
     public var controlSurfaceAvailable: Bool { (store.controls["version"]?.int ?? 0) >= 1 }
     /// Older messages, attachments, new chats and the Blackboard.
     public var extendedControlsAvailable: Bool { extensionVersion >= 2 }
@@ -360,6 +364,7 @@ public final class RemoteModel {
     public func receive(_ message: [String: Any]) {
         do {
             try store.receive(message)
+            if let tasks = store.controls["tasks"], tasks != .null, tasks != tasksPanel { tasksPanel = tasks }
             let method = message["method"] as? String
             let params = message["params"] as? [String: Any]
             if method == "session.ack", let params, let id = params["requestId"] as? String {
@@ -390,6 +395,8 @@ public final class RemoteModel {
                     optionsRequested = true
                     refreshOptions()
                 }
+                // The board is global: asked for once a session, then kept current by the Mac.
+                if tasksAvailable { refreshTasks() }
             } else if method == "session.delta", let event = params?["event"] as? [String: Any],
                       ["selected", "snapshot"].contains(event["event"] as? String ?? ""), let next = store.selectedID {
                 if selectedChatID == nil || !store.chats.contains(where: { $0.id == selectedChatID }) { selectedChatID = next }
@@ -506,12 +513,19 @@ public final class RemoteModel {
     /// A control whose acknowledgement matters. `completion` runs once, on the
     /// main thread: with the Mac's result, its refusal, or after thirty
     /// seconds of silence.
-    public func performControl(_ action: String, _ arguments: [String: RemoteValue] = [:], chat: String? = nil,
+    /// `global` sends no chat, for the Tasks board's controls (PLAN.md §15.7).
+    public func performControl(_ action: String, _ arguments: [String: RemoteValue] = [:], chat: String? = nil, global: Bool = false,
                                completion: @escaping (Result<RemoteValue, RemoteFailure>) -> Void) {
-        guard isConnected else { completion(.failure(RemoteFailure("Reconnect to your Mac first"))); return }
-        let id = UUID().uuidString
-        var command = RemoteCommand(method: "chat.control", requestId: id, chat: chat ?? selectedChatID)
+        var command = RemoteCommand(method: "chat.control", requestId: UUID().uuidString, chat: global ? nil : chat ?? selectedChatID)
         command.action = action; command.arguments = arguments
+        perform(command, completion: completion)
+    }
+
+    /// Sends a command built elsewhere (Core's `RemoteTasksCommand`) and runs
+    /// `completion` once, with the Mac's acknowledgement or a timeout.
+    func perform(_ command: RemoteCommand, completion: @escaping (Result<RemoteValue, RemoteFailure>) -> Void) {
+        guard isConnected else { completion(.failure(RemoteFailure("Reconnect to your Mac first"))); return }
+        let id = command.requestId
         pendingControls[id] = completion
         transport.send(command)
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
@@ -631,11 +645,14 @@ public final class RemoteModel {
     /// The companion's upload protocol: announce the file with its size and
     /// SHA-256, send it in 18 KiB chunks from wherever the Mac says it has
     /// got to, then finish. The Mac verifies the digest.
-    private func upload(_ file: DraftAttachment, chat: String, completion: @escaping (Result<String, RemoteFailure>) -> Void) {
+    /// `chat` nil with the `task_upload` prefix stages a file for a task
+    /// instead of a chat's message, with the same chunks.
+    func upload(_ file: DraftAttachment, chat: String?, prefix: String = "remote_upload", completion: @escaping (Result<String, RemoteFailure>) -> Void) {
+        let global = chat == nil
         let digest = SHA256.hash(data: file.data).map { String(format: "%02x", $0) }.joined()
         func chunk(_ offset: Int) {
             guard offset < file.data.count else {
-                performControl("remote_upload_finish", ["upload": .string(file.id)], chat: chat) { result in
+                performControl(prefix + "_finish", ["upload": .string(file.id)], chat: chat, global: global) { result in
                     completion(result.map { _ in file.id })
                 }
                 return
@@ -643,8 +660,8 @@ public final class RemoteModel {
             let end = min(file.data.count, offset + 18 * 1024)
             uploadProgress = "Uploading \(file.name) · \(offset * 100 / file.data.count)%"
             changed()
-            performControl("remote_upload_chunk", ["upload": .string(file.id), "offset": .number(Double(offset)),
-                "data": .string(file.data.subdata(in: offset..<end).base64EncodedString())], chat: chat) { result in
+            performControl(prefix + "_chunk", ["upload": .string(file.id), "offset": .number(Double(offset)),
+                "data": .string(file.data.subdata(in: offset..<end).base64EncodedString())], chat: chat, global: global) { result in
                 switch result {
                 case .failure(let error): completion(.failure(error))
                 case .success(let reply):
@@ -653,8 +670,8 @@ public final class RemoteModel {
                 }
             }
         }
-        performControl("remote_upload_begin", ["upload": .string(file.id), "name": .string(file.name),
-            "size": .number(Double(file.data.count)), "sha256": .string(digest)], chat: chat) { result in
+        performControl(prefix + "_begin", ["upload": .string(file.id), "name": .string(file.name),
+            "size": .number(Double(file.data.count)), "sha256": .string(digest)], chat: chat, global: global) { result in
             switch result {
             case .failure(let error): completion(.failure(error))
             case .success(let begin):
