@@ -359,6 +359,12 @@ private struct ChatRailRow: View {
                 Divider()
             }
             Button("Rename") { renameText = chat.title; renaming = true }.disabled(model.isActive(chat.id))
+            // The Tasks board shows this chat as a Team; the chat is untouched.
+            if model.isOnBoard(chat.id) {
+                Button("Remove from Tasks board") { model.setOnBoard(chat.id, false) }.disabled(!model.connected)
+            } else {
+                Button("Show on Tasks board") { model.setOnBoard(chat.id, true) }.disabled(!model.connected)
+            }
             Button("Delete…") { delete() }.disabled(model.isActive(chat.id))
         }
     }

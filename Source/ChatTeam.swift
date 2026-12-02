@@ -415,6 +415,18 @@ private struct ChatTeamTaskDetail: View {
                     Text(meta)
                 }.font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
             }
+            // What the user wrote on the Tasks board: the description, then
+            // the screenshots, files and links that went with it.
+            if let detail = task.detail, !detail.isEmpty {
+                ScrollView {
+                    Text(detail).font(.system(size: 11.5)).foregroundStyle(Semantic.ink).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 160)
+            }
+            if !task.referenceList.isEmpty {
+                heading("References")
+                ForEach(task.referenceList) { reference in referenceRow(reference) }
+            }
             HStack {
                 heading("Pinned context")
                 Spacer()
@@ -444,8 +456,30 @@ private struct ChatTeamTaskDetail: View {
         }.padding(14).frame(width: 300, alignment: .leading)
     }
 
+    /// A reference opens where it lives: a link in the browser, a file or
+    /// screenshot in its app.
+    private func referenceRow(_ reference: ChatTeamTask.Reference) -> some View {
+        let link = reference.url.flatMap(URL.init(string:)).flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
+        let file = reference.path.map { URL(fileURLWithPath: $0) }
+        let target = link ?? file
+        return Button { if let target { NSWorkspace.shared.open(target) } } label: {
+            HStack(spacing: 8) {
+                Image(systemName: reference.kind == "link" ? "link" : reference.kind == "image" ? "photo" : "doc")
+                    .font(.system(size: 11)).frame(width: 14).foregroundStyle(Semantic.secondaryInk)
+                Text(reference.name).font(.system(size: 11.5)).foregroundStyle(Semantic.ink).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                if target != nil { Text("↗").font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk) }
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(target == nil)
+        .help(reference.url ?? reference.path ?? reference.name)
+        .accessibilityLabel((reference.kind == "link" ? "Link: " : "File: ") + reference.name)
+    }
+
     private var meta: String {
         var parts = [ChatTeamTaskChip.label(task.status)]
+        // A task the Tasks board gave the Team says so, and whether it is posted yet.
+        if let delivery = task.delivery { parts.append(delivery.state == "held" ? "from Tasks, waiting" : "from Tasks") }
         if let by = task.setBy { parts.append("set by " + by.name) }
         if let ago = Self.ago(task.updated) { parts.append(ago) }
         return parts.joined(separator: " · ")

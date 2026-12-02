@@ -17,6 +17,7 @@ from chat_runtime import ChatService, GatewayClient
 from chat_processes import ProcessRegistry
 import chat_execution
 import chat_schedule
+import chat_tasks
 from chat_team import live_editable as live_team_edit
 from chat_tools import ChatToolRunner
 from chat_workspaces import ChatWorkspaces
@@ -89,6 +90,7 @@ class SessionStore:
         self.host.store.delete(identifier)
         with self.host._metadata:
             header = self.host.headers.pop(identifier, None)
+        self.host.board.forget(identifier)
         if header and header.get("workspace") and self.host.peers.available:
             endpoint = self.host.peers.broker.find_internal(identifier, header["workspace"])
             if endpoint is not None:
@@ -123,12 +125,19 @@ class SessionTransport:
 
 
 class WorkspaceRunner:
-    def __init__(self, host, workspace, cancel_event):
+    def __init__(self, host, workspace, cancel_event, roots=()):
         self.host, self.cancel = host, cancel_event
-        roots = host.workspaces.secondaries(workspace)
+        attached = host.workspaces.secondaries(workspace)
+        # The chat's own folders (chat_tasks.folders) arrive in `roots` ahead of
+        # its project's attached ones; they do not change while it runs.
+        self.folders = tuple(root for root in roots if root not in attached)
+        roots = self.current_roots(attached)
         self.runner = host.runner_type(workspace, cancel_event=cancel_event, **({"roots": roots} if roots else {}))
         self.runner.processes = host.processes
         self.workspace = workspace
+
+    def current_roots(self, attached):
+        return [*self.folders, *(root for root in attached if root not in self.folders)] if self.folders else attached
 
     def describe(self, name, args):
         self.refresh_roots()
@@ -138,14 +147,14 @@ class WorkspaceRunner:
         # Refresh at tool boundaries, including after waiting for approval.
         # A detached folder must not remain authorized in a turn's cached runner.
         if isinstance(self.runner, ChatToolRunner):
-            roots = self.host.workspaces.secondaries(self.workspace)
+            roots = self.current_roots(self.host.workspaces.secondaries(self.workspace))
             self.runner.extra_roots = tuple(Path(root).resolve() for root in roots if Path(root).is_dir())
             self.runner.roots = (self.runner.workspace, *self.runner.extra_roots)
 
     def execute(self, name, args):
         self.refresh_roots()
         if name not in {"apply_patch", "run_shell"}: return self.runner.execute(name, args)
-        keys = sorted(self.host.workspace_keys(self.workspace))
+        keys = sorted(self.host.workspace_keys(self.workspace, self.folders))
         with self.host._metadata:
             locks = [self.host._writers.setdefault(key, ResourceGate(1)) for key in keys]
         # Never hold the checkout while waiting for a user's approval. The
@@ -195,9 +204,11 @@ class ChatHost:
         self._writers = {}
         self.processes = ProcessRegistry(self.publish_processes)
         # Saved metadata rows carry each chat's scheduled-message clock, so the
-        # scheduler knows every due time without loading a transcript.
+        # scheduler knows every due time without loading a transcript. The
+        # Tasks board keeps its own projection of the same rows.
+        rows = store.headers()
         self.headers = {row["id"]: {**{key: row.get(key) for key in HEADER_KEYS}, **chat_schedule.header(row)}
-                        for row in store.headers()}
+                        for row in rows}
         self.workspaces = SharedWorkspaces(store.root, (row["workspace"] for row in self.headers.values()))
         self.models = []
         self.preferences = {"webSearch": True}
@@ -217,6 +228,7 @@ class ChatHost:
         from chat_peers import ChatPeers
         self.peers = ChatPeers(store.root / "peers")
         self.scheduler = chat_schedule.Scheduler(self)
+        self.board = chat_tasks.Board(self, rows)
 
     def emit(self, event):
         self._emit(event)
@@ -316,6 +328,7 @@ class ChatHost:
             self._remote_events.clear()
         try:
             self._last_summaries = None
+            self.board.reset()
             self.publish_summaries()
             self.publish_workspaces()
             self.capabilities.publish()
@@ -354,6 +367,7 @@ class ChatHost:
             self.remote.start(hosts, port=command.get("port", 8765))
             self._cancel_remote_delivery()
             self._last_summaries = None
+            self.board.reset()
             self.publish_summaries()
         elif action == "remote_stop" and self.remote is not None:
             self._cancel_remote_delivery()
@@ -379,7 +393,7 @@ class ChatHost:
         for writer in writers: writer.wake()
 
     def runner(self, workspace, *, cancel_event, roots=()):
-        return WorkspaceRunner(self, workspace, cancel_event)
+        return WorkspaceRunner(self, workspace, cancel_event, roots)
 
     def publish_workspaces(self):
         with self.workspaces._lock:
@@ -387,9 +401,9 @@ class ChatHost:
                      "projects": copy.deepcopy(self.workspaces.projects)}
         with self._output: self.emit(event)
 
-    def workspace_keys(self, workspace):
+    def workspace_keys(self, workspace, folders=()):
         with self.workspaces._lock:
-            roots = [Path(root).resolve() for root in [workspace, *self.workspaces.secondaries(workspace)]]
+            roots = [Path(root).resolve() for root in [workspace, *folders, *self.workspaces.secondaries(workspace)]]
             known = [*self.workspaces.folders, *(root for values in self.workspaces.projects.values() for root in values)]
         # Nested folders overlap even outside Git. Include their registered
         # identities so a primary and an attached subfolder share writer gates.
@@ -418,6 +432,7 @@ class ChatHost:
         # Headers contain no transcript, image payload, or provider reasoning.
         with self._metadata:
             self.headers[chat["id"]] = {**{key: chat.get(key) for key in HEADER_KEYS}, **chat_schedule.header(chat)}
+        self.board.record(chat)
 
     def publish_summaries(self):
         summaries = self.session_store.headers()
@@ -437,6 +452,8 @@ class ChatHost:
             if summaries != self._last_summaries:
                 self._last_summaries = summaries
                 self.emit({"event": "chats", "chats": summaries})
+        # The board's own event, diffed the same way; `chats` rows are unchanged.
+        self.board.publish()
 
     def publish_processes(self, chat, notice=None):
         service = self.sessions.get(chat)
@@ -483,6 +500,7 @@ class ChatHost:
             # A turn ending, an update landing, a branch operation finishing or
             # the model list arriving can each clear a scheduled message's wait.
             self.scheduler.wake()
+            self.board.wake(service, kind)
         if kind == "ready" and self._initializing: return
         if kind == "state" and event.get("status") is not None: service.display_status = event["status"]
         if kind == "catalogue":
@@ -559,6 +577,8 @@ class ChatHost:
             self.emit({"event": "notice", "message": self.peers.notice})
         # Messages that fell due while no Host ran go first, in due order.
         self.scheduler.start()
+        # Board tasks given before a restart and not yet posted.
+        self.board.wake()
 
     def welcome(self):
         """Republish current state for a newly attached client; nothing changes.
@@ -568,6 +588,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
 """
         self.publish_workspaces()
         with self._output: self._last_summaries = None
+        self.board.reset()
         self.publish_summaries()
         service = self.sessions.get(self.view_id)
         if service is None and self.view_id in self.headers:
@@ -626,7 +647,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             with self._metadata:
                 if any(self._writers.get(key) and self._writers[key].active for key in keys): return True
         for service in candidates:
-            if self.workspace_keys(service.chat["workspace"]) & keys: return True
+            if self.workspace_keys(service.chat["workspace"], chat_tasks.folders(service.chat)) & keys: return True
         for side in sides:
             if self.workspace_keys(side.chat["workspace"]) & keys: return True
         return False
@@ -646,6 +667,12 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             return
         command = command if isinstance(command, dict) else {}
         action = command.get("command")
+        if action in chat_tasks.COMMANDS:
+            # The sheet that sent it shows the refusal; nothing changed.
+            request = command.get("request")
+            valid = isinstance(request, str) and 1 <= len(request) <= 128
+            self.board.publish(request=request if valid else None, notice=str(error), force=True)
+            return
         identifier = command.get("chat") or (command.get("id") if action != "approve" else self.view_id)
         service = self.sessions.get(identifier)
         if action in chat_schedule.COMMANDS:
@@ -686,17 +713,23 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         if identifier is not None and action not in {"select", "create", "refresh"}: event["chat"] = identifier
         with self._output: self.emit(event)
 
-    def handle(self, command, *, scheduled=None):
+    def handle(self, command, *, scheduled=None, tasks=None):
         """Run one command. `scheduled` is the due time of a message the
-        scheduler is delivering; no wire command can carry it."""
+        scheduler is delivering, and `tasks` the board tasks a message the
+        Tasks board's feeder posts carries; no wire command can carry either."""
         action = command.get("command")
         if "_scheduled" in command:
             raise ValueError("Only Chat's scheduler can deliver a scheduled message.")
+        if "_tasks" in command:
+            raise ValueError("Only the Tasks board can post board tasks.")
         if action in {"shutdown", "stop_all"}:
             if action == "shutdown": self.shutdown()
             else: self.stop_all()
             return
         if self.closing: raise ValueError("Chat is closing.")
+        if action in chat_tasks.COMMANDS:
+            # The board never touches a running turn; it never limits a typed send.
+            return self.board.handle(command)
         if action == "search_transcripts":
             query, request = command.get("query"), command.get("request")
             if not isinstance(query, str) or len(query) > 256 or not isinstance(request, str) or not request or len(request) > 128:
@@ -856,6 +889,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             self.publish_workspaces()
             self.publish_summaries()
             self.scheduler.wake()
+            self.board.wake(kind="catalogue")
             return
         if action in {"attach_workspace", "detach_workspace"}:
             identifier = command.get("chat") or command.get("id") or self.view_id
@@ -985,7 +1019,8 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         self._replacing = (service, old_id) if action == "configure" else None
         try:
             service.handle({**command, **({"id": identifier} if action != "approve" else {}),
-                            **({"_scheduled": scheduled} if scheduled is not None else {})})
+                            **({"_scheduled": scheduled} if scheduled is not None else {}),
+                            **({"_tasks": list(tasks)} if tasks is not None else {})})
             if service.chat["id"] != old_id:
                 self.sessions.pop(old_id, None)
                 self.sessions[service.chat["id"]] = service

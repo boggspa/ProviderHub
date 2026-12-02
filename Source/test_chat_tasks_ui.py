@@ -1,0 +1,365 @@
+"""The Tasks part on the Mac: its views, its model and the hooks Code gives it.
+
+Source-text tests pin the design rules (the approval switch is the window's
+capsule, Team marks come from the shared roster stack, the New Team sheet is
+the composer's roster picker, colours come from HubTheme.Semantic) and the
+wire contract of PLAN section 15; a compiled case decodes a `tasks_board` as
+the Host publishes it and checks the commands the model sends.
+"""
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SOURCE = Path(__file__).parent
+
+
+def read(name: str) -> str:
+    return (SOURCE / name).read_text()
+
+
+def between(text: str, start: str, end: str) -> str:
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+class TasksViewDesignTests(unittest.TestCase):
+    """The reviewed mock's design rules survive the wiring."""
+
+    def setUp(self):
+        self.board = read("ChatTasksBoard.swift")
+        self.sheets = read("ChatTasksSheets.swift")
+        self.model = read("ChatTasksModel.swift")
+
+    def test_approval_switch_is_the_capsule_not_a_stock_control(self):
+        switch = between(self.sheets, "struct ChatTasksApprovalSwitch: View {", "\n}\n")
+        for stock in ("Picker", "pickerStyle", "NSSegmentedControl", "Toggle("):
+            self.assertNotIn(stock, switch)
+        for token in ("Capsule().fill(Semantic.raisedSurface)", "Capsule().strokeBorder(Semantic.hairline",
+                      "Capsule().fill(Semantic.selection)", "ChatApprovalAccent.color(id)", ".buttonStyle(.plain)",
+                      "accessibilityAddTraits(on ? .isSelected : [])"):
+            self.assertIn(token, switch)
+
+    def test_team_marks_come_from_the_shared_roster_stack(self):
+        stack = between(self.board, "struct ChatTasksStack: View {", "\n}\n")
+        self.assertIn("ChatSharedRosterStack(count: seats.count", stack)
+        self.assertIn("ChatProviderIcon(presentation:", stack)
+        # Cards, the opened-out Team and the task sheet all draw that one stack.
+        self.assertIn("ChatTasksStack(team: team, routes: routes, size: 20)", self.board)
+        self.assertIn("ChatTasksStack(team: team, routes: routes, size: 24)", self.board)
+        self.assertIn("ChatTasksStack(team: team, routes: routes, size: 16)", self.sheets)
+
+    def test_new_team_sheet_embeds_the_roster_picker_as_a_board_team(self):
+        team = between(self.sheets, "struct ChatTasksNewTeam: View {", "\n/// Manual, Accept Edits or YOLO")
+        self.assertIn("ChatSharedRosterPicker(choices: routes, roster: roster", team)
+        self.assertIn('commitTitle: "Create Team"', team)
+        self.assertIn("pending: pending, notice: notice", team)
+        self.assertIn("ChatTasksApprovalSwitch(mode: $approval)", team)
+        # The app's roster for a new Team is a board Team, so one seat stays one.
+        part = between(self.board, "struct ChatTasksPart: View {", "\n}\n")
+        self.assertIn("ChatRosterState(seats: [seat], board: true)", part)
+        self.assertIn("], board: true)", between(read("ChatTasksFixtures.swift"), "static func roster()", "\n    }\n"))
+
+    def test_yolo_is_acknowledged_once_per_folder_before_team_create(self):
+        team = between(self.sheets, "struct ChatTasksNewTeam: View {", "\n/// Manual, Accept Edits or YOLO")
+        commit = between(team, "private func commit(_ commit: ChatRosterCommit) {", "\n    }\n")
+        self.assertIn('if approval == "yolo", !unacknowledged.isEmpty { confirming = (seats, run); return }', commit)
+        self.assertLess(commit.index("confirming = (seats, run)"), commit.index("create(clean, folders, approval, seats, run)"))
+        self.assertIn("folders.filter { !ChatYoloAcknowledgement.contains($0) }", team)
+        self.assertIn("for folder in folders { ChatYoloAcknowledgement.record(folder) }", team)
+
+    def test_colours_come_only_from_the_theme(self):
+        # Fixtures draw a fake game frame and are exempt; the views and model are not.
+        for name, text in (("ChatTasksBoard.swift", self.board), ("ChatTasksSheets.swift", self.sheets),
+                           ("ChatTasksModel.swift", self.model)):
+            for forbidden in (r"Color\(red:", r"Color\(white:", r"Color\.(red|green|blue|orange|yellow|purple|pink|gray|grey)\b",
+                              r"NSColor\.system", r"\.foregroundStyle\(\.(red|green|blue|orange|yellow)\)", r'"#[0-9A-Fa-f]{6}"'):
+                self.assertIsNone(re.search(forbidden, text), f"{name} draws a colour outside HubTheme.Semantic: {forbidden}")
+        self.assertIn("private typealias Semantic = HubTheme.Semantic", self.board)
+        self.assertIn("private typealias Semantic = HubTheme.Semantic", self.sheets)
+
+    def test_cards_chips_and_buttons_are_labelled(self):
+        for struct in ("private struct ChatTasksTeamCard: View {", "struct ChatTasksFolderChip: View {",
+                       "struct ChatTasksApprovalLabel: View {", "private struct ChatTasksOpenInCode: View {",
+                       "private struct ChatTasksTaskCard: View {", "private struct ChatTasksApprovalWell: View {"):
+            self.assertIn(".accessibilityLabel(", between(self.board, struct, "\n}\n"), struct)
+        self.assertIn('.accessibilityHint("Drop an Inbox task here to give it to this Team.")', self.board)
+
+
+class TasksWiringTests(unittest.TestCase):
+    """Every control sends the Host's command (PLAN 15.3) through the model."""
+
+    def setUp(self):
+        self.board = read("ChatTasksBoard.swift")
+        self.sheets = read("ChatTasksSheets.swift")
+        self.model = read("ChatTasksModel.swift")
+
+    def test_model_sends_every_board_command(self):
+        for command in ("task_create", "task_update", "task_give", "task_take_back", "task_delete", "task_send_now",
+                        "team_create", "team_folders", "board_remove", "board_limit", "tasks_archive", "archive_clear"):
+            self.assertIn(f'"command": "{command}"', self.model, command)
+        # Every board write carries a request, so a refusal lands where it was sent from.
+        dispatch = between(self.model, "@discardableResult private func dispatch(", "\n    }\n")
+        self.assertIn('command["request"] = request', dispatch)
+        settle = between(self.model, "private func settle(request: String?, refusal: String) {", "\n    }\n")
+        self.assertIn("case .sheet: sheetPending = false; sheetNotice = refusal", settle)
+        self.assertIn("case .board: notice = refusal", settle)
+
+    def test_approvals_answer_any_chat_with_code_s_command(self):
+        answer = between(self.model, "func answer(_ approval: ChatApproval, team: String, allow: Bool) {", "\n    }\n")
+        self.assertIn('write(["command": "approve", "chat": team, "id": approval.id, "allow": allow])', answer)
+        self.assertIn("answer: { allow in model?.answer(approval, team: team.id, allow: allow) }", self.board)
+        well = between(self.board, "private struct ChatTasksApprovalWell: View {", "\n}\n")
+        self.assertIn('Button("Deny") { answer(false) }', well)
+        self.assertIn('Button("Allow once") { answer(true) }', well)
+
+    def test_drags_give_inbox_tasks_and_assign_between_lanes(self):
+        drag = between(self.board, "enum ChatTasksDrag {", "\n}\n")
+        self.assertIn("registerDataRepresentation(for: .chatTeamTask, visibility: .ownProcess)", drag)
+        card = between(self.board, "private struct ChatTasksTeamCard: View {", "\n}\n")
+        self.assertIn("if source.isEmpty { model?.give(task, to: team.id) }", card)
+        lanes = between(self.board, "private struct ChatTasksTeamBoard: View {", "\n/// A Team's menu")
+        self.assertIn("guard source == team.id, let task = tasks.first(where: { $0.id == id }) else { return }", lanes)
+        self.assertIn("model?.assign(task, to: lane.id)", lanes)
+        assign = between(self.model, "func assign(_ task: ChatTaskItem, to owner: String) {", "\n    }\n")
+        self.assertIn('"command": "team_task_user", "chat": team, "id": team, "task": task.id, "owner": owner, "expectedOwner": task.owner', assign)
+
+    def test_held_tasks_have_send_now_take_back_and_delete(self):
+        lanes = between(self.board, "private struct ChatTasksTeamBoard: View {", "\n/// A Team's menu")
+        menu = between(lanes, ".contextMenu {", "\n            }\n    }")
+        for item in ('Button("Send now") { model?.sendNow(team: team.id) }', 'Button("Take back to the Inbox") { model?.takeBack(task) }',
+                     'Button("Delete") { model?.delete(task) }'):
+            self.assertIn(item, menu)
+        self.assertIn("if task.isHeld {", menu)
+
+    def test_limit_menu_offers_no_limit_and_one_to_the_ceiling(self):
+        header = between(self.board, "private struct ChatTasksHeader: View {", "\n// MARK: - Inbox")
+        self.assertIn("Button { setLimit(nil) }", header)
+        self.assertIn("ForEach(Array(1...max(1, snapshot.hostCeiling)), id: \\.self)", header)
+        self.assertIn("Button { setLimit(count) }", header)
+        self.assertIn('guard let limit = snapshot.limit else { return "\\(running) running" }', header)
+        limit = between(self.model, "func setLimit(_ limit: Int?) {", "\n    }\n")
+        self.assertIn('"command": "board_limit", "limit": limit.map { $0 as Any } ?? NSNull()', limit)
+
+    def test_workspace_filter_is_the_viewer_s_own(self):
+        self.assertIn('@AppStorage("tasksWorkspaceFilter") private var filterFolder = ""', self.board)
+        self.assertNotIn("tasksWorkspaceFilter", self.model)
+
+    def test_queued_cards_say_why(self):
+        card = between(self.board, "private struct ChatTasksTeamCard: View {", "\n}\n")
+        self.assertIn("if team.state == .waiting, !team.waitReason.isEmpty {", card)
+        self.assertIn("Text(team.waitReason)", card)
+
+    def test_new_task_and_new_team_keys_belong_to_the_tasks_part(self):
+        window = between(self.board, "struct ChatTasksWindow: View {", "\n/// What the board says")
+        self.assertIn('Button("New task") { newTask() }.keyboardShortcut("n", modifiers: .command)', window)
+        self.assertIn('Button("New Team", action: newTeam).keyboardShortcut("n", modifiers: [.command, .shift])', window)
+        # Code's own ⌘N is untouched.
+        self.assertIn('KeyboardShortcut("n", modifiers: .command)', read("ChatWindow.swift"))
+
+    def test_references_come_from_panels_drops_pastes_and_links(self):
+        editor = between(self.sheets, "struct ChatTaskEditor: View {", "\n/// A new Team:")
+        self.assertIn("NSOpenPanel()", editor)
+        self.assertIn(".onDrop(of: [.fileURL, .url, .image]", editor)
+        self.assertIn(".onPasteCommand(", editor)
+        self.assertIn("ChatTasksModel.reference(link: text)", editor)
+        wire = between(self.model, "static func wire(_ references: [ChatTaskReference]) throws -> [[String: Any]] {", "\n    }\n")
+        self.assertIn('guard reference.local else { return ["id": reference.id] }', wire)
+        self.assertIn('["url": reference.location, "name": reference.name]', wire)
+        self.assertIn('item["extractedText"] = text', wire)
+
+
+class CodeHookTests(unittest.TestCase):
+    """Code takes part only where the plan says; chats off the board are as before."""
+
+    def setUp(self):
+        self.chat = read("ChatModel.swift")
+
+    def test_ready_subscribes_to_the_board_and_forwards_its_events(self):
+        ready = between(self.chat, 'case "ready":', 'case "plugins":')
+        self.assertIn('write(["command": "tasks_subscribe"])', ready)
+        forward = between(self.chat, 'case "tasks_board", "tasks_archive":', "case ")
+        self.assertIn("onTasksEvent?(event)", forward)
+        self.assertIn('if event["event"] as? String == "tasks_board" { consumeTasksBoard(event) }', forward)
+        tasks = read("ChatTasksModel.swift")
+        self.assertIn("chat.onTasksEvent = { [weak self] in self?.consume($0) }", tasks)
+        self.assertIn("write = { [weak chat] in chat?.tasksCommand($0) ?? false }", tasks)
+
+    def test_board_limit_is_never_sent_from_code(self):
+        for name in ("ChatModel.swift", "ChatWorkspaces.swift", "ChatRoster.swift", "ChatWindow.swift", "ChatTeam.swift",
+                     "ChatInspectorModel.swift", "ChatTranscriptRows.swift", "MistralBridge.swift"):
+            self.assertNotIn("board_limit", read(name), name)
+
+    def test_rail_menu_puts_a_chat_on_the_board_and_takes_it_off(self):
+        menu = between(read("ChatWorkspaces.swift"), "private struct ChatRailRow: View {", "private func content(")
+        self.assertIn('Button("Remove from Tasks board") { model.setOnBoard(chat.id, false) }', menu)
+        self.assertIn('Button("Show on Tasks board") { model.setOnBoard(chat.id, true) }', menu)
+        board = between(self.chat, "func setOnBoard(_ chat: String, _ on: Bool) {", "\n    }\n")
+        self.assertIn('"command": on ? "board_add" : "board_remove", "chat": chat, "request": request', board)
+
+    def test_roster_is_a_board_roster_only_for_board_chats(self):
+        roster = between(read("ChatRoster.swift"), "var roster: ChatRosterState {", "\n    }\n")
+        self.assertIn("board: isOnBoard(stateChatID))", roster)
+        self.assertIn("func isOnBoard(_ chat: String?) -> Bool { chat.map { rootModel.boardChats.contains($0) } ?? false }", self.chat)
+
+    def test_user_rows_from_the_board_say_so(self):
+        self.assertIn("var tasks: [String]?", between(self.chat, "struct ChatEntry: Decodable, Identifiable {", "\n}\n"))
+        user = read("ChatTranscriptRows.swift")
+        block = between(user, "if entry.fromTasks {", "\n                }\n")
+        self.assertIn('Text("From Tasks")', block)
+
+    def test_team_task_rows_carry_the_board_s_fields_and_the_popover_shows_them(self):
+        task = between(read("ChatInspectorModel.swift"), "struct ChatTeamTask: Decodable, Identifiable, Equatable {", "\n}\n")
+        for field in ("var detail: String?", "var references: [Reference]?", "var source: String?", "var delivery: Delivery?",
+                      "var created: String?"):
+            self.assertIn(field, task)
+        popover = between(read("ChatTeam.swift"), "private struct ChatTeamTaskDetail: View {", "private var meta: String {")
+        self.assertIn("if let detail = task.detail, !detail.isEmpty {", popover)
+        self.assertIn("ForEach(task.referenceList) { reference in referenceRow(reference) }", popover)
+
+
+CASES = r'''
+import AppKit
+import SwiftUI
+
+@main struct Cases {
+    @MainActor static func main() {
+        func check(_ condition: Bool, _ message: String) { if !condition { fatalError(message) } }
+        var sent: [[String: Any]] = []
+        let model = ChatTasksModel(send: { sent.append($0); return true })
+        // A board as chat_tasks.Board.snapshot publishes it.
+        let board: [String: Any] = [
+            "event": "tasks_board", "version": 1, "limit": NSNull(), "ceiling": 16, "running": 1, "archived": 3,
+            "inbox": [["id": "a" + String(repeating: "0", count: 31), "title": "Fix the seam", "detail": "Match the original.",
+                       "workspace": "/Users/x/Developer/BF2", "created": "2026-12-01T10:00:00.123456+00:00",
+                       "updated": "2026-12-01T10:00:00.123456+00:00",
+                       "references": [["id": "r1", "kind": "image", "name": "a.png", "path": "/Users/x/a.png", "size": 10],
+                                      ["id": "r2", "kind": "link", "name": "github.com", "url": "https://github.com/x"]]]],
+            "teams": [
+                ["chat": "c1", "title": "Kamino", "updated": "2026-12-01T11:00:00+00:00", "workspace": "/Users/x/Developer/BF2",
+                 "folders": ["/Users/x/Developer/BF2", "/Users/x/Developer/msh"], "approvalMode": "accept_edits", "mode": "task",
+                 "enabled": true, "state": "needsApproval", "waitReason": "", "failure": "", "busy": true, "active": true,
+                 "members": [["id": "m1", "name": "Sol", "choice": "sol", "route": "codex/sol", "effort": "high", "status": "working",
+                              "nextStep": "Reading", "failure": "", "responsibility": "", "usage": NSNull(), "context": 950000]],
+                 "approval": ["id": "ap1", "summary": "Run in /Users/x/Developer/BF2:\nswift build", "detail": "", "member": "Sol"],
+                 "held": 1, "counts": ["pending": 1],
+                 "tasks": [["id": "t1", "title": "Held one", "detail": "", "references": [], "owner": "", "ownerName": "",
+                            "status": "pending", "source": "user", "delivery": ["state": "held"],
+                            "created": "2026-12-01T11:00:00+00:00", "updated": "2026-12-01T11:00:01+00:00"]]],
+                ["chat": "c2", "title": "Queued", "state": "queued", "waitReason": "The board starts up to 1 Team at once.",
+                 "members": [], "tasks": []],
+                ["chat": 7]]]
+        model.consume(board)
+        let snapshot = model.snapshot
+        check(model.loaded && snapshot.loaded, "the board did not load")
+        check(snapshot.teams.map(\.id) == ["c1", "c2"], "teams decoded wrong or a damaged one hid the rest")
+        check(snapshot.inbox.count == 1 && snapshot.inbox[0].references.map(\.kind) == [.image, .link], "Inbox references wrong")
+        check(snapshot.inbox[0].references[1].location == "https://github.com/x", "a link's address was lost")
+        check(snapshot.inbox[0].stamp == "2026-12-01T10:00:00.123456+00:00", "expectedUpdated must be the Host's exact text")
+        check(ChatTasksModel.date(snapshot.inbox[0].stamp) != nil, "ISO stamps with fractions did not parse")
+        let kamino = snapshot.teams[0]
+        check(kamino.state == .needsApproval && kamino.approval?.chat == "c1" && kamino.approvalSeat == "m1", "approval decoded wrong")
+        check(kamino.workspaces == ["/Users/x/Developer/BF2", "/Users/x/Developer/msh"] && kamino.held == 1, "folders or held wrong")
+        check(snapshot.tasks(of: "c1").first?.isHeld == true, "a held row did not read as held")
+        check(snapshot.teams[1].state == .waiting && snapshot.teams[1].waitReason.hasPrefix("The board starts"), "queued reason lost")
+        check(snapshot.limit == nil && snapshot.running == 1 && snapshot.archived == 3, "limit, running or archived wrong")
+
+        // A new Inbox task from the sheet; the refusal stays in the sheet.
+        var draft = ChatTaskItem(id: "new-1", title: "  Write it  ", detail: "d")
+        draft.references = [ChatTasksModel.reference(link: "https://example.com/a")!]
+        model.save(draft, original: nil)
+        check(sent.last?["command"] as? String == "task_create" && sent.last?["title"] as? String == "Write it", "task_create not sent")
+        check((sent.last?["references"] as? [[String: Any]])?.first?["url"] as? String == "https://example.com/a", "a new link not sent")
+        let request = sent.last?["request"] as! String
+        check(model.sheetPending, "the sheet did not wait for the Host")
+        var refusal = board; refusal["request"] = request; refusal["notice"] = "The Inbox holds at most 200 tasks."
+        model.consume(refusal)
+        check(!model.sheetPending && model.sheetNotice == "The Inbox holds at most 200 tasks." && model.sheetDone == 0,
+              "a refusal did not land in the sheet")
+
+        // Editing an Inbox task and giving it to a Team: the edit, then the give.
+        var edited = snapshot.inbox[0]; edited.title = "Fix the horizon seam"; edited.team = "c1"
+        model.save(edited, original: snapshot.inbox[0])
+        check(sent.last?["command"] as? String == "task_update" && sent.last?["expectedUpdated"] as? String == snapshot.inbox[0].stamp,
+              "the edit did not carry expectedUpdated")
+        check((sent.last?["references"] as? [[String: Any]])?.map { $0.keys.sorted() } == [["id"], ["id"]], "kept references must go as ids")
+        var accepted = board; accepted["request"] = sent.last?["request"]
+        model.consume(accepted)
+        check(sent.last?["command"] as? String == "task_give" && sent.last?["team"] as? String == "c1", "the give did not follow the edit")
+        accepted["request"] = sent.last?["request"]
+        model.consume(accepted)
+        check(model.sheetDone == 1 && !model.sheetPending, "the sheet did not close on success")
+
+        // The board's own commands.
+        model.answer(kamino.approval!, team: "c1", allow: true)
+        check(sent.last?["command"] as? String == "approve" && sent.last?["chat"] as? String == "c1" && sent.last?["id"] as? String == "ap1"
+              && sent.last?["allow"] as? Bool == true, "an approval was not answered for its own chat")
+        check(model.snapshot.teams[0].approval == nil, "an answered approval still offered its buttons")
+        model.assign(snapshot.tasks(of: "c1")[0], to: "m1")
+        check(sent.last?["command"] as? String == "team_task_user" && sent.last?["expectedOwner"] as? String == "", "a drag did not assign")
+        model.setLimit(nil)
+        check(sent.last?["command"] as? String == "board_limit" && sent.last?["limit"] is NSNull, "No limit must send null")
+        model.setLimit(3)
+        check(sent.last?["limit"] as? Int == 3, "a limit was not sent")
+        model.createTeam(name: "Sky", folders: ["/Users/x/Developer/BF2"], approvalMode: "manual",
+                         seats: [ChatRosterSeat(name: "Sol", choice: "sol", effort: "high")], run: ChatRosterRun())
+        let members = sent.last?["members"] as? [[String: Any]]
+        check(sent.last?["command"] as? String == "team_create" && members?.first?.keys.sorted() == ["choice", "effort", "name", "responsibility", "speed"],
+              "team_create members must be configure_team's")
+        model.consume(["event": "tasks_archive", "rows": [["id": "x", "chat": "c1", "team": "Kamino", "title": "Done",
+                                                         "completedAt": "2026-12-01T12:00:00+00:00"]]])
+        check(model.archive.count == 1 && model.archive[0].completedAt != nil, "archive rows did not decode")
+        print("TASKS_MODEL_OK")
+    }
+}
+'''
+
+STUBS = r'''
+import AppKit
+import SwiftUI
+
+struct ChatApproval: Decodable, Identifiable {
+    var id: String; var summary: String; var workspace: String; var detail: String?; var chat: String?
+}
+struct ChatTeamExecution {
+    var mode = "task"; var contextTokens = 200_000; var processes = 8; var minutes: Int?; var tokens: Int?
+    var wire: [String: Any] { ["mode": mode] }
+}
+@MainActor final class ChatModel {
+    var onTasksEvent: (([String: Any]) -> Void)?
+    func tasksCommand(_ command: [String: Any]) -> Bool { true }
+    func refresh() {}
+}
+'''
+
+
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "the model test compiles Swift")
+class TasksModelCompiledTests(unittest.TestCase):
+    def test_board_decodes_and_commands_go_out(self):
+        board = read("ChatTasksBoard.swift")
+        # The board's value types, without its views.
+        values = board[board.index("// MARK: - What the board draws"):board.index("/// The words, glyphs and tones")]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Values.swift").write_text("import AppKit\nimport SwiftUI\n" + values)
+            (root / "Stubs.swift").write_text(STUBS)
+            (root / "Cases.swift").write_text(CASES)
+            binary = root / "tasks-model-tests"
+            compiled = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
+                "-target", platform.machine() + "-apple-macosx14.0", "-module-cache-path", str(root / "cache"),
+                str(root / "Values.swift"), str(root / "Stubs.swift"), str(SOURCE / "ChatTasksModel.swift"),
+                str(SOURCE / "ChatPickerRules.swift"), str(root / "Cases.swift"),
+                "-framework", "AppKit", "-framework", "SwiftUI", "-framework", "PDFKit", "-o", str(binary)],
+                capture_output=True, text=True, timeout=300)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertIn("TASKS_MODEL_OK", ran.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -24,8 +24,11 @@ extension ChatModel {
                                   effort: selected?.effort ?? "", speed: selected?.speed ?? "")
         // A Team saved before run settings existed keeps one contribution each.
         let execution = team.map { $0.execution ?? ChatTeamExecution(mode: "contribution") } ?? ChatTeamExecution()
+        // A chat on the Tasks board stays a Team at one seat, so its task
+        // board survives; every other chat keeps one seat as a solo chat.
         return ChatRosterState(seats: on ? members : [solo], stored: on ? [] : members, teamOn: on,
-                               working: on && (busy || team?.status == "working"), run: ChatRosterRun(execution))
+                               working: on && (busy || team?.status == "working"), run: ChatRosterRun(execution),
+                               board: isOnBoard(stateChatID))
     }
 
     /// One seat without a Team is the model selection the chat always had.

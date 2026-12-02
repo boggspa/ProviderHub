@@ -15,6 +15,31 @@ final class RosterTests: XCTestCase {
         ChatRosterSeat(name: name, choice: choice, responsibility: responsibility, defaultName: false)
     }
 
+    /// A chat on the Tasks board stays a Team at one seat, so its task board
+    /// survives; every other chat keeps one seat as a solo chat, unchanged.
+    func testOneSeatStaysATeamOnlyOnTheBoard() {
+        let one = [seat("Sol")]
+        let working = ChatRosterState(seats: one, teamOn: true, working: true)
+        XCTAssertTrue(ChatRoster.isBlocked(one, roster: working), "off the board a working Team still cannot drop to one model")
+        XCTAssertEqual(ChatRoster.request(one, selected: one[0].id, run: ChatRosterRun(), roster: ChatRosterState(seats: one, teamOn: true)),
+                       .team(enabled: false, seats: one, run: ChatRosterRun()), "off the board one seat turns the Team off")
+        XCTAssertEqual(ChatRoster.request(one, selected: one[0].id, run: ChatRosterRun(), roster: ChatRosterState(seats: one)),
+                       .model(choice: "sol|", effort: "", speed: ""))
+        XCTAssertEqual(ChatRoster.commitTitle(one, roster: ChatRosterState(seats: one)), "Use model")
+
+        var board = working; board.board = true
+        XCTAssertFalse(ChatRoster.isBlocked(one, roster: board))
+        XCTAssertEqual(ChatRoster.request(one, selected: one[0].id, run: ChatRosterRun(), roster: board),
+                       .team(enabled: true, seats: one, run: ChatRosterRun()), "a board Team keeps its one seat as a Team")
+        XCTAssertEqual(ChatRoster.commitTitle(one, roster: board), "Save Team")
+        let fresh = ChatRosterState(seats: one, board: true)
+        XCTAssertTrue(ChatRoster.isTeam(one, roster: fresh), "a new board Team of one agent is still made as a Team")
+        XCTAssertEqual(ChatRoster.request(one, selected: one[0].id, run: ChatRosterRun(), roster: fresh), .team(enabled: true, seats: one, run: ChatRosterRun()))
+        XCTAssertEqual(ChatRoster.commitTitle(one, roster: fresh), "Start Team")
+        XCTAssertEqual(ChatRoster.problem([seat("")], run: ChatRosterRun(), team: ChatRoster.isTeam(one, roster: fresh), choices: choices),
+                       "Name every member.", "its one member is named like any other")
+    }
+
     func testNewSeatsTakeTheirModelsLabelMadeUnique() {
         XCTAssertEqual(ChatRoster.name(for: "Opus 5.5", taken: []), "Opus 5.5")
         XCTAssertEqual(ChatRoster.name(for: "Opus 5.5", taken: ["opus 5.5"]), "Opus 5.5 2", "names differ without case, as @name tags do")

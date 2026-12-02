@@ -134,9 +134,14 @@ public struct ChatRosterState {
     /// The Team is working: edits land at each member's next safe point.
     public var working: Bool
     public var run: ChatRosterRun
+    /// The chat is a Team on the Tasks board (or is about to be made one).
+    /// One seat is then still a Team, a single agent, so its task board
+    /// stays; every other chat keeps the rule that one seat is a solo chat.
+    public var board: Bool
 
-    public init(seats: [ChatRosterSeat], stored: [ChatRosterSeat] = [], teamOn: Bool = false, working: Bool = false, run: ChatRosterRun = ChatRosterRun()) {
-        self.seats = seats; self.stored = stored; self.teamOn = teamOn; self.working = working; self.run = run
+    public init(seats: [ChatRosterSeat], stored: [ChatRosterSeat] = [], teamOn: Bool = false, working: Bool = false, run: ChatRosterRun = ChatRosterRun(),
+                board: Bool = false) {
+        self.seats = seats; self.stored = stored; self.teamOn = teamOn; self.working = working; self.run = run; self.board = board
     }
 }
 
@@ -203,26 +208,30 @@ public enum ChatRoster {
         return nil
     }
 
-    /// The commit configures a Team: two or more seats, or the last seat of one.
-    public static func isTeam(_ seats: [ChatRosterSeat], roster: ChatRosterState) -> Bool { seats.count > 1 || roster.teamOn }
+    /// The commit configures a Team: two or more seats, the last seat of one,
+    /// or any roster of a Team on the Tasks board.
+    public static func isTeam(_ seats: [ChatRosterSeat], roster: ChatRosterState) -> Bool { seats.count > 1 || roster.teamOn || roster.board }
 
-    /// A working Team cannot drop to one model mid-step.
+    /// A working Team cannot drop to one model mid-step. A board Team never
+    /// drops to one model: its last seat stays a one-seat Team.
     public static func isBlocked(_ seats: [ChatRosterSeat], roster: ChatRosterState) -> Bool {
-        roster.working && roster.teamOn && seats.count == 1
+        roster.working && roster.teamOn && seats.count == 1 && !roster.board
     }
 
     /// What the one button sends: one seat and no Team is the chat's own
-    /// model; anything else configures the Team, on while it has two seats.
+    /// model; anything else configures the Team, on while it has two seats,
+    /// and always on for a board Team.
     public static func request(_ seats: [ChatRosterSeat], selected: String, run: ChatRosterRun, roster: ChatRosterState) -> ChatRosterCommit {
         if !isTeam(seats, roster: roster), let seat = seats.first(where: { $0.id == selected }) {
             return .model(choice: seat.choice, effort: seat.effort, speed: seat.speed)
         }
-        return .team(enabled: seats.count > 1, seats: seats, run: run)
+        return .team(enabled: seats.count > 1 || roster.board, seats: seats, run: run)
     }
 
     /// The one button's title.
     public static func commitTitle(_ seats: [ChatRosterSeat], roster: ChatRosterState) -> String {
-        seats.count == 1 ? "Use model" : roster.teamOn ? "Save Team" : "Start Team"
+        if roster.board { return roster.teamOn ? "Save Team" : "Start Team" }
+        return seats.count == 1 ? "Use model" : roster.teamOn ? "Save Team" : "Start Team"
     }
 
     /// The footer's line, and whether it warns: what stops the commit, the

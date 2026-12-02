@@ -225,6 +225,57 @@ class TodoListTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Invalid saved Team task"):
                     todos.tasks(self.chat)
 
+    def test_board_fields_are_bounded_when_present(self):
+        image = {"id": "f" * 32, "kind": "image", "name": "shot.png", "path": "/chats/c/tasks/t/f/shot.png", "size": 12}
+        link = {"id": "e" * 32, "kind": "link", "name": "example.com", "url": "https://example.com"}
+        good = {"id": "t1", "title": "Board", "owner": "", "status": "pending", "detail": "x" * 8000,
+                "references": [image, link], "source": "user", "created": NOW,
+                "delivery": {"state": "sent", "request": "r", "entry": "e", "at": NOW}}
+        self.chat["teamTasks"] = [good]
+        self.assertEqual(todos.tasks(self.chat), [good])
+        for bad in ({"detail": "x" * 8001}, {"detail": 3}, {"source": "host"}, {"delivery": {"state": "queued"}},
+                    {"delivery": {"state": "held", "extra": 1}}, {"references": [link] * 9},
+                    {"references": [{**link, "url": "ftp://x"}]}, {"references": [{**image, "size": "1"}]},
+                    {"references": [image] * 9}, {"created": 1}):
+            with self.subTest(bad=bad):
+                self.chat["teamTasks"] = [{**good, **bad}]
+                with self.assertRaisesRegex(ValueError, "Invalid saved Team task"):
+                    todos.tasks(self.chat)
+
+    def test_member_and_inspector_rows_name_their_source_and_carry_no_delivery(self):
+        member = todos.task_update(self.chat, member=SOL, title="Member made")
+        self.assertEqual(member["source"], "member")
+        user = todos.user_task(self.chat, {"title": "Inspector made", "detail": "Why it matters"})
+        self.assertEqual((user["source"], user["detail"]), ("user", "Why it matters"))
+        self.assertNotIn("delivery", user)
+        plain = todos.user_task(self.chat, {"title": "No detail"})
+        self.assertNotIn("detail", plain)
+        with self.assertRaisesRegex(ValueError, "8,000"):
+            todos.user_task(self.chat, {"title": "Too long", "detail": "x" * 8001})
+
+    def test_projection_clips_a_description_and_team_tasks_read_gives_it_whole(self):
+        plain = {"id": "t1", "title": "Plain", "owner": SOL["id"], "status": "pending"}
+        names = {SOL["id"]: "Sol"}
+        # Rows without board fields read exactly as before.
+        self.assertEqual(todos._task_lines(plain, names, detail=False), [f"- t1 [pending] Plain — Sol"])
+        self.assertEqual(todos._task_lines(plain, names, detail=True, full=True), [f"- t1 [pending] Plain — Sol"])
+        detailed = {**plain, "detail": "a" * 500, "references": [
+            {"id": "f" * 32, "kind": "image", "name": "shot.png", "path": "/x/shot.png", "size": 1},
+            {"id": "e" * 32, "kind": "link", "name": "Spec", "url": "https://example.com/spec"}]}
+        projected = todos._task_lines(detailed, names, detail=True)
+        self.assertEqual(projected[1], "  description: " + "a" * 400 + "… (full description: team_tasks_read)")
+        self.assertEqual(projected[2], "  references: shot.png, Spec")
+        full = todos._task_lines(detailed, names, detail=True, full=True)
+        self.assertEqual(full[1], "  description: " + "a" * 500)
+        self.assertIn("Spec <https://example.com/spec>", full[2])
+        self.chat["teamTasks"] = [detailed]
+        reference = todos.reference(self.chat, SOL["id"], team=True)["content"][0]["text"]
+        self.assertIn("a" * 400 + "…", reference)
+        self.assertNotIn("a" * 401, reference)
+        owner = SimpleNamespace(chat=self.chat, _mutex=threading.RLock(), emit=lambda event: None, save=lambda: None)
+        read = todos.execute(SimpleNamespace(role="team", team_parent=owner, team_member=SOL), "team_tasks_read", {})
+        self.assertIn("a" * 500, read["content"][0]["text"])
+
     def test_items_are_validated_and_content_is_one_line(self):
         rows = todos.items([item("a.1"), {"id": "B_2", "content": "  Write\n the   parser ", "status": "completed"}])
         self.assertEqual(rows[1], {"id": "B_2", "content": "Write the parser", "status": "completed"})
@@ -587,7 +638,8 @@ class SourceTests(unittest.TestCase):
         package = self.ROOT.parent / "Packages/ProviderHubRemote/Sources/ProviderHubRemote"
         self.assertIn('CompanionTodoLists(model.store.controls["todos"])', (package / "CompanionInspector.swift").read_text())
         self.assertIn('item.tool == "todo_write", let todos = ChatTodoChecklist.parse', (package / "CompanionTranscript.swift").read_text())
-        self.assertIn('"extensionVersion": 6', (self.ROOT / "chat_remote.py").read_text())
+        # Tasks raised the extension to 7 (PLAN.md section 15.7); the to-do panel needed no bump of its own.
+        self.assertIn('"extensionVersion": 7', (self.ROOT / "chat_remote.py").read_text())
 
 
 if __name__ == "__main__":

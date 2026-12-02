@@ -294,6 +294,7 @@ public struct CompanionView: View {
     @State private var rosterOpen = false
     @State private var scheduleOpen = false
     @State private var creatingChat = false
+    @State private var tasksOpen = false
     @State private var importingFiles = false
     @StateObject private var mentionMenu = CompanionMentionMenu()
     #if os(iOS)
@@ -379,8 +380,14 @@ public struct CompanionView: View {
         }
         .task(id: "\(model.isConnected)-\(model.store.controls["extensionVersion"]?.int ?? 0)") {
             if model.isConnected && model.controlSurfaceAvailable { await model.refreshRemoteOptions() }
+            // The board's panel follows every change once subscribed (extension 7).
+            model.subscribeTasks()
         }
         .sheet(isPresented: $creatingChat) { CompanionNewChat(model: model) }
+        .sheet(isPresented: $tasksOpen) {
+            // Open in Code: the Team's chat, then the chat view.
+            CompanionTasksView(model: model) { chat in model.select(chat) }
+        }
         .fileImporter(isPresented: $importingFiles, allowedContentTypes: [.image, .pdf, .text, .sourceCode, .json, .data], allowsMultipleSelection: true) { result in
             do {
                 for url in try result.get() {
@@ -453,6 +460,17 @@ public struct CompanionView: View {
                 if model.isConnected {
                     Button { creatingChat = true } label: { Image(systemName: "square.and.pencil").frame(width: 40, height: 40) }
                         .companionHover().accessibilityLabel("New chat").keyboardShortcut("n", modifiers: .command)
+                }
+                if model.tasksAvailable {
+                    Button { tasksOpen = true } label: {
+                        Image(systemName: "checklist").frame(width: 40, height: 40)
+                            .overlay(alignment: .topTrailing) {
+                                // A Team waiting on an approval is the board's one alert.
+                                if !(model.store.tasksBoard?.approvals.isEmpty ?? true) {
+                                    Circle().fill(CompanionTheme.manual).frame(width: 7, height: 7).padding(8)
+                                }
+                            }
+                    }.companionHover().accessibilityLabel("Tasks board").keyboardShortcut("t", modifiers: [.command, .shift])
                 }
                 Text(model.selectedChat?.title ?? "")
                     .font(.headline).lineLimit(1).truncationMode(.tail)
@@ -528,6 +546,7 @@ public struct CompanionView: View {
                         .font(.callout).foregroundStyle(CompanionTheme.secondary).multilineTextAlignment(.center)
                 }
                 if model.isConnected { Button("New chat") { creatingChat = true }.buttonStyle(.borderedProminent) }
+                if model.tasksAvailable { Button("Tasks board") { tasksOpen = true }.buttonStyle(.bordered) }
                 if !model.isConnected { pairingSteps; pairingControls }
                 if !model.isConnected && !["Not paired", "Disconnected"].contains(model.status) {
                     Text(model.status + (model.addressSummary.map { "\n" + $0 } ?? ""))

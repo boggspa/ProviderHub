@@ -26,6 +26,9 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     var refresh: () -> Void
     var commit: (ChatRosterCommit) -> Void
     var mark: (Choice, Bool, CGFloat) -> Mark
+    /// The one button's title where the caller knows better than the roster,
+    /// such as "Create Team" in the Tasks board's New Team sheet.
+    var commitTitle: String?
     @State private var seats: [ChatRosterSeat]
     @State private var selected: String
     @State private var run: ChatRosterRun
@@ -38,10 +41,10 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     @StateObject private var presets = ChatTeamPresetStore()
 
     init(choices: [Choice], roster: ChatRosterState, disabled: Bool = false, pending: Bool = false, notice: String = "",
-         critical: Color, refresh: @escaping () -> Void, commit: @escaping (ChatRosterCommit) -> Void,
+         critical: Color, commitTitle: String? = nil, refresh: @escaping () -> Void, commit: @escaping (ChatRosterCommit) -> Void,
          @ViewBuilder mark: @escaping (Choice, Bool, CGFloat) -> Mark) {
         self.choices = choices; self.roster = roster; self.disabled = disabled; self.pending = pending; self.notice = notice
-        self.critical = critical; self.refresh = refresh; self.commit = commit; self.mark = mark
+        self.critical = critical; self.commitTitle = commitTitle; self.refresh = refresh; self.commit = commit; self.mark = mark
         _seats = State(initialValue: roster.seats)
         _selected = State(initialValue: roster.seats.first?.id ?? "")
         _run = State(initialValue: roster.run)
@@ -60,7 +63,8 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
         VStack(spacing: 0) {
             if settings { ChatRosterRunSettings(run: $run) { settings = false } } else {
                 strip
-                if seats.count > 1 { seatFields }
+                // A board Team's one seat is still a member, with a name.
+                if seats.count > 1 || roster.board { seatFields }
                 Divider()
                 ChatSharedModelBrowser(choices: team ? choices.filter(\.supportsTools) : choices, choiceID: field(\.choice),
                                        effort: field(\.effort), speed: field(\.speed), disabled: disabled, refresh: refresh, mark: mark)
@@ -68,7 +72,7 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
             Divider()
             let status = status
             ChatSharedPickerFooter(status: status.text, warning: status.warning ? critical : nil,
-                                   title: ChatRoster.commitTitle(seats, roster: roster),
+                                   title: commitTitle ?? ChatRoster.commitTitle(seats, roster: roster),
                                    accent: choices.first { $0.id == seat?.choice }?.accent ?? .accentColor,
                                    enabled: !disabled && problem == nil && !blocked, pending: pending) { send(request) }
         }.padding(8)
@@ -111,7 +115,7 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
                 // A seat added past the strip's edge comes into view.
                 .onChange(of: selected) { _, id in withAnimation { proxy.scrollTo(id) } }
             }
-            if seats.count > 1 { options }
+            if seats.count > 1 || roster.board { options }
         }.padding(.vertical, 6).padding(.trailing, 6)
     }
 

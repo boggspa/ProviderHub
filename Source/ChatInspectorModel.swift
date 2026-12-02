@@ -55,8 +55,28 @@ struct ChatTeamTask: Decodable, Identifiable, Equatable {
     var completedAt: String?
     var pins: [Pin]?
     var history: [Handover]?
+    /// A screenshot, file or link the user gave with a task from the Tasks
+    /// board: `path` for files on this Mac, `url` for links.
+    struct Reference: Decodable, Equatable, Identifiable {
+        var id: String; var kind: String; var name: String
+        var path: String?; var size: Int?; var url: String?
+    }
+    /// How a board task reaches the Team: held until the feeder posts it,
+    /// then sent in the transcript entry `entry`.
+    struct Delivery: Decodable, Equatable {
+        var state: String; var request: String?; var entry: String?; var at: String?
+    }
+    /// The Tasks board's additions (chat_todos.py); absent on rows saved
+    /// before it and on rows a member or the inspector made without them.
+    var detail: String?
+    var references: [Reference]?
+    /// "user" or "member"; nil on rows saved before the board.
+    var source: String?
+    var delivery: Delivery?
+    var created: String?
     var pinList: [Pin] { pins ?? [] }
     var handovers: [Handover] { history ?? [] }
+    var referenceList: [Reference] { references ?? [] }
 }
 
 struct ChatChange: Decodable, Identifiable {

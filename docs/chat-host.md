@@ -201,6 +201,14 @@ This is PR 1 of the reconnect work. A cursor-consistent snapshot with an
 ordered replay window and durable command receipts (so a reconnecting client
 can ask whether its send, approval or answer was accepted) is PR 2.
 
+## Tasks board
+
+The board's commands (`tasks_subscribe`, `task_*`, `team_create`,
+`team_folders`, `board_*`, `tasks_archive`, `archive_clear`) and its
+`tasks_board` event are described in [chat-tasks.md](chat-tasks.md). They go
+to `ChatHost.handle` like any chat command; the board never limits a send the
+user types.
+
 ## Scheduled messages
 
 A chat can bank up to 20 messages, each with a due time

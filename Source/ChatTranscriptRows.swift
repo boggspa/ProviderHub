@@ -263,6 +263,17 @@ struct UserRow: View {
                     .help(ChatSectionTime.help(due).map { "Scheduled for " + $0 } ?? "")
                     .accessibilityElement(children: .combine)
                 }
+                // The Tasks board posted this on the user's behalf, from what
+                // they wrote there; it was not typed in this thread.
+                if entry.fromTasks {
+                    HStack(spacing: textStyle.scaled(4)) {
+                        Image(systemName: "checklist").font(textStyle.system(9.5, weight: .medium))
+                        Text("From Tasks").font(textStyle.system(10.5))
+                    }
+                    .foregroundStyle(Semantic.secondaryInk).padding(.trailing, textStyle.scaled(4))
+                    .help("Posted by the Tasks board from the tasks you gave this Team")
+                    .accessibilityElement(children: .combine)
+                }
             }
         }
         .accessibilityElement(children: .contain)

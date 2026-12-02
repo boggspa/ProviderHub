@@ -88,6 +88,10 @@ struct ChatEntry: Decodable, Identifiable {
     var reactions: [ChatReaction]?
     /// When a scheduled message was due; `time` is when it arrived.
     var scheduledFor: Double?
+    /// The Tasks board tasks this user message carried: the board posted it
+    /// on the user's behalf (chat_tasks.py). Set only by the Host.
+    var tasks: [String]?
+    var fromTasks: Bool { !(tasks ?? []).isEmpty }
 }
 
 /// A message the Chat Host holds until a set time (docs/chat-host.md,
@@ -302,6 +306,13 @@ final class ChatModel: ObservableObject {
     var nativeActionHandler: (([String: Any]) async -> [String: Any])?
     var nativeCancelHandler: ((String, String) -> Void)?
     private var nativeTasks: [String: Task<Void, Never>] = [:]
+    /// Chats on the Tasks board, in board order as the Host last published
+    /// it (`tasks_board`). Code reads only membership; the board itself lives
+    /// in ChatTasksModel, which gets every Tasks event through onTasksEvent.
+    @Published private(set) var boardChats: [String] = []
+    var onTasksEvent: (([String: Any]) -> Void)?
+    /// Board edits sent from Code, by request: a refusal lands as the chat's notice.
+    private var boardRequests: [String: String] = [:]
     @Published var recentFolders: [String] = []
     // Workspaces with attached secondary folders: primary path -> secondary paths.
     @Published var workspaceProjects: [String: [String]] = [:]
@@ -526,6 +537,7 @@ final class ChatModel: ObservableObject {
             pane.pluginNotice = pluginNotice; pane.pluginStarting = pluginStarting
             pane.computerUseDependency = computerUseDependency
             pane.remoteStatus = remoteStatus; pane.remoteNotice = remoteNotice
+            pane.boardChats = boardChats
             pane.onSurfaceChange = onSurfaceChange
         }
     }
@@ -945,6 +957,39 @@ final class ChatModel: ObservableObject {
     }
     func removeAttachment(_ id: String) { attachments.removeAll { $0.id == id } }
     func rename(_ id: String, title: String) { write(["command": "rename", "id": id, "chat": id, "title": title]) }
+
+    // The Tasks board, as far as Code takes part in it: putting a chat on the
+    // board and taking it off. The board's own commands go through
+    // tasksCommand from ChatTasksModel.
+
+    func isOnBoard(_ chat: String?) -> Bool { chat.map { rootModel.boardChats.contains($0) } ?? false }
+    /// "Show on Tasks board" / "Remove from Tasks board". The chat is
+    /// untouched either way, except that a chat without a Team on becomes a
+    /// one-seat Team when it joins (the Host does that, while it is idle).
+    func setOnBoard(_ chat: String, _ on: Bool) {
+        if let paneOwner { paneOwner.setOnBoard(chat, on); return }
+        let request = UUID().uuidString
+        boardRequests[request] = chat
+        if !write(["command": on ? "board_add" : "board_remove", "chat": chat, "request": request]) {
+            boardRequests[request] = nil
+            withChat(chat) { notice = "Chat is disconnected." }
+        }
+    }
+    /// One line to the worker for the Tasks board (PLAN section 15.3).
+    @discardableResult func tasksCommand(_ command: [String: Any]) -> Bool {
+        if let paneOwner { return paneOwner.tasksCommand(command) }
+        return write(command)
+    }
+    private func consumeTasksBoard(_ event: [String: Any]) {
+        if let teams = event["teams"] as? [[String: Any]] {
+            let members = teams.compactMap { $0["chat"] as? String }
+            if members != boardChats { boardChats = members }
+        }
+        if let request = event["request"] as? String, let chat = boardRequests.removeValue(forKey: request),
+           let refusal = event["notice"] as? String, !refusal.isEmpty {
+            withChat(chat) { notice = refusal }
+        }
+    }
     func delete(_ id: String) { guard !isActive(id) else { return }; write(["command": "delete", "id": id, "chat": id]) }
 
     private func setBusy(_ value: Bool) {
@@ -1028,15 +1073,24 @@ final class ChatModel: ObservableObject {
             preparedFields = parsed.fields
             defer {
                 preparedFields = [:]; eventLine = Data()
-                if ["ready", "catalogue", "chats", "plugins", "remote"].contains(event["event"] as? String ?? "") { synchronizePaneMetadata() }
+                if ["ready", "catalogue", "chats", "plugins", "remote", "tasks_board"].contains(event["event"] as? String ?? "") { synchronizePaneMetadata() }
             }
             switch event["event"] as? String {
             case "ready":
                 startupTimeout?.cancel(); startupTimeout = nil; clearConnectionFailure()
                 connected = true
+                // The Host publishes the board only after a client asks, and
+                // Code needs its membership ("Show on Tasks board"), so every
+                // worker start asks once.
+                write(["command": "tasks_subscribe"])
                 write(["command": "preferences", "webSearch": webSearchEnabled])
                 if !observedChats.isEmpty { write(["command": "subscribe", "client": "desktop", "chats": observedChats.sorted()]) }
                 autoStartRemoteIfConfigured()
+            case "tasks_board", "tasks_archive":
+                // Board events carry no `chat` key: Code keeps membership and
+                // its own refusals; the board's model gets the rest.
+                if event["event"] as? String == "tasks_board" { consumeTasksBoard(event) }
+                onTasksEvent?(event)
             case "plugins":
                 browserUseEnabled = event["browserUse"] as? Bool ?? false
                 pluginStatus = event["plugins"] as? [[String: Any]] ?? []

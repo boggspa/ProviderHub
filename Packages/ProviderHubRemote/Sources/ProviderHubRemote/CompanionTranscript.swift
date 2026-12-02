@@ -322,7 +322,8 @@ struct CompanionTranscript: View {
                         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(CompanionTheme.selection))
                 }
                 CompanionScheduledMeta(entry: entry, size: textSize)
-            }.accessibilityLabel("You: " + entry.text)
+                CompanionFromTasksMeta(entry: entry, size: textSize)
+            }.accessibilityLabel((entry.fromTasks ? "From Tasks: " : "You: ") + entry.text)
         case "assistant":
             let reply = ChatReplySources.split(entry.text)
             VStack(alignment: .leading, spacing: 8 * scale) {

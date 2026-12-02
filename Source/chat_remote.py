@@ -71,6 +71,8 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 # A Mac has a few private addresses at most (Ethernet, Wi-Fi, Tailscale); the
 # bound keeps the pairing QR code small enough to scan comfortably.
 MAX_HOSTS = 8
+# Panels that belong to no chat and survive a change of selection.
+KEPT_CONTROLS = frozenset({"version", "extensionVersion", "models", "browserEnabled", "options", "tasks"})
 
 
 class RemoteError(Exception):
@@ -520,6 +522,8 @@ def project_entry(entry, fallback="legacy"):
     # A scheduled message's due time; `time` is when it arrived.
     scheduled = entry.get("scheduledFor")
     if type(scheduled) in (int, float) and 0 <= scheduled < 10_000_000_000: row["scheduledFor"] = scheduled
+    # A message the Tasks board posted (the host alone sets `tasks`).
+    if isinstance(entry.get("tasks"), list) and entry["tasks"]: row["fromTasks"] = True
     question = entry.get("question")
     if row["role"] == "question" and isinstance(question, dict):
         from chat_questions import validate
@@ -630,7 +634,12 @@ class MacBridge:
         # Extension 5: the phone may steer a running turn with chat.steer.
         # Extension 6: scheduled messages (remote_schedule, schedule_edit,
         # schedule_cancel, schedule_send and the scheduled panel).
-        self.view = {"chats": [], "selected": None, "approval": None, "controls": {"version": 1, "extensionVersion": 6}}
+        # Extension 7: the Tasks board (the global tasks panel, its controls,
+        # the chat-bound teamTasks panel and fromTasks transcript rows).
+        self.view = {"chats": [], "selected": None, "approval": None, "controls": {"version": 1, "extensionVersion": 7}}
+        # The selected chat's last team_tasks rows, re-projected when its Team
+        # or the board changes, since the host event carries neither.
+        self._team_tasks = None
         self.pending_pairing = None
         self.hold_pairing = False
         self.selected_chat = None
@@ -694,9 +703,37 @@ class MacBridge:
         if (self.selected_chat and event.get("event") in {"selected", "snapshot"}
                 and (event.get("chat") or event.get("id")) != self.selected_chat):
             return None
-        projected = project_event(event)
+        if event.get("event") == "team_tasks":
+            self._team_tasks = {"chat": event.get("chat"), "tasks": copy.deepcopy(event.get("tasks") or []),
+                                "notice": str(event.get("notice") or "")[:500]}
+            projected = self._team_tasks_panel()
+        else:
+            projected = project_event(event)
         if projected is None:
             return None
+        self._record(projected, transmit)
+        if projected["event"] == "control" and projected["panel"] in {"team", "tasks"}:
+            # The roster or the board changed: the teamTasks panel's names,
+            # members and board membership follow.
+            chat = projected.get("chat") if projected["panel"] == "team" else (self._team_tasks or {}).get("chat")
+            if projected["panel"] == "team" and projected.get("value") is None and chat == (self.selected_chat or chat):
+                if self._team_tasks is None or self._team_tasks["chat"] == chat:
+                    # A chat without a Team has no Team task board.
+                    self._team_tasks = None
+                    if "teamTasks" not in self.view["controls"] or self.view["controls"]["teamTasks"] is not None:
+                        self._record({"event": "control", "chat": chat, "panel": "teamTasks", "value": None, "notice": ""}, transmit)
+            elif self._team_tasks is not None and chat == self._team_tasks["chat"]:
+                refreshed = self._team_tasks_panel()
+                if refreshed["value"] != self.view["controls"].get("teamTasks"):
+                    self._record(refreshed, transmit)
+        return projected
+
+    def _team_tasks_panel(self):
+        from chat_remote_controls import team_tasks_panel
+        controls = self.view["controls"]
+        return team_tasks_panel(self._team_tasks, controls.get("team"), controls.get("tasks"))
+
+    def _record(self, projected, transmit):
         self._apply_view(projected)
         self.cursor += 1
         self.log.append((self.cursor, projected))
@@ -704,7 +741,6 @@ class MacBridge:
             self.log = self.log[-self.retain:]
         if transmit and self.established and not (self.peer and self.registry.revoked(self.peer)):
             self._emit("session.delta", {"cursor": self.cursor, "event": projected})
-        return projected
 
     def _trust(self, peer_raw, code):
         identity = b64e(peer_raw)
@@ -800,6 +836,7 @@ class MacBridge:
         # chat history within the fixed encrypted frame limit.
         controls = {k: v for k, v in self.view["controls"].items() if k not in {"browserPreview", "blackboard", "options", "turnChanges"}}
         if len(json.dumps(controls, ensure_ascii=False).encode()) > 80000: controls.pop("team", None)
+        if len(json.dumps(controls, ensure_ascii=False).encode()) > 100000: controls.pop("teamTasks", None)
         snapshot = {"cursor": self.cursor, "chats": self.view["chats"], "approval": self.view["approval"],
                     "selected": self.view["selected"], "controls": controls}
         if self.hosts: snapshot["hosts"] = self.hosts
@@ -859,14 +896,19 @@ class MacBridge:
             from chat_remote_controls import command
             try: control = command(params, request_id)
             except (ValueError, TypeError) as exc: raise RemoteError(str(exc)) from exc
+            from chat_remote_controls import GLOBAL_ACTIONS
             action = control["command"]
-            if action not in {"remote_create", "remote_options", "remote_models"} and params.get("chat") != self.selected_chat: raise RemoteError("Select this chat before using its controls")
+            if params.get("action") not in GLOBAL_ACTIONS and params.get("chat") != self.selected_chat: raise RemoteError("Select this chat before using its controls")
+            if params.get("action") == "board_approve":
+                return self._board_approve(peer, control, request_id)
             result = self._execute(control) or {}
+            if params.get("action") == "remote_tasks": result = {"version": 1}
             if action == "remote_create":
                 created = result.get("chat")
                 if not isinstance(created, str) or not CHAT_ID.fullmatch(created): raise RemoteError("Chat creation did not return a chat")
                 self.selected_chat = created
-                self.view["controls"] = {key: value for key, value in self.view["controls"].items() if key in {"version", "extensionVersion", "models", "browserEnabled", "options"}}
+                self._team_tasks = None
+                self.view["controls"] = {key: value for key, value in self.view["controls"].items() if key in KEPT_CONTROLS}
                 self.view["approval"] = None
                 self._execute({"command": "subscribe", "client": self.client_id, "chats": [created]})
             return {"requestId": request_id, "ok": True, "result": result}
@@ -899,7 +941,8 @@ class MacBridge:
                            "answers": params.get("answers"), "dismiss": params.get("dismiss") is True})
         elif method == "chat.select":
             if self.selected_chat != chat:
-                self.view["controls"] = {key: value for key, value in self.view["controls"].items() if key in {"version", "extensionVersion", "models", "browserEnabled", "options"}}
+                self._team_tasks = None
+                self.view["controls"] = {key: value for key, value in self.view["controls"].items() if key in KEPT_CONTROLS}
                 if self.view["approval"] and self.view["approval"].get("chat") != chat:
                     self.view["approval"] = None
             self.selected_chat = chat
@@ -915,6 +958,22 @@ class MacBridge:
             raise
         except Exception as exc:
             raise RemoteError(str(exc)[:300]) from exc
+
+    def _board_approve(self, peer, control, request_id):
+        """A Team's pending approval answered from the Tasks board: the id must
+        be the one the current tasks panel shows for that Team, and a repeat
+        answers as `chat.approve` does."""
+        team, approval_id, allow = control["chat"], control["id"], control["allow"]
+        prior = self._decisions.get((team, approval_id))
+        if prior:
+            return {"requestId": request_id, "ok": True, "result": {"allow": prior["allow"], "duplicate": True}}
+        board = self.view["controls"].get("tasks") or {}
+        row = next((item for item in board.get("teams") or [] if isinstance(item, dict) and item.get("chat") == team), None)
+        if not row or (row.get("approval") or {}).get("id") != approval_id:
+            raise RemoteError("This approval is no longer pending.")
+        self._execute({"command": "approve", "chat": team, "id": approval_id, "allow": allow})
+        self._decisions[(team, approval_id)] = {"device": peer, "allow": allow, "requestId": request_id}
+        return {"requestId": request_id, "ok": True, "result": {"allow": allow}}
 
     def _approve(self, peer, params, request_id):
         approval_id = params.get("approvalId")
@@ -1390,7 +1449,8 @@ class RemoteServer:
             try:
                 for bridge in (self.bridge, *self.connections.values()):
                     bridge.view = {"chats": [], "selected": None, "approval": None,
-                                   "controls": {"version": 1, "extensionVersion": 6}}
+                                   "controls": {"version": 1, "extensionVersion": 7}}
+                    bridge._team_tasks = None
                     bridge.log.clear()
                 refresh()
             finally:

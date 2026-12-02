@@ -1564,6 +1564,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var content: HubWindowContent!
     var tabs: HubWindowTabs!
     var chatModel: ChatModel!
+    /// The Tasks board over Code's chats (ChatTasksModel.swift); it talks to
+    /// the same worker through chatModel.
+    var tasksModel: ChatTasksModel!
     var readyToQuit = false
     /// From showing the window until it closes; minimising keeps it open.
     var windowOpen = false
@@ -1591,7 +1594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         editItem.submenu = editMenu; mainMenu.addItem(editItem)
         let viewItem = NSMenuItem()
         let viewMenu = ChatZoomCommands.shared.menu()
-        // ⌘1 and ⌘2 do what the switch at the top of the sidebar does.
+        // ⌘1, ⌘2 and ⌘3 do what the switch at the top of the sidebar does.
         for (index, tab) in HubWindowTab.allCases.enumerated() {
             let item = NSMenuItem(title: tab.title, action: #selector(chooseTab(_:)), keyEquivalent: String(index + 1))
             item.target = self; item.representedObject = tab.rawValue
@@ -1628,6 +1631,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             guard let self else { return }
             self.tabs.select(.code); self.present(); self.chatModel.select(chat)
         }
+        tasksModel = ChatTasksModel(chat: chatModel)
+        // "Open in Code" on the board: the same way back as a notification's.
+        tasksModel.openInCode = { [weak self] chat in
+            guard let self else { return }
+            self.tabs.select(.code); self.present(); self.chatModel.select(chat)
+        }
         model.onGatewayStarted = { [weak self] in
             guard let self else { return }
             Task { @MainActor in
@@ -1654,7 +1663,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         tabs.onSelect = { [weak self] tab in
             guard let self else { return }
             self.applyTab()
-            if tab == .code { self.openChat() }
+            // Tasks draws Code's chats from the same worker, so it brings
+            // Chat up exactly as Code does.
+            if tab == .code || tab == .tasks { self.openChat() }
         }
         applyDesign()
         // One remembered frame. The first launch after the merge takes the
@@ -1697,12 +1708,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         HubWindowContext(tabs: tabs, hub: model, attention: { [weak self] in self?.noticeAttention() })
     }
 
-    /// Show the selected half. Code is built the first time it is needed and
-    /// kept from then on, like the Chat window it replaces.
+    /// Show the selected part. Code and Tasks are built the first time each is
+    /// needed and kept from then on, like the Chat window Code replaces; a
+    /// part is always installed before it shows, so the window is never blank.
     func applyTab() {
         let tab = tabs.current
         if tab == .code, !content.has(.code) {
             content.install(ChatWindow(model: chatModel).environment(\.hubWindow, windowContext), for: .code)
+        }
+        if tab == .tasks, !content.has(.tasks) {
+            content.install(ChatTasksPart(model: tasksModel, chat: chatModel).environment(\.hubWindow, windowContext), for: .tasks)
         }
         content.show(tab)
         if tab == .code { chatModel.markFrontChatRead() }
@@ -1719,6 +1734,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// more width, and the classic pages keep their larger frame.
     var minimumSize: NSSize {
         if tabs.current == .code { return NSSize(width: 720, height: 536) }
+        // The board's narrow layout hides the Inbox, as Code hides its rail.
+        if tabs.current == .tasks { return NSSize(width: 720, height: 536) }
         return design == "classic" ? NSSize(width: 870, height: 752) : NSSize(width: 760, height: 536)
     }
 
@@ -1763,7 +1780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         NSApp.setActivationPolicy(.regular)
         window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
         windowOpen = true
-        if tabs.current == .code { openChat() }
+        if tabs.current == .code || tabs.current == .tasks { openChat() }
     }
     /// Models & Settings: the Providers half.
     @objc func showWindow() { tabs.select(.providers); present() }

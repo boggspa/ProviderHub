@@ -53,6 +53,8 @@ public struct RemoteEntry: Equatable, Identifiable {
     public var mentions: [CompanionMentionChip] = []
     /// When a message the Mac delivered at a set time was due; `time` is when it went.
     public var scheduledFor: Double? = nil
+    /// A message the Mac's Tasks board posted; the transcript labels it "From Tasks".
+    public var fromTasks = false
 
     static func decode(_ row: [String: Any], fallback: String) -> RemoteEntry {
         let identifier = row["id"] as? String
@@ -70,6 +72,7 @@ public struct RemoteEntry: Equatable, Identifiable {
         decoded.agentID = row["agentID"] as? String ?? ""
         decoded.time = row["time"] as? Double
         decoded.scheduledFor = row["scheduledFor"] as? Double
+        decoded.fromTasks = row["fromTasks"] as? Bool ?? false
         decoded.changedFiles = row["changedFiles"] as? [String] ?? []
         if let raw = row["attachments"], let data = try? JSONSerialization.data(withJSONObject: raw) {
             decoded.attachments = (try? JSONDecoder().decode([RemoteAttachment].self, from: data)) ?? []
@@ -149,6 +152,10 @@ public struct CompanionStore: Equatable {
     public var transcript: String { entries.map { "\($0.role): \($0.text)\n\n" }.joined() }
 
     public init() {}
+
+    /// Panels that belong to no chat and survive a change of selection: the
+    /// Mac's own options, the model catalogue and the Tasks board.
+    public static let keptControls: Set<String> = ["version", "extensionVersion", "models", "browserEnabled", "options", "tasks"]
 
     public mutating func receive(_ message: [String: Any]) throws {
         guard let method = message["method"] as? String,
@@ -239,7 +246,9 @@ public struct CompanionStore: Equatable {
                         if turnSummaries.count > 32 { turnSummaries.removeFirst(turnSummaries.count - 32) }
                     }
                     controls["version"] = .number(1)
-                    if let notice = event["notice"] as? String, !notice.isEmpty { note(notice) }
+                    // The board's notice answers whichever client refused (the
+                    // Mac's own sheets too); a companion's refusals reach it as acks.
+                    if panel != "tasks", let notice = event["notice"] as? String, !notice.isEmpty { note(notice) }
                 }
             case "chats": chats = try decode([RemoteChat].self, event["chats"] ?? [])
             case "approval":
@@ -249,7 +258,7 @@ public struct CompanionStore: Equatable {
             case "selected", "snapshot":
                 let next = (event["id"] ?? event["chat"]) as? String
                 if next != selectedID {
-                    controls = controls.filter { ["version", "extensionVersion", "models", "browserEnabled", "options"].contains($0.key) }
+                    controls = controls.filter { CompanionStore.keptControls.contains($0.key) }
                     olderEntries = []; turnSummaries = []; controlRequests = [:]; controlNotices = [:]
                 }
                 selectedID = next

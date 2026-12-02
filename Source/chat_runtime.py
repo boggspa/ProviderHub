@@ -39,6 +39,7 @@ import chat_context
 import chat_processes
 import chat_reactions
 import chat_schedule
+import chat_tasks
 import chat_team
 import chat_todos
 import chat_questions
@@ -357,6 +358,24 @@ to edit files: trying to infer a command's effects would be a policy engine.
         return True
 
 
+def extra_roots(service, chat):
+    """A chat's roots beyond its primary: its own folders, then its project's attached ones.
+
+Members, helpers and Side Chats use their owning chat's own folders. A chat
+without `folders` gets exactly `workspaces.secondaries(primary)`, as before.
+"""
+    attached = service.workspaces.secondaries(chat["workspace"])
+    owner = service
+    for _ in range(8):
+        parent = getattr(owner, "team_parent", None) or getattr(owner, "helper_parent", None)
+        if parent is None or parent is owner: break
+        owner = parent
+    source = owner.chat if owner is not service and isinstance(getattr(owner, "chat", None), dict) else chat
+    if source.get("workspace") != chat["workspace"]: return attached
+    own = [folder for folder in chat_tasks.folders(source) if folder not in attached]
+    return [*own, *attached] if own else attached
+
+
 class ChatStore:
     """Atomic JSONL snapshots. Persist before an action, and after its result.
 
@@ -389,10 +408,12 @@ opaque thinking/signatures are kept intact and are never rendered as text.
 
     def save(self, chat):
         target = self.path(chat["id"])
-        metadata = {key: value for key, value in chat.items() if key not in {"entries", "messages", "archives", "pending_update", "agents", "team", "scheduled"}}
+        metadata = {key: value for key, value in chat.items() if key not in {"entries", "messages", "archives", "pending_update", "agents", "team", "scheduled", "board"}}
         # Scheduled messages are rows of their own; the first line keeps only
         # their count and next due time, which is all a starting Host reads.
         metadata.update(chat_schedule.header(chat))
+        # A Team's seats for the Tasks board, likewise read without the transcript.
+        metadata.update(chat_tasks.header(chat))
         rows = [{"type": "metadata", "value": metadata}]
         rows += [{"type": "entry", "value": value} for value in chat["entries"]]
         rows += [{"type": "message", "value": value} for value in chat["messages"]]
@@ -441,6 +462,7 @@ opaque thinking/signatures are kept intact and are never rendered as text.
         if pending: chat["pending_update"] = pending[-1]
         # A live chat derives the list's clock from its rows; never keep a stale copy.
         for key in chat_schedule.HEADER: chat.pop(key, None)
+        chat.pop("board", None)
         scheduled = [row["value"] for row in rows[1:] if row.get("type") == "scheduled"]
         if scheduled: chat["scheduled"] = scheduled
         return chat
@@ -861,6 +883,8 @@ class ChatService:
         if tagged: visible["mentions"] = tagged
         # Only the Host's scheduler sets this (ChatHost.handle refuses it from a client).
         if command.get("_scheduled") is not None: visible["scheduledFor"] = command["_scheduled"]
+        # Likewise only the Tasks board's feeder: the board tasks this message carries.
+        if command.get("_tasks") is not None: visible["tasks"] = list(command["_tasks"])
         content = [{"type": "text", "text": text if text.strip() else "Please review the attached files."}, *blocks]
         return {"entry": visible, "content": content}
 
@@ -1201,7 +1225,7 @@ class ChatService:
         permission = {"manual": "Manual: patches and shell commands need the user's Allow once.",
                       "accept_edits": "Accept Edits: patches inside the selected Git repository are preauthorized; shell commands and other mutations need Allow once.",
                       "yolo": "YOLO: the user preauthorized the available tools without approval prompts."}[chat.get("approvalMode", "manual")]
-        attached = self.workspaces.secondaries(chat["workspace"])
+        attached = extra_roots(self, chat)
         payload = {"model": chat["route"], "messages": chat["messages"], "system": SYSTEM + "\nWorkspace: " + chat["workspace"] + "\nApproval mode: " + permission,
                    "tools": tools, "max_tokens": output,
                    "_provider_hub_surface": "chat", "_provider_hub_account": chat["account"],
@@ -1420,8 +1444,9 @@ class ChatService:
             # Attached folders widen the file tools to the project's secondary
             # roots under the same approvals; the argument stays optional so
             # injected test runners keep their two-parameter signature until
-            # a project actually has attached folders.
-            roots = self.workspaces.secondaries(chat["workspace"])
+            # a project actually has attached folders. A chat's own folders
+            # (chat_tasks.folders) join them.
+            roots = extra_roots(self, chat)
             runner = self.runner_type(chat["workspace"], cancel_event=self.cancel, **({"roots": roots} if roots else {}))
             import itertools
             for round_index in itertools.count():

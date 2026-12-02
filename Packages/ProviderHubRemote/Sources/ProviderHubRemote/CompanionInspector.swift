@@ -165,6 +165,7 @@ struct CompanionInspector: View {
                     Button("Resume Team") { model.control("team_resume") }.buttonStyle(.bordered)
                 }
             }
+            if let tasks = model.store.teamTasks { CompanionTeamTaskBoard(model: model, board: tasks) }
             if let todos = CompanionTodoLists(model.store.controls["todos"]) { CompanionTodos(model: model, lists: todos) }
             ForEach(model.store.controls["agents"]?.rows ?? [], id: \.self) { agent in
                 DisclosureGroup("\(agent["label"].text) · \(agent["status"].text)") { entries(agent["entries"]) }

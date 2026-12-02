@@ -1,4 +1,4 @@
-"""The Hub and Chat share one window: a Providers | Code switch picks the half."""
+"""Providers, Code and Tasks share one window: a Providers | Code | Tasks switch picks the part."""
 from pathlib import Path
 import platform
 import re
@@ -39,6 +39,11 @@ class OneWindowRoutingTests(unittest.TestCase):
         self.assertIn("content.install(ClassicHubFrame(model: model, tabs: tabs), for: .providers)", self.delegate)
         apply = between(self.delegate, "func applyTab() {", "\n    }\n")
         self.assertIn("if tab == .code, !content.has(.code)", apply)
+        # Tasks is installed lazily like Code, and always before it shows, so
+        # the window is never blank on the third part.
+        self.assertIn("if tab == .tasks, !content.has(.tasks)", apply)
+        self.assertIn("content.install(ChatTasksPart(model: tasksModel, chat: chatModel).environment(\\.hubWindow, windowContext), for: .tasks)", apply)
+        self.assertLess(apply.index("if tab == .tasks, !content.has(.tasks)"), apply.index("content.show(tab)"))
         self.assertIn("content.show(tab)", apply)
         content = between(read("HubWindow.swift"), "final class HubWindowContent", "\n}\n")
         self.assertIn("host.isHidden = key != tab", content)
@@ -54,8 +59,16 @@ class OneWindowRoutingTests(unittest.TestCase):
         menu = between(self.delegate, "func menuWillOpen(_ menu: NSMenu) {", "\n    }\n")
         self.assertIn('add(menu, "Chat with Model…", #selector(showChat), "k")', menu)
         self.assertIn('add(menu, "Models & Settings…", #selector(showWindow), ",")', menu)
-        # ⌘1 and ⌘2 in the View menu do what the switch does.
+        # ⌘1, ⌘2 and ⌘3 in the View menu do what the switch does: one item per part.
+        self.assertIn("for (index, tab) in HubWindowTab.allCases.enumerated()", self.delegate)
         self.assertIn("#selector(chooseTab(_:)), keyEquivalent: String(index + 1)", self.delegate)
+        self.assertIn("case providers, code, tasks", read("HubWindow.swift"))
+        # Tasks brings Chat's worker up as Code does, and Open in Code lands
+        # on Code with that chat, as a notification's click does.
+        self.assertIn("if tab == .code || tab == .tasks { self.openChat() }", self.delegate)
+        self.assertIn("if tabs.current == .code || tabs.current == .tasks { openChat() }", between(self.delegate, "func present() {", "\n    }\n"))
+        open_in_code = between(self.delegate, "tasksModel.openInCode = {", "\n        }\n")
+        self.assertIn("self.tabs.select(.code); self.present(); self.chatModel.select(chat)", open_in_code)
         self.assertIn("tabs.select(tab); present()", between(self.delegate, "@objc func chooseTab(", "\n    }\n"))
         # A launch or gateway notice never switches an open window's half or
         # brings it over the app just launched; a closed window reopens as left.
@@ -81,6 +94,7 @@ class OneWindowRoutingTests(unittest.TestCase):
         self.assertIn('static let defaultsKey = "hubWindowTab"', read("HubWindow.swift"))
         minimum = between(self.delegate, "var minimumSize: NSSize {", "\n    }\n")
         self.assertIn("if tabs.current == .code { return NSSize(width: 720, height: 536) }", minimum)
+        self.assertIn("if tabs.current == .tasks { return NSSize(width: 720, height: 536) }", minimum)
         self.assertIn('design == "classic" ? NSSize(width: 870, height: 752) : NSSize(width: 760, height: 536)', minimum)
         apply = between(self.delegate, "func applyTab() {", "\n    }\n")
         self.assertIn("ChatZoomCommands.shared.window = tab == .code ? window : nil", apply)
@@ -120,7 +134,18 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         for token in ("Capsule().fill(Semantic.raisedSurface)", "Capsule().strokeBorder(Semantic.hairline",
                       "Capsule().fill(Semantic.selection)", ".buttonStyle(.plain)", "accessibilityAddTraits(on ? .isSelected : [])"):
             self.assertIn(token, switch)
-        self.assertIn('self == .providers ? "Providers" : "Code"', self.window)
+        # Three parts, each with its label.
+        tab = between(self.window, "enum HubWindowTab: String, CaseIterable {", "\n}\n")
+        self.assertIn("case providers, code, tasks", tab)
+        for label in ('case .providers: return "Providers"', 'case .code: return "Code"', 'case .tasks: return "Tasks"'):
+            self.assertIn(label, tab)
+        # The compact form is the same capsule with a mark per part, and each
+        # mark still names its part for VoiceOver and in its help.
+        self.assertIn("if compact { Image(systemName: tab.symbol)", switch)
+        self.assertIn("else { Text(tab.title)", switch)
+        self.assertIn(".help(tab.help)", switch)
+        self.assertIn(".accessibilityLabel(tab.title)", switch)
+        self.assertIn("frame(width: compact ? Self.compactWidth : Self.width", switch)
 
     def test_switch_sits_in_the_same_place_in_every_half(self):
         # Under the title row, at the left, in a band of one fixed height.
@@ -136,11 +161,30 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         # Every half draws the same title row, so the band starts at the same height.
         self.assertIn("HubTitleRow {", between(self.shell, "private var titleBar: some View {", "// MARK: rail"))
         self.assertIn("HubTitleRow {", between(self.chat, "private var titleBar: some View {", "\n    }\n"))
-        # The fixed-width switch fits Chat's narrowest rail.
+        # Code's rail minimum stays 150: raising it would widen rails users
+        # stored narrower. The labelled switch fits the rail's default width,
+        # and the band falls back to the compact switch, which fits the
+        # narrowest rail with its inset.
         width = float(re.search(r"static let width: CGFloat = ([\d.]+)", self.window).group(1))
+        compact = float(re.search(r"static let compactWidth: CGFloat = ([\d.]+)", self.window).group(1))
         inset = float(re.search(r"static let switchInset: CGFloat = ([\d.]+)", self.window).group(1))
         narrowest = float(re.search(r"railWidth = Double\(ChatPaneSizing\.clamp\(\$0, ([\d.]+), 360\)\)", self.chat).group(1))
-        self.assertLessEqual(width + inset, narrowest)
+        self.assertEqual(narrowest, 150)
+        default = float(re.search(r"static let railDefault: CGFloat = ([\d.]+)", read("ChatPaneSizing.swift")).group(1))
+        self.assertLessEqual(width + inset, default)
+        self.assertLessEqual(compact + inset, narrowest)
+        self.assertLess(compact, width)
+        # The band, not each caller, picks the form: labelled first, compact
+        # only where the labels do not fit.
+        band = between(self.window, "struct HubModeSwitchBand: View {", "\n}\n")
+        self.assertIn("ViewThatFits(in: .horizontal)", band)
+        self.assertLess(band.index("HubModeSwitch(tabs: tabs)"), band.index("HubModeSwitch(tabs: tabs, compact: true)"))
+        self.assertIn(".padding(.leading, HubWindowMetrics.switchInset)", band)
+        # Tasks keeps its Inbox where Code keeps its rail, with the same band
+        # at its head and the same 150-point minimum.
+        tasks = read("ChatTasksBoard.swift")
+        self.assertLess(tasks.index("if let switchTabs { HubModeSwitchBand(tabs: switchTabs) }"), tasks.index("ChatTasksInbox("))
+        self.assertIn("railWidth = Double(ChatPaneSizing.clamp($0, 150, 360))", tasks)
 
     def test_code_title_row_reuses_the_hub_launchers_and_gateway(self):
         title = between(self.chat, "private var titleBar: some View {", "\n    }\n")
@@ -211,6 +255,7 @@ struct Half: View {
         check(tabs.current == .providers, "a fresh install must open on Providers")
         var selected: [HubWindowTab] = []
         tabs.onSelect = { selected.append($0) }
+        check(HubWindowTab.allCases == [.providers, .code, .tasks], "the window must have three parts in switch order")
         tabs.select(.code); tabs.select(.code)
         check(selected == [.code], "choosing the shown half switched again")
         check(HubWindowTabs(defaults: defaults).current == .code, "the chosen half did not persist")
@@ -251,11 +296,19 @@ struct Half: View {
         content.show(.code); settle()
         check(focused(field), "Code did not get back the focus it had")
 
+        // Tasks is a third hosted part: installing and showing it hides both others.
+        content.install(Half(name: "tasks", counter: counter), for: .tasks)
+        check(content.has(.tasks) && content.subviews.count == 3, "Tasks was not installed beside the other parts")
+        content.show(.tasks); settle()
+        press()
+        check(counter.hits == ["providers": 1, "code": 1, "tasks": 1], "only the shown part may take ⌘N")
+        check(content.subviews.filter { !$0.isHidden }.count == 1, "more than one part showed")
+        content.show(.code); settle()
         // A design change rebuilds Providers only.
         content.install(Half(name: "classic", counter: counter), for: .providers)
         content.show(.providers); settle()
-        check(counter.appeared == ["providers": 1, "code": 1, "classic": 1], "replacing Providers disturbed Code")
-        check(content.subviews.count == 2, "the replaced half stayed in the window")
+        check(counter.appeared == ["providers": 1, "code": 1, "tasks": 1, "classic": 1], "replacing Providers disturbed Code")
+        check(content.subviews.count == 3, "the replaced half stayed in the window")
         window.orderOut(nil)
         print("HUB_WINDOW_OK")
     }

@@ -1,20 +1,41 @@
 import AppKit
 import SwiftUI
 
-// Provider Hub's one window. Providers (the Hub) and Code (Chat) are its two
-// halves, chosen by a switch at the top of the sidebar. Both halves live in
-// one view hierarchy and only one is shown, so switching never rebuilds a
-// view: unsaved hub edits, chats, split panes and scroll positions all stay
-// where they were. The title row of each half carries the gateway and the
-// Claude and Codex launchers, so a launch is one click from either.
+// Provider Hub's one window. Providers (the Hub), Code (Chat) and Tasks (the
+// Teams board over Code's chats) are its parts, chosen by a switch at the top
+// of the sidebar. All of them live in one view hierarchy and only one is
+// shown, so switching never rebuilds a view: unsaved hub edits, chats, split
+// panes and scroll positions all stay where they were. The title row of each
+// carries the gateway and the Claude and Codex launchers, so a launch is one
+// click from any of them.
 
 private typealias Semantic = HubTheme.Semantic
 
 enum HubWindowTab: String, CaseIterable {
-    case providers, code
+    case providers, code, tasks
 
-    var title: String { self == .providers ? "Providers" : "Code" }
-    var help: String { self == .providers ? "Providers, models and the desktop apps (⌘1)" : "Chat with a model in your folders (⌘2)" }
+    var title: String {
+        switch self {
+        case .providers: return "Providers"
+        case .code: return "Code"
+        case .tasks: return "Tasks"
+        }
+    }
+    var help: String {
+        switch self {
+        case .providers: return "Providers, models and the desktop apps (⌘1)"
+        case .code: return "Chat with a model in your folders (⌘2)"
+        case .tasks: return "Teams and the tasks you give them (⌘3)"
+        }
+    }
+    /// The compact switch's mark for each part, where its labels do not fit.
+    var symbol: String {
+        switch self {
+        case .providers: return "point.3.connected.trianglepath.dotted"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .tasks: return "checklist"
+        }
+    }
 }
 
 /// Which half shows. The choice persists, so the window reopens where it was
@@ -70,12 +91,18 @@ enum HubWindowMetrics {
 
 // MARK: - The switch
 
-/// "Providers | Code" as the shell mockup's .seg control: a capsule track with
-/// the chosen half on a raised thumb. Its width is fixed, not the sidebar's,
-/// so it sits exactly the same in both halves and inside Chat's narrowest rail.
+/// "Providers | Code | Tasks" as the shell mockup's .seg control: a capsule
+/// track with the chosen part on a raised thumb. Its width is fixed, not the
+/// sidebar's, so it sits exactly the same in every part. Three labels need
+/// more than Code's narrowest rail (150 pt less the 12 pt inset), and raising
+/// that minimum would widen rails users stored narrower, so a band too narrow
+/// for the labels gets the compact switch: the same capsule with one mark per
+/// part, each still named for VoiceOver and in its help.
 struct HubModeSwitch: View {
     @ObservedObject var tabs: HubWindowTabs
-    static let width: CGFloat = 136
+    var compact = false
+    static let width: CGFloat = 196
+    static let compactWidth: CGFloat = 114
     static let height: CGFloat = 26
 
     var body: some View {
@@ -83,7 +110,7 @@ struct HubModeSwitch: View {
             ForEach(HubWindowTab.allCases, id: \.self) { segment($0) }
         }
         .padding(3)
-        .frame(width: Self.width, height: Self.height)
+        .frame(width: compact ? Self.compactWidth : Self.width, height: Self.height)
         .background(Capsule().fill(Semantic.raisedSurface))
         .overlay(Capsule().strokeBorder(Semantic.hairline, lineWidth: 1))
         .accessibilityElement(children: .contain)
@@ -93,18 +120,20 @@ struct HubModeSwitch: View {
     private func segment(_ tab: HubWindowTab) -> some View {
         let on = tabs.current == tab
         return Button { tabs.select(tab) } label: {
-            Text(tab.title)
-                .font(.system(size: 11, weight: on ? .semibold : .medium))
-                .foregroundStyle(on ? Semantic.ink : Semantic.secondaryInk)
-                .lineLimit(1).fixedSize()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background {
-                    if on {
-                        Capsule().fill(Semantic.selection)
-                            .overlay(Capsule().strokeBorder(Semantic.composerRim, lineWidth: 1))
-                    }
+            Group {
+                if compact { Image(systemName: tab.symbol).font(.system(size: 11, weight: on ? .semibold : .regular)) }
+                else { Text(tab.title).font(.system(size: 11, weight: on ? .semibold : .medium)) }
+            }
+            .foregroundStyle(on ? Semantic.ink : Semantic.secondaryInk)
+            .lineLimit(1).fixedSize()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background {
+                if on {
+                    Capsule().fill(Semantic.selection)
+                        .overlay(Capsule().strokeBorder(Semantic.composerRim, lineWidth: 1))
                 }
-                .contentShape(Capsule())
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .help(tab.help)
@@ -114,14 +143,22 @@ struct HubModeSwitch: View {
 }
 
 /// The sidebar header that holds the switch, directly under the title row in
-/// both halves. Chat puts it at the top of its rail; the hub, whose rail is
-/// too narrow for it, gives it the band's full width.
+/// every part. Code and Tasks put it at the top of their rails; the hub, whose
+/// rail is too narrow for it, gives it the band's full width. A band narrower
+/// than the labelled switch (a rail dragged down to its 150-point minimum)
+/// shows the compact one in the same place.
 struct HubModeSwitchBand: View {
     let tabs: HubWindowTabs
     var body: some View {
-        HStack(spacing: 0) {
-            HubModeSwitch(tabs: tabs)
-            Spacer(minLength: 0)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                HubModeSwitch(tabs: tabs)
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 0) {
+                HubModeSwitch(tabs: tabs, compact: true)
+                Spacer(minLength: 0)
+            }
         }
         .padding(.leading, HubWindowMetrics.switchInset)
         .frame(height: HubWindowMetrics.switchBandHeight)

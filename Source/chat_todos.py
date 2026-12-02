@@ -43,6 +43,13 @@ MAX_PINS = 12
 MAX_HISTORY = 8
 MAX_REF = 200
 USER = {"id": "user", "name": "You"}
+# A task the user wrote on the Tasks board (chat_tasks) carries its description,
+# references and delivery; the member projection clips the description.
+MAX_DETAIL = 8000
+MAX_REFERENCES = 16
+PROJECTED_DETAIL = 400
+SOURCES = ("user", "member")
+DELIVERY_STATES = ("held", "sent")
 
 _ITEM = {"type": "object", "properties": {
     "id": {"type": "string", "maxLength": 64},
@@ -115,7 +122,38 @@ def _valid_task(row):
                 or not all(isinstance(step[key], str) for key in ("owner", "name", "at"))
                 or not _actor(step["by"]) or not isinstance(step.get("entry", ""), str)):
             return False
+    # Board fields: absent on rows saved before the Tasks board, and on rows a member made.
+    if ("detail" in row and (not isinstance(row["detail"], str) or len(row["detail"]) > MAX_DETAIL)
+            or "source" in row and row["source"] not in (*SOURCES, None)
+            or "created" in row and not isinstance(row["created"], str)
+            or "references" in row and not _valid_references(row["references"])):
+        return False
+    delivery = row.get("delivery")
+    if "delivery" in row and delivery is not None and (
+            not isinstance(delivery, dict) or delivery.get("state") not in DELIVERY_STATES
+            or set(delivery) - {"state", "request", "entry", "at"}
+            or not all(isinstance(delivery[key], str) for key in ("request", "entry", "at") if key in delivery)):
+        return False
     return True
+
+
+def _valid_references(value):
+    if not isinstance(value, list) or len(value) > MAX_REFERENCES:
+        return False
+    files = links = 0
+    for ref in value:
+        if (not isinstance(ref, dict) or not isinstance(ref.get("id"), str) or not ID.fullmatch(ref["id"])
+                or ref.get("kind") not in ("image", "file", "link") or not isinstance(ref.get("name"), str) or len(ref["name"]) > 255):
+            return False
+        if ref["kind"] == "link":
+            links += 1
+            if not isinstance(ref.get("url"), str) or len(ref["url"]) > 2000 or not ref["url"].lower().startswith(("http://", "https://")):
+                return False
+        else:
+            files += 1
+            if not isinstance(ref.get("path"), str) or type(ref.get("size")) is not int or ref["size"] < 0:
+                return False
+    return files <= 8 and links <= 8
 
 
 def tasks(chat):
@@ -226,7 +264,7 @@ def task_update(chat, *, member, task_id=None, title=None, status=None, pin=None
         rows = _retained_tasks(rows)
         if len(rows) >= 100: raise ValueError("The Team task list is full.")
         row = {"id": uuid.uuid4().hex, "title": title,
-               "owner": "", "status": "pending", "setBy": actor, "updated": now}
+               "owner": "", "status": "pending", "setBy": actor, "updated": now, "source": "member"}
         _annotate(chat, row, actor=actor, now=now, pin_args=pin)
         chat["teamTasks"] = [*rows, row]
         return row
@@ -265,11 +303,17 @@ def user_task(chat, command, *, now=None):
     task_id = command.get("task")
     if task_id is None:
         title = _clean(command.get("title"), "A task's title")
+        detail = command.get("detail", "")
+        if not isinstance(detail, str) or len(detail) > MAX_DETAIL:
+            raise ValueError("Keep the description to 8,000 characters.")
         if any(row["title"].casefold() == title.casefold() and row["status"] != "completed" for row in rows):
             raise ValueError("That task already exists. Open its chip to reassign it.")
         rows = _retained_tasks(rows)
         if len(rows) >= 100: raise ValueError("The Team task list is full.")
-        row = {"id": uuid.uuid4().hex, "title": title, "owner": owner, "status": "pending", "setBy": dict(USER), "updated": now}
+        # The user's own task, but never posted: only the Tasks board delivers.
+        row = {"id": uuid.uuid4().hex, "title": title, "owner": owner, "status": "pending", "setBy": dict(USER), "updated": now,
+               "source": "user"}
+        if detail: row["detail"] = detail
         chat["teamTasks"] = [*rows, row]
         return row
     row = next((row for row in rows if row["id"] == task_id), None)
@@ -292,9 +336,33 @@ def user_task(chat, command, *, now=None):
     return row
 
 
-def _task_lines(row, names, *, detail):
+def _description(row, *, full):
+    """A user task's description and reference names; nothing for other rows.
+
+The always-on projection clips the description so every member's context stays
+small; team_tasks_read (full) gives it whole, with each reference's kind and link.
+"""
+    out = []
+    text = row.get("detail")
+    if isinstance(text, str) and text.strip():
+        clipped = not full and len(text) > PROJECTED_DETAIL
+        body = text[:PROJECTED_DETAIL].rstrip() + "… (full description: team_tasks_read)" if clipped else text
+        out.append("  description: " + body.replace("\n", "\n    "))
+    references = row.get("references") or []
+    if references:
+        if full:
+            labels = [ref["name"] + (f" <{ref['url']}>" if ref.get("kind") == "link" else f" ({ref.get('kind')}, attached to the message that delivered it)")
+                      for ref in references]
+        else:
+            labels = [ref["name"] for ref in references]
+        out.append("  references: " + ", ".join(labels))
+    return out
+
+
+def _task_lines(row, names, *, detail, full=False):
     """One task, plus its pins and hand-overs when the reader should act on them."""
     out = [f"- {row['id']} [{row['status']}] {row['title']} — {names.get(row.get('owner'), 'unassigned')}"]
+    out += _description(row, full=full)
     if not detail:
         return out + ([f"  ({len(row['pins'])} pinned; team_tasks_read lists them)"] if row.get("pins") else [])
     out += [f"  pinned {item['kind']} {item['ref']} (pin {item['id']}, by {item['by']['name']}): {item['label']}"
@@ -561,7 +629,7 @@ def execute(service, name, args):
                 roster = {member["id"]: member["name"] for member in owner.chat["team"]["members"]}
                 rows = tasks(owner.chat)
                 text = "Team tasks (reference data):\n" + "\n".join(
-                    line for row in rows for line in _task_lines(row, roster, detail=True)) if rows else "No Team tasks."
+                    line for row in rows for line in _task_lines(row, roster, detail=True, full=True)) if rows else "No Team tasks."
             else:
                 previous = copy.deepcopy(owner.chat.get("teamTasks"))
                 row = task_update(owner.chat, member=service.team_member, task_id=args.get("task_id"),

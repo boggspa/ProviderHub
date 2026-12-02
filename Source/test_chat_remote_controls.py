@@ -127,7 +127,7 @@ class ControlTests(unittest.TestCase):
                 self.assertNotIn("request", project_event({"event": "team", "chat": CHAT, "request": request, "team": team}))
         self.assertNotIn("request", project_event({"event": "processes", "chat": CHAT, "request": "p", "processes": []}))
         options = project_event({"event": "remote_options", "workspaces": [], "host": {}})
-        self.assertEqual(options["value"]["version"], 4)
+        self.assertEqual(options["value"]["version"], 5)
 
     def test_git_status_is_a_remote_command_and_the_header_panel(self):
         self.assertEqual(command({"action": "git_status", "arguments": {}, "chat": CHAT}, "git"),

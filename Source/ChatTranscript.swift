@@ -550,7 +550,8 @@ private struct ChatTranscriptRowKey: Equatable {
         guard a.tool == b.tool, a.summary == b.summary, a.detail == b.detail, a.recorded == b.recorded, a.isError == b.isError else { return false }
         guard a.changedFiles == b.changedFiles, a.agentID == b.agentID, a.agentIDs == b.agentIDs, a.workspace == b.workspace else { return false }
         guard a.memberID == b.memberID, a.memberName == b.memberName, a.contributionID == b.contributionID else { return false }
-        guard a.clientRequest == b.clientRequest, a.textOffset == b.textOffset, a.mentions == b.mentions, a.scheduledFor == b.scheduledFor else { return false }
+        guard a.clientRequest == b.clientRequest, a.textOffset == b.textOffset, a.mentions == b.mentions, a.scheduledFor == b.scheduledFor,
+              a.tasks == b.tasks else { return false }
         return same(a.attachments, b.attachments) && same(a.question, b.question) && same(a.reactions, b.reactions)
     }
     private static func same(_ a: [ChatAttachment]?, _ b: [ChatAttachment]?) -> Bool {

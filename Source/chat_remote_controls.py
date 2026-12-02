@@ -4,14 +4,23 @@ Only presentation fields cross this boundary. Commands name an exact chat and
 call the same host handlers as the desktop; credentials and native result
 injection are never accepted from a remote client.
 """
+from datetime import datetime
 import json
 import re
+from pathlib import Path
 
 from chat_team import MAX_MEMBERS
 
 # 4: the host answers a remote `git_status` with the header's Git panel, and
 # Team panels name the request they answer.
-VERSION = 4
+# 5: the Tasks board: the global `tasks` panel, the chat-bound `teamTasks`
+# panel and their actions (PLAN.md section 15.7).
+VERSION = 5
+TASKS_BYTES = 24000
+TEAM_TASKS_BYTES = 16000
+ARCHIVE_BYTES = 48000
+COMPANION_DETAIL = 1000
+TASK_STATUSES = ("pending", "in_progress", "blocked", "paused", "completed")
 FIELDS = {
     "team": ("enabled", "status", "activeMemberID", "activeMemberIDs", "execution", "runUsage", "limitReason", "members"),
     "member": ("id", "name", "label", "choice", "route", "effort", "speed", "responsibility", "status", "nextStep", "contributions", "contributionID", "usage", "context", "failureReason", "waitReason", "pendingChange", "memberStoppedByUser"),
@@ -64,9 +73,257 @@ def bounded(value, limit=10000):
     return take(value)
 
 
+# ------------------------------------------------------------- Tasks board (15.7)
+
+
+def size(value):
+    """Serialized UTF-8 bytes, as the frame checks count them."""
+    return len(json.dumps(value, ensure_ascii=False).encode())
+
+
+def epoch(value):
+    """ISO 8601 text to whole epoch seconds; None when it does not parse."""
+    if type(value) in (int, float) and 0 <= value < 10_000_000_000: return int(value)
+    try: return int(datetime.fromisoformat(value).timestamp())
+    except (TypeError, ValueError): return None
+
+
+def clip(value, limit):
+    value = value if isinstance(value, str) else ""
+    return value if len(value) <= limit else value[:limit - 1] + "…"
+
+
+def folder(path):
+    """A Mac folder as remote_options sends it: {path, name}."""
+    return {"path": path, "name": Path(path).name or path} if isinstance(path, str) and path else None
+
+
+def references(rows):
+    """A task's references without their Mac paths."""
+    result = []
+    for ref in (rows or [])[:16]:
+        if not isinstance(ref, dict) or not isinstance(ref.get("id"), str): continue
+        item = {"id": ref["id"][:64], "kind": ref.get("kind") if ref.get("kind") in ("image", "file", "link") else "file",
+                "name": clip(ref.get("name"), 255)}
+        if type(ref.get("size")) is int: item["size"] = ref["size"]
+        if isinstance(ref.get("url"), str) and item["kind"] == "link": item["url"] = ref["url"][:2000]
+        result.append(item)
+    return result
+
+
+def delivery(row):
+    state = (row.get("delivery") or {}).get("state") if isinstance(row.get("delivery"), dict) else None
+    return state if state in ("held", "sent") else None
+
+
+def held(row):
+    return row.get("source") == "user" and delivery(row) == "held"
+
+
+def task_row(row, names=None):
+    """A Team task's identity, as the tasks and teamTasks panels share it."""
+    owner = row.get("owner") if isinstance(row.get("owner"), str) else ""
+    name = row.get("ownerName") if isinstance(row.get("ownerName"), str) else (names or {}).get(owner, "")
+    return {"id": str(row.get("id") or "")[:64], "title": clip(row.get("title"), 200), "owner": owner[:128],
+            "ownerName": clip(name if owner else "", 120), "status": row.get("status") if row.get("status") in TASK_STATUSES else "pending",
+            "source": row.get("source") if row.get("source") in ("user", "member") else None, "delivery": delivery(row)}
+
+
+def counts(rows):
+    result = {status: 0 for status in TASK_STATUSES}
+    for row in rows:
+        if row.get("status") in result: result[row["status"]] += 1
+    result["unassigned"] = sum(1 for row in rows if row.get("status") != "completed" and not row.get("owner"))
+    return result
+
+
+def _fill(row, extras, budget):
+    """Add `extras` (key, value) to `row` in order while `row` stays within
+    `budget` bytes: lists item by item, text cut to fit. Returns whether all fit."""
+    complete = True
+    for key, value in extras:
+        if isinstance(value, list):
+            row[key] = []
+            for item in value:
+                if size(row) + size(item) + 2 > budget: complete = False; break
+                row[key].append(item)
+        elif isinstance(value, str):
+            row[key] = ""
+            room = budget - size(row)
+            if room <= 0: complete = False; continue
+            text = value
+            while text and size(text) > room: text = text[:len(text) // 2]
+            if text != value: complete = False
+            row[key] = text
+        else:
+            row[key] = None
+            if size(row) - 4 + size(value) <= budget: row[key] = value
+            else: complete = False
+    return complete
+
+
+def project_tasks_board(event, budget=TASKS_BYTES - 700):
+    """`tasks_board` → the global `tasks` panel: at most 24,000 bytes, every
+    Team's identity and every Inbox title before descriptions, members and task
+    lists, epoch-second times, and no reference paths."""
+    teams = [team for team in (event.get("teams") or []) if isinstance(team, dict) and isinstance(team.get("chat"), str)]
+    inbox = [task for task in (event.get("inbox") or [])[:200] if isinstance(task, dict) and isinstance(task.get("id"), str)]
+    limit = event.get("limit")
+    value = {"version": 1, "limit": limit if type(limit) is int else None,
+             "ceiling": event.get("ceiling") if type(event.get("ceiling")) is int else 16,
+             "running": event.get("running") if type(event.get("running")) is int else 0,
+             "archived": event.get("archived") if type(event.get("archived")) is int else 0,
+             "inbox": [], "teams": []}
+    for key in ("request", "created"):
+        if isinstance(event.get(key), str): value[key] = event[key][:128]
+    budget -= 100  # Room for the truncation marks.
+    cores, fulls = [], []
+    for team in teams:
+        names = {seat.get("id"): seat.get("name") or "" for seat in team.get("members") or [] if isinstance(seat, dict)}
+        approval = team.get("approval") if isinstance(team.get("approval"), dict) else None
+        rows = [row for row in (team.get("tasks") or [])[:100] if isinstance(row, dict)]
+        core = {"chat": team["chat"][:64], "title": clip(team.get("title"), 120), "state": str(team.get("state") or "idle")[:20],
+                "approvalMode": str(team.get("approvalMode") or "manual")[:20], "mode": str(team.get("mode") or "task")[:20],
+                "enabled": team.get("enabled") is True, "busy": team.get("busy") is True,
+                "held": team.get("held") if type(team.get("held")) is int else 0,
+                "counts": {key: number for key, number in (team.get("counts") or {}).items() if type(number) is int} or counts(rows),
+                "updated": epoch(team.get("updated")),
+                "approval": {"id": str(approval.get("id") or "")[:128], "member": clip(approval.get("member"), 120),
+                             "summary": "", "detail": ""} if approval else None,
+                "waitReason": "", "failure": "", "folders": [], "members": [], "tasks": []}
+        extras = [("waitReason", clip(team.get("waitReason"), 240)), ("failure", clip(team.get("failure"), 240)),
+                  ("members", [{"id": str(seat.get("id") or "")[:128], "name": clip(seat.get("name"), 120),
+                                "choice": str(seat.get("choice") or "")[:512], "route": str(seat.get("route") or "")[:160],
+                                "status": str(seat.get("status") or "")[:40], "failure": clip(seat.get("failure"), 240)}
+                               for seat in (team.get("members") or [])[:MAX_MEMBERS] if isinstance(seat, dict)]),
+                  ("folders", [item for item in (folder(path) for path in (team.get("folders") or [])[:16]) if item]),
+                  ("tasks", [task_row(row, names) for row in rows])]
+        cores.append(core)
+        fulls.append((approval, extras))
+    # Identity first: every Team, then every Inbox task's title and workspace.
+    used = size(value)
+    for core in cores:
+        if used + size(core) + 2 > budget: value["truncated"] = True; break
+        value["teams"].append(core); used += size(core) + 2
+    inbox_cores = []
+    # A long Inbox may take at most half of what the Teams' identities left.
+    ceiling = used + (budget - used) // 2 if value["teams"] else budget
+    for task in inbox:
+        core = {"id": task["id"][:64], "title": clip(task.get("title"), 200), "workspace": folder(task.get("workspace")),
+                "updated": epoch(task.get("updated")), "references": [], "detail": ""}
+        if used + size(core) + 2 > ceiling: value["truncated"] = True; break
+        inbox_cores.append((core, task)); used += size(core) + 2
+    value["inbox"] = [core for core, _ in inbox_cores]
+    # Then each Team's own share of what is left, approvals first, so one long
+    # Team cannot hide the Teams after it; the Inbox's descriptions get the rest.
+    kept = value["teams"]
+    share = max(0, budget - used) * (2 if inbox_cores else 3) // 3 // max(1, len(kept))
+    for core, (approval, extras) in zip(kept, fulls):
+        start = size(core)
+        if approval:
+            # What the user is asked to allow comes before the rest of the card.
+            pending = core["approval"]
+            pending.update(summary=clip(approval.get("summary"), 500), detail=clip(approval.get("detail"), 2000))
+            while size(core) - start > share and (pending["detail"] or pending["summary"]):
+                field = "detail" if pending["detail"] else "summary"
+                pending[field] = pending[field][:len(pending[field]) // 2]
+        if not _fill(core, extras, start + share): core["truncated"] = True
+        used += size(core) - start
+    for core, task in inbox_cores:
+        room = budget - used
+        if room <= 64: value["truncated"] = True; break
+        start = size(core)
+        if not _fill(core, [("references", references(task.get("references"))),
+                            ("detail", clip(task.get("detail"), COMPANION_DETAIL))], start + min(room, 2400)):
+            value["truncated"] = True
+        used += size(core) - start
+    return value
+
+
+def project_team_tasks(event, team=None, board=None, budget=TEAM_TASKS_BYTES - 700):
+    """`team_tasks` → the chat-bound `teamTasks` panel (16,000 bytes, every row's
+    identity first). `team` is the chat's projected Team panel and `board` the
+    `tasks` panel, for the roster, names and board membership the host event
+    does not carry; None (no Team) answers None."""
+    chat = event.get("chat")
+    if not isinstance(team, dict) or not team.get("members"):
+        return None
+    members = [{"id": str(seat.get("id") or "")[:128], "name": clip(seat.get("name"), 120), "choice": str(seat.get("choice") or "")[:512],
+                "route": str(seat.get("route") or "")[:160], "status": str(seat.get("status") or "")[:40]}
+               for seat in team.get("members", [])[:MAX_MEMBERS] if isinstance(seat, dict)]
+    names = {seat["id"]: seat["name"] for seat in members}
+    rows = [row for row in (event.get("tasks") or [])[:100] if isinstance(row, dict) and isinstance(row.get("id"), str)]
+    on_board = any(isinstance(item, dict) and item.get("chat") == chat for item in ((board or {}).get("teams") or [])) if isinstance(board, dict) else False
+    value = {"version": 1, "enabled": team.get("enabled") is True, "onBoard": on_board,
+             "held": sum(1 for row in rows if held(row)), "counts": counts(rows), "members": members, "tasks": []}
+    budget -= 100
+    full = []
+    for row in rows:
+        core = task_row(row, names)
+        core.update(pins=len(row.get("pins") or []) if isinstance(row.get("pins"), list) else 0,
+                    updated=epoch(row.get("updated")), completedAt=epoch(row.get("completedAt")), references=[], detail="")
+        full.append(core)
+    def fits(items): return size(value) + sum(size(item) + 2 for item in items) <= budget
+    if not fits(full):
+        # A long list keeps every row: keys at their defaults go first (a
+        # reader takes a missing key as its default), then titles are cut.
+        full = [{key: item for key, item in core.items() if key in ("id", "title", "owner", "status") or item not in (None, "", 0, [])}
+                for core in full]
+        allowance = 200
+        while not fits(full) and allowance > 24:
+            allowance //= 2
+            for core in full: core["title"] = clip(core["title"], allowance)
+            value["truncated"] = True
+    cores = []
+    for core, row in zip(full, rows):
+        if size(value) + size(core) + 2 > budget: value["truncated"] = True; break
+        value["tasks"].append(core); cores.append((core, row))
+    for core, row in cores:
+        room = budget - size(value)
+        if room <= 64: value["truncated"] = True; break
+        start = size(core)
+        # Pin ids let a companion unpin (team_task_user `unpin`); labels are cut short.
+        pinned = [{"id": str(pin.get("id") or "")[:64], "kind": str(pin.get("kind") or "")[:16], "label": clip(pin.get("label"), 80)}
+                  for pin in (row.get("pins") or [])[:12] if isinstance(pin, dict) and isinstance(pin.get("id"), str)] if isinstance(row.get("pins"), list) else []
+        if not _fill(core, [("pinned", pinned), ("references", references(row.get("references"))),
+                            ("detail", clip(row.get("detail"), COMPANION_DETAIL))], start + min(room, 2400)):
+            value["truncated"] = True
+    return value
+
+
+def team_tasks_panel(event, team=None, board=None):
+    """The whole `teamTasks` control event, its notice inside the 16,000 bytes."""
+    projected = {"event": "control", "chat": event.get("chat"), "panel": "teamTasks", "value": None,
+                 "notice": str(event.get("notice") or "")[:500]}
+    projected["value"] = project_team_tasks(event, team, board, TEAM_TASKS_BYTES - size(projected))
+    return projected
+
+
+def project_archive(rows):
+    """The archive for `remote_tasks_archive`: newest first, epoch seconds, at most 48,000 bytes."""
+    result, used = [], 32
+    for row in rows or []:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str): continue
+        item = {"id": row["id"][:64], "chat": str(row.get("chat") or "")[:64], "team": clip(row.get("team"), 120),
+                "title": clip(row.get("title"), 200), "detail": clip(row.get("detail"), 600),
+                "owner": str(row.get("owner") or "")[:128], "ownerName": clip(row.get("ownerName"), 120),
+                "source": row.get("source") if row.get("source") in ("user", "member") else None,
+                "completedAt": epoch(row.get("completedAt"))}
+        if used + size(item) + 2 > ARCHIVE_BYTES: break
+        result.append(item); used += size(item) + 2
+    return result
+
+
 def project(event, entry_projector):
     kind, value = event.get("event"), None
     panel = kind
+    if kind == "tasks_board":
+        projected = {"event": "control", "chat": None, "panel": "tasks", "value": None, "notice": str(event.get("notice") or "")[:500]}
+        projected["value"] = project_tasks_board(event, TASKS_BYTES - size(projected))
+        return projected
+    if kind == "team_tasks":
+        # MacBridge adds the roster and board membership; alone it has neither.
+        return team_tasks_panel(event)
     if kind == "catalogue":
         panel = "models"
         value = [pick(row, FIELDS["model"]) for row in event.get("models", []) if isinstance(row, dict)]
@@ -204,9 +461,9 @@ def project(event, entry_projector):
                 item = {key: str(row.get(key) or "")[:limit] for key, limit in
                         (("tab_id", 64), ("title", 160), ("url", 256))}
                 item["navigation_id"] = row.get("navigation_id") if type(row.get("navigation_id")) is int else 0
-                size = len(json.dumps(item, ensure_ascii=False).encode()) + 2
-                if used + size > 12000: break
-                kept.append(item); used += size
+                length = len(json.dumps(item, ensure_ascii=False).encode()) + 2
+                if used + length > 12000: break
+                kept.append(item); used += length
             value = {"request": str(event.get("request") or "")[:128], "tool": "browser_list",
                      "details": {"selected_tab_id": selected, "tabs": kept,
                                  "total_tabs": len(tabs), "truncated": len(kept) < len(tabs)}}
@@ -257,11 +514,113 @@ COMMANDS = {
     "side_send": ("side", "text"), "side_model": ("side", "choice", "effort"),
     "side_stop": ("side",), "close_side": ("side",),
     "remote_browser": ("tool", "arguments"),
+    # The selected chat's Team task board (the inspector's), as the Mac inspector sends it.
+    "team_task_user": ("title", "detail", "task", "expectedOwner", "owner", "status", "pin", "unpin"),
 }
+
+# Extension 7: the Tasks board. Global: no chat; a Team is the `team` argument.
+TASK_COMMANDS = {
+    "remote_tasks": (), "remote_tasks_archive": (),
+    "task_upload_begin": ("upload", "name", "size", "sha256"), "task_upload_chunk": ("upload", "offset", "data"),
+    "task_upload_finish": ("upload",), "task_upload_drop": ("upload",),
+    "task_create": ("title", "detail", "workspace", "uploads", "links", "team", "owner"),
+    "task_update": ("task", "team", "expectedUpdated", "title", "detail", "workspace"),
+    "task_give": ("task", "team", "owner"), "task_take_back": ("task", "team"), "task_delete": ("task", "team"),
+    "task_send_now": ("team",), "task_assign": ("team", "task", "owner", "expectedOwner"),
+    "team_create": ("name", "folders", "approvalMode", "members", "execution"),
+    "board_add": ("team",), "board_remove": ("team",), "board_limit": ("limit",),
+    "board_approve": ("team", "approval", "allow"),
+}
+GLOBAL_ACTIONS = frozenset({"remote_options", "remote_models", "remote_create", *TASK_COMMANDS})
+HEX = re.compile(r"[0-9a-f]{32}\Z")
+ROW_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")  # chat_todos.ID
+
+
+def _team(args, required=True):
+    team = args.get("team")
+    if team is None and not required: return None
+    if not isinstance(team, str) or not HEX.fullmatch(team): raise ValueError("Choose a Team on the board.")
+    return team
+
+
+def _task(args, *, inbox):
+    task = args.get("task")
+    if not isinstance(task, str) or not (HEX if inbox else ROW_ID).fullmatch(task): raise ValueError("This task no longer exists.")
+    return task
+
+
+def _member(args, key):
+    value = args.get(key, "")
+    if value is None: value = ""
+    if not isinstance(value, str) or len(value) > 128: raise ValueError("Choose a current Team member.")
+    return value
+
+
+def task_command(action, args, request_id):
+    """A Tasks board control as the host command it runs (15.7)."""
+    if not isinstance(args, dict) or set(args) - set(TASK_COMMANDS[action]): raise ValueError("Unexpected control fields")
+    limit = 180000 if action == "team_create" else 64000 if action in {"task_create", "task_update"} else 32000
+    if size(args) > limit: raise ValueError("Control request too large")
+    request = {"request": request_id}
+    if action == "remote_tasks": return {"command": "tasks_subscribe", **request}
+    if action in {"remote_tasks_archive", "task_upload_begin", "task_upload_chunk", "task_upload_finish", "task_upload_drop"}:
+        return {"command": "remote_" + action if action.startswith("task_") else action, **args, **request}
+    if action == "task_create":
+        if not isinstance(args.get("title"), str): raise ValueError("Give the task a title of at most 200 characters.")
+        uploads, links = args.get("uploads", []), args.get("links", [])
+        if (not isinstance(uploads, list) or len(uploads) > 8 or len(set(map(str, uploads))) != len(uploads)
+                or any(not isinstance(u, str) or not HEX.fullmatch(u) for u in uploads)):
+            raise ValueError("Invalid attachment handles")
+        if not isinstance(links, list) or len(links) > 8: raise ValueError("A task holds at most 8 files and 8 links.")
+        for link in links:
+            if not isinstance(link, dict) or not isinstance(link.get("url"), str) or set(link) - {"url", "name"}:
+                raise ValueError("Links must start with http:// or https://.")
+        team = _team(args, required=False)
+        if team is None and args.get("owner"): raise ValueError("Choose a Team on the board.")
+        return {"command": "remote_task_create", **args, **({"owner": _member(args, "owner")} if team else {}), **request}
+    if action == "task_update":
+        team = _team(args, required=False)
+        expected = args.get("expectedUpdated")
+        if type(expected) is float and expected.is_integer(): expected = int(expected)
+        if type(expected) is not int or expected < 0: raise ValueError("This task changed. Try again with the latest version.")
+        return {"command": "remote_task_update", **args, "task": _task(args, inbox=team is None), "expectedUpdated": expected, **request}
+    if action == "task_give":
+        return {"command": "task_give", "task": _task(args, inbox=True), "team": _team(args), "owner": _member(args, "owner"), **request}
+    if action == "task_take_back":
+        return {"command": "task_take_back", "task": _task(args, inbox=False), "team": _team(args), **request}
+    if action == "task_delete":
+        team = _team(args, required=False)
+        return {"command": "task_delete", "task": _task(args, inbox=team is None), **({"team": team} if team else {}), **request}
+    if action == "task_send_now": return {"command": "task_send_now", "team": _team(args), **request}
+    if action == "task_assign":
+        if not isinstance(args.get("expectedOwner"), str): raise ValueError("This task changed. Try again with the latest assignment.")
+        team = _team(args)
+        return {"command": "remote_team_task_user", "chat": team, "id": team, "task": _task(args, inbox=False),
+                "owner": _member(args, "owner"), "expectedOwner": _member(args, "expectedOwner"), **request}
+    if action == "team_create":
+        if not isinstance(args.get("folders"), list) or any(not isinstance(item, str) for item in args["folders"]):
+            raise ValueError("Choose folders that exist.")
+        if not isinstance(args.get("members"), list): raise ValueError(f"A Team has one to {MAX_MEMBERS} members total, including the current chat model.")
+        if args.get("approvalMode") not in ("manual", "accept_edits", "yolo"): raise ValueError("Choose an approval mode.")
+        if "execution" in args and args["execution"] is not None and not isinstance(args["execution"], dict): raise ValueError("Invalid Team run settings.")
+        return {"command": "remote_team_create", **args, **request}
+    if action in {"board_add", "board_remove"}: return {"command": action, "chat": _team(args), **request}
+    if action == "board_limit":
+        value = args.get("limit")
+        if "limit" not in args or not (value is None or type(value) is int and 1 <= value <= 16): raise ValueError("Choose no limit or 1 to 16.")
+        return {"command": "board_limit", "limit": value, **request}
+    if action == "board_approve":
+        approval, allow = args.get("approval"), args.get("allow")
+        if not isinstance(approval, str) or not re.fullmatch(r"[0-9a-f]{16,64}", approval): raise ValueError("approval id required")
+        if allow is not True and allow is not False: raise ValueError("approval must be exactly true or false")
+        team = _team(args)
+        return {"command": "approve", "chat": team, "id": approval, "allow": allow}
+    raise ValueError("Unsupported control action")
 
 
 def command(params, request_id):
     action, args, chat = params.get("action"), params.get("arguments", {}), params.get("chat")
+    if isinstance(action, str) and action in TASK_COMMANDS: return task_command(action, args, request_id)
     if not isinstance(action, str) or action not in COMMANDS: raise ValueError("Unsupported control action")
     if action not in {"remote_options", "remote_models", "remote_create"} and (not isinstance(chat, str) or not re.fullmatch(r"[0-9a-f]{32}", chat)): raise ValueError("Exact chat required")
     if not isinstance(args, dict) or set(args) - set(COMMANDS[action]): raise ValueError("Unexpected control fields")
@@ -289,5 +648,12 @@ def command(params, request_id):
     if action == "remote_browser":
         if args.get("tool") not in {"browser_new", "browser_open", "browser_navigate", "browser_list", "browser_select", "browser_observe", "browser_act", "browser_close", "browser_remote_preview"}: raise ValueError("Unsupported browser action")
         if not isinstance(args.get("arguments", {}), dict): raise ValueError("Invalid browser arguments")
+    if action == "team_task_user":
+        if "task" in args:
+            _task(args, inbox=False)
+            if not isinstance(args.get("expectedOwner"), str): raise ValueError("This task changed. Try again with the latest assignment.")
+        elif not isinstance(args.get("title"), str): raise ValueError("A task's title must be text.")
+        # Checked on the host before it runs, so a refusal answers the control.
+        action = "remote_team_task_user"
     return {"command": action, "id": chat, "chat": chat, "request": request_id, **args,
             **({"_remoteControl": True} if action.startswith("blackboard") or action == "configure_team" else {})}

@@ -527,7 +527,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_phone_update_steers_the_running_turn_like_the_mac_composer(self):
         host, mac, phone = pair()
-        self.assertEqual(mac.view["controls"]["extensionVersion"], 6)
+        self.assertEqual(mac.view["controls"]["extensionVersion"], 7)
         chips = [{"id": "s", "name": "Sol", "route": "codex/x", "start": 0, "length": 4}]
         phone.steer_text(CHAT, "@Sol use the other file", "req-steer", mentions=chips)
         phone.steer_text(CHAT, "   ", "req-blank")
