@@ -8,6 +8,21 @@ struct ComposerState: Equatable {
         var name: String
         var size: Int
     }
+    /// The roster chip: a solo chat's model, or a Team's members in roster order.
+    struct Chip: Equatable {
+        var brand = Presentation(.null)
+        var name = ""
+        /// The account where its provider has several, then the effort.
+        var detail = ""
+        var speed = ""
+        var members: [Presentation] = []
+        /// Which members are working, in roster order: their plates take their accent.
+        var working: [Bool] = []
+        /// It opens the roster picker; otherwise it is a label.
+        var opens = false
+        var help = ""
+        var value = ""
+    }
     var chatID = ""
     var draft = ""
     var placeholder = ""
@@ -18,19 +33,13 @@ struct ComposerState: Equatable {
     var approvalMode = "manual"
     /// Model, effort and approval mode can be changed now.
     var configurable = false
-    var modelLabel = ""
-    var brand = Presentation(.null)
-    var hasModels = false
-    /// A Team's members in order; empty in a solo chat.
-    var team: [Presentation] = []
+    var chip = Chip()
     var running = false
     /// Typing during a run sends an update that steers it.
     var steering = false
     var hasDraft = false
     var canSend = false
     var canSteer = false
-    var status = ""
-    var statusIsFailure = false
     var turnStartedAt: Date?
     var files: [File] = []
     var sendingFiles = false
@@ -38,6 +47,15 @@ struct ComposerState: Equatable {
     var mentions: [MentionTarget] = []
     /// Each member's look, by member id, for the @ list.
     var brands: [String: Presentation] = [:]
+    /// The clock that sends later, from companion extension 6, and how many wait.
+    var schedules = false
+    var scheduled = 0
+    /// The chat's context in use and its model's window, for the ring before
+    /// the turn time; nil while the Mac has not said, or while a Team works.
+    var contextUsed: Int?
+    var contextLimit: Int?
+    /// The chat's accent: the clock with banked messages, and an update's arrow.
+    var accentHex = ""
 }
 
 /// The draft. Return sends it and Shift- or Option-Return starts a new line,
@@ -45,6 +63,7 @@ struct ComposerState: Equatable {
 final class ComposerTextView: NSTextView {
     var placeholder = "" { didSet { if placeholder != oldValue { needsDisplay = true } } }
     var onCommandReturn: (() -> Void)?
+    var onFocus: ((Bool) -> Void)?
     /// Takes files as attachments; false when the Mac does not accept them.
     var onFiles: (([URL]) -> Bool)?
     var onData: ((String, Data) -> Bool)?
@@ -53,6 +72,17 @@ final class ComposerTextView: NSTextView {
         let command = event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command)
         if event.keyCode == 36, command, isEditable { onCommandReturn?(); return }
         super.keyDown(with: event)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let taken = super.becomeFirstResponder()
+        if taken { onFocus?(true) }
+        return taken
+    }
+    override func resignFirstResponder() -> Bool {
+        let given = super.resignFirstResponder()
+        if given { onFocus?(false) }
+        return given
     }
 
     override func didChangeText() {
@@ -155,9 +185,12 @@ final class MentionListView: CardView {
     }
 }
 
-/// The composer: a rounded field that grows from one line to eight, and under
-/// the draft the controls that act on it. The approval mode is on the left;
-/// the turn's clock, the model and Send or Stop are on the right.
+/// The composer, as the Mac's: one card on the reading column holding any
+/// attachments, the draft (one line to eight) and a row of controls. On the
+/// left, + attaches and the approval mode; on the right, the roster chip (the
+/// model with its effort, or a Team's marks), the running turn's clock, the
+/// clock that sends later, and send or stop. A short row keeps the chip's
+/// and the mode's marks and drops their words.
 final class ComposerView: NSView, NSTextViewDelegate {
     var onDraft: ((String) -> Void)?
     var onSend: (() -> Void)?
@@ -168,27 +201,34 @@ final class ComposerView: NSView, NSTextViewDelegate {
     var onRemoveFile: ((String) -> Void)?
     /// Escape with no @ list open; true when something took it.
     var onEscape: (() -> Bool)?
-    var onTeam: (() -> Void)?
+    /// The chip and the clock open their popovers from themselves.
+    var onRoster: ((NSView) -> Void)?
+    var onSchedule: ((NSView) -> Void)?
     var approvalMenu: (() -> NSMenu?)?
-    var modelMenu: (() -> NSMenu?)?
     let mentionList = MentionListView()
 
     private(set) var state = ComposerState()
     private let textView: ComposerTextView = Make.textView(ComposerTextView.self)
     private let scroll = NSScrollView()
     private let files = Make.stack(.horizontal, spacing: 6)
+    private lazy var attach = GlyphButton("plus", size: 14, label: "Attach files or images", target: self, action: #selector(attachFiles(_:)))
     private let approval = MenuButton(label: "Approval mode")
-    private let status = Make.label("", Theme.font(11.5), Theme.secondaryInk)
-    private let clock = Make.label("", .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular), Theme.secondaryInk)
-    private let model = MenuButton(label: "Model")
-    private lazy var attach = Make.icon("paperclip", size: 13, label: "Attach files", target: self, action: #selector(attachFiles(_:)))
-    private lazy var stop = RoundButton(label: "Stop this chat", target: self, action: #selector(stopRun(_:)))
-    private lazy var send = RoundButton(label: "Send message", target: self, action: #selector(sendDraft(_:)))
+    private let spacer = Make.spacer()
+    private let chip = RosterChip()
+    private let ring = ContextRing()
+    private let turn = Make.label("", .monospacedDigitSystemFont(ofSize: 11, weight: .regular), Theme.secondaryInk)
+    private lazy var clock = GlyphButton("clock", size: 12.5, label: "Send later", target: self, action: #selector(openSchedule(_:)))
+    private lazy var interrupt = GlyphButton("arrow.uturn.forward", size: 13, weight: .semibold, side: 28, label: "Interrupt and send update",
+                                             target: self, action: #selector(sendDraft(_:)))
+    private lazy var stop = RoundButton(label: "Stop", target: self, action: #selector(stopRun(_:)))
+    private lazy var send = RoundButton(label: "Send", target: self, action: #selector(sendDraft(_:)))
+    private var bar: NSStackView!
     private var textHeight: NSLayoutConstraint!
     private var filesHeight: NSLayoutConstraint!
     private var filesGap: NSLayoutConstraint!
     private var timer: Timer?
     private var painted = false
+    private var focused = false { didSet { if focused != oldValue { needsDisplay = true } } }
     private var mention: (start: Int, candidates: [MentionTarget], index: Int)?
     /// The `@` whose list was closed with Escape; it stays closed until another is typed.
     private var dismissed: Int?
@@ -210,6 +250,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
         textView.textContainerInset = NSSize(width: 0, height: 3)
         textView.setAccessibilityLabel("Message")
         textView.onCommandReturn = { [weak self] in self?.onSend?() }
+        textView.onFocus = { [weak self] in self?.focused = $0 }
         textView.onFiles = { [weak self] urls in
             guard let self, self.state.canAttach else { return false }
             self.onFiles?(urls); return true
@@ -230,36 +271,41 @@ final class ComposerView: NSView, NSTextViewDelegate {
         files.isHidden = true
         addSubview(files)
 
-        status.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(200), for: .horizontal)
-        clock.setContentCompressionResistancePriority(.required, for: .horizontal)
-        clock.setContentHuggingPriority(.required, for: .horizontal)
+        turn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        turn.setContentHuggingPriority(.required, for: .horizontal)
         stop.symbol = "stop.fill"
+        stop.toolTip = "Stop and keep what has arrived (⌘.)"
+        send.toolTip = "Send (Return)"
+        interrupt.toolTip = "Interrupt and send this update (Return)"
         approval.menuProvider = { [weak self] in self?.state.configurable == true ? self?.approvalMenu?() : nil }
-        model.menuProvider = { [weak self] in self?.modelMenu?() }
+        chip.target = self
+        chip.action = #selector(openRoster(_:))
         mentionList.onChoose = { [weak self] in self?.accept($0) }
 
-        let bar = Make.stack(.horizontal, spacing: 2, [attach, approval, status, Make.spacer(), clock, model, stop, send])
-        bar.setCustomSpacing(8, after: clock)
-        bar.setCustomSpacing(6, after: model)
-        bar.setCustomSpacing(6, after: stop)
+        let bar = Make.stack(.horizontal, spacing: 6, [attach, approval, spacer, chip, ring, turn, clock, interrupt, stop, send])
+        bar.setCustomSpacing(2, after: attach)
+        bar.setCustomSpacing(2, after: approval)
         addSubview(bar)
+        self.bar = bar
 
         textHeight = scroll.heightAnchor.constraint(equalToConstant: 24)
         filesHeight = files.heightAnchor.constraint(equalToConstant: 0)
         filesGap = scroll.topAnchor.constraint(equalTo: files.bottomAnchor)
         NSLayoutConstraint.activate([
-            files.topAnchor.constraint(equalTo: topAnchor, constant: 9),
-            files.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            files.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -10),
+            files.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            files.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            files.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
             filesHeight, filesGap,
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            // With the text view's own 5 points of line padding, the draft
+            // starts under the + glyph's left edge, as on the Mac.
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             textHeight,
-            bar.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 4),
-            bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            bar.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 6),
+            bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             bar.heightAnchor.constraint(equalToConstant: 28),
-            bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7),
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
         ])
         applyFont()
     }
@@ -273,8 +319,11 @@ final class ComposerView: NSView, NSTextViewDelegate {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.Radius.composer, yRadius: Theme.Radius.composer)
         Theme.composerFill.setFill()
         path.fill()
-        // YOLO is the one mode worth marking on the composer itself.
-        (state.approvalMode == "yolo" ? Theme.failure.withAlphaComponent(0.45) : Theme.composerRim).setStroke()
+        // YOLO is the one mode worth marking on the composer itself: a faint
+        // red outline. Otherwise the rim is neutral, a step brighter while the
+        // draft has the keyboard.
+        if state.approvalMode == "yolo" { Theme.failure.withAlphaComponent(focused ? 0.55 : 0.38).setStroke() }
+        else { (focused ? Theme.composerRimFocused : Theme.composerRim).setStroke() }
         path.lineWidth = 1
         path.stroke()
     }
@@ -282,9 +331,14 @@ final class ComposerView: NSView, NSTextViewDelegate {
     override func layout() {
         super.layout()
         fitHeight()
+        fitLabels()
     }
 
     func focus() { window?.makeFirstResponder(textView) }
+
+    /// Where the roster picker and the schedule popover point from.
+    var rosterAnchor: NSView { chip }
+    var scheduleAnchor: NSView { clock }
 
     // MARK: State
 
@@ -308,7 +362,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
         if next.approvalMode != old.approvalMode { needsDisplay = true }
 
         attach.isHidden = !next.canAttach
-        attach.isEnabled = !next.sendingFiles
+        attach.isEnabled = next.enabled && !next.sendingFiles
         if first || next.approvalMode != old.approvalMode || next.configurable != old.configurable {
             // The mode can change only between turns, but it is in force during
             // one, so then it is a label in full colour rather than a dimmed control.
@@ -318,55 +372,55 @@ final class ComposerView: NSView, NSTextViewDelegate {
                 NSBezierPath(ovalIn: rect).fill()
                 return true
             }
-            approval.show(Theme.approvalLabel(next.approvalMode), color: tone, marks: [dot], weight: .medium, chevron: next.configurable)
-            approval.toolTip = next.configurable ? "Change this chat’s approval mode" : "Approval mode: " + Theme.approvalLabel(next.approvalMode)
+            approval.show(Theme.approvalLabel(next.approvalMode), color: tone, marks: [dot], size: 11, chevron: next.configurable)
+            approval.toolTip = "Manual asks for edits and commands. Accept Edits allows repository patches and asks for commands. YOLO runs tools without prompts."
+                + (next.configurable ? "" : " The mode can change when this turn ends.")
+            approval.setAccessibilityLabel("Approval mode: " + Theme.approvalLabel(next.approvalMode))
         }
-        if first || next.team != old.team || next.modelLabel != old.modelLabel || next.brand != old.brand
-            || next.configurable != old.configurable || next.hasModels != old.hasModels {
-            if !next.team.isEmpty {
-                model.isHidden = false
-                model.show("", color: Theme.ink, marks: next.team.map(Self.plate), chevron: false)
-                model.onPress = { [weak self] in self?.onTeam?() }
-                model.toolTip = "Team members"
-                model.setAccessibilityLabel("Team, \(next.team.count) members")
-            } else {
-                let pickable = next.configurable && next.hasModels
-                model.isHidden = next.modelLabel.isEmpty
-                model.show(next.modelLabel, color: Theme.ink, marks: [ProviderMark.image(next.brand, size: 15)], chevron: pickable)
-                model.onPress = nil
-                model.toolTip = pickable ? "Model and reasoning" : next.modelLabel
-                model.setAccessibilityLabel("Model")
-            }
-        }
+        chip.show(next.chip)
+        chip.isEnabled = next.chip.opens
+        chip.isHidden = next.chip.name.isEmpty && next.chip.members.isEmpty
+        ring.show(used: next.contextUsed, limit: next.contextLimit, accent: next.chip.brand.accent)
 
-        status.stringValue = next.status
-        status.textColor = next.statusIsFailure ? Theme.failure : Theme.secondaryInk
-        status.toolTip = next.status.isEmpty ? nil : next.status
+        let accent = Theme.accent(next.accentHex)
+        clock.isHidden = !next.schedules
+        clock.count = next.scheduled
+        clock.tint = next.scheduled > 0 ? accent : Theme.secondaryInk
+        clock.isEnabled = next.connected && (next.hasDraft || next.scheduled > 0)
+        clock.toolTip = next.hasDraft ? "Send later" : next.scheduled > 0 ? "Scheduled messages" : "Type a message to send it later"
+        clock.setAccessibilityLabel(next.hasDraft ? "Send later" : "Scheduled messages")
+        clock.setAccessibilityValue(next.scheduled > 0 ? "\(next.scheduled) scheduled" : nil)
 
-        // Typing during a run makes an update, as on the Mac: Send steers the
-        // turn with it and Stop stays one click away.
-        let both = next.running && next.steering && next.hasDraft
+        // Typing during a run makes an update, as on the Mac: the arrow
+        // interrupts the turn with it and Stop stays one click away.
+        let updating = next.running && next.steering && next.hasDraft
+        interrupt.isHidden = !updating
+        interrupt.isEnabled = next.canSteer
+        interrupt.tint = accent
         stop.isHidden = !next.running
-        stop.filled = !both
         stop.isEnabled = next.connected
-        send.isHidden = next.running && !both
-        send.isEnabled = both ? next.canSteer : next.canSend
-        send.toolTip = both ? "Send update (Return)" : "Send (Return)"
-        send.setAccessibilityLabel(both ? "Send update" : "Send message")
+        send.isHidden = next.running
+        send.isEnabled = next.canSend
 
         if next.files != old.files || next.sendingFiles != old.sendingFiles { rebuildFiles() }
         if next.turnStartedAt != old.turnStartedAt { restartClock() }
+        needsLayout = true
     }
 
-    /// A member's mark on a disc of the composer's own colour, so that the
-    /// next one along overlaps it cleanly.
-    private static func plate(_ brand: Presentation) -> NSImage {
-        NSImage(size: NSSize(width: 20, height: 20), flipped: false) { rect in
-            Theme.composerFill.setFill()
-            NSBezierPath(ovalIn: rect).fill()
-            ProviderMark.draw(brand, in: rect.insetBy(dx: 3, dy: 3))
-            return true
+    /// The Mac's row drops its pills' words when the whole row would not
+    /// fit with them; measured with the words, so the choice holds steady.
+    private func fitLabels() {
+        let shown = bar.arrangedSubviews.filter { !$0.isHidden }
+        var needed: CGFloat = 0
+        for (index, view) in shown.enumerated() {
+            needed += view === spacer ? 8 : view === chip ? chip.fullWidth : view === approval ? approval.fullWidth : view.intrinsicContentSize.width
+            guard index < shown.count - 1 else { continue }
+            let custom = bar.customSpacing(after: view)
+            needed += custom == NSStackView.useDefaultSpacing ? bar.spacing : custom
         }
+        let roomy = needed <= bar.frame.width
+        if chip.labels != roomy { chip.labels = roomy }
+        if approval.compact == roomy { approval.compact = !roomy }
     }
 
     private func applyFont() {
@@ -421,8 +475,11 @@ final class ComposerView: NSView, NSTextViewDelegate {
     }
 
     private func tick() {
-        clock.stringValue = state.turnStartedAt.map { Self.timecode(Date().timeIntervalSince($0)) } ?? ""
-        clock.isHidden = state.turnStartedAt == nil
+        let code = state.turnStartedAt.map { Self.timecode(Date().timeIntervalSince($0)) } ?? ""
+        turn.stringValue = code
+        turn.isHidden = state.turnStartedAt == nil
+        turn.toolTip = "Turn time"
+        turn.setAccessibilityLabel(code.isEmpty ? nil : "Turn time " + code)
     }
 
     /// "01:12", and "1:02:03" past the hour, as the Mac's footer counts a turn.
@@ -437,6 +494,8 @@ final class ComposerView: NSView, NSTextViewDelegate {
     @objc private func sendDraft(_ sender: Any?) { onSend?() }
     @objc private func stopRun(_ sender: Any?) { onStop?() }
     @objc private func attachFiles(_ sender: Any?) { onAttach?() }
+    @objc private func openRoster(_ sender: Any?) { if state.chip.opens { onRoster?(chip) } }
+    @objc private func openSchedule(_ sender: Any?) { onSchedule?(clock) }
 
     // MARK: Text
 
@@ -550,6 +609,71 @@ final class ComposerView: NSView, NSTextViewDelegate {
         textView.breakUndoCoalescing()
         if spaced { textView.setSelectedRange(NSRange(location: textView.selectedRange().location + 1, length: 0)) }
         window?.makeFirstResponder(textView)
+    }
+}
+
+/// The chat's context as a ring, as the Mac's ChatContextRing draws it: the
+/// provider's accent, amber from 80% and red from 95%, on a faint track.
+/// It holds still; it changes only when the Mac reports new figures.
+final class ContextRing: NSView {
+    private(set) var fraction: Double?
+    private var tint = Theme.secondaryInk
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.levelIndicator)
+        isHidden = true
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 18, height: 26) }
+
+    /// "172.9K", as the Mac writes a token count.
+    static func count(_ value: Int) -> String {
+        if value >= 1_000_000 { return String(format: "%.1fM", Double(value) / 1_000_000) }
+        if value >= 1_000 { return String(format: "%.1fK", Double(value) / 1_000) }
+        return String(value)
+    }
+
+    func show(used: Int?, limit: Int?, accent: NSColor) {
+        guard let used, let limit, limit > 0 else {
+            fraction = nil
+            isHidden = true
+            return
+        }
+        let next = min(1, max(0, Double(used) / Double(limit)))
+        let tone = next >= 0.95 ? Theme.failure : next >= 0.8 ? Theme.contextWarn : accent
+        isHidden = false
+        guard next != fraction || tone != tint else { return }
+        fraction = next
+        tint = tone
+        let percent = Int((next * 100).rounded())
+        toolTip = "\(percent)% of context used · \(Self.count(used)) / \(Self.count(limit))"
+        setAccessibilityLabel("Context used")
+        setAccessibilityValue("\(percent)%")
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let fraction else { return }
+        let center = NSPoint(x: bounds.midX, y: bounds.midY), radius: CGFloat = 6
+        let track = NSBezierPath()
+        track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+        track.lineWidth = 2
+        tint.withAlphaComponent(0.22).setStroke()
+        track.stroke()
+        guard fraction > 0 else { return }
+        // From twelve o'clock, clockwise.
+        let arc = NSBezierPath()
+        arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - 360 * CGFloat(fraction), clockwise: true)
+        arc.lineWidth = 2
+        arc.lineCapStyle = .round
+        tint.setStroke()
+        arc.stroke()
     }
 }
 

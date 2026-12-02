@@ -6,32 +6,10 @@ import SwiftUI
 // on that model, two or more are a Team.
 
 extension CompanionModel {
-    /// The roster as the picker starts from it, read from the Mac's Team and
-    /// configuration panels. A member's pending edit is what the user last
-    /// asked for, so a new commit starts from there; a member on its way out
-    /// is already gone.
+    /// The roster as the picker starts from it (CompanionRoster in
+    /// ProviderHubRemoteCore, which Provider Hub Remote reads too).
     var roster: ChatRosterState {
-        let seats = members.filter { !$0["pendingChange"]["remove"].flag }.map { member -> ChatRosterSeat in
-            let change = member["pendingChange"]
-            func field(_ key: String) -> String { change[key] == .null ? member[key].text : change[key].text }
-            let choice = field("choice"), name = field("name")
-            return ChatRosterSeat(id: member["id"].text, member: member["id"].text, name: name, choice: choice,
-                                  effort: field("effort"), speed: field("speed"), responsibility: field("responsibility"),
-                                  defaultName: ChatRoster.isDefault(name, label: models.first { $0["id"].text == choice }?["label"].text ?? member["label"].text))
-        }
-        let on = team["enabled"].flag && !seats.isEmpty
-        let choice = configuration["choice"].text
-        let solo = ChatRosterSeat(name: models.first { $0["id"].text == choice }?["label"].text ?? "", choice: choice,
-                                  effort: configuration["effort"].text, speed: configuration["speed"].text)
-        let execution = team["execution"]
-        // A Team saved before run settings existed keeps one contribution each.
-        var run = ChatRosterRun(mode: execution["mode"].text.isEmpty ? (team == .null ? "task" : "contribution") : execution["mode"].text,
-                                minutes: execution["minutes"].optionalInt.map(String.init) ?? "",
-                                tokens: execution["tokens"].optionalInt.map(String.init) ?? "")
-        if let context = execution["contextTokens"].optionalInt { run.contextTokens = context }
-        if let processes = execution["processes"].optionalInt { run.processes = processes }
-        return ChatRosterState(seats: on ? seats : [solo], stored: on ? [] : seats, teamOn: on,
-                               working: on && (runIsOpen || team["status"].text == "working"), run: run)
+        CompanionRoster.state(team: team, configuration: configuration, models: models, runIsOpen: runIsOpen)
     }
 
     /// One seat without a Team is the chat's own model, effort and speed.
@@ -42,14 +20,7 @@ extension CompanionModel {
         case let .model(choice, effort, speed):
             configure(["choice": .string(choice), "effort": .string(effort), "speed": .string(speed)])
         case let .team(enabled, seats, run):
-            configureMembers(seats.map { seat in
-                var row: [String: RemoteValue] = ["name": .string(seat.name), "choice": .string(seat.choice), "effort": .string(seat.effort),
-                                                  "speed": .string(seat.speed), "responsibility": .string(seat.responsibility)]
-                if let id = seat.member { row["id"] = .string(id) }
-                return .object(row)
-            }, enabled: enabled, execution: .object([
-                "mode": .string(run.mode), "contextTokens": .number(Double(run.contextTokens)), "processes": .number(Double(run.processes)),
-                "minutes": run.minuteLimit.map { .number(Double($0)) } ?? .null, "tokens": run.tokenLimit.map { .number(Double($0)) } ?? .null]))
+            configureMembers(CompanionRoster.members(seats), enabled: enabled, execution: CompanionRoster.execution(run))
         }
     }
 

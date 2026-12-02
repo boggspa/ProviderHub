@@ -59,6 +59,8 @@ struct InspectorState: Equatable {
     var models: [RemoteValue] = []
     var route = ""
     var label = ""
+    /// The roster picker can change the model or the Team now.
+    var editable = false
 
     init() {}
 
@@ -79,13 +81,14 @@ struct InspectorState: Equatable {
         let choice = model.configuration["choice"].text
         route = choice.isEmpty ? chat.route ?? "" : Branding.route(ofChoice: choice)
         label = chat.displayModel
+        editable = !models.isEmpty && (team["enabled"].flag ? model.teamEditable : model.configurable)
     }
 
     /// What one pane is drawn from, so a change elsewhere leaves it alone.
     func inputs(_ pane: InspectorPane) -> [RemoteValue] {
         switch pane {
         case .changes: return [changes]
-        case .team: return [team, .array(models)]
+        case .team: return [team, .array(models), .bool(editable)]
         case .todos: return [todos, team, .array(models)]
         case .blackboard: return [blackboard, .array(models)]
         case .processes: return [processes, team, .array(models)]
@@ -112,13 +115,17 @@ struct InspectorState: Equatable {
 final class InspectorView: FillView {
     /// Called when a pane comes on screen or is refreshed, to ask the Mac for it.
     var onShow: ((InspectorPane) -> Void)?
-    /// Runs a control that needs no answer, such as resuming a Team.
-    var onControl: ((String) -> Void)?
+    /// Runs a control that needs no answer, such as resuming a Team or
+    /// starting one member, with its arguments.
+    var onControl: ((String, [String: RemoteValue]) -> Void)?
+    /// Opens the roster picker from the Team pane's Edit, as the Mac's does.
+    var onEditTeam: ((NSView) -> Void)?
     private(set) var pane = InspectorPane.changes
 
     private let tabs = InspectorTabs()
     private let summary = Make.label("", Theme.font(11.5), Theme.secondaryInk)
     private lazy var refresh = Make.icon("arrow.clockwise", size: 11.5, label: "Refresh", target: self, action: #selector(refreshPane(_:)))
+    private lazy var edit = PillButton("Edit", height: 20, target: self, action: #selector(editTeam(_:)))
     private let scroll = NSScrollView()
     private let document = FillView()
     private let column = Column(spacing: 8, insets: NSEdgeInsets(top: 4, left: 14, bottom: 18, right: 14))
@@ -139,6 +146,9 @@ final class InspectorView: FillView {
         addSubview(tabs)
         addSubview(summary)
         addSubview(refresh)
+        edit.toolTip = "Choose the model, or change the Team"
+        edit.isHidden = true
+        addSubview(edit)
 
         document.translatesAutoresizingMaskIntoConstraints = false
         document.addSubview(column)
@@ -164,7 +174,9 @@ final class InspectorView: FillView {
             rule.trailingAnchor.constraint(equalTo: trailingAnchor),
             summary.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
             summary.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 15),
-            summary.trailingAnchor.constraint(lessThanOrEqualTo: refresh.leadingAnchor, constant: -8),
+            summary.trailingAnchor.constraint(lessThanOrEqualTo: edit.leadingAnchor, constant: -8),
+            edit.centerYAnchor.constraint(equalTo: refresh.centerYAnchor),
+            edit.trailingAnchor.constraint(equalTo: refresh.leadingAnchor, constant: -8),
             refresh.topAnchor.constraint(equalTo: rule.bottomAnchor, constant: 9),
             refresh.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             refresh.widthAnchor.constraint(equalToConstant: 18),
@@ -217,6 +229,7 @@ final class InspectorView: FillView {
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); schedulePoll(); scheduleClock() }
 
     @objc private func refreshPane(_ sender: Any?) { onShow?(pane) }
+    @objc private func editTeam(_ sender: NSButton) { onEditTeam?(sender) }
 
     private func schedulePoll() {
         let wanted = pane.polls && window != nil && !isHiddenOrHasHiddenAncestor
@@ -268,6 +281,8 @@ final class InspectorView: FillView {
         clocks.removeAll()
         defer { scheduleClock() }
         refresh.isHidden = pane.elsewhere != nil || !state.ready
+        edit.isHidden = pane != .team || !state.ready
+        edit.isEnabled = state.editable
         summary.stringValue = pane.title
         if let elsewhere = pane.elsewhere {
             add(text(elsewhere, Theme.font(12), Theme.secondaryInk))
@@ -409,30 +424,41 @@ final class InspectorView: FillView {
 
     // MARK: Team
 
+    /// The Team's progress, as the iOS companion shows it: each member with
+    /// its own start or stop, and Resume. Who is on the Team is chosen in the
+    /// roster picker, from Edit above or the model chip in the composer, as
+    /// on the Mac.
     private func team() {
         let members = state.team["members"].rows
         let mode = state.team["execution"]["mode"].text
         guard !members.isEmpty else {
             summary.stringValue = "Team"
-            note("This chat works alone", "To make it a Team, add members in the Team inspector of Provider Hub on your Mac.")
+            add(text("Add members with Edit, or from the model chip in the composer.", Theme.font(11.5), Theme.secondaryInk))
             return
         }
         let working = members.filter { $0["status"].text == "working" }.count
         summary.stringValue = "\(members.count) members" + (working > 0 ? " · \(working) working" : "")
         add(text(mode == "contribution" ? "One contribution each. Members can continue when more work is needed."
                  : "Up to twelve members working independently on the same task.", Theme.font(11.5), Theme.secondaryInk))
-        if !state.team["enabled"].flag { add(text("The Team is off.", Theme.font(11.5), Theme.secondaryInk)) }
+        if !state.team["enabled"].flag {
+            // The roster picker offers a roster of two or more back.
+            add(text(members.count > 1 ? "Team is off. Edit, or the model chip in the composer, restores it." : "Team is off.", Theme.font(11.5), Theme.secondaryInk))
+        }
+        let control = state.connected && state.ready && state.team["enabled"].flag
+        let needsInput = members.contains { $0["status"].text == "needs_input" }
+        for member in members {
+            add(MemberCard(member, brand: state.brand(member: member), width: width, canControl: control, needsInput: needsInput) { [weak self] start in
+                self?.onControl?(start ? "team_member_start" : "team_member_stop", ["member": member["id"]])
+            }, gap: 8)
+        }
         if ["stopped", "interrupted", "error", "limit_reached"].contains(state.team["status"].text), state.connected {
             let resume = PillButton("Resume Team", target: self, action: #selector(resumeTeam(_:)))
             column.add(resume, fill: false)
+            if let last = column.arrangedSubviews.dropLast().last { column.setCustomSpacing(12, after: last) }
         }
-        for member in members {
-            add(MemberCard(member, brand: state.brand(member: member), width: width), gap: 8)
-        }
-        add(text("To add, remove or change members, use the Team inspector in Provider Hub on your Mac.", Theme.font(11), Theme.tertiaryInk), gap: 12)
     }
 
-    @objc private func resumeTeam(_ sender: Any?) { onControl?("team_resume") }
+    @objc private func resumeTeam(_ sender: Any?) { onControl?("team_resume", [:]) }
 
     // MARK: To-dos
 
@@ -901,13 +927,18 @@ private func headerRow(_ mark: NSImage?, _ name: String, font: NSFont = Theme.fo
 /// One Team member: who, on what model, how it stands, what it is for, what
 /// it does next, and how full its context is.
 private final class MemberCard: CardView {
-    init(_ member: RemoteValue, brand: Presentation, width: CGFloat) {
+    private let control: (Bool) -> Void
+
+    /// `control` starts (true) or stops this member; it is offered while the
+    /// Team is on and this chat's controls reach the Mac.
+    init(_ member: RemoteValue, brand: Presentation, width: CGFloat, canControl: Bool, needsInput: Bool, control: @escaping (Bool) -> Void) {
+        self.control = control
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         let status = member["status"].text, stopping = member["memberStoppedByUser"].flag
         let pending = member["pendingChange"] != .null
         let chip: StatusChip
-        if pending { chip = StatusChip("Applying…", mark: .spinner) } else {
+        if pending { chip = StatusChip(member["pendingChange"]["remove"].flag ? "Removing…" : "Applying…", mark: .spinner) } else {
             switch status {
             case "working": chip = stopping ? StatusChip("Stopping…", mark: .spinner) : StatusChip("Working", mark: .spinner, tone: brand.accent)
             case "done": chip = StatusChip("Done", mark: .check, tone: Theme.added, quiet: true)
@@ -920,9 +951,24 @@ private final class MemberCard: CardView {
         if status == "working", !pending, !stopping { rim = brand.accent.withAlphaComponent(0.55) }
         let inner = width - 24
         let column = Column(spacing: 3, insets: NSEdgeInsets(top: 10, left: 12, bottom: 11, right: 12))
-        column.add(headerRow(ProviderMark.image(brand, size: 14), member["name"].text, trailing: [chip]))
+        // Stop for a member at work; start another contribution for one that
+        // has finished or halted, unless the Team waits on the user.
+        var trailing: [NSView] = [chip]
+        let name = member["name"].text
+        if status == "working" {
+            let stop = GlyphButton("stop.circle", size: 13, weight: .regular, side: 20, label: "Stop " + name, target: self, action: #selector(stopMember(_:)))
+            stop.toolTip = "Stop this member’s current run"
+            stop.isEnabled = canControl && !stopping
+            trailing.append(stop)
+        } else if ["done", "ready", "stopped", "interrupted", "error", "limit_reached"].contains(status) {
+            let start = GlyphButton("play.circle", size: 13, weight: .regular, side: 20, label: "Start " + name, target: self, action: #selector(startMember(_:)))
+            start.toolTip = "Start another contribution with the current Team context"
+            start.isEnabled = canControl && !needsInput && !pending
+            trailing.append(start)
+        }
+        column.add(headerRow(ProviderMark.image(brand, size: 14), name, trailing: trailing))
         let effort = member["effort"].text
-        let model = [member["label"].text.isEmpty ? brand.label : member["label"].text, effort.isEmpty ? "" : Effort.title(effort)]
+        let model = [member["label"].text.isEmpty ? brand.label : member["label"].text, effort.isEmpty ? "" : ChatSharedEffort.title(effort)]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         column.add(Make.label(model, Theme.font(11), Theme.secondaryInk))
         if let change = member["pendingChange"]["label"].text.nilIfEmpty {
@@ -948,6 +994,9 @@ private final class MemberCard: CardView {
         embed(column)
     }
     required init?(coder: NSCoder) { nil }
+
+    @objc private func startMember(_ sender: Any?) { control(true) }
+    @objc private func stopMember(_ sender: Any?) { control(false) }
 }
 
 /// One to-do list: whose it is, how far along, and each item.

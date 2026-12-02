@@ -14,12 +14,19 @@ enum Resources {
 
     /// The repository's Source folder, for a binary run straight from
     /// `swift build` output and for the tests, which have no bundle. It is
-    /// found by walking up from where the binary sits, so no build machine's
-    /// path is compiled into the app.
+    /// found by walking up from where the binary sits, then from the working
+    /// directory, for a build kept outside the repository (CI's scratch path),
+    /// so no build machine's path is compiled into the app.
     static let source: URL? = {
         guard bundled == nil else { return nil }
-        var url = Bundle(for: InlineGlyph.self).bundleURL
-        for _ in 0..<10 {
+        let starts = [Bundle(for: InlineGlyph.self).bundleURL, URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)]
+        return starts.lazy.compactMap(sourceFolder(above:)).first
+    }()
+
+    /// The nearest Source folder holding the branding catalogue, from `start` up.
+    static func sourceFolder(above start: URL) -> URL? {
+        var url = start.standardizedFileURL
+        for _ in 0..<12 {
             let candidate = url.appendingPathComponent("Source")
             if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("provider_branding.json").path) { return candidate }
             let parent = url.deletingLastPathComponent()
@@ -27,7 +34,7 @@ enum Resources {
             url = parent
         }
         return nil
-    }()
+    }
 
     static var branding: URL? { (bundled ?? source)?.appendingPathComponent("provider_branding.json") }
 
@@ -81,10 +88,20 @@ enum Branding {
         guard let row = models.first(where: { $0["route"].text == route }), row["presentation"] != .null else {
             return catalogued(route: route, label: label)
         }
-        var sent = Presentation(row["presentation"], fallback: row["label"].text)
-        // A host on an older catalogue may name artwork that has since been
-        // retired. This app draws only what its own catalogue names, so such
-        // a route wears this app's mark for its provider instead.
+        return checked(Presentation(row["presentation"], fallback: row["label"].text), route: route, label: label)
+    }
+
+    /// A connection's mark, for a picker's provider rail: the host's own look
+    /// for the connection, or the catalogue's for its runtime provider.
+    static func connection(_ value: RemoteValue, id: String, label: String) -> Presentation {
+        value == .null ? catalogued(route: id + "/", label: label) : checked(Presentation(value, fallback: label), route: id + "/", label: label)
+    }
+
+    /// A host on an older catalogue may name artwork that has since been
+    /// retired. This app draws only what its own catalogue names, so such a
+    /// route wears this app's mark for its provider instead.
+    private static func checked(_ sent: Presentation, route: String, label: String) -> Presentation {
+        var sent = sent
         let files = [sent.logo["light"].text, sent.logo["dark"].text].filter { !$0.isEmpty }
         if !files.allSatisfy({ logoFiles.contains($0) }) { sent.logo = catalogued(route: route, label: label).logo }
         return sent

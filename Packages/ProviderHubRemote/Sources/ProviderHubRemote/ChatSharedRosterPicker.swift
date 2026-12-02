@@ -6,121 +6,8 @@ import SwiftUI
 // membership read the same, and the composer's chip that opens it draws a
 // Team as one row of marks. Both shells adapt it: ChatRoster.swift on the Mac
 // and CompanionRoster.swift on iOS; nothing here knows either one's model.
-
-/// A seat as the picker drafts it.
-struct ChatRosterSeat: Identifiable, Equatable {
-    var id = UUID().uuidString
-    /// The Host's member ID for a seat already on the Team: the member keeps
-    /// its slot, transcript rows and `@Name` tags through any change.
-    var member: String?
-    var name: String
-    var choice: String
-    var effort = ""
-    var speed = ""
-    var responsibility = ""
-    /// The name is still its model's own label, so a model change renames it.
-    var defaultName = true
-}
-
-/// A Team's run settings as the picker edits them. The limits are typed text:
-/// blank is no limit.
-struct ChatRosterRun: Equatable {
-    static let contextPresets = [16_000, 32_000, 64_000, 120_000, 128_000, 200_000, 325_000, 500_000, 650_000, 1_000_000, 2_000_000]
-    /// The runtime's MAX_PROCESSES (chat_execution.py).
-    static let processRange = 1...16
-    var mode = "task"
-    var minutes = ""
-    var tokens = ""
-    var contextTokens = 200_000
-    var processes = 8
-
-    var minuteLimit: Int? { Int(minutes.trimmingCharacters(in: .whitespaces)) }
-    var tokenLimit: Int? { Int(tokens.trimmingCharacters(in: .whitespaces)) }
-    /// Each limit is blank or a whole number the runtime accepts.
-    var limitsValid: Bool { Self.valid(minutes, 1...10_080) && Self.valid(tokens, 1...2_000_000_000) }
-    private static func valid(_ text: String, _ range: ClosedRange<Int>) -> Bool {
-        let text = text.trimmingCharacters(in: .whitespaces)
-        return text.isEmpty || Int(text).map(range.contains) == true
-    }
-}
-
-/// The chat's roster as it stands, for the picker to start from.
-struct ChatRosterState {
-    /// The roster in force: the Team's members while it is on, otherwise one
-    /// seat on the chat's own model.
-    var seats: [ChatRosterSeat]
-    /// A Team saved with the chat but switched off; the picker offers it back
-    /// while it has two or more seats.
-    var stored: [ChatRosterSeat] = []
-    var teamOn = false
-    /// The Team is working: edits land at each member's next safe point.
-    var working = false
-    var run = ChatRosterRun()
-}
-
-/// What the picker's one button asks for.
-enum ChatRosterCommit: Equatable {
-    /// One seat and no Team: the chat's own model, effort and speed.
-    case model(choice: String, effort: String, speed: String)
-    /// The Team's roster and run settings. Off keeps the roster; the first
-    /// seat's model becomes the chat's own either way.
-    case team(enabled: Bool, seats: [ChatRosterSeat], run: ChatRosterRun)
-}
-
-/// The rules a roster keeps, as the Host checks them (validate_members in
-/// chat_team.py), worded for the picker's footer.
-enum ChatRoster {
-    /// The runtime's MAX_MEMBERS, the chat's own model included.
-    static let maxSeats = 12
-
-    /// A new seat's name: its model's label, numbered past the names already
-    /// taken ("Opus 5.5", then "Opus 5.5 2").
-    static func name(for label: String, taken: [String]) -> String {
-        let used = Set(taken.map(key))
-        let base = String(label.prefix(60))
-        if !used.contains(key(base)) { return base }
-        var number = 2
-        while used.contains(key(numbered(base, number))) { number += 1 }
-        return numbered(base, number)
-    }
-    private static func numbered(_ base: String, _ number: Int) -> String {
-        let suffix = " \(number)"
-        return String(base.prefix(60 - suffix.count)) + suffix
-    }
-
-    /// Whether a name is still its model's own: the label, or the label numbered.
-    static func isDefault(_ name: String, label: String) -> Bool {
-        guard !label.isEmpty, name.hasPrefix(label) else { return false }
-        let rest = name.dropFirst(label.count)
-        return rest.isEmpty || rest.first == " " && Int(rest.dropFirst()) != nil
-    }
-
-    /// A name as a person reads it, the way the Host tells two apart: trimmed,
-    /// without case, however its accents are encoded.
-    static func key(_ name: String) -> String {
-        name.trimmingCharacters(in: .whitespacesAndNewlines).decomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: nil)
-    }
-
-    /// What stops the roster being committed, or nil. A solo choice only needs
-    /// a listed model; a Team (or the last seat of one) needs named seats on
-    /// tool-capable models and run limits the runtime accepts.
-    static func problem<Choice: ChatPickerChoice>(_ seats: [ChatRosterSeat], run: ChatRosterRun, team: Bool, choices: [Choice]) -> String? {
-        guard team else { return seats.first.flatMap { seat in choices.first { $0.id == seat.choice } } == nil ? "Choose a model." : nil }
-        if seats.count > maxSeats { return "A Team has at most \(maxSeats) members." }
-        for seat in seats {
-            let name = seat.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if name.isEmpty { return "Name every member." }
-            // The Host counts code points, before it trims.
-            if seat.name.unicodeScalars.count > 60 { return "Keep each name to 60 characters." }
-            guard let choice = choices.first(where: { $0.id == seat.choice }) else { return "Choose a model for \(name)." }
-            if !choice.supportsTools { return "\(name)'s model cannot use tools, which every Team member needs." }
-            if seat.responsibility.unicodeScalars.count > 2000 { return "Keep \(name)'s responsibility to 2,000 characters." }
-        }
-        if Set(seats.map { key($0.name) }).count != seats.count { return "Give each member a different name, so an @name tag reaches one member." }
-        if !run.limitsValid { return "Use whole numbers: 1–10,080 minutes or 1–2 billion tokens. Leave run limits blank for no limit." }
-        return nil
-    }
-}
+// The roster's types and rules live in ProviderHubRemoteCore's
+// ChatPickerRules.swift, which Provider Hub Remote draws from too.
 
 /// The roster picker: a strip of seats, the selected seat's name and
 /// responsibility while there are two or more, then the model picker's browser
@@ -161,21 +48,12 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     }
 
     private var seat: ChatRosterSeat? { seats.first { $0.id == selected } }
-    /// The commit configures a Team: two or more seats, or the last seat of one.
-    private var team: Bool { seats.count > 1 || roster.teamOn }
+    private var team: Bool { ChatRoster.isTeam(seats, roster: roster) }
     private var problem: String? { ChatRoster.problem(seats, run: run, team: team, choices: choices) }
-    /// A working Team cannot drop to one model mid-step.
-    private var blocked: Bool { roster.working && roster.teamOn && seats.count == 1 }
-    private var request: ChatRosterCommit {
-        if !team, let seat { return .model(choice: seat.choice, effort: seat.effort, speed: seat.speed) }
-        return .team(enabled: seats.count > 1, seats: seats, run: run)
-    }
+    private var blocked: Bool { ChatRoster.isBlocked(seats, roster: roster) }
+    private var request: ChatRosterCommit { ChatRoster.request(seats, selected: selected, run: run, roster: roster) }
     private var status: (text: String, warning: Bool) {
-        if let problem { return (problem, true) }
-        if blocked { return ("Stop the Team first to go back to one model.", true) }
-        if !notice.isEmpty, committed == request { return (notice, true) }
-        if roster.working && roster.teamOn { return ("The Team is working: changes land at each member's next safe point.", false) }
-        return ("Enabled in Provider Hub", false)
+        ChatRoster.status(problem: problem, blocked: blocked, refusal: committed == request ? notice : "", roster: roster)
     }
 
     var body: some View {
@@ -190,7 +68,7 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
             Divider()
             let status = status
             ChatSharedPickerFooter(status: status.text, warning: status.warning ? critical : nil,
-                                   title: seats.count == 1 ? "Use model" : roster.teamOn ? "Save Team" : "Start Team",
+                                   title: ChatRoster.commitTitle(seats, roster: roster),
                                    accent: choices.first { $0.id == seat?.choice }?.accent ?? .accentColor,
                                    enabled: !disabled && problem == nil && !blocked, pending: pending) { send(request) }
         }.padding(8)
@@ -305,22 +183,12 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     /// The selected seat's field. A seat still named after its model takes the
     /// new model's name when its model changes; typing a name keeps it.
     private func field(_ key: WritableKeyPath<ChatRosterSeat, String>) -> Binding<String> {
-        Binding(get: { seat?[keyPath: key] ?? "" }, set: { value in
-            guard let index = seats.firstIndex(where: { $0.id == selected }) else { return }
-            seats[index][keyPath: key] = value
-            if key == \.name { seats[index].defaultName = false }
-            if key == \.choice, seats[index].defaultName, let label = choices.first(where: { $0.id == value })?.label {
-                seats[index].name = ChatRoster.name(for: label, taken: seats.filter { $0.id != selected }.map(\.name))
-            }
-        })
+        Binding(get: { seat?[keyPath: key] ?? "" }, set: { ChatRoster.edit(&seats, seat: selected, key, to: $0, choices: choices) })
     }
 
     /// A new seat starts on the selected seat's model where it can use tools.
     private func addSeat() {
-        guard let base = choices.first(where: { $0.id == seat?.choice && $0.supportsTools }) ?? choices.first(where: \.supportsTools) else { return }
-        let effort = seat?.effort ?? ""
-        let added = ChatRosterSeat(name: ChatRoster.name(for: base.label, taken: seats.map(\.name)), choice: base.id,
-                                   effort: base.efforts.contains(effort) ? effort : "")
+        guard let added = ChatRoster.newSeat(after: seat, taken: seats.map(\.name), choices: choices) else { return }
         seats.append(added); selected = added.id
     }
 
@@ -331,15 +199,9 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     }
 
     private func apply(_ preset: ChatTeamPreset) {
-        seats = preset.members.map { member in
-            ChatRosterSeat(name: member.name, choice: member.choice, effort: member.effort, speed: member.speed ?? "",
-                           responsibility: member.responsibility,
-                           defaultName: ChatRoster.isDefault(member.name, label: choices.first { $0.id == member.choice }?.label ?? ""))
-        }
+        seats = preset.seats { choice in choices.first { $0.id == choice }?.label ?? "" }
         selected = seats.first?.id ?? ""
-        let saved = preset.execution
-        run = ChatRosterRun(mode: saved.mode, minutes: saved.minutes.map(String.init) ?? "", tokens: saved.tokens.map(String.init) ?? "",
-                            contextTokens: saved.contextTokens, processes: saved.processes)
+        run = preset.run
     }
 
     private func send(_ request: ChatRosterCommit) {
@@ -433,57 +295,19 @@ struct ChatSharedRosterStack<Mark: View>: View {
     }
 }
 
-/// A saved roster and its run settings.
-struct ChatTeamPreset: Codable, Identifiable {
-    struct Member: Codable {
-        var name: String
-        var choice: String
-        var effort: String
-        var speed: String?
-        var responsibility: String
-    }
-    struct RunSettings: Codable {
-        var mode: String
-        var minutes: Int?
-        var tokens: Int?
-        var contextTokens: Int
-        var processes: Int
-    }
-    var id: String
-    var name: String
-    var members: [Member]
-    var execution: RunSettings
-}
-
-/// Presets live on this device, under the key the Mac's Team editor used, so
-/// those saved before the roster picker are still listed.
+/// This device's Team presets (ChatTeamPresets), published for the picker's menu.
 @MainActor
 final class ChatTeamPresetStore: ObservableObject {
-    @Published private(set) var presets: [ChatTeamPreset]
-    private let defaults = UserDefaults.standard
-    private let key = "providerHub.teamPresets.v1"
-
-    init() {
-        presets = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([ChatTeamPreset].self, from: $0) } ?? []
-    }
+    @Published private(set) var presets = ChatTeamPresets.load()
 
     func save(name: String, seats: [ChatRosterSeat], run: ChatRosterRun) {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, (1...ChatRoster.maxSeats).contains(seats.count), run.limitsValid else { return }
-        presets.append(ChatTeamPreset(id: UUID().uuidString, name: String(clean.prefix(60)),
-            members: seats.map { .init(name: $0.name, choice: $0.choice, effort: $0.effort, speed: $0.speed.isEmpty ? nil : $0.speed,
-                                       responsibility: $0.responsibility) },
-            execution: .init(mode: run.mode, minutes: run.minuteLimit, tokens: run.tokenLimit, contextTokens: run.contextTokens, processes: run.processes)))
-        persist()
+        guard let preset = ChatTeamPreset(name: name, seats: seats, run: run) else { return }
+        presets.append(preset)
+        ChatTeamPresets.store(presets)
     }
 
     func remove(_ preset: ChatTeamPreset) {
         presets.removeAll { $0.id == preset.id }
-        persist()
-    }
-
-    private func persist() {
-        guard let data = try? JSONEncoder().encode(presets) else { return }
-        defaults.set(data, forKey: key)
+        ChatTeamPresets.store(presets)
     }
 }

@@ -3,11 +3,13 @@
 A native Mac client for the chats running in Provider Hub on another Mac. It
 lists that Mac's chats, shows a chat's transcript as it streams, and lets you
 reply, steer a running turn, stop it, allow or deny a tool call, answer a
-model's question, switch the model, reasoning and approval mode between turns,
-attach files, start a chat, and see the chat's changes, Team, to-dos,
-Blackboard and background processes. Provider Hub does all the work: models,
-provider keys, tools and files stay on that Mac. This app is a window onto it,
-over the same end-to-end encrypted channel the iPhone companion uses.
+model's question, attach files, schedule messages for later, start a chat, and
+see the chat's changes, Team, to-dos, Blackboard and background processes. The
+composer's model chip opens the same roster picker as the Mac and iPhone: pick
+the model, reasoning and speed between turns, or set up and change a Team (its
+members, run settings and presets) at any time. Provider Hub does all the work:
+models, provider keys, tools and files stay on that Mac. This app is a window
+onto it, over the same end-to-end encrypted channel the iPhone companion uses.
 
 It is written for a 2008 MacBook Pro running macOS 11 Big Sur through OpenCore
 Legacy Patcher, and runs on any Mac from Big Sur on, Intel or Apple silicon.
@@ -87,11 +89,23 @@ swift test --package-path mac-remote
 `chat`, `team`, `approval`, `pairing`, `connecting` and `welcome`, plus the
 `connection` and `new-chat` sheets over a chat; panes are `changes`, `team`,
 `todos`, `blackboard`, `side`, `processes` and `browser`; the size defaults to
-1120x720. The tests cover the Markdown reader, streamed edits
-against a full rebuild, the commands the app sends, how the pairing keeps its
-addresses current, and a live pairing and send against the real Python host
-listening on two loopback addresses (`Tests/remote_peer.py`, run with `uv`),
-through the app's own connection with an identity held in memory.
+1120x720. The composer's scenarios have the Mac render harness's names, so the
+two can be laid side by side: `picker-solo`, `picker-team`, `picker-six`,
+`picker-off`, `picker-error` and `picker-run` draw the roster picker alone,
+`sched-later` and `sched-list` the schedule panel alone, and `sched-one` and
+`sched-three` the window with messages banked; `context` shows the composer's
+context ring as it will be once the Mac sends a chat's token use.
+
+The tests cover the Markdown reader, streamed edits against a full rebuild, the
+commands the app sends, the roster picker and its Team commands, scheduled
+messages, how the pairing keeps its addresses current, and a live pairing and
+send against the real Python host listening on two loopback addresses
+(`Tests/remote_peer.py`, run with `uv`; it exits when the test process does, so
+a crash cannot leave `swift test` waiting), through the app's own connection
+with an identity held in memory. The roster's rules are
+`ProviderHubRemoteCore`'s, shared with the Mac app and the iPhone; the Send
+later times restate the shared `ChatSharedTime.swift`, and `ScheduleTimeTests`
+fails if the two ever differ.
 
 ## Why AppKit, opaque and plain
 
@@ -105,12 +119,17 @@ fast the tokens arrive. The colours are the Mac app's own, composited once into
 opaque light and dark pairs.
 
 On macOS 26 the app asks for the compatibility design, so a new Mac shows the
-same opaque window as Big Sur instead of a glass toolbar.
+same opaque window as Big Sur instead of a glass toolbar. The roster picker and
+the schedule panel open in popovers, as on the Mac; what they hold is opaque,
+and only the popover's own edge and arrow are drawn by AppKit.
 
 ## Known limits
 
-- Side chats, the shared browser and editing a Team stay on the Provider Hub
-  Mac; their places in the inspector say so.
+- Side chats and the shared browser stay on the Provider Hub Mac; their places
+  in the inspector say so.
+- The context ring before the turn time appears once the Mac sends a chat's
+  token use to its devices, which Provider Hub does not do yet.
+- Team presets are kept on each device, as on the Mac and iPhone.
 - The Blackboard is read only here. Processes can be watched, not stopped.
 - Older messages load as you scroll up to them, or with the link above the
   first one.

@@ -3,21 +3,9 @@ import SwiftUI
 import UIKit
 #endif
 
-struct CompanionPickerChoice: ChatPickerChoice {
-    let row: RemoteValue
-    var id: String { row["id"].text }
-    var label: String { row["label"].text }
-    var accountLabel: String { row["accountLabel"].text }
-    var context: Int? { row["context"].optionalInt }
-    var efforts: [String] { row["efforts"].rows.map(\.text).filter { !$0.isEmpty } }
-    var connectionID: String {
-        let supplied = row["connectionPresentation"]["runtimeProvider"].text
-        return supplied.isEmpty ? String(row["route"].text.split(separator: "/").first ?? "") : supplied
-    }
-    var connectionLabel: String {
-        let supplied = row["connectionPresentation"]["displayProvider"].text
-        return supplied.isEmpty ? connectionID.capitalized : supplied
-    }
+/// A catalogue row (ProviderHubRemoteCore's ChatPickerRules.swift) in the
+/// companion's marks and colours.
+extension CompanionPickerChoice: ChatPickerChoice {
     var presentation: CompanionPresentation {
         row["presentation"] == .null ? CompanionBranding.presentation(route: row["route"].text, label: label) : CompanionPresentation(row["presentation"], fallback: label)
     }
@@ -26,12 +14,6 @@ struct CompanionPickerChoice: ChatPickerChoice {
     }
     var accent: Color { presentation.accent }
     var connectionAccent: Color { connectionPresentation.accent }
-    var supportsTools: Bool { row["supportsTools"].flag }
-    var speedOptions: [ChatPickerSpeed] {
-        row["speeds"].rows.compactMap { item in
-            item["id"].text.isEmpty ? nil : ChatPickerSpeed(id: item["id"].text, label: item["label"].text, detail: item["detail"].text)
-        }
-    }
 }
 
 /// The plain model picker, for a new chat and the Side Chat; the composer's

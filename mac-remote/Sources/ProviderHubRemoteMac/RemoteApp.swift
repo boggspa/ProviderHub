@@ -39,9 +39,16 @@ public enum RemoteApp {
 /// `--snapshot <out.png> [--scenario name] [--appearance dark|light] [--size 1120x720] [--pane name]`:
 /// the window as it would look, drawn off screen from the fixtures and written
 /// as a PNG. The `connection` and `new-chat` scenarios draw that sheet alone.
+/// The composer's set mirrors the Mac render harness's, by the same names:
+/// `picker-*` draw the roster picker alone and `sched-later` and `sched-list`
+/// the schedule panel alone, at their own sizes; `sched-one` and
+/// `sched-three` draw the window with messages banked. `context` is a chat
+/// whose Mac sends its token use, for the composer's context ring.
 enum Snapshot {
     static let usage = """
-        usage: --snapshot <out.png> [--scenario chat|team|approval|pairing|connecting|welcome|connection|new-chat]
+        usage: --snapshot <out.png> [--scenario chat|team|approval|pairing|connecting|welcome|connection|new-chat
+                                                |picker-solo|picker-team|picker-six|picker-off|picker-error|picker-run
+                                                |sched-one|sched-three|sched-later|sched-list|context]
                [--appearance dark|light] [--size 1120x720] [--pane changes|team|todos|blackboard|side|processes|browser]
 
         """
@@ -57,7 +64,8 @@ enum Snapshot {
         let scenario = value("--scenario") ?? "chat"
         let sheets = ["connection": #selector(MainWindowController.showConnection(_:)), "new-chat": #selector(MainWindowController.newChat(_:))]
         let pane = value("--pane").flatMap(InspectorPane.init(rawValue:))
-        guard ["chat", "team", "approval", "pairing", "connecting", "welcome"].contains(scenario) || sheets[scenario] != nil,
+        let composed = Fixtures.scenario(scenario)
+        guard ["chat", "team", "approval", "pairing", "connecting", "welcome"].contains(scenario) || sheets[scenario] != nil || composed != nil,
               value("--pane") == nil || pane != nil else {
             FileHandle.standardError.write(Data(usage.utf8))
             return 2
@@ -86,8 +94,9 @@ enum Snapshot {
             // still trying every address the pairing names.
             model.stage(status: "Connecting…", code: nil, linkState: "waiting(POSIXErrorCode(rawValue: 50): Network is down)",
                         pairing: Fixtures.pairing, address: nil, since: Date().addingTimeInterval(-12))
-        default: model.load(Fixtures.session(sheets[scenario] == nil ? scenario : "chat"))
+        default: model.load(composed ?? Fixtures.session(sheets[scenario] == nil ? scenario : "chat"))
         }
+        if scenario == "sched-later" { model.setDraft(Fixtures.laterDraft) }
         let controller = MainWindowController(model: model, preferences: preferences, size: size, fixed: true)
         if let pane { controller.show(pane) }
         guard let window = controller.window else { return 1 }
@@ -97,11 +106,32 @@ enum Snapshot {
         window.orderFrontRegardless()
         if let sheet = sheets[scenario] { controller.perform(sheet, with: nil) }
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+
+        // The roster picker and the schedule panel alone, in a window of their own size.
+        if scenario.hasPrefix("picker-") || ["sched-later", "sched-list"].contains(scenario) {
+            let content: NSViewController = scenario.hasPrefix("picker-") ? controller.roster.detachedPicker(settings: scenario == "picker-run")
+                                                                          : controller.schedule.detachedPanel()
+            let panel = NSWindow(contentRect: NSRect(origin: .zero, size: content.preferredContentSize), styleMask: [.borderless],
+                                 backing: .buffered, defer: false)
+            panel.appearance = app.appearance
+            panel.contentViewController = content
+            panel.setContentSize(content.preferredContentSize)
+            panel.setFrameOrigin(NSPoint(x: -30000, y: -29000))
+            panel.orderFrontRegardless()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            guard let view = panel.contentView else { return 1 }
+            return write(view, to: path)
+        }
         guard let frame = (window.attachedSheet ?? window).contentView?.superview else { return 1 }
-        frame.layoutSubtreeIfNeeded()
-        frame.displayIfNeeded()
-        guard let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return 1 }
-        frame.cacheDisplay(in: frame.bounds, to: bitmap)
+        return write(frame, to: path)
+    }
+
+    /// Draws a view, laid out as it stands, into a PNG at `path`.
+    private static func write(_ view: NSView, to path: String) -> Int32 {
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return 1 }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
         guard let png = bitmap.representation(using: .png, properties: [:]) else { return 1 }
         do { try png.write(to: URL(fileURLWithPath: path)) } catch {
             FileHandle.standardError.write(Data("could not write \(path): \(error.localizedDescription)\n".utf8))

@@ -665,6 +665,14 @@ public final class RemoteModel {
         }
     }
 
+    /// Mention chips as the companion's controls carry them.
+    private static func wire(_ chips: [CompanionMentionChip]) -> RemoteValue {
+        .array(chips.map { chip in
+            .object(["id": .string(chip.id), "name": .string(chip.name), "route": .string(chip.route),
+                     "start": .number(Double(chip.start)), "length": .number(Double(chip.length))])
+        })
+    }
+
     private func sendWithAttachments(steer: Bool) {
         guard !attachmentSending, let chat = selectedChatID else { return }
         let files = attachmentDrafts[chat] ?? []
@@ -687,12 +695,7 @@ public final class RemoteModel {
             guard index < files.count else {
                 var arguments: [String: RemoteValue] = ["uploads": .array(tokens), "text": .string(text)]
                 if steer { arguments["steer"] = .bool(true) }
-                if !chips.isEmpty {
-                    arguments["mentions"] = .array(chips.map { chip in
-                        .object(["id": .string(chip.id), "name": .string(chip.name), "route": .string(chip.route),
-                                 "start": .number(Double(chip.start)), "length": .number(Double(chip.length))])
-                    })
-                }
+                if !chips.isEmpty { arguments["mentions"] = Self.wire(chips) }
                 performControl("remote_send", arguments, chat: chat) { [weak self] result in
                     guard let self else { return }
                     switch result {
@@ -703,6 +706,54 @@ public final class RemoteModel {
                         if self.drafts[chat] == text { self.drafts[chat] = "" }
                         finish(nil)
                     }
+                }
+                return
+            }
+            upload(files[index], chat: chat) { result in
+                switch result {
+                case .failure(let error): finish(error.message)
+                case .success(let token): tokens.append(.string(token)); next(index + 1)
+                }
+            }
+        }
+        next(0)
+    }
+
+    // MARK: Scheduled messages
+
+    /// Banks the draft (text, tags and files) to go at `due` exactly as Send
+    /// would send it then, and clears the composer once the Mac has it. Its
+    /// files upload first and hold Send meanwhile, as a send's do. A refusal
+    /// keeps the draft and comes back to show where it was asked.
+    func scheduleDraft(at due: Date, completion: @escaping (String?) -> Void) {
+        guard let chat = selectedChatID, !attachmentSending, hasDraft else { completion(nil); return }
+        let text = draft, files = attachmentDrafts[chat] ?? []
+        // Tags resolve against the roster the person addressed, as Send's do.
+        let chips = mentionChips(in: text)
+        attachmentSending = true
+        changed()
+        var tokens: [RemoteValue] = []
+        func finish(_ refusal: String?) {
+            attachmentSending = false; uploadProgress = ""
+            changed()
+            completion(refusal)
+        }
+        func next(_ index: Int) {
+            guard index < files.count else {
+                var arguments: [String: RemoteValue] = ["text": .string(text), "due": .number(due.timeIntervalSince1970)]
+                if !tokens.isEmpty { arguments["uploads"] = .array(tokens) }
+                if !chips.isEmpty { arguments["mentions"] = Self.wire(chips) }
+                uploadProgress = "Scheduling…"
+                changed()
+                performControl("remote_schedule", arguments, chat: chat) { [weak self] result in
+                    guard let self else { return }
+                    if case .failure(let error) = result { finish(error.message); return }
+                    // The Mac copied the files into the banked message and let
+                    // their uploads go, so they leave the composer here alone.
+                    let banked = Set(files.map(\.id))
+                    self.attachmentDrafts[chat]?.removeAll { banked.contains($0.id) }
+                    if self.drafts[chat] == text { self.drafts[chat] = "" }
+                    finish(nil)
                 }
                 return
             }

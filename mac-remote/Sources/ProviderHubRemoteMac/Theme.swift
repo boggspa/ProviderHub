@@ -43,6 +43,8 @@ enum Theme {
     static let rim = over((black.withAlphaComponent(0.14), white.withAlphaComponent(0.12)), surfacePair)
     static let composerFill = dynamic(composerPair)
     static let composerRim = over((black.withAlphaComponent(0.12), white.withAlphaComponent(0.14)), composerPair)
+    /// The same edge while the draft has the keyboard: a step brighter, still neutral.
+    static let composerRimFocused = over((black.withAlphaComponent(0.26), white.withAlphaComponent(0.30)), composerPair)
     static let ink = dynamic(inkPair)
     static let secondaryInk = dynamic((inkPair.light.withAlphaComponent(0.6), inkPair.dark.withAlphaComponent(0.6)))
     static let tertiaryInk = dynamic((inkPair.light.withAlphaComponent(0.4), inkPair.dark.withAlphaComponent(0.4)))
@@ -90,7 +92,7 @@ enum Theme {
     }
 
     enum Radius {
-        static let chip: CGFloat = 6, row: CGFloat = 8, code: CGFloat = 10, composer: CGFloat = 12, card: CGFloat = 14
+        static let chip: CGFloat = 6, row: CGFloat = 8, code: CGFloat = 10, card: CGFloat = 14, composer: CGFloat = 16
     }
     /// The reading column at 100% zoom, and the margin either side of it.
     static let column: CGFloat = 760
@@ -137,6 +139,8 @@ enum Symbols {
         "circle": "○", "chevron.right": "›", "chevron.down": "⌄", "gearshape": "⚙︎", "arrow.clockwise": "↻", "xmark": "✕",
         "plus": "+", "folder": "▭", "bubble.left.and.bubble.right": "❝", "pin": "⊙", "plusminus": "±", "list.bullet": "☰",
         "play.fill": "▶", "checkmark": "✓", "link": "∞", "questionmark.circle": "?",
+        "clock": "◷", "bolt.fill": "ϟ", "ellipsis": "…", "minus.circle": "⊖", "chevron.left": "‹", "arrow.uturn.forward": "↷",
+        "play.circle": "▷", "stop.circle": "◻︎",
     ]
 
     /// A template image; tint it with the control's contentTintColor or `tinted`.

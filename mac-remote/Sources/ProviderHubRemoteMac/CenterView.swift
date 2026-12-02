@@ -10,6 +10,12 @@ struct CenterState {
     /// The chat an approval belongs to when it is not the one on screen.
     var approvalElsewhere: String?
     var questions: [RemoteQuestion] = []
+    /// The live activity line's rows, each route's look, and a line of the remote's own (an upload).
+    var activity: [Activity] = []
+    var activityBrands: [String: Presentation] = [:]
+    var activityNote = ""
+    /// Messages banked for later in this chat.
+    var scheduled: [RemoteValue] = []
     var accent = Theme.secondaryInk
     var notice: String?
     var noticeIsFailure = false
@@ -19,14 +25,16 @@ struct CenterState {
     var emptyDetail = ""
 }
 
-/// The middle pane: the transcript, then whatever is waiting on the user,
-/// then the composer. The cards and the composer keep to the transcript's
-/// reading column.
+/// The middle pane: the transcript, then the live activity line, whatever is
+/// waiting on the user, what is banked for later, and the composer. The lines,
+/// the cards and the composer keep to the transcript's reading column.
 final class CenterView: FillView {
     let transcript = TranscriptView(frame: .zero)
     let composer = ComposerView()
+    let activity = ActivityStrip()
     let approval = ApprovalCard()
     let notice = NoticeBar()
+    let scheduled = ScheduledLine()
     let drafts = QuestionDrafts()
     var onAnswer: ((RemoteQuestion, [String: [String]], Bool) -> Void)?
     var onFiles: (([URL]) -> Void)?
@@ -61,9 +69,14 @@ final class CenterView: FillView {
         cardScroll.backgroundColor = Theme.surface
         cardScroll.verticalScrollElasticity = .none
         cardScroll.translatesAutoresizingMaskIntoConstraints = false
+        column.add(activity)
         column.add(cardScroll)
+        column.add(scheduled)
         column.add(composer.mentionList, fill: false)
         column.add(composer)
+        // The lines bring their own room below them, as the Mac's do.
+        column.setCustomSpacing(0, after: activity)
+        column.setCustomSpacing(0, after: scheduled)
 
         emptyTitle.alignment = .center
         emptyDetail.alignment = .center
@@ -126,6 +139,8 @@ final class CenterView: FillView {
         transcript.show(state.transcript)
         guard chosen else { return }
         canAttach = state.composer.canAttach
+        activity.update(rows: state.activity, brands: state.activityBrands, note: state.activityNote, zoom: zoom)
+        scheduled.update(state.scheduled, accent: state.accent, zoom: zoom)
         composer.update(state.composer)
         approval.update(state.approval, elsewhere: state.approvalElsewhere, enabled: state.connected)
         notice.update(state.notice, failure: state.noticeIsFailure, closable: state.noticeClosable)

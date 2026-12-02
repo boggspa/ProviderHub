@@ -45,7 +45,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private let inspector = InspectorView()
     private let pairing = PairingView()
     private var connectionSheet: (window: NSWindow, view: PairingView)?
+    private var newChatSheet: NewChatSheet?
     private lazy var refresher = Coalescer { [weak self] in self?.refresh() }
+    /// The composer chip's roster picker and the clock's schedule panel.
+    private(set) lazy var roster = RosterPopover(model: model, presets: preferences)
+    private(set) lazy var schedule = SchedulePopover(model: model)
+    /// A refusal from the Mac that came back after the panel asking had gone,
+    /// and the chat it is about.
+    private var localNotice = ""
+    private var localNoticeChat: String?
 
     private var zoom: CGFloat
     private var sidebarWidth: CGFloat
@@ -129,7 +137,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         center.transcript.onLoadOlder = { [weak self] in self?.model.loadOlder() }
         center.transcript.onEscape = { [weak self] in _ = self?.escape() }
         center.approval.onDecide = { [weak self] in self?.model.decide($0) }
-        center.notice.onClose = { [weak self] in self?.model.clearNotices() }
+        center.notice.onClose = { [weak self] in
+            self?.localNotice = ""
+            self?.model.clearNotices()
+        }
+        center.activity.onJump = { [weak self] in self?.center.transcript.reveal(entry: $0) }
+        center.scheduled.onOpen = { [weak self] in
+            guard let self else { return }
+            self.schedule.show(from: self.center.scheduled)
+        }
+        center.scheduled.onCancel = { [weak self] item in
+            self?.model.scheduledAction("schedule_cancel", item) { refusal in if let refusal { self?.say(refusal) } }
+        }
+        schedule.onNotice = { [weak self] in self?.say($0) }
         center.onAnswer = { [weak self] question, answers, dismiss in
             guard let self, self.model.isConnected else { return }
             self.model.answer(question, answers: answers, dismiss: dismiss)
@@ -152,12 +172,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         composer.onData = { [weak self] name, data in self?.model.addAttachment(name: name, data: data) }
         composer.onRemoveFile = { [weak self] in self?.model.removeAttachment($0) }
         composer.onEscape = { [weak self] in self?.escape() ?? false }
-        composer.onTeam = { [weak self] in self?.show(.team) }
         composer.approvalMenu = { [weak self] in self?.approvalMenu() }
-        composer.modelMenu = { [weak self] in self?.modelMenu() }
+        composer.onRoster = { [weak self] in self?.roster.show(from: $0) }
+        composer.onSchedule = { [weak self] in self?.schedule.show(from: $0) }
 
         inspector.onShow = { [weak self] in self?.ask(for: $0) }
-        inspector.onControl = { [weak self] in self?.model.control($0) }
+        inspector.onControl = { [weak self] in self?.model.control($0, $1) }
+        inspector.onEditTeam = { [weak self] in self?.roster.show(from: $0) }
+    }
+
+    /// Shows the Mac's refusal of something asked from a panel that has gone.
+    private func say(_ refusal: String) {
+        localNotice = refusal
+        localNoticeChat = model.selectedChatID
+        refresher.signal()
     }
 
     // MARK: Refresh
@@ -186,7 +214,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         let folder = model.selectionBound ? (model.configuration["workspace"].text as NSString).lastPathComponent : ""
         window.subtitle = chat.map { [$0.displayModel, folder].filter { !$0.isEmpty }.joined(separator: " · ") } ?? ""
         window.toolbar?.validateVisibleItems()
-        guard !pairs else { return }
+        guard !pairs else {
+            roster.close()
+            schedule.close()
+            return
+        }
+        if localNoticeChat != model.selectedChatID { localNotice = "" }
 
         var connection = ConnectionSummary(tone: .offline, title: "Offline", detail: state.host)
         if model.isConnected { connection.tone = .connected; connection.title = "Connected" }
@@ -194,6 +227,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         sidebar.update(chats: model.store.chats, selected: model.selectedChatID, models: model.models, connection: connection)
         center.update(centerState(chat))
         inspector.update(model)
+        roster.update()
+        schedule.update()
+        newChatSheet?.update()
     }
 
     private func centerState(_ chat: RemoteChat?) -> CenterState {
@@ -217,10 +253,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             state.approval = approval
             if approval.chat != chat.id { state.approvalElsewhere = model.store.chats.first { $0.id == approval.chat }?.title ?? "Another chat" }
         }
+        // The live line: who is working on what, then a file on its way.
+        if model.selectionBound {
+            state.activity = model.liveActivities
+            for member in model.members { state.activityBrands[member["route"].text] = model.brand(member: member) }
+            for row in state.activity where state.activityBrands[row.route] == nil {
+                state.activityBrands[row.route] = Branding.presentation(route: row.route, label: row.name, models: model.models)
+            }
+        }
+        state.activityNote = model.uploadProgress
+        state.scheduled = state.composer.schedules ? model.scheduled : []
         // A plain reconnect is already said by the sidebar and the composer's
         // placeholder; anything with a reason (an error, a pairing step) is said here.
-        if !model.composeNotice.isEmpty {
-            state.notice = model.composeNotice; state.noticeIsFailure = true; state.noticeClosable = true
+        if !model.composeNotice.isEmpty || !localNotice.isEmpty {
+            state.notice = model.composeNotice.isEmpty ? localNotice : model.composeNotice
+            state.noticeIsFailure = true; state.noticeClosable = true
         } else if model.store.needsSnapshot {
             state.notice = "Refreshing after a missed update…"
         } else if model.connectionPhase != nil, !["Connecting…", "Disconnected. Reconnecting…", "Disconnected"].contains(model.status) {
@@ -244,21 +291,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         else { state.placeholder = "Message " + chat.displayModel + "…" }
         state.approvalMode = model.approvalMode
         state.configurable = model.configurable
-
-        let choice = model.selectionBound ? model.configuration["choice"].text : ""
-        let row = model.models.first { $0["id"].text == choice }
-        let route = choice.isEmpty ? chat.route ?? "" : Branding.route(ofChoice: choice)
-        state.modelLabel = row?["label"].text ?? chat.displayModel
-        state.brand = Branding.presentation(route: route, label: state.modelLabel, models: model.models)
-        state.hasModels = !model.models.isEmpty
-        if team {
-            for member in model.members {
-                let memberRoute = member["route"].text.isEmpty ? Branding.route(ofChoice: member["choice"].text) : member["route"].text
-                let brand = Branding.presentation(route: memberRoute, label: member["label"].text, models: model.models)
-                state.team.append(brand)
-                state.brands[member["id"].text] = brand
-            }
-        }
+        state.chip = model.rosterChip(chat)
+        if team { for member in model.members { state.brands[member["id"].text] = model.brand(member: member) } }
         state.mentions = model.mentionTargets
 
         state.running = model.runIsOpen
@@ -270,24 +304,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         state.files = (model.attachmentDrafts[chat.id] ?? []).map { ComposerState.File(id: $0.id, name: $0.name, size: $0.data.count) }
         state.sendingFiles = model.attachmentSending
         state.canAttach = model.extendedControlsAvailable
-
-        if !model.uploadProgress.isEmpty {
-            state.status = model.uploadProgress
-        } else if model.store.approval?.chat == chat.id {
-            // The run is held until the card above is answered, as the Mac says.
-            state.status = "Needs approval"
-        } else if model.runIsOpen {
-            // What the run is doing now, in the Mac's words. A Team names who.
-            let activities = model.liveActivities
-            if let first = activities.first(where: { $0.description.live }) ?? activities.first {
-                state.status = team ? first.line : [first.description.verb, first.description.subject].filter { !$0.isEmpty }.joined(separator: " ")
-                if activities.count > 1 { state.status += "  +\(activities.count - 1)" }
-            }
-        } else if !team, model.selectionBound {
-            // How the last turn ended, when it did not simply finish.
-            let status = model.store.selectedStatus
-            if !status.isEmpty, status != "Ready" { state.status = status; state.statusIsFailure = status == "Request failed" }
-        }
+        state.schedules = model.scheduleAvailable && model.selectionBound
+        state.scheduled = state.schedules ? model.scheduled.count : 0
+        state.accentHex = chat.accent ?? ""
+        if let use = model.contextUse { state.contextUsed = use.used; state.contextLimit = use.limit }
         return state
     }
 
@@ -465,8 +485,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     @objc func newChat(_ sender: Any?) {
         guard let window, window.attachedSheet == nil else { return }
+        roster.close()
+        schedule.close()
         let sheet = NewChatSheet(model: model)
-        window.beginSheet(sheet.window) { _ in _ = sheet }
+        newChatSheet = sheet
+        window.beginSheet(sheet.window) { [weak self] _ in self?.newChatSheet = nil }
     }
 
     @objc func attachFiles(_ sender: Any?) {
@@ -523,14 +546,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         return true
     }
 
-    // MARK: The approval mode and the model
-
-    private func heading(_ title: String) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        item.attributedTitle = NSAttributedString(string: title, attributes: [.font: Theme.font(11, .semibold), .foregroundColor: NSColor.secondaryLabelColor])
-        return item
-    }
+    // MARK: The approval mode
 
     private func approvalMenu() -> NSMenu? {
         guard model.configurable else { return nil }
@@ -561,55 +577,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             guard response == .alertFirstButtonReturn, let self, self.model.selectedChatID == owner else { return }
             self.model.configure(["approvalMode": .string("yolo")])
         }
-    }
-
-    /// The Mac's models under the account or provider that serves them, then
-    /// the reasoning efforts of the one in use, strongest first.
-    private func modelMenu() -> NSMenu? {
-        guard model.configurable, !model.models.isEmpty else { return nil }
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        let current = model.configuration["choice"].text
-        var group: String?
-        for row in model.models {
-            let owner = row["accountLabel"].text.isEmpty ? row["provider"].text : row["accountLabel"].text
-            if owner != group {
-                if group != nil { menu.addItem(.separator()) }
-                menu.addItem(heading(owner))
-                group = owner
-            }
-            let item = NSMenuItem(title: row["label"].text, action: #selector(chooseModel(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = row["id"].text
-            item.image = ProviderMark.image(Branding.presentation(route: row["route"].text, label: row["label"].text, models: model.models), size: 16)
-            item.state = row["id"].text == current ? .on : .off
-            menu.addItem(item)
-        }
-        let efforts = model.models.first { $0["id"].text == current }?["efforts"].rows.map(\.text) ?? []
-        if !efforts.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(heading("Reasoning"))
-            for effort in efforts.reversed() + [""] {
-                let item = NSMenuItem(title: Effort.title(effort), action: #selector(chooseEffort(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = effort
-                item.state = effort == model.configuration["effort"].text ? .on : .off
-                menu.addItem(item)
-            }
-        }
-        return menu
-    }
-
-    @objc private func chooseModel(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String, let row = model.models.first(where: { $0["id"].text == id }) else { return }
-        // The effort carries over when the new model offers it; otherwise the model's own default.
-        let effort = model.configuration["effort"].text
-        model.configure(["choice": .string(id), "effort": .string(row["efforts"].rows.contains(.string(effort)) ? effort : "")])
-    }
-
-    @objc private func chooseEffort(_ sender: NSMenuItem) {
-        guard let effort = sender.representedObject as? String else { return }
-        model.configure(["choice": model.configuration["choice"], "effort": .string(effort)])
     }
 
     // MARK: Window

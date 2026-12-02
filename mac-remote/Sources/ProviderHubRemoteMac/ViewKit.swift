@@ -378,13 +378,14 @@ final class MenuButton: NSButton {
 
     /// Marks first (several overlap, as a Team's members do), then the
     /// words, then a small chevron when there is a menu behind it.
-    func show(_ string: String, color: NSColor, marks: [NSImage] = [], weight: NSFont.Weight = .regular, chevron: Bool = true) {
+    func show(_ string: String, color: NSColor, marks: [NSImage] = [], size: CGFloat = 11.5, weight: NSFont.Weight = .regular,
+              chevron: Bool = true, value: String? = nil) {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
-        text = NSAttributedString(string: string, attributes: [.font: Theme.font(11.5, weight), .foregroundColor: color, .paragraphStyle: style])
+        text = NSAttributedString(string: string, attributes: [.font: Theme.font(size, weight), .foregroundColor: color, .paragraphStyle: style])
         self.marks = marks
         self.chevron = chevron ? Symbols.tinted("chevron.down", size: 7.5, weight: .bold, color: color) : nil
-        setAccessibilityValue(string)
+        setAccessibilityValue(value ?? string)
         invalidateIntrinsicContentSize()
         needsDisplay = true
     }
@@ -394,12 +395,21 @@ final class MenuButton: NSButton {
         return first.size.width + CGFloat(marks.count - 1) * (first.size.width - Self.overlap)
     }
 
-    override var intrinsicContentSize: NSSize {
-        var width = Self.pad * 2 + marksWidth + ceil(text.size().width)
-        if !marks.isEmpty, text.length > 0 { width += Self.gap }
+    /// Marks and chevron only, for a row that is short; the words stay its value.
+    var compact = false { didSet { if compact != oldValue { invalidateIntrinsicContentSize(); needsDisplay = true } } }
+    private var words: Bool { !compact && text.length > 0 }
+
+    /// Its width with its words, whether or not it shows them now.
+    var fullWidth: CGFloat { width(words: text.length > 0) }
+
+    private func width(words: Bool) -> CGFloat {
+        var width = Self.pad * 2 + marksWidth + (words ? ceil(text.size().width) : 0)
+        if !marks.isEmpty, words { width += Self.gap }
         if let chevron { width += Self.gap + chevron.size.width }
-        return NSSize(width: ceil(width), height: 24)
+        return ceil(width)
     }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: width(words: words), height: 24) }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -422,7 +432,7 @@ final class MenuButton: NSButton {
             mark.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             x += mark.size.width - (index < marks.count - 1 ? Self.overlap : 0)
         }
-        if !marks.isEmpty, text.length > 0 { x += Self.gap }
+        if !marks.isEmpty, words { x += Self.gap }
         var right = bounds.maxX - Self.pad
         if let chevron {
             chevron.draw(in: NSRect(x: right - chevron.size.width, y: bounds.midY - chevron.size.height / 2 + 0.5,
@@ -430,7 +440,7 @@ final class MenuButton: NSButton {
                          from: .zero, operation: .sourceOver, fraction: 0.75, respectFlipped: true, hints: nil)
             right -= chevron.size.width + Self.gap
         }
-        guard text.length > 0, right > x else { return }
+        guard words, right > x else { return }
         let height = ceil(text.size().height)
         text.draw(with: NSRect(x: x, y: bounds.midY - height / 2 - 0.5, width: right - x, height: height),
                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
@@ -448,21 +458,98 @@ final class MenuButton: NSButton {
     }
 }
 
-/// A text button drawn in the app's own look: filled with the ink for the
-/// action a card is asking for, a quiet wash for the one beside it.
-final class PillButton: NSButton {
-    var filled = false { didSet { needsDisplay = true } }
+/// A quiet glyph that acts: the composer's + and clock, the picker's refresh,
+/// `⋯` and remove. Nothing at rest and a wash under the pointer, as the Mac's
+/// toolbar pills; a count may follow the glyph, as banked messages do.
+final class GlyphButton: NSButton {
+    var symbol: String { didSet { needsDisplay = true } }
+    var tint = Theme.secondaryInk { didSet { needsDisplay = true } }
+    var count = 0 { didSet { if count != oldValue { invalidateIntrinsicContentSize(); needsDisplay = true } } }
+    private let size: CGFloat
+    private let weight: NSFont.Weight
+    private let side: CGFloat
     private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
     private var tracking: NSTrackingArea?
 
-    init(_ title: String, filled: Bool = false, target: AnyObject?, action: Selector) {
+    init(_ symbol: String, size: CGFloat, weight: NSFont.Weight = .medium, side: CGFloat = 26, label: String, target: AnyObject?, action: Selector?) {
+        self.symbol = symbol
+        self.size = size
+        self.weight = weight
+        self.side = side
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        isBordered = false
+        title = ""
+        toolTip = label
+        setAccessibilityLabel(label)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var isEnabled: Bool { didSet { needsDisplay = true } }
+    override var isFlipped: Bool { true }
+
+    private var countText: NSAttributedString? {
+        count > 0 ? NSAttributedString(string: "\(count)", attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
+                                                                        .foregroundColor: tint]) : nil
+    }
+
+    override var intrinsicContentSize: NSSize {
+        guard let countText else { return NSSize(width: side, height: side) }
+        return NSSize(width: max(side, ceil(Symbols.image(symbol, size: size, weight: weight).size.width + countText.size().width) + 17), height: side)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered && isEnabled || isHighlighted {
+            Theme.ink.withAlphaComponent(isHighlighted ? 0.12 : 0.07).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.row, yRadius: Theme.Radius.row).fill()
+        }
+        let alpha: CGFloat = isEnabled ? 1 : 0.35
+        let image = Symbols.tinted(symbol, size: size, weight: weight, color: tint)
+        let countWidth = countText.map { ceil($0.size().width) + 2 } ?? 0
+        let x = (bounds.width - image.size.width - countWidth) / 2
+        image.draw(in: NSRect(x: x, y: (bounds.height - image.size.height) / 2, width: image.size.width, height: image.size.height),
+                   from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true, hints: nil)
+        if let countText {
+            let text = NSMutableAttributedString(attributedString: countText)
+            text.addAttribute(.foregroundColor, value: tint.withAlphaComponent(alpha), range: NSRange(location: 0, length: text.length))
+            text.draw(at: NSPoint(x: x + image.size.width + 2, y: (bounds.height - text.size().height) / 2))
+        }
+    }
+}
+
+/// A text button drawn in the app's own look: filled with the ink for the
+/// action a card is asking for, a quiet wash for the one beside it. A tint
+/// fills it with an accent instead, as a picker's commit wears its model's.
+final class PillButton: NSButton {
+    var filled = false { didSet { needsDisplay = true } }
+    var tint: NSColor? { didSet { needsDisplay = true } }
+    private let height: CGFloat
+    private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
+
+    init(_ title: String, filled: Bool = false, height: CGFloat = 26, target: AnyObject?, action: Selector) {
+        self.height = height
         super.init(frame: .zero)
         self.title = title
         self.filled = filled
         self.target = target
         self.action = action
         isBordered = false
-        font = Theme.font(12, .semibold)
+        font = Theme.font(height < 26 ? 11.5 : 12, .semibold)
         translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.required, for: .horizontal)
     }
@@ -470,7 +557,7 @@ final class PillButton: NSButton {
 
     override var intrinsicContentSize: NSSize {
         let width = NSAttributedString(string: title, attributes: [.font: font ?? Theme.font(12, .semibold)]).size().width
-        return NSSize(width: ceil(width) + 26, height: 26)
+        return NSSize(width: ceil(width) + height, height: height)
     }
     override var isEnabled: Bool { didSet { needsDisplay = true } }
     override var title: String { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
@@ -487,16 +574,22 @@ final class PillButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let alpha: CGFloat = isEnabled ? (isHighlighted ? 0.7 : hovered ? 0.88 : 1) : 0.4
-        let plate = NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
-        if filled {
+        let plate = NSBezierPath(roundedRect: bounds, xRadius: min(Theme.Radius.row, height / 2 - 3), yRadius: min(Theme.Radius.row, height / 2 - 3))
+        // A tinted button that cannot act loses its tint, as a prominent one does on the Mac.
+        let tint = isEnabled ? self.tint : nil
+        let quiet = self.tint != nil && !isEnabled
+        if let tint {
+            tint.withAlphaComponent(alpha).setFill()
+        } else if filled, !quiet {
             Theme.ink.withAlphaComponent(alpha).setFill()
         } else {
             Theme.ink.withAlphaComponent(isHighlighted ? 0.16 : hovered ? 0.12 : 0.08).setFill()
         }
         plate.fill()
+        let ink = tint != nil ? NSColor.white : filled && !quiet ? Theme.surface : Theme.ink
         let label = NSAttributedString(string: title, attributes: [
             .font: font ?? Theme.font(12, .semibold),
-            .foregroundColor: (filled ? Theme.surface : Theme.ink).withAlphaComponent(filled ? 1 : alpha)])
+            .foregroundColor: ink.withAlphaComponent((filled && !quiet) || tint != nil ? 1 : alpha)])
         let size = label.size()
         label.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2 - 0.5))
     }
@@ -517,8 +610,8 @@ final class RoundButton: NSButton {
         setAccessibilityLabel(label)
         toolTip = label
         translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: 26).isActive = true
-        heightAnchor.constraint(equalToConstant: 26).isActive = true
+        widthAnchor.constraint(equalToConstant: 28).isActive = true
+        heightAnchor.constraint(equalToConstant: 28).isActive = true
     }
     required init?(coder: NSCoder) { nil }
 
@@ -526,10 +619,10 @@ final class RoundButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let alpha: CGFloat = isEnabled ? (isHighlighted ? 0.75 : 1) : 0.35
-        let circle = NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1))
+        let circle = NSBezierPath(ovalIn: bounds)
         (filled ? Theme.ink : Theme.selection).withAlphaComponent(alpha).setFill()
         circle.fill()
-        let image = Symbols.tinted(symbol, size: symbol == "stop.fill" ? 9 : 12, weight: .bold, color: filled ? Theme.composerFill : Theme.ink)
+        let image = Symbols.tinted(symbol, size: symbol == "stop.fill" ? 11 : 13, weight: .bold, color: filled ? Theme.composerFill : Theme.ink)
         let rect = NSRect(x: bounds.midX - image.size.width / 2, y: bounds.midY - image.size.height / 2,
                           width: image.size.width, height: image.size.height)
         image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true, hints: nil)

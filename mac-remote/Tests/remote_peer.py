@@ -7,9 +7,11 @@ the device introduced itself, and answers a sent message with a reply entry
 after the send has been acknowledged.
 """
 import json
+import os
 import queue
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Source"))
@@ -26,6 +28,15 @@ def execute(command):
         tasks.put(lambda: server.publish({"event": "entry", "chat": CHAT, "entry": reply}))
     return None
 
+
+def leave_with_the_test():
+    """The wire test holds this process's stdin. When the test process ends,
+    even by crashing, the pipe closes and the host goes with it."""
+    sys.stdin.buffer.read()
+    os._exit(0)
+
+
+threading.Thread(target=leave_with_the_test, daemon=True).start()
 
 with tempfile.TemporaryDirectory() as directory:
     server = RemoteServer(execute, Path(directory) / "state.json", "remote-wire", dispatch=tasks.put)

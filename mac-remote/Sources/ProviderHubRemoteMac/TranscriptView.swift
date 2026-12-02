@@ -423,6 +423,28 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         settle(anchor: nil)
     }
 
+    /// Brings a row into view a third of the way down, as the live line's
+    /// jump does; a row inside a closed fold brings the fold. False when the
+    /// row is not loaded.
+    @discardableResult
+    func reveal(entry id: String) -> Bool {
+        guard !id.isEmpty, let index = document.keys.firstIndex(where: { $0.id == id || $0.entries.contains { $0.id == id } }),
+              document.lengths[index] > 0 else { return false }
+        document.layout()
+        let manager = document.layoutManager
+        let glyph = manager.glyphIndexForCharacter(at: document.offset(ofSegment: index))
+        let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let clip = scroll.contentView
+        let limit = max(0, textView.frame.height - clip.bounds.height)
+        let target = min(limit, max(0, line.minY + textView.textContainerOrigin.y - (clip.bounds.height / 3).rounded()))
+        pinned = target >= limit - 40
+        adjusting = true
+        clip.scroll(to: NSPoint(x: 0, y: target))
+        scroll.reflectScrolledClipView(clip)
+        adjusting = false
+        return true
+    }
+
     // MARK: The reading column
 
     override func layout() {

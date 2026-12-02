@@ -1,29 +1,13 @@
 import SwiftUI
 
-/// One speed beyond Standard that Provider Hub offers for a model, e.g.
-/// Fast ("2x speed · 2x usage") or Ultrafast. Standard is implicit.
-struct ChatPickerSpeed: Decodable, Hashable, Identifiable {
-    var id: String
-    var label: String
-    var detail: String
-}
+// The pickers' rules (the rows, the rail and search, effort carry-over) live
+// in ProviderHubRemoteCore's ChatPickerRules.swift, which Provider Hub Remote
+// also draws from; this file draws them.
 
-protocol ChatPickerChoice: Identifiable where ID == String {
-    var label: String { get }
-    var accountLabel: String { get }
-    var context: Int? { get }
-    var efforts: [String] { get }
-    var connectionID: String { get }
-    var connectionLabel: String { get }
+/// A picker row with the colours SwiftUI draws it in.
+protocol ChatPickerChoice: ChatPickerRow {
     var accent: Color { get }
     var connectionAccent: Color { get }
-    var speedOptions: [ChatPickerSpeed] { get }
-    /// A Team seat needs a model that can call tools.
-    var supportsTools: Bool { get }
-}
-
-extension ChatPickerChoice {
-    var speedOptions: [ChatPickerSpeed] { [] }
 }
 
 /// The desktop's combined model picker, shared without host/model dependencies:
@@ -55,7 +39,7 @@ struct ChatSharedModelPicker<Choice: ChatPickerChoice, Mark: View>: View {
     private func selectInitial() {
         let row = choices.first { $0.id == initialChoiceID } ?? choices.first
         choiceID = row?.id ?? ""
-        effort = row?.efforts.contains(initialEffort) == true ? initialEffort : ""
+        effort = ChatPickerList.effort(initialEffort, on: row)
     }
 }
 
@@ -102,14 +86,8 @@ struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
 
     private var choice: Choice? { choices.first { $0.id == choiceID } }
     private var speeds: [ChatPickerSpeed] { speed == nil ? [] : choice?.speedOptions ?? [] }
-    private var groups: [String] {
-        var seen = Set<String>()
-        return choices.compactMap { seen.insert($0.connectionID).inserted ? $0.connectionID : nil }
-    }
-    private var visible: [Choice] {
-        choices.filter { row in (search.isEmpty ? row.connectionID == provider : true) &&
-            (search.isEmpty || (row.label + " " + row.connectionLabel + " " + row.accountLabel).localizedCaseInsensitiveContains(search)) }
-    }
+    private var groups: [String] { ChatPickerList.connections(choices) }
+    private var visible: [Choice] { ChatPickerList.visible(choices, connection: provider, search: search) }
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 460
@@ -177,8 +155,8 @@ struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
                     ForEach(visible) { row in
                         Button {
                             choiceID = row.id
-                            if !row.efforts.contains(effort) { effort = "" }
-                            if let speed, !row.speedOptions.contains(where: { $0.id == speed.wrappedValue }) { speed.wrappedValue = "" }
+                            effort = ChatPickerList.effort(effort, on: row)
+                            if let speed { speed.wrappedValue = ChatPickerList.speed(speed.wrappedValue, on: row) }
                         } label: {
                             HStack(spacing: 7) {
                                 mark(row, false, 14)
@@ -242,15 +220,6 @@ struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
                 Text(title).font(.system(size: 11, weight: effort == value ? .semibold : .regular)).foregroundStyle(effort == value ? Color.primary : .secondary)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("Reasoning: " + title).accessibilityAddTraits(effort == value ? .isSelected : [])
-    }
-}
-
-/// A reasoning effort as both shells name it: "Extra high" for xhigh,
-/// "Default" for the provider's own choice.
-enum ChatSharedEffort {
-    static func title(_ effort: String) -> String {
-        if effort.isEmpty { return "Default" }
-        return effort.lowercased() == "xhigh" ? "Extra high" : effort.prefix(1).uppercased() + effort.dropFirst()
     }
 }
 

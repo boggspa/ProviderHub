@@ -23,6 +23,9 @@ final class WireTests: XCTestCase {
         host.currentDirectoryURL = repository
         let output = Pipe()
         host.standardOutput = output
+        // The host leaves when this pipe closes, so a test process that dies
+        // cannot leave it running, holding `swift test` open on its output.
+        host.standardInput = Pipe()
         try host.run()
         defer { host.terminate(); host.waitUntilExit() }
 

@@ -92,18 +92,40 @@ struct Activity: Identifiable, Equatable {
         return [last.id]
     }
 
-    /// One line for the composer's status: who, doing what, on what.
+    /// One line for the activity strip: who, doing what, on what.
     var line: String {
         [name, description.verb, description.subject].filter { !$0.isEmpty }.joined(separator: " ")
     }
 }
 
-/// A reasoning effort as both shells name it: "Extra high" for xhigh,
-/// "Default" for the provider's own choice.
-enum Effort {
-    static func title(_ effort: String) -> String {
-        if effort.isEmpty { return "Default" }
-        return effort.lowercased() == "xhigh" ? "Extra high" : effort.prefix(1).uppercased() + effort.dropFirst()
+/// The collapsed strip's counts: rows that share a state, in roster order.
+/// A shell is "Running a command"; every other tool keeps its own live verb.
+/// ChatActivityBuckets in ChatSharedActivity.swift, restated.
+struct ActivityBucket: Equatable {
+    var title: String
+    var people: [Activity]
+    var live: Bool
+
+    static func group(_ rows: [Activity]) -> [ActivityBucket] {
+        var buckets: [ActivityBucket] = []
+        for row in rows {
+            let title = Self.title(for: row.description.verb)
+            if let index = buckets.firstIndex(where: { $0.title == title }) {
+                buckets[index].people.append(row)
+                buckets[index].live = buckets[index].live || row.description.live
+            } else {
+                buckets.append(ActivityBucket(title: title, people: [row], live: row.description.live))
+            }
+        }
+        return buckets
+    }
+
+    static func title(for verb: String) -> String {
+        switch verb {
+        case "Running", "Ran", "Running a command", "Ran a command": return "Running a command"
+        case "Interrupting for your update…": return "Interrupting for your update"
+        default: return verb.hasSuffix("…") ? String(verb.dropLast()) : verb
+        }
     }
 }
 

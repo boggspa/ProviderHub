@@ -29,6 +29,7 @@ SWIFT_SOURCES=(
   "$SOURCE_DIR/ChatSharedInspector.swift"
   "$SOURCE_DIR/ChatSharedModelPicker.swift"
   "$SOURCE_DIR/ChatSharedRosterPicker.swift"
+  "$SOURCE_DIR/ChatPickerRules.swift"
   "$SOURCE_DIR/ChatSharedTime.swift"
   "$SOURCE_DIR/ChatSharedActivity.swift"
   "$SOURCE_DIR/ChatSharedHexColor.swift"

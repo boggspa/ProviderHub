@@ -18,7 +18,9 @@ enum Fixtures {
 
     static let models: [[String: Any]] = [
         ["id": "codex/gpt-6.1-sol|", "route": "codex/gpt-6.1-sol", "label": "GPT 6.1 Sol", "provider": "Codex", "accountLabel": "Codex",
-         "efforts": ["low", "medium", "high", "xhigh"], "context": 950000, "supportsTools": true],
+         "efforts": ["low", "medium", "high", "xhigh"], "context": 950000, "supportsTools": true,
+         "speeds": [["id": "fast", "label": "Fast", "detail": "2x speed, 2x usage"],
+                    ["id": "ultrafast", "label": "Ultrafast", "detail": "Up to 4.5x speed · 6x usage"]]],
         ["id": "codex/gpt-6.1-luna|", "route": "codex/gpt-6.1-luna", "label": "GPT 6.1 Luna", "provider": "Codex", "accountLabel": "Codex",
          "efforts": ["low", "high"], "context": 400000, "supportsTools": true],
         ["id": "claude/opus|", "route": "claude/opus", "label": "Claude Opus 5.5", "provider": "Claude", "accountLabel": "Claude",
@@ -255,18 +257,37 @@ enum Fixtures {
             "answers": answers]]
     }
 
+    /// The Mac's opening snapshot with one chat selected. Between turns its
+    /// last exchange (the grep still running) is not there yet. `extra`
+    /// panels go over the chat's own, as a Mac with that state would send them.
+    private static func snapshot(_ chat: String, busy: Bool, approval: Bool = false, extra: [String: Any] = [:]) -> [String: Any] {
+        var controls: [String: Any] = ["version": 1, "extensionVersion": 6, "models": models,
+                                       "options": ["version": 2, "host": ["version": "0.5.70", "build": "135"],
+                                                   "workspaces": [["path": workspace, "name": "BF2-Rework"],
+                                                                  ["path": "/Users/x/Developer/Provider Hub", "name": "Provider Hub"]]]]
+        for (key, value) in panels(chat, busy: busy) { controls[key] = value }
+        for (key, value) in extra { controls[key] = value }
+        var running = Set([solo, team])
+        if !busy { running.remove(chat) }
+        var list = chats(approval: approval, busy: running)
+        if let banked = extra["scheduled"] as? [[String: Any]], let index = list.firstIndex(where: { $0["id"] as? String == chat }) {
+            list[index]["scheduledCount"] = banked.count
+            if let next = banked.filter({ $0["state"] as? String != "failed" }).compactMap({ $0["due"] as? Double }).min() {
+                list[index]["scheduledNext"] = next
+            }
+        }
+        let rows = entries(chat)
+        return ["method": "session.snapshot", "params": [
+            "cursor": 0, "chats": list,
+            "selected": ["id": chat, "busy": busy, "status": busy ? "Running" : "Ready", "hasMore": true,
+                         "entries": busy ? rows : Array(rows.dropLast(2))],
+            "controls": controls]]
+    }
+
     /// A complete session for one scenario: "chat", "team" or "approval".
     static func session(_ scenario: String) -> [[String: Any]] {
         let chat = scenario == "team" ? team : solo
-        var controls: [String: Any] = ["version": 1, "extensionVersion": 5, "models": models,
-                                       "options": ["version": 2, "host": ["version": "0.5.69", "build": "134"],
-                                                   "workspaces": [["path": workspace, "name": "BF2-Rework"],
-                                                                  ["path": "/Users/x/Developer/Provider Hub", "name": "Provider Hub"]]]]
-        for (key, value) in panels(chat, busy: true) { controls[key] = value }
-        var messages: [[String: Any]] = [["method": "session.snapshot", "params": [
-            "cursor": 0, "chats": chats(approval: scenario == "approval"),
-            "selected": ["id": chat, "busy": true, "status": "Running", "hasMore": true, "entries": entries(chat)],
-            "controls": controls]]]
+        var messages: [[String: Any]] = [snapshot(chat, busy: true, approval: scenario == "approval")]
         if scenario == "approval" {
             messages.append(["method": "session.delta", "params": ["cursor": 1, "event": ["event": "approval", "chat": chat, "approval": approval]]])
             messages.append(["method": "session.delta", "params": ["cursor": 2, "event": ["event": "entry", "chat": chat, "entry": question()]]])
@@ -274,6 +295,76 @@ enum Fixtures {
                 "event": "notice", "chat": chat, "message": "The Mac is low on disk space; the build cache was cleared."]]])
         }
         return messages
+    }
+
+    /// The fixture models by the Mac render harness's short names.
+    private static let routes = ["sol": "codex/gpt-6.1-sol", "opus": "claude/opus", "mistral": "mistral/mistral-medium"]
+    private static let labels = ["sol": "GPT 6.1 Sol", "opus": "Claude Opus 5.5", "mistral": "Mistral Medium 3.5"]
+
+    /// The render harness's Team of three.
+    static let trio: [(name: String, model: String, responsibility: String)] = [
+        ("Sol", "sol", "Importer and renderer"), ("Opus", "opus", "Review every importer change"), ("Medium", "mistral", "Docs")]
+
+    /// A Team panel of seats on the fixture models, as the Mac's render
+    /// harness draws its pickers: the first seat on Fast, `working` the one at work.
+    static func teamPanel(_ seats: [(name: String, model: String, responsibility: String)], enabled: Bool = true, working: String? = "m2",
+                          execution: [String: Any] = ["mode": "task", "contextTokens": 200_000, "processes": 8, "minutes": 60]) -> [String: Any] {
+        let members: [[String: Any]] = seats.enumerated().map { index, seat in
+            let route = routes[seat.model] ?? ""
+            return ["id": "m\(index + 1)", "name": seat.name, "label": labels[seat.model] ?? "", "choice": route + "|", "route": route,
+                    "effort": "high", "speed": index == 0 ? "fast" : "", "responsibility": seat.responsibility,
+                    "status": working == "m\(index + 1)" ? "working" : "queued", "nextStep": "", "contributions": 1]
+        }
+        return ["enabled": enabled, "status": working == nil ? "ready" : "working", "activeMemberID": working ?? "",
+                "members": members, "execution": execution]
+    }
+
+    /// A message banked for later, as the Mac's `scheduled` panel lists it.
+    static func banked(_ id: String, in minutes: Double, _ text: String, state: String = "scheduled", reason: String = "",
+                       files: [[String: Any]] = [], now: Date = Date()) -> [String: Any] {
+        ["id": String(repeating: id, count: 16), "text": text, "attachments": files, "mentions": [Any](), "due": now.timeIntervalSince1970 + minutes * 60,
+         "created": now.timeIntervalSince1970, "state": state, "reason": reason, "truncated": false]
+    }
+
+    /// The render harness's three: one soon, one held back, one that failed.
+    static func three(now: Date = Date()) -> [[String: Any]] {
+        [banked("5a", in: 38, "Check whether the sun direction survived the importer change, and post the capture to the Blackboard.", now: now),
+         banked("5b", in: 14 * 60, "Run the full capture again.", state: "waiting", reason: "Waiting for one of the 16 running chats to finish.", now: now),
+         banked("5c", in: 3 * 24 * 60, "@Opus review the importer notes before the release.", state: "failed",
+                reason: "The tagged members are no longer in this Team.",
+                files: [["id": "f1", "name": "importer-notes.md", "kind": "file", "size": 2048]], now: now)]
+    }
+
+    /// What `sched-later` has in the composer.
+    static let laterDraft = "Check whether the sun direction survived the importer change."
+
+    /// The snapshot scenarios that mirror the Mac render harness's composer
+    /// set: the roster picker (`picker-*`, drawn alone at the picker's size)
+    /// and scheduled messages (`sched-one` and `sched-three` in the window,
+    /// `sched-later` and `sched-list` the panel alone). Nil for any other name.
+    static func scenario(_ name: String) -> [[String: Any]]? {
+        let six = trio + [("Scout", "sol", "Find reference captures"), ("Pax", "mistral", "Packaging"), ("Lin", "opus", "Tests")]
+        switch name {
+        case "picker-solo": return [snapshot(solo, busy: false)]
+        case "picker-team": return [snapshot(team, busy: true, extra: ["team": teamPanel(trio)])]
+        case "picker-six": return [snapshot(team, busy: false, extra: ["team": teamPanel(six, working: nil)])]
+        case "picker-off": return [snapshot(solo, busy: false, extra: ["team": teamPanel(trio, enabled: false, working: nil)])]
+        case "picker-error":
+            return [snapshot(team, busy: false, extra: ["team": teamPanel([("Sol", "sol", "Importer"), ("sol", "opus", "Review"), ("Medium", "mistral", "Docs")],
+                                                                        working: nil)])]
+        case "picker-run":
+            return [snapshot(team, busy: true, extra: ["team": teamPanel(trio, execution: ["mode": "task", "contextTokens": 200_000, "processes": 8,
+                                                                                            "minutes": 60, "tokens": 4_000_000])])]
+        case "sched-one", "sched-later": return [snapshot(solo, busy: false, extra: ["scheduled": [three()[0]]])]
+        case "sched-three", "sched-list": return [snapshot(solo, busy: true, extra: ["scheduled": three()])]
+        case "context":
+            // The chat once the Mac sends its token use, which hosts so far
+            // do not: the ring before the turn time, as the Mac draws it.
+            var configuration = panels(solo, busy: true)["configuration"] as? [String: Any] ?? [:]
+            configuration["usage"] = 172_900
+            return [snapshot(solo, busy: true, extra: ["configuration": configuration])]
+        default: return nil
+        }
     }
 }
 
@@ -295,6 +386,10 @@ final class DemoHost: RemoteTransport {
     private var approval: [String: Any]? = Fixtures.approval
     private var stream: (chat: String, id: String, text: [Character], sent: Int)?
     private var counter = 0
+    /// Messages banked for later, by chat, in delivery order.
+    private var banked: [String: [[String: Any]]] = [:]
+    /// Teams configured from here, by chat, over the fixtures' own.
+    private var teams: [String: [String: Any]] = [:]
 
     init() {
         for chat in [Fixtures.solo, Fixtures.team, Fixtures.idle, Fixtures.other] { entries[chat] = Fixtures.entries(chat) }
@@ -314,14 +409,29 @@ final class DemoHost: RemoteTransport {
 
     private func panels(_ chat: String) -> [String: Any] {
         let setting = settings[chat]
-        return Fixtures.panels(chat, busy: busy.contains(chat), choice: setting?.choice, effort: setting?.effort ?? "high",
-                               approvalMode: setting?.mode ?? (chat == Fixtures.idle ? "accept_edits" : "manual"))
+        var panels = Fixtures.panels(chat, busy: busy.contains(chat), choice: setting?.choice, effort: setting?.effort ?? "high",
+                                     approvalMode: setting?.mode ?? (chat == Fixtures.idle ? "accept_edits" : "manual"))
+        panels["scheduled"] = banked[chat] ?? []
+        if let team = teams[chat] { panels["team"] = team }
+        return panels
+    }
+
+    /// A value from the remote as the fixtures' own JSON.
+    private func json(_ value: RemoteValue) -> Any {
+        switch value {
+        case .object(let fields): return fields.mapValues(json)
+        case .array(let rows): return rows.map(json)
+        case .string(let text): return text
+        case .number(let number): return number
+        case .bool(let flag): return flag
+        case .null: return NSNull()
+        }
     }
 
     private func chats() -> [[String: Any]] { Fixtures.chats(approval: approval != nil, busy: busy) }
 
     private func sendSnapshot() {
-        var controls: [String: Any] = ["version": 1, "extensionVersion": 5, "models": Fixtures.models,
+        var controls: [String: Any] = ["version": 1, "extensionVersion": 6, "models": Fixtures.models,
                                        "options": ["version": 2, "workspaces": [["path": Fixtures.workspace, "name": "BF2-Rework"]]]]
         for (key, value) in panels(selected) where key != "blackboard" { controls[key] = value }
         var params: [String: Any] = ["cursor": cursor, "chats": chats(),
@@ -388,8 +498,57 @@ final class DemoHost: RemoteTransport {
         let arguments = command.arguments ?? [:]
         switch command.action {
         case "remote_inspect":
-            for panel in ["configuration", "team", "todos", "activity"] { control(panel, chat) }
+            for panel in ["configuration", "team", "todos", "activity", "scheduled"] { control(panel, chat) }
             ack(command)
+        case "remote_schedule":
+            let item: [String: Any] = ["id": UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
+                "text": arguments["text"]?.text ?? "", "due": arguments["due"]?.number ?? Date().timeIntervalSince1970,
+                "created": Date().timeIntervalSince1970, "state": "scheduled", "reason": "", "truncated": false, "mentions": [Any](),
+                "attachments": (arguments["uploads"]?.rows ?? []).enumerated().map { ["id": $1.text, "name": "Attachment \($0 + 1)", "kind": "file", "size": 0] }]
+            banked[chat, default: []].append(item)
+            banked[chat]?.sort { ($0["due"] as? Double ?? 0) < ($1["due"] as? Double ?? 0) }
+            control("scheduled", chat)
+            ack(command)
+        case "configure_team":
+            // Taken as asked; the first member's model becomes the chat's own, as chat_team.configure does.
+            let rows = arguments["members"]?.rows ?? []
+            let members: [[String: Any]] = rows.enumerated().map { index, row in
+                let choice = row["choice"].text
+                let model = Fixtures.models.first { $0["id"] as? String == choice }
+                return ["id": row["id"].text.isEmpty ? "demo-m\(counter + index + 1)" : row["id"].text, "name": row["name"].text,
+                        "label": model?["label"] as? String ?? "", "choice": choice, "route": model?["route"] as? String ?? "",
+                        "effort": row["effort"].text, "speed": row["speed"].text, "responsibility": row["responsibility"].text,
+                        "status": "queued", "nextStep": "", "contributions": 0]
+            }
+            counter += rows.count
+            teams[chat] = ["enabled": arguments["enabled"]?.flag ?? false, "status": "ready", "members": members,
+                           "execution": arguments["execution"].map(json) ?? [String: Any]()]
+            if let first = members.first?["choice"] as? String {
+                settings[chat, default: (nil, "high", chat == Fixtures.idle ? "accept_edits" : "manual")].choice = first
+            }
+            ack(command)
+            control("team", chat)
+            control("configuration", chat)
+        case "schedule_edit", "schedule_cancel", "schedule_send":
+            let id = arguments["scheduled"]?.text ?? ""
+            guard let index = banked[chat]?.firstIndex(where: { $0["id"] as? String == id }) else {
+                ack(command, error: "That scheduled message has already been sent or cancelled.")
+                return
+            }
+            let item = banked[chat]?.remove(at: index) ?? [:]
+            if command.action == "schedule_edit", let due = arguments["due"]?.number {
+                var moved = item
+                moved["due"] = due
+                moved["state"] = "scheduled"
+                banked[chat]?.append(moved)
+                banked[chat]?.sort { ($0["due"] as? Double ?? 0) < ($1["due"] as? Double ?? 0) }
+            }
+            control("scheduled", chat)
+            ack(command)
+            if command.action == "schedule_send" {
+                append(chat, ["role": "user", "text": item["text"] as? String ?? ""])
+                begin(chat)
+            }
         case "inspect_git": control("changes", chat); ack(command)
         case "processes": control("processes", chat); ack(command)
         case "blackboard": control("blackboard", chat); ack(command)
