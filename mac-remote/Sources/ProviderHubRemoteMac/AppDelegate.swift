@@ -54,6 +54,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return item
     }
 
+    /// A second key for an item above it, as the Mac's ⌘= for Zoom In: not
+    /// listed, but its key still works.
+    private func hidden(_ item: NSMenuItem) -> NSMenuItem {
+        item.isHidden = true
+        item.allowsKeyEquivalentWhenHidden = true
+        return item
+    }
+
     private func menu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
         let menu = NSMenu(title: title)
         items.forEach(menu.addItem)
@@ -113,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Hide Inspector", #selector(MainWindowController.toggleInspector(_:)), "i", [.command, .control]),
             .separator(),
             item("Zoom In", #selector(MainWindowController.zoomIn(_:)), "+"),
+            hidden(item("Zoom In", #selector(MainWindowController.zoomIn(_:)), "=")),
             item("Zoom Out", #selector(MainWindowController.zoomOut(_:)), "-"),
             item("Actual Size", #selector(MainWindowController.actualSize(_:)), "0"),
             .separator(),
@@ -122,6 +131,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ])
         let chat = menu("Chat", [
             item("Stop", #selector(MainWindowController.stopChat(_:)), "."),
+            .separator(),
+            item("Allow Once", #selector(MainWindowController.allowOnce(_:)), "y"),
+            item("Deny", #selector(MainWindowController.deny(_:)), "d"),
             .separator(),
             item("Next Chat", #selector(MainWindowController.nextChat(_:)), "\t", .control),
             item("Previous Chat", #selector(MainWindowController.previousChat(_:)), "\t", [.control, .shift]),

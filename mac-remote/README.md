@@ -93,8 +93,9 @@ swift test --package-path mac-remote
 
 `--snapshot` draws one window off screen and writes it as a PNG. Scenarios are
 `chat`, `team`, `approval`, `pairing`, `connecting` and `welcome`, plus the
-`connection` and `new-chat` sheets over a chat; panes are `changes`, `team`,
-`todos`, `blackboard`, `side`, `processes` and `browser`; the size defaults to
+`connection` and `new-chat` sheets over a chat; panes are the Mac's five,
+`changes`, `team`, `side`, `processes` and `browser`, and `todos`, `blackboard`
+and `files` open that section of the Team pane; the size defaults to
 1120x720. The composer's scenarios have the Mac render harness's names, so the
 two can be laid side by side: `picker-solo`, `picker-team`, `picker-six`,
 `picker-off`, `picker-error` and `picker-run` draw the roster picker alone,

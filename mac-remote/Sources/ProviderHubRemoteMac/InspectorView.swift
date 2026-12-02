@@ -1,29 +1,37 @@
 import AppKit
 import ProviderHubRemoteCore
 
-/// The inspector's panes, in the Mac's order, with To-dos and the Blackboard
-/// (sections of the Mac's Team pane) beside the Team.
+/// The inspector's panes, the Mac's five (ChatInspectorTab), in its order.
+/// The Team pane holds the Team, its To-dos and its Blackboard as sections.
 enum InspectorPane: String, CaseIterable {
-    case changes, team, todos, blackboard, side, processes, browser
+    case changes, team, side, processes, browser
 
-    var title: String {
+    /// What the tab says when it is chosen.
+    var label: String {
         switch self {
         case .changes: return "Changes"
         case .team: return "Team"
-        case .todos: return "To-dos"
-        case .blackboard: return "Blackboard"
         case .side: return "Side Chat"
         case .processes: return "Processes"
         case .browser: return "Browser"
         }
     }
 
+    /// Its full name, for the tooltip and VoiceOver.
+    var title: String {
+        switch self {
+        case .changes: return "File Changes"
+        case .team: return "Team"
+        case .side: return "Side Chat"
+        case .processes: return "Background Processes"
+        case .browser: return "Browser"
+        }
+    }
+
     var symbol: String {
         switch self {
-        case .changes: return "doc.text"
+        case .changes: return "filemenu.and.selection"
         case .team: return "person.2"
-        case .todos: return "checkmark.circle"
-        case .blackboard: return "pin"
         case .side: return "bubble.left.and.bubble.right"
         case .processes: return "terminal"
         case .browser: return "globe"
@@ -42,6 +50,23 @@ enum InspectorPane: String, CaseIterable {
     /// The Mac answers these with fresh data only when asked, so they are
     /// asked again every few seconds while they are on screen.
     var polls: Bool { self == .changes || self == .processes }
+}
+
+/// The Team pane's sections that fold, as the Mac's do. The Team itself and
+/// its files start open, To-dos and the Blackboard closed.
+enum InspectorSection: String, CaseIterable {
+    case team, todos, blackboard, files
+
+    var title: String {
+        switch self {
+        case .team: return "Team"
+        case .todos: return "To-dos"
+        case .blackboard: return "Blackboard"
+        case .files: return "Images & attachments"
+        }
+    }
+
+    static let openAtFirst: Set<InspectorSection> = [.team, .files]
 }
 
 /// What the inspector draws from: the selected chat's control panels.
@@ -88,9 +113,7 @@ struct InspectorState: Equatable {
     func inputs(_ pane: InspectorPane) -> [RemoteValue] {
         switch pane {
         case .changes: return [changes]
-        case .team: return [team, .array(models), .bool(editable)]
-        case .todos: return [todos, team, .array(models)]
-        case .blackboard: return [blackboard, .array(models)]
+        case .team: return [team, todos, blackboard, .array(models), .bool(editable), .bool(extended), .bool(connected)]
         case .processes: return [processes, team, .array(models)]
         case .side, .browser: return []
         }
@@ -120,6 +143,8 @@ final class InspectorView: FillView {
     var onControl: ((String, [String: RemoteValue]) -> Void)?
     /// Opens the roster picker from the Team pane's Edit, as the Mac's does.
     var onEditTeam: ((NSView) -> Void)?
+    /// Stop Team in the Team section: stops the chat's run, every member's.
+    var onStopTeam: (() -> Void)?
     private(set) var pane = InspectorPane.changes
 
     private let tabs = InspectorTabs()
@@ -133,6 +158,8 @@ final class InspectorView: FillView {
     private var drawn: (pane: InspectorPane, chat: String, ready: Bool, width: CGFloat, inputs: [RemoteValue])?
     /// What the reader has opened, by file path, commit, or process.
     private var open = Set<String>()
+    /// The Team pane's open sections; they stay as left from chat to chat.
+    private var sections = InspectorSection.openAtFirst
     private var poll: Timer?
     /// Running processes on show, whose clocks move once a second.
     private var clocks: [ProcessCard] = []
@@ -294,9 +321,7 @@ final class InspectorView: FillView {
         }
         switch pane {
         case .changes: changes()
-        case .team: team()
-        case .todos: todos()
-        case .blackboard: blackboard()
+        case .team: teamPane()
         case .processes: processes()
         case .side, .browser: break
         }
@@ -423,25 +448,77 @@ final class InspectorView: FillView {
 
     // MARK: Team
 
-    /// The Team's progress, as the iOS companion shows it: each member with
-    /// its own start or stop, and Resume. Who is on the Team is chosen in the
-    /// roster picker, from Edit above or the model chip in the composer, as
-    /// on the Mac.
-    private func team() {
+    /// The Mac's Team pane: the Team, then its To-dos, its Blackboard and the
+    /// Blackboard's files, each a section that folds, with a rule between.
+    private func teamPane() {
         let members = state.team["members"].rows
-        let mode = state.team["execution"]["mode"].text
+        let working = members.filter { $0["status"].text == "working" }.count
+        summary.stringValue = members.isEmpty ? "Team" : "\(members.count) members" + (working > 0 ? " · \(working) working" : "")
+        teamSection(members)
+        rule()
+        todosSection()
+        rule()
+        blackboardSection()
+        if state.extended {
+            rule()
+            filesSection()
+        }
+    }
+
+    /// Opens a section of the Team pane and shows the pane, as a menu or a
+    /// snapshot asks.
+    func reveal(_ section: InspectorSection) {
+        sections.insert(section)
+        drawn = nil
+        show(.team)
+    }
+
+    private func rule() {
+        add(RuleView(), gap: 14)
+        if let last = column.arrangedSubviews.last { column.setCustomSpacing(14, after: last) }
+    }
+
+    /// A section's title row: the chevron, the name, its count, and whatever
+    /// the section keeps at its trailing end.
+    private func header(_ section: InspectorSection, count: String? = nil, help: String? = nil, trailing: NSView? = nil) -> Bool {
+        let open = sections.contains(section)
+        let row = SectionHeader(section.title, count: count, open: open, trailing: trailing)
+        row.toolTip = help
+        row.onToggle = { [weak self] in
+            guard let self else { return }
+            if self.sections.contains(section) { self.sections.remove(section) } else { self.sections.insert(section) }
+            self.drawn = nil
+            self.draw()
+        }
+        add(row)
+        return open
+    }
+
+    /// Who is on the Team and how far each has got, as the iOS companion and
+    /// the Mac show it: each member with its own start or stop, and Resume.
+    /// Who is on the Team is chosen in the roster picker, from Edit above or
+    /// the model chip in the composer, as on the Mac.
+    private func teamSection(_ members: [RemoteValue]) {
+        var stop: NSView?
+        if state.team["enabled"].flag, members.contains(where: { $0["status"].text == "working" }), state.connected {
+            let button = NSButton(title: "", target: self, action: #selector(stopTeam(_:)))
+            button.isBordered = false
+            button.attributedTitle = NSAttributedString(string: "Stop Team", attributes: [.font: Theme.font(11.5, .medium), .foregroundColor: Theme.failure])
+            button.setAccessibilityLabel("Stop Team")
+            button.toolTip = "Stop every member’s current run"
+            stop = button
+        }
+        guard header(.team, trailing: stop) else { return }
         guard !members.isEmpty else {
-            summary.stringValue = "Team"
-            add(text("Add members with Edit, or from the model chip in the composer.", Theme.font(11.5), Theme.secondaryInk))
+            add(text("Add members with Edit, or from the model chip in the composer.", Theme.font(11.5), Theme.secondaryInk), gap: 10)
             return
         }
-        let working = members.filter { $0["status"].text == "working" }.count
-        summary.stringValue = "\(members.count) members" + (working > 0 ? " · \(working) working" : "")
-        add(text(mode == "contribution" ? "One contribution each. Members can continue when more work is needed."
-                 : "Up to twelve members working independently on the same task.", Theme.font(11.5), Theme.secondaryInk))
+        let mode = state.team["execution"]["mode"].text
+        add(text(mode == "contribution" ? "One contribution each." : "One task, worked independently.", Theme.font(11.5), Theme.secondaryInk), gap: 10)
         if !state.team["enabled"].flag {
             // The roster picker offers a roster of two or more back.
-            add(text(members.count > 1 ? "Team is off. Edit, or the model chip in the composer, restores it." : "Team is off.", Theme.font(11.5), Theme.secondaryInk))
+            add(text(members.count > 1 ? "Team is off. Edit, or the model chip in the composer, restores it." : "Team is off.",
+                     Theme.font(11.5), Theme.secondaryInk), gap: 6)
         }
         let control = state.connected && state.ready && state.team["enabled"].flag
         let needsInput = members.contains { $0["status"].text == "needs_input" }
@@ -458,17 +535,25 @@ final class InspectorView: FillView {
     }
 
     @objc private func resumeTeam(_ sender: Any?) { onControl?("team_resume", [:]) }
+    @objc private func stopTeam(_ sender: Any?) { onStopTeam?() }
 
-    // MARK: To-dos
-
-    private func todos() {
-        guard let lists = TodoLists(state.todos), !lists.isEmpty else {
-            summary.stringValue = "To-dos"
-            note("No to-dos yet", "When a model plans its work, its list appears here.")
+    /// Each lane's list, as the Mac's To-dos section draws it.
+    private func todosSection() {
+        let lists = TodoLists(state.todos)
+        let team = lists?.team ?? state.team["enabled"].flag
+        var count: String?
+        if let lists, !lists.isEmpty {
+            count = "\(lists.all.reduce(0) { $0 + $1.done })/\(lists.all.reduce(0) { $0 + $1.total })"
+        }
+        let help = team ? "Each member keeps its own list, and any member can claim items on the shared list. A member's replacement model resumes from its list."
+            : "The model's plan for this chat. A model you switch to resumes from it."
+        guard header(.todos, count: count, help: help) else { return }
+        guard let lists, !lists.isEmpty else {
+            add(text(team ? "No to-dos yet. Each member keeps its own list, and any member can claim items on the shared list."
+                     : "No to-dos yet. Models keep one here for multi-step work; a model you switch to resumes from it.",
+                     Theme.font(11.5), Theme.secondaryInk), gap: 8)
             return
         }
-        let done = lists.all.reduce(0) { $0 + $1.done }, total = lists.all.reduce(0) { $0 + $1.total }
-        summary.stringValue = "To-dos · \(done) of \(total) done"
         let members = state.team["members"].rows
         for lane in lists.all where !lane.items.isEmpty {
             let shared = lane.id == lists.shared?.id
@@ -479,33 +564,50 @@ final class InspectorView: FillView {
         }
     }
 
-    // MARK: Blackboard
-
-    private func blackboard() {
+    /// What the Team has pinned, newest first, as the Mac's Blackboard section.
+    private func blackboardSection() {
         guard state.extended else {
+            guard header(.blackboard) else { return }
             note("The Blackboard needs a newer Provider Hub", "Update Provider Hub on your Mac to see what the Team has pinned.")
             return
         }
         let posts = state.blackboard["posts"].rows.sorted { $0["updated"].text > $1["updated"].text }
         let limit = state.blackboard["limits"]["posts"].optionalInt ?? 48
-        summary.stringValue = "Blackboard · \(posts.count) of \(limit) posts"
-        add(text("Pinned facts, decisions and files every member can refer to. Posts are references, not verified facts.",
-                 Theme.font(11.5), Theme.secondaryInk))
-        if posts.isEmpty { note("Nothing pinned yet", "Posts a member or you pin on your Mac appear here.") }
+        let loaded = state.blackboard != .null
+        guard header(.blackboard, count: loaded ? "\(posts.count)/\(limit)" : nil, help: "Posts on this chat's board") else { return }
+        add(text("Pinned facts, decisions and files every member and you can refer to. Posts are reference notes, not verified facts.",
+                 Theme.font(10.5), Theme.secondaryInk), gap: 8)
+        guard loaded else {
+            add(text("Loading…", Theme.font(12), Theme.secondaryInk), gap: 8)
+            return
+        }
+        if posts.isEmpty { add(text("No posts yet.", Theme.font(11.5), Theme.secondaryInk), gap: 8) }
         for post in posts {
             let mine = post["author"].text == "user"
             add(PostCard(post, brand: mine ? nil : state.brand(post["route"].text, label: post["authorName"].text), width: width), gap: 8)
         }
+        add(text("To pin a post, use the Blackboard in Provider Hub on your Mac.", Theme.font(11), Theme.tertiaryInk), gap: 10)
+    }
+
+    /// The Blackboard's images and attachments, a section of their own that
+    /// stays open when the posts fold, as on the Mac.
+    private func filesSection() {
         let files = state.blackboard["attachments"].rows
-        if !files.isEmpty {
-            add(caption("Attachments · \(files.count)"), gap: 14)
-            let names = files.map { file -> String in
-                let name = file["name"].text.isEmpty ? file["url"].text : file["name"].text
-                return file["authorName"].text.isEmpty ? name : name + " · " + file["authorName"].text
-            }
-            add(text(names.joined(separator: "\n"), Theme.font(11.5), Theme.ink, selectable: true), gap: 4)
+        let loaded = state.blackboard != .null
+        guard header(.files, count: loaded ? "\(files.count)" : nil) else { return }
+        guard loaded else {
+            add(text("Loading…", Theme.font(12), Theme.secondaryInk), gap: 8)
+            return
         }
-        add(text("To pin a post or attach a file, use the Blackboard in Provider Hub on your Mac.", Theme.font(11), Theme.tertiaryInk), gap: 12)
+        guard !files.isEmpty else {
+            add(text("Images and files pinned on your Mac, and message attachments, appear here.", Theme.font(11.5), Theme.secondaryInk), gap: 8)
+            return
+        }
+        let names = files.map { file -> String in
+            let name = file["name"].text.isEmpty ? file["url"].text : file["name"].text
+            return file["authorName"].text.isEmpty ? name : name + " · " + file["authorName"].text
+        }
+        add(text(names.joined(separator: "\n"), Theme.font(11.5), Theme.ink, selectable: true), gap: 8)
     }
 
     // MARK: Processes
@@ -595,7 +697,7 @@ private final class TabButton: NSButton {
     init(_ pane: InspectorPane, target: AnyObject?, action: Selector) {
         self.pane = pane
         icon = Symbols.image(pane.symbol, size: 12.5, weight: .medium)
-        label = NSAttributedString(string: pane.title, attributes: [.font: Theme.font(12, .semibold)])
+        label = NSAttributedString(string: pane.label, attributes: [.font: Theme.font(12, .semibold)])
         super.init(frame: .zero)
         self.target = target
         self.action = action
@@ -644,6 +746,58 @@ private final class TabButton: NSButton {
         name.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: name.length))
         name.draw(at: NSPoint(x: x, y: bounds.midY - name.size().height / 2))
     }
+}
+
+/// A Team pane section's title row, as the Mac's ChatInspectorSectionLabel:
+/// a quiet chevron, the name in 13 pt semibold, then its count. The whole
+/// row folds the section; a button at its trailing end keeps its own clicks.
+final class SectionHeader: NSButton {
+    var onToggle: (() -> Void)?
+    private let name: String
+    private let count: String?
+    private let isOpen: Bool
+
+    init(_ name: String, count: String?, open: Bool, trailing: NSView?) {
+        self.name = name
+        self.count = count
+        self.isOpen = open
+        super.init(frame: .zero)
+        isBordered = false
+        title = ""
+        target = self
+        action = #selector(pressed(_:))
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityLabel(name + (count.map { ", " + $0 } ?? ""))
+        setAccessibilityExpanded(open)
+        if let trailing {
+            trailing.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(trailing)
+            NSLayoutConstraint.activate([
+                trailing.trailingAnchor.constraint(equalTo: trailingAnchor),
+                trailing.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        }
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 22) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Disclosure.draw(open: isOpen, centre: NSPoint(x: 5, y: bounds.midY), flipped: true, unit: 1.1, color: Theme.secondaryInk)
+        let title = NSAttributedString(string: name, attributes: [.font: Theme.font(13, .semibold), .foregroundColor: Theme.ink])
+        let size = title.size()
+        title.draw(at: NSPoint(x: 16, y: bounds.midY - size.height / 2))
+        guard let count else { return }
+        let digits = NSAttributedString(string: count, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular),
+                                                                     .foregroundColor: Theme.secondaryInk])
+        digits.draw(at: NSPoint(x: 16 + ceil(size.width) + 6, y: bounds.midY - digits.size().height / 2))
+    }
+
+    @objc private func pressed(_ sender: Any?) { onToggle?() }
+
+    /// For tests: what the row says.
+    var shown: String { (isOpen ? "v " : "> ") + name + (count.map { " " + $0 } ?? "") }
 }
 
 /// A row that opens what is under it: drawn, so a long list costs no layout,
@@ -924,7 +1078,7 @@ private func headerRow(_ mark: NSImage?, _ name: String, font: NSFont = Theme.fo
 
 /// One Team member: who, on what model, how it stands, what it is for, what
 /// it does next, and how full its context is.
-private final class MemberCard: CardView {
+final class MemberCard: CardView {
     private let control: (Bool) -> Void
 
     /// `control` starts (true) or stops this member; it is offered while the
@@ -998,7 +1152,7 @@ private final class MemberCard: CardView {
 }
 
 /// One to-do list: whose it is, how far along, and each item.
-private final class LaneCard: CardView {
+final class LaneCard: CardView {
     init(_ lane: TodoLists.Lane, name: String, brand: Presentation?, width: CGFloat) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false

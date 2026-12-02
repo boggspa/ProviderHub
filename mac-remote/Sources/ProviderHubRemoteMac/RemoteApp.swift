@@ -57,7 +57,7 @@ enum Snapshot {
                                                 |picker-solo|picker-team|picker-six|picker-off|picker-error|picker-run
                                                 |sched-one|sched-three|sched-later|sched-list|context
                                                 |rows|rows-team|history|history-short]
-               [--appearance dark|light] [--size 1120x720] [--pane changes|team|todos|blackboard|side|processes|browser]
+               [--appearance dark|light] [--size 1120x720] [--pane changes|team|todos|blackboard|files|side|processes|browser]
                [--glass off|on|flat]
 
         """
@@ -72,7 +72,9 @@ enum Snapshot {
         }
         let scenario = value("--scenario") ?? "chat"
         let sheets = ["connection": #selector(MainWindowController.showConnection(_:)), "new-chat": #selector(MainWindowController.newChat(_:))]
-        let pane = value("--pane").flatMap(InspectorPane.init(rawValue:))
+        // To-dos and the Blackboard are sections of the Team pane, as on the Mac.
+        let section = value("--pane").flatMap(InspectorSection.init(rawValue:))
+        let pane = value("--pane").flatMap(InspectorPane.init(rawValue:)) ?? section.map { _ in .team }
         let composed = Fixtures.scenario(scenario)
         guard ["chat", "team", "approval", "pairing", "connecting", "welcome"].contains(scenario) || sheets[scenario] != nil || composed != nil,
               value("--pane") == nil || pane != nil else {
@@ -114,7 +116,7 @@ enum Snapshot {
         }
         if scenario == "sched-later" { model.setDraft(Fixtures.laterDraft) }
         let controller = MainWindowController(model: model, preferences: preferences, size: size, fixed: true)
-        if let pane { controller.show(pane) }
+        if let section { controller.reveal(section) } else if let pane { controller.show(pane) }
         guard let window = controller.window else { return 1 }
         window.appearance = app.appearance
         // Far off any screen: nothing appears, and the window still lays out and draws.

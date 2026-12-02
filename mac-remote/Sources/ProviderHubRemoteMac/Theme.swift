@@ -188,7 +188,7 @@ enum Symbols {
     private static let standIns: [String: String] = [
         "sidebar.left": "◧", "sidebar.right": "◨", "square.and.pencil": "✎", "magnifyingglass": "⌕", "paperclip": "⊕",
         "arrow.up": "↑", "arrow.down": "↓", "stop.fill": "■", "hand.raised.fill": "!", "exclamationmark.triangle.fill": "▲",
-        "terminal": ">_", "doc.text": "≡", "pencil": "✎", "globe": "◍", "person.2": "☺", "checkmark.circle.fill": "✓",
+        "terminal": ">_", "doc.text": "≡", "filemenu.and.selection": "≡", "pencil": "✎", "globe": "◍", "person.2": "☺", "checkmark.circle.fill": "✓",
         "circle": "○", "chevron.right": "›", "chevron.down": "⌄", "gearshape": "⚙︎", "arrow.clockwise": "↻", "xmark": "✕",
         "plus": "+", "folder": "▭", "bubble.left.and.bubble.right": "❝", "pin": "⊙", "plusminus": "±", "list.bullet": "☰",
         "play.fill": "▶", "checkmark": "✓", "link": "∞", "questionmark.circle": "?",

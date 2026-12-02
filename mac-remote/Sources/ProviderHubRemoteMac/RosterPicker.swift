@@ -78,7 +78,8 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         restore.toolTip = "Bring back the Team saved with this chat"
         more.toolTip = "Run settings, presets, Team off"
         for field in [name, responsibility] {
-            field.bezelStyle = .roundedBezel
+            // The Mac's .roundedBorder fields: AppKit's standard bezel.
+            field.bezelStyle = .squareBezel
             field.font = Theme.font(12)
             field.delegate = self
         }
@@ -590,7 +591,8 @@ private final class RunSettingsPage: FillView, NSTextFieldDelegate {
         mode.segmentDistribution = .fillEqually
         mode.widthAnchor.constraint(equalToConstant: 246).isActive = true
         for (field, label) in [(minutes, "Time limit in minutes"), (tokens, "Reported token limit")] {
-            field.bezelStyle = .roundedBezel
+            // The Mac's .roundedBorder fields: AppKit's standard bezel.
+            field.bezelStyle = .squareBezel
             field.font = Theme.font(12)
             field.placeholderString = "No limit"
             field.delegate = self

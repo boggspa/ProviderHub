@@ -229,19 +229,16 @@ final class QuestionCard: CardView, NSTextFieldDelegate {
             column.add(Make.label(item.question, Theme.font(13), Theme.ink, lines: 0, selectable: true))
             let key = question.id + ":" + item.id
             if item.options.isEmpty || drafts.custom.contains(key) {
-                let field = NSTextField(string: drafts.text[key] ?? "")
+                // As the Mac's: a plain field on a raised well, two to six lines.
+                let field = GrowingTextField(string: drafts.text[key] ?? "", lines: 2...6)
                 field.identifier = NSUserInterfaceItemIdentifier(item.id)
                 field.placeholderString = "Your answer…"
                 field.font = Theme.font(12.5)
-                field.isBordered = false
-                field.drawsBackground = false
-                field.focusRingType = .none
-                field.lineBreakMode = .byTruncatingTail
                 field.delegate = self
                 field.setAccessibilityLabel("Your answer to " + item.question)
                 let well = CardView()
-                well.fill = Theme.card; well.rim = nil; well.radius = Theme.Radius.row; well.behind = Theme.composerFill
-                well.embed(field, insets: NSEdgeInsets(top: 7, left: 9, bottom: 7, right: 9))
+                well.fill = Theme.raised; well.rim = nil; well.radius = 8; well.behind = Theme.composerFill
+                well.embed(field, insets: NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10))
                 column.add(well)
                 fields.append(field)
                 if !item.options.isEmpty { column.add(link("Back to options", item: item.id, action: #selector(backToOptions(_:))), fill: false) }

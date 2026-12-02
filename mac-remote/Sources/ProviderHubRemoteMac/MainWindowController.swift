@@ -134,6 +134,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         center.transcript.onLoadOlder = { [weak self] in self?.model.loadOlder() }
         center.transcript.onEscape = { [weak self] in _ = self?.escape() }
         center.approval.onDecide = { [weak self] in self?.model.decide($0) }
+        inspector.onStopTeam = { [weak self] in self?.model.stop() }
         center.notice.onClose = { [weak self] in
             self?.localNotice = ""
             self?.model.clearNotices()
@@ -417,14 +418,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         inspector.show(pane)
     }
 
+    /// Opens the Team pane with one of its sections unfolded.
+    func reveal(_ section: InspectorSection) {
+        show(.team)
+        inspector.reveal(section)
+    }
+
     /// Asks the Mac for what a pane shows; it answers with control events.
     private func ask(for pane: InspectorPane) {
         guard !inspector.isHidden, model.isConnected, model.selectionBound else { return }
         switch pane {
         case .changes: model.control("inspect_git")
         case .processes: model.control("processes")
-        case .blackboard: if model.extendedControlsAvailable { model.control("blackboard") }
-        case .team, .todos: model.control("remote_inspect")
+        case .team:
+            // The Team, its to-dos and its Blackboard share the pane, as on the Mac.
+            model.control("remote_inspect")
+            if model.extendedControlsAvailable { model.control("blackboard") }
         case .side, .browser: break
         }
     }
@@ -452,6 +461,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         case #selector(zoomOut(_:)): return showsChats && zoom > Self.zooms[0]
         case #selector(actualSize(_:)): return showsChats && zoom != 1
         case #selector(stopChat(_:)): return showsChats && model.isConnected && model.selectedChat != nil && model.runIsOpen
+        case #selector(allowOnce(_:)), #selector(deny(_:)): return approvalOnScreen
         case #selector(nextChat(_:)), #selector(previousChat(_:)): return showsChats && model.store.chats.count > 1
         case #selector(newChat(_:)): return showsChats && model.isConnected && model.extendedControlsAvailable
         case #selector(searchChats(_:)): return showsChats
@@ -500,6 +510,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     }
 
     @objc func stopChat(_ sender: Any?) { model.stop() }
+    /// ⌘Y and ⌘D, as on the Mac: answer the approval on screen.
+    @objc func allowOnce(_ sender: Any?) { if approvalOnScreen { model.decide(true) } }
+    @objc func deny(_ sender: Any?) { if approvalOnScreen { model.decide(false) } }
+    /// An approval for the chat on screen, which its card shows.
+    private var approvalOnScreen: Bool {
+        guard !split.isHidden, model.isConnected, let approval = model.store.approval else { return false }
+        return approval.chat == nil || approval.chat == model.selectedChatID
+    }
     @objc func nextChat(_ sender: Any?) { model.selectNeighbour(1) }
     @objc func previousChat(_ sender: Any?) { model.selectNeighbour(-1) }
     @objc func findInTranscript(_ sender: Any?) { center.transcript.performFind(sender) }

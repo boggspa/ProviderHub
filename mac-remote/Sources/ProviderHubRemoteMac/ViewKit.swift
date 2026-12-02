@@ -68,6 +68,58 @@ class CardView: NSView {
 }
 
 /// A one-point rule.
+/// A plain field that wraps and grows with what is typed, from `minLines`
+/// to `maxLines`, as the Mac's TextField(axis: .vertical) with a line limit.
+/// Return stays its delegate's; Option-Return starts a new line.
+final class GrowingTextField: NSTextField {
+    var minLines = 1 { didSet { invalidateIntrinsicContentSize() } }
+    var maxLines = 3 { didSet { invalidateIntrinsicContentSize() } }
+
+    convenience init(string: String, lines: ClosedRange<Int>) {
+        self.init(string: string)
+        minLines = lines.lowerBound
+        maxLines = lines.upperBound
+        isBordered = false
+        drawsBackground = false
+        focusRingType = .none
+        usesSingleLineMode = false
+        lineBreakMode = .byWordWrapping
+        cell?.wraps = true
+        cell?.isScrollable = false
+    }
+
+    private var lineHeight: CGFloat { ceil(NSLayoutManager().defaultLineHeight(for: font ?? Theme.font(13))) }
+
+    /// How many lines the text takes at this width, the field editor's while typing.
+    var lines: Int {
+        let width = max(20, bounds.width)
+        var height: CGFloat
+        if let editor = currentEditor() as? NSTextView, let manager = editor.layoutManager, let container = editor.textContainer {
+            manager.ensureLayout(for: container)
+            height = manager.usedRect(for: container).height
+        } else {
+            height = cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 10_000)).height ?? lineHeight
+            height -= 2
+        }
+        return max(1, Int(ceil((height - 1) / lineHeight)))
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(min(maxLines, max(minLines, lines))) * lineHeight + 2)
+    }
+
+    override func textDidChange(_ notification: Notification) {
+        super.textDidChange(notification)
+        invalidateIntrinsicContentSize()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let wider = newSize.width != frame.width
+        super.setFrameSize(newSize)
+        if wider { invalidateIntrinsicContentSize() }
+    }
+}
+
 final class RuleView: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 1) }
     override func draw(_ dirtyRect: NSRect) {
