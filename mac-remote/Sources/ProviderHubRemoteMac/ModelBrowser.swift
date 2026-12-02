@@ -33,8 +33,8 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private let magnifier = NSImageView()
     private lazy var refresh = GlyphButton("arrow.clockwise", size: 12, label: "Refresh enabled models", target: self, action: #selector(refreshModels(_:)))
     private let searchRule = RuleView()
-    private let railScroll = NSScrollView(), rail = FillView()
-    private let listScroll = NSScrollView(), list = FillView()
+    private let railScroll = PaneScrollView(), rail = FillView()
+    private let listScroll = PaneScrollView(), list = FillView()
     private let header = Make.label("", Theme.font(11, .semibold), Theme.secondaryInk)
     private let empty = Make.label("", Theme.font(12), Theme.secondaryInk, lines: 0)
     private let options = FillView()
@@ -49,7 +49,7 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     static let compactWidth: CGFloat = 460
 
     init() {
-        super.init(Theme.surface)
+        super.init(Theme.pane)
         magnifier.image = Symbols.image("magnifyingglass", size: 12)
         magnifier.contentTintColor = Theme.secondaryInk
         field.isBordered = false
@@ -66,8 +66,6 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
             scroll.hasVerticalScroller = scroll === listScroll
             scroll.autohidesScrollers = true
             scroll.borderType = .noBorder
-            scroll.drawsBackground = true
-            scroll.backgroundColor = Theme.surface
         }
         railScroll.documentView = rail
         listScroll.documentView = list

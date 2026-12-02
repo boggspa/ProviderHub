@@ -82,11 +82,268 @@ final class TranscriptTests: XCTestCase {
         XCTAssertEqual(TranscriptTextView.plain("a\u{FFFC} b\u{2028}c"), "a b\nc")
     }
 
-    func testEarlierHistoryHasALinkThatSaysWhenItIsLoading() {
+    // MARK: Rows as the Mac draws them
+
+    private func rendered(_ key: SegmentKey) -> NSAttributedString { TranscriptRenderer.render(key, fonts: TranscriptFonts.at(1)) }
+
+    private func attachments(_ text: NSAttributedString) -> [String] {
+        var keys: [String] = []
+        text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+            if let glyph = value as? InlineGlyph { keys.append(glyph.key) }
+        }
+        return keys
+    }
+
+    private func color(_ text: NSAttributedString, of words: String) -> NSColor? {
+        let range = (text.string as NSString).range(of: words)
+        guard range.location != NSNotFound else { return nil }
+        return text.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? NSColor
+    }
+
+    func testAnErrorIsATriangleBesideWordsInInk() {
+        let entry = RemoteEntry(id: "x1", role: "error", text: "Claude (Anthropic API) CLI route failed", summary: "", detail: "",
+                                tool: "", memberName: "", isError: true)
+        let text = rendered(SegmentKey(id: "x1", kind: .entry, gap: 26, entries: [entry]))
+        XCTAssertTrue(attachments(text).contains { $0.hasPrefix("symbol|exclamationmark.triangle.fill|failure") })
+        XCTAssertEqual(color(text, of: "Claude (Anthropic API)"), Theme.ink)
+        XCTAssertEqual((text.attribute(.font, at: (text.string as NSString).range(of: "Claude").location, effectiveRange: nil) as? NSFont)?.pointSize, 13)
+    }
+
+    func testANoticeIsADividerAndAParkedMemberOpensToItsDiagnostics() {
+        let notice = RemoteEntry(id: "n1", role: "notice", text: "Switched to Claude Opus 5.5.", summary: "", detail: "", tool: "", memberName: "", isError: false)
+        let divider = rendered(SegmentKey(id: "n1", kind: .entry, gap: 26, entries: [notice]))
+        XCTAssertNotNil(divider.attribute(.divider, at: 0, effectiveRange: nil))
+        XCTAssertEqual((divider.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.alignment, .center)
+
+        var parked = RemoteEntry(id: "n2", role: "notice", text: "Team member stopped after 3 failed requests: HTTP 402.", summary: "",
+                                 detail: "Attempt 1: HTTP 402", tool: "", memberName: "Medium", isError: false)
+        parked.memberID = "m3"
+        let closed = rendered(SegmentKey(id: "n2", kind: .entry, gap: 26, entries: [parked]))
+        XCTAssertTrue(closed.string.contains("Medium stopped after 3 failed requests"), closed.string)
+        XCTAssertEqual(closed.attribute(.disclosure, at: 0, effectiveRange: nil) as? NSNumber, 2, "its chevron stays in sight")
+        XCTAssertNotNil(closed.attribute(.trailRule, at: 0, effectiveRange: nil))
+        XCTAssertFalse(closed.string.contains("Attempt 1"))
+        let open = rendered(SegmentKey(id: "n2", kind: .entry, gap: 26, entries: [parked], open: true))
+        XCTAssertTrue(open.string.contains("Attempt 1: HTTP 402"))
+    }
+
+    func testARunningCallsVerbTakesTheAccentAndItsSpeakerSpins() {
         let model = model("chat")
-        XCTAssertEqual(keys(model).first?.kind, .older)
-        model.loadOlder()
-        XCTAssertTrue(model.historyLoading)
-        XCTAssertEqual(keys(model).first?.flags, ["loading"])
+        let all = keys(model)
+        guard let running = all.last(where: { $0.kind == .entry && $0.entries.first?.role == "tool" && !$0.live.isEmpty }) else {
+            return XCTFail("the fixture's grep is not live")
+        }
+        let text = rendered(running)
+        XCTAssertNotEqual(color(text, of: "Running"), Theme.ink)
+        XCTAssertEqual(running.entries[0].detail, "Running…")
+        // The speaker above it is working: room for the spinner after the name, and no time in the words.
+        guard let speaker = all[..<all.firstIndex(where: { $0.id == running.id })!].last(where: { $0.kind == .speaker }) else {
+            return XCTFail("no speaker above the running call")
+        }
+        XCTAssertEqual(speaker.flags, ["live"])
+        let header = rendered(speaker)
+        var spins = false
+        header.enumerateAttribute(.spinner, in: NSRange(location: 0, length: header.length)) { value, _, _ in spins = spins || value != nil }
+        XCTAssertTrue(spins)
+        XCTAssertFalse(header.string.contains(speaker.note), "the time waits for the pointer")
+        XCTAssertNotNil(header.attribute(.hoverStamp, at: 0, effectiveRange: nil))
+        XCTAssertNotNil(header.attribute(.toolTip, at: 1, effectiveRange: nil))
+    }
+
+    // MARK: History
+
+    private func entries(_ count: Int, from start: Int = 0) -> [RemoteEntry] {
+        (start..<(start + count)).map { index in
+            RemoteEntry(id: "h\(index)", role: index % 2 == 0 ? "user" : "assistant",
+                        text: index % 2 == 0 ? "Question \(index)" : "Answer \(index), which runs over a few words so it takes a line.",
+                        summary: "", detail: "", tool: "", memberName: "", isError: false)
+        }
+    }
+
+    /// Spins the main run loop, where the view takes its next steps, until
+    /// the condition holds or the time is up.
+    @discardableResult
+    private func wait(until condition: () -> Bool, timeout: TimeInterval = 5) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return true
+    }
+
+    private func snapshot(_ entries: [RemoteEntry], hasOlder: Bool, loading: Bool = false, connected: Bool = true) -> TranscriptSnapshot {
+        var snapshot = TranscriptSnapshot(chat: RemoteChat(id: Fixtures.solo, title: "Long", status: "Ready", busy: false, pendingApproval: false))
+        snapshot.entries = entries
+        snapshot.hasOlder = hasOlder
+        snapshot.loadingOlder = loading
+        snapshot.connected = connected
+        return snapshot
+    }
+
+    func testTheTopRowWaitsQuietlyAndOffersTryAgainOnlyAfterAFailure() {
+        let style = TranscriptStyle()
+        let short = snapshot(entries(4), hasOlder: true)
+        let outline = TranscriptBuilder.outline(short)
+        let waiting = TranscriptBuilder.layout(short, outline: outline, expansion: TranscriptExpansion(), style: style, page: TranscriptPage())
+        XCTAssertEqual(waiting.keys.first?.kind, .older)
+        let quiet = rendered(waiting.keys[0])
+        XCTAssertEqual(quiet.string, "Loading earlier messages…\n")
+        var links = 0
+        quiet.enumerateAttribute(.link, in: NSRange(location: 0, length: quiet.length)) { value, _, _ in if value != nil { links += 1 } }
+        XCTAssertEqual(links, 0, "no Load earlier link: the page comes as the reader nears it")
+
+        var page = TranscriptPage()
+        page.failed = true
+        let failed = TranscriptBuilder.layout(short, outline: outline, expansion: TranscriptExpansion(), style: style, page: page)
+        let retry = rendered(failed.keys[0])
+        XCTAssertTrue(retry.string.hasPrefix("Earlier messages did not load."))
+        XCTAssertEqual(retry.attribute(.link, at: (retry.string as NSString).range(of: "Try again").location, effectiveRange: nil) as? String, "phr:older")
+        // One height whatever the row says.
+        XCTAssertEqual((quiet.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.minimumLineHeight,
+                       (retry.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.minimumLineHeight)
+
+        let offline = snapshot(entries(4), hasOlder: true, connected: false)
+        let away = TranscriptBuilder.layout(offline, outline: outline, expansion: TranscriptExpansion(), style: style, page: page)
+        XCTAssertEqual(rendered(away.keys[0]).string, "Earlier messages load when your Mac is connected.\n")
+    }
+
+    func testTheLatestPageIsAWindowThatGrowsAChunkAtATimeOnceHeld() {
+        let long = snapshot(entries(400), hasOlder: false)
+        let outline = TranscriptBuilder.outline(long)
+        XCTAssertGreaterThan(outline.segments.count, ChatTranscriptWindow.page * 2)
+        let latest = TranscriptBuilder.layout(long, outline: outline, expansion: TranscriptExpansion(), style: TranscriptStyle(), page: TranscriptPage())
+        // A reply's header above the page comes with its first row.
+        XCTAssertEqual(latest.keys.count - latest.borrowed.count, ChatTranscriptWindow.page)
+        XCTAssertTrue(latest.hasEarlier)
+        XCTAssertFalse(latest.hasLater)
+        XCTAssertNotEqual(latest.keys.first?.kind, .older, "the rows above are the remote's own, not the Mac's")
+        var page = TranscriptPage()
+        XCTAssertNil(page.window.earlier(in: outline.segments), "the latest page grows only once held")
+        page.window = page.window.held(in: outline.segments)
+        page.window = page.window.earlier(in: outline.segments)!
+        let grown = TranscriptBuilder.layout(long, outline: outline, expansion: TranscriptExpansion(), style: TranscriptStyle(), page: page)
+        XCTAssertEqual(grown.keys.count - grown.borrowed.count, ChatTranscriptWindow.page + ChatTranscriptWindow.chunk)
+        XCTAssertEqual(grown.keys.last?.id, latest.keys.last?.id)
+    }
+
+    /// The view itself, off screen: scrolled near the top it grows the
+    /// window ahead of the reader without moving the row they are on, asks
+    /// the Mac for the page before when the rows it holds run low, keeps a
+    /// failure until Try again, and goes back to the latest page at the end.
+    func testScrollingUpPagesHistoryInWithoutMovingTheRowBeingRead() {
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        defer { window.close() }
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        var asked = 0
+        view.onLoadOlder = { asked += 1 }
+        func spin() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        /// Where a row's words start on screen: its first baseline, from the top of the view.
+        func baseline(_ index: Int) -> CGFloat {
+            let manager = view.document.layoutManager, glyph = manager.glyphIndexForCharacter(at: view.document.offset(ofSegment: index))
+            return manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + manager.location(forGlyphAt: glyph).y
+                + view.textView.textContainerOrigin.y - view.scroll.contentView.bounds.minY
+        }
+
+        var rows = entries(300, from: 100)
+        view.show(snapshot(rows, hasOlder: true))
+        spin()
+        XCTAssertTrue((ChatTranscriptWindow.page...ChatTranscriptWindow.page + 1).contains(view.document.keys.count))
+        XCTAssertEqual(asked, 0, "following a long chat asks for nothing")
+
+        // Up near the top of the window: it is held and grows above the
+        // reader, whose row stays where it was on screen.
+        let clip = view.scroll.contentView
+        clip.scroll(to: NSPoint(x: 0, y: 200))
+        view.scroll.reflectScrolledClipView(clip)
+        let manager = view.document.layoutManager
+        func top() -> (id: String, y: CGFloat) {
+            let glyph = manager.glyphIndex(for: NSPoint(x: 4, y: clip.bounds.minY - view.textView.textContainerOrigin.y + 1), in: view.document.container)
+            let index = view.document.segment(at: manager.characterIndexForGlyph(at: glyph))!
+            return (view.document.keys[index].id, baseline(index))
+        }
+        let before = top()
+        XCTAssertTrue(wait { view.document.keys.count > ChatTranscriptWindow.page + 1 }, "the window grew ahead of the reader")
+        spin()
+        let after = top()
+        XCTAssertEqual(after.id, before.id)
+        XCTAssertEqual(after.y, before.y, accuracy: 0.5, "the row being read did not move")
+
+        // Grown back towards the first row the remote holds, it asks the Mac
+        // once, half a page ahead, and the quiet row waits at the top.
+        for _ in 0..<80 where view.document.keys.first?.kind != .older {
+            clip.scroll(to: NSPoint(x: 0, y: 0))
+            view.scroll.reflectScrolledClipView(clip)
+            spin()
+        }
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(view.document.keys.first?.kind, .older)
+        // The request ends with no page: the top row offers Try again.
+        view.show(snapshot(rows, hasOlder: true, loading: true))
+        view.show(snapshot(rows, hasOlder: true, loading: false))
+        XCTAssertEqual(view.document.keys.first?.flags, ["failed"])
+        spin()
+        XCTAssertEqual(asked, 1, "after a failure only Try again asks")
+
+        // The page lands: with the top row waiting for it, a chunk comes in
+        // with it, and the first real row stays where it was on screen.
+        func position(_ id: String) -> CGFloat? {
+            guard let index = view.document.keys.firstIndex(where: { $0.id == id }) else { return nil }
+            view.document.layout()
+            return baseline(index)
+        }
+        let first = view.document.keys[1].id, reading = position(first)!
+        rows = entries(100, from: 0) + rows
+        view.show(snapshot(rows, hasOlder: true))
+        XCTAssertNotEqual(view.document.keys.first?.kind, .older)
+        XCTAssertEqual(position(first) ?? -1, reading, accuracy: 0.5)
+
+        // Back at the end, the window is the latest page again.
+        view.scrollToEnd()
+        XCTAssertEqual(view.page.window, ChatTranscriptWindow())
+        XCTAssertTrue((ChatTranscriptWindow.page...ChatTranscriptWindow.page + 1).contains(view.document.keys.count))
+    }
+
+    func testAShortChatAsksForThePageBeforeUntilTheViewIsFull() {
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        defer { window.close() }
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        var asked = 0
+        view.onLoadOlder = { asked += 1 }
+        view.show(snapshot(entries(2, from: 500), hasOlder: true))
+        XCTAssertTrue(wait { asked == 1 })
+        XCTAssertEqual(view.document.keys.first?.kind, .older)
+        // Not again for the same first row.
+        view.show(snapshot(entries(2, from: 500), hasOlder: true, loading: true))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(asked, 1)
+        // A page arrives and the view is still not full: it asks for the next.
+        view.show(snapshot(entries(4, from: 496), hasOlder: true))
+        XCTAssertTrue(wait { asked == 2 })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(asked, 2)
+    }
+
+    func testAJumpToARowOutsideTheWindowBringsTheRowsAroundIt() {
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        defer { window.close() }
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        view.show(snapshot(entries(400), hasOlder: false))
+        XCTAssertFalse(view.document.keys.contains { $0.id == "h10" })
+        XCTAssertTrue(view.reveal(entry: "h10"))
+        XCTAssertTrue(view.document.keys.contains { $0.id == "h10" })
+        XCTAssertNotEqual(view.page.window, ChatTranscriptWindow())
     }
 }

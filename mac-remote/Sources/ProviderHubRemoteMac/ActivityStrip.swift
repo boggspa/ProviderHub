@@ -54,8 +54,7 @@ final class ActivityStrip: NSView {
     private func brand(_ route: String) -> Presentation { brands[route] ?? Branding.presentation(route: route) }
 
     override func draw(_ dirtyRect: NSRect) {
-        Theme.surface.setFill()
-        dirtyRect.within(bounds).fill()
+        dirtyRect.within(bounds).paint(Theme.paper)
         hits.removeAll()
         var y = ceil(4 * zoom)
         if rows.count > 1 {

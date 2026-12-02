@@ -1,5 +1,7 @@
 """Control commands cross the authenticated channel without widening host authority."""
 import json
+import shutil
+import subprocess
 import unittest
 import tempfile
 import time
@@ -111,6 +113,70 @@ class ControlTests(unittest.TestCase):
         self.assertLess(len(json.dumps(snapshot, ensure_ascii=False).encode()), 120000)
         mac._emit("session.snapshot", snapshot)
         exchange(mac, phone)
+
+    def test_team_panels_name_the_request_they_answer(self):
+        # A companion waits for the panel that answers its own change; every
+        # other Team update arrives without a request, as before.
+        team = {"enabled": True, "members": [{"id": "m", "name": "Sol"}]}
+        answer = project_event({"event": "team", "chat": CHAT, "request": "team-1", "team": team, "notice": "Wait for the active work to stop."})
+        self.assertEqual((answer["panel"], answer["request"], answer["notice"]), ("team", "team-1", "Wait for the active work to stop."))
+        cleared = project_event({"event": "team", "chat": CHAT, "request": "team-2", "team": None, "notice": "Select the owning chat."})
+        self.assertEqual((cleared["value"], cleared["request"]), (None, "team-2"))
+        for request in (None, "", 7, "x" * 129):
+            with self.subTest(request=request):
+                self.assertNotIn("request", project_event({"event": "team", "chat": CHAT, "request": request, "team": team}))
+        self.assertNotIn("request", project_event({"event": "processes", "chat": CHAT, "request": "p", "processes": []}))
+        options = project_event({"event": "remote_options", "workspaces": [], "host": {}})
+        self.assertEqual(options["value"]["version"], 4)
+
+    def test_git_status_is_a_remote_command_and_the_header_panel(self):
+        self.assertEqual(command({"action": "git_status", "arguments": {}, "chat": CHAT}, "git"),
+                         {"command": "git_status", "id": CHAT, "chat": CHAT, "request": "git"})
+        with self.assertRaises(ValueError):
+            command({"action": "git_status", "arguments": {"workspace": "/elsewhere"}, "chat": CHAT}, "git")
+        with self.assertRaises(ValueError):
+            command({"action": "git_status", "arguments": {}}, "git")
+        status = {"files": 14062, "added": 252, "deleted": 81, "ahead": 1057, "behind": None, "upstream": None,
+                  "branch": "main", "root": "/private/path", "token": "secret"}
+        projected = project_event({"event": "git_status", "chat": CHAT, "workspace": "/Users/x/BF2-Rework", "status": status})
+        self.assertEqual((projected["event"], projected["chat"], projected["panel"]), ("control", CHAT, "git"))
+        self.assertEqual(projected["value"], {"branch": "main", "files": 14062, "added": 252, "deleted": 81, "ahead": 1057,
+                                              "behind": None, "upstream": None})
+        odd = project_event({"event": "git_status", "chat": CHAT, "status": {"branch": "b" * 400, "files": -3, "added": "9",
+                                                                           "ahead": True, "behind": 2, "upstream": "origin/" + "u" * 400}})["value"]
+        self.assertEqual((len(odd["branch"]), odd["files"], odd["added"], odd["deleted"], odd["ahead"], odd["behind"], len(odd["upstream"])),
+                         (160, 0, 0, 0, 0, 2, 160))
+        self.assertIsNone(project_event({"event": "git_status", "chat": CHAT, "status": None})["value"])
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_production_host_answers_a_remote_git_status_for_the_selected_chat(self):
+        from chat_sessions import ChatHost
+        from chat_runtime import ChatStore
+        from chat_remote_controls import project
+        from test_chat_runtime import FakeTransport
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+            subprocess.run(["git", "init", "-q", str(work)], check=True)
+            subprocess.run(["git", "-C", str(work), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+            (work / "notes.txt").write_text("water height\n")
+            events = []
+            host = ChatHost(ChatStore(root / "store", lock=False), FakeTransport([]), events.append,
+                            child_factory=lambda: FakeTransport([]))
+            host.models = FakeTransport([]).catalogue()
+            host.handle({"command": "create", "choice": host.models[0]["id"], "workspace": str(work)})
+            chat = host.view_id
+            try:
+                host.handle(command({"chat": chat, "action": "git_status", "arguments": {}}, "git"))
+                deadline = time.monotonic() + 5
+                while not any(e.get("event") == "git_status" for e in events) and time.monotonic() < deadline: time.sleep(.01)
+                event = next(e for e in events if e.get("event") == "git_status")
+                self.assertEqual(event["chat"], chat)
+                panel = project(event, lambda entry: entry)
+                self.assertEqual(panel["panel"], "git")
+                self.assertEqual((panel["value"]["branch"], panel["value"]["files"], panel["value"]["upstream"]), ("main", 1, None))
+            finally: host.shutdown()
 
     def test_bounded_values_remain_valid_json(self):
         value = bounded({"files": [{"diff": "\\" * 50000} for _ in range(64)]}, 10000)

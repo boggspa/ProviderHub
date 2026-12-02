@@ -34,7 +34,7 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
     private var presets: [ChatTeamPreset]
 
     private let root = PickerRoot()
-    private let stripScroll = NSScrollView(), strip = FillView()
+    private let stripScroll = PaneScrollView(), strip = FillView()
     private var chips: [SeatChip] = []
     private lazy var add = GlyphButton("plus", size: 12, side: 30, label: "Add a member", target: self, action: #selector(addSeat(_:)))
     private lazy var restore = TextButton("", target: self, action: #selector(restoreTeam(_:)))
@@ -69,8 +69,6 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         stripScroll.documentView = strip
         stripScroll.hasHorizontalScroller = false
         stripScroll.hasVerticalScroller = false
-        stripScroll.drawsBackground = true
-        stripScroll.backgroundColor = Theme.surface
         stripScroll.borderType = .noBorder
         stripScroll.horizontalScrollElasticity = .none
         add.translatesAutoresizingMaskIntoConstraints = true
@@ -426,10 +424,14 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
     }
 }
 
-/// The picker's root: one opaque fill, its children placed by the controller.
+/// The picker's root: the popover's glass, or one opaque fill, its children
+/// placed by the controller.
 private final class PickerRoot: FillView {
     var onLayout: (() -> Void)?
-    init() { super.init(Theme.surface) }
+    init() {
+        super.init(Theme.pane)
+        GlassBackdrop(.popover).install(in: self)
+    }
     required init?(coder: NSCoder) { nil }
     override func layout() {
         super.layout()
@@ -567,7 +569,7 @@ private final class RunSettingsPage: FillView, NSTextFieldDelegate {
     var onBack: (() -> Void)?
     var onChange: ((ChatRosterRun) -> Void)?
     private var run = ChatRosterRun()
-    private let scroll = NSScrollView()
+    private let scroll = PaneScrollView()
     private let column = Column(spacing: 12, insets: NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16))
     private lazy var back = TextButton("Roster", symbol: "chevron.left", target: self, action: #selector(goBack(_:)))
     private let mode = NSSegmentedControl(labels: ["Task", "One contribution"], trackingMode: .selectOne, target: nil, action: nil)
@@ -579,7 +581,7 @@ private final class RunSettingsPage: FillView, NSTextFieldDelegate {
     private let stepper = NSStepper()
 
     init() {
-        super.init(Theme.surface)
+        super.init(Theme.pane)
         back.setAccessibilityLabel("Back to the roster")
         mode.target = self
         mode.action = #selector(changeMode(_:))
@@ -635,8 +637,6 @@ private final class RunSettingsPage: FillView, NSTextFieldDelegate {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
-        scroll.drawsBackground = true
-        scroll.backgroundColor = Theme.surface
         embed(scroll)
         NSLayoutConstraint.activate([
             document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),

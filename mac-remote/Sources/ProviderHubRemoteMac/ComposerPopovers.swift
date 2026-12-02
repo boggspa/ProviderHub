@@ -68,14 +68,16 @@ class ComposerPopover: NSObject, NSPopoverDelegate {
 /// answer reaches the composer, as on the Mac. A Team change stays open until
 /// the Mac has answered, so a refusal shows in the picker's footer: the Mac
 /// acknowledges `configure_team` as soon as it takes it, then publishes its
-/// Team panel, with the new roster or with the refusal as its notice.
+/// Team panel, with the new roster or with the refusal as its notice, and
+/// from options version 4 with the request it answers.
 final class RosterPopover: ComposerPopover {
     private let presets: UserDefaults
     private(set) var picker: RosterPicker?
     /// The Team change is on its way to the Mac.
     private var sending = false
-    /// It was taken; this is how the Team and the notices stood when it was sent.
-    private var awaiting: (team: RemoteValue, notices: [String])?
+    /// It was taken: the request whose Team panel answers it, and for an
+    /// older Mac, how the Team and the notices stood when it was sent.
+    private var awaiting: (team: RemoteValue, notices: [String], request: String?)?
     private var deadline: DispatchWorkItem?
     /// The Mac's refusal of the last Team change.
     private var refusal = ""
@@ -128,8 +130,17 @@ final class RosterPopover: ComposerPopover {
         guard let picker else { return }
         if popover != nil, orphaned { close(); return }
         if let awaiting {
-            if model.store.notices != awaiting.notices, let notice = model.store.notices.last {
-                // The Mac kept the Team as it was and said why.
+            if let request = awaiting.request, model.teamAnswersNamed {
+                // The Mac names the change its Team panel answers: taken, or
+                // kept as it was with the reason as the panel's notice.
+                if model.store.controlRequests["team"] == request {
+                    stopWaiting()
+                    let notice = model.store.controlNotices["team"] ?? ""
+                    guard !notice.isEmpty else { close(); return }
+                    refusal = notice
+                }
+            } else if model.store.notices != awaiting.notices, let notice = model.store.notices.last {
+                // An older Mac: a new notice says why it kept the Team as it was.
                 stopWaiting()
                 refusal = notice
             } else if model.team != awaiting.team {
@@ -151,29 +162,32 @@ final class RosterPopover: ComposerPopover {
     private func commit(_ commit: ChatRosterCommit) {
         guard !orphaned else { close(); return }
         guard case .team = commit else {
-            model.commitRoster(commit) { _ in }
+            model.commitRoster(commit) { _, _ in }
             close()
             return
         }
         refusal = ""
         sending = true
         let team = model.team, notices = model.store.notices
-        model.commitRoster(commit) { [weak self] refused in
+        model.commitRoster(commit) { [weak self] refused, request in
             guard let self, self.sending else { return }
             self.sending = false
             if let refused {
                 self.refusal = refused
             } else {
-                self.awaiting = (team, notices)
-                // A change that leaves the Team exactly as it was is answered
-                // with the same panel; after a moment it has been taken.
+                self.awaiting = (team, notices, request)
+                // An older Mac answers a change that leaves the Team exactly
+                // as it was with the same panel, so after a moment it has
+                // been taken. A Mac that names its answers is waited for
+                // longer, in case the answer is lost to a resync.
                 let deadline = DispatchWorkItem { [weak self] in
                     guard let self, self.awaiting != nil else { return }
                     self.stopWaiting()
                     self.close()
                 }
                 self.deadline = deadline
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: deadline)
+                let named = request != nil && self.model.teamAnswersNamed
+                DispatchQueue.main.asyncAfter(deadline: .now() + (named ? 10 : 2), execute: deadline)
             }
             self.update()
         }

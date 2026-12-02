@@ -20,32 +20,38 @@ extension RemoteModel {
     /// working Team still takes them, at each member's next safe point.
     var teamEditable: Bool { isConnected && controlSurfaceAvailable && selectionBound }
 
+    /// Macs from options version 4 name the request each Team panel answers
+    /// (`CompanionStore.controlRequests`); older ones do not.
+    var teamAnswersNamed: Bool { (store.controls["options"]?["version"].int ?? 0) >= 4 }
+
     /// One seat without a Team is the chat's own model, effort and speed;
     /// anything else configures the Team, whose first member's model becomes
     /// the chat's own whether or not it is on (chat_team.configure).
     /// `answered` runs once the Mac has acknowledged a Team change, with its
-    /// refusal when the command itself was refused; the Team host's own
-    /// verdict follows in its Team panel, which RosterPopover waits for. A
-    /// model change answers at once and reports through the composer, as the
-    /// Mac's own picker does.
-    func commitRoster(_ commit: ChatRosterCommit, answered: @escaping (String?) -> Void) {
+    /// refusal when the command itself was refused, or else the request the
+    /// Team host's verdict will name: that follows in its Team panel, which
+    /// RosterPopover waits for. A model change answers at once and reports
+    /// through the composer, as the Mac's own picker does.
+    func commitRoster(_ commit: ChatRosterCommit, answered: @escaping (_ refusal: String?, _ request: String?) -> Void) {
         switch commit {
         case let .model(choice, effort, speed):
             configure(["choice": .string(choice), "effort": .string(effort), "speed": .string(speed)])
-            answered(nil)
+            answered(nil, nil)
         case let .team(enabled, seats, run):
             performControl("configure_team", ["enabled": .bool(enabled), "members": .array(CompanionRoster.members(seats)),
-                                               "execution": CompanionRoster.execution(run)]) { result in
-                if case .failure(let error) = result { answered(error.message) } else { answered(nil) }
+                                               "execution": CompanionRoster.execution(run)]) { [weak self] result in
+                // The completion runs as the store takes the ack, so the last
+                // acknowledged request is this one.
+                if case .failure(let error) = result { answered(error.message, nil) } else { answered(nil, self?.store.lastAcknowledged) }
             }
         }
     }
 
     /// The chat's context in use against its model's window, for the ring the
-    /// Mac draws before the turn time. It comes from `usage` on the Mac's
-    /// configuration panel, which hosts so far do not send, so until one does
-    /// there is no ring. While a Team works the Mac rings each member instead,
-    /// and the chat's own figure speaks for none of them.
+    /// Mac draws before the turn time and the header's figure. It comes from
+    /// `usage` on the Mac's configuration panel (Provider Hub 0.5.71 on); an
+    /// older Mac sends none, and there is no ring. While a Team works the Mac
+    /// rings each member instead, and the chat's own figure speaks for none of them.
     var contextUse: (used: Int, limit: Int)? {
         guard selectionBound, let used = configuration["usage"].optionalInt else { return nil }
         if team["enabled"].flag, runIsOpen || team["status"].text == "working" { return nil }

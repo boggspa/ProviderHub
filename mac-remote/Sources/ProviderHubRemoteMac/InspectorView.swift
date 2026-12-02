@@ -126,7 +126,7 @@ final class InspectorView: FillView {
     private let summary = Make.label("", Theme.font(11.5), Theme.secondaryInk)
     private lazy var refresh = Make.icon("arrow.clockwise", size: 11.5, label: "Refresh", target: self, action: #selector(refreshPane(_:)))
     private lazy var edit = PillButton("Edit", height: 20, target: self, action: #selector(editTeam(_:)))
-    private let scroll = NSScrollView()
+    private let scroll = PaneScrollView()
     private let document = FillView()
     private let column = Column(spacing: 8, insets: NSEdgeInsets(top: 4, left: 14, bottom: 18, right: 14))
     private var state = InspectorState()
@@ -139,7 +139,8 @@ final class InspectorView: FillView {
     private var clock: Timer?
 
     init() {
-        super.init(Theme.surface)
+        super.init(Theme.pane)
+        GlassBackdrop(.pane).install(in: self)
         tabs.onSelect = { [weak self] in self?.show($0) }
         tabs.translatesAutoresizingMaskIntoConstraints = false
         refresh.contentTintColor = Theme.tertiaryInk
@@ -156,8 +157,6 @@ final class InspectorView: FillView {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
-        scroll.drawsBackground = true
-        scroll.backgroundColor = Theme.surface
         scroll.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scroll)
         let rule = RuleView()
@@ -624,7 +623,7 @@ private final class TabButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         let plate = bounds.insetBy(dx: 2, dy: 1)
         if isSelected || hovered || isHighlighted {
-            (isSelected ? Theme.selection : Theme.raised).setFill()
+            (isSelected ? Theme.Pane.selection : Theme.Pane.raised).setFill()
             NSBezierPath(roundedRect: plate, xRadius: Theme.Radius.chip, yRadius: Theme.Radius.chip).fill()
         }
         let color = isSelected ? Theme.ink : Theme.secondaryInk
@@ -687,7 +686,7 @@ final class DisclosureRow: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         if hovered || isHighlighted {
-            Theme.raised.setFill()
+            Theme.Pane.raised.setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: -6, dy: 0), xRadius: Theme.Radius.chip, yRadius: Theme.Radius.chip).fill()
         }
         paint(NSRect(x: 0, y: 0, width: bounds.width - 16, height: bounds.height))
@@ -753,7 +752,7 @@ private final class DiffView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         let well = NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
-        Theme.card.setFill()
+        Theme.Pane.card.setFill()
         well.fill()
         NSGraphicsContext.saveGraphicsState()
         well.addClip()
@@ -762,8 +761,7 @@ private final class DiffView: NSView {
         var y = Self.pad
         for (line, ink, wash) in lines {
             if let wash {
-                wash.setFill()
-                NSRect(x: 0, y: y, width: bounds.width, height: Self.lineHeight).fill()
+                NSRect(x: 0, y: y, width: bounds.width, height: Self.lineHeight).paint(wash)
             }
             NSAttributedString(string: line.isEmpty ? " " : String(line.prefix(300)),
                                attributes: [.font: Self.font, .foregroundColor: ink, .paragraphStyle: style])
@@ -1123,7 +1121,7 @@ private final class QuoteView: NSView {
     required init?(coder: NSCoder) { nil }
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        Theme.selection.setFill()
+        Theme.Pane.selection.setFill()
         NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: 2.5, height: bounds.height), xRadius: 1.25, yRadius: 1.25).fill()
     }
 }
@@ -1177,8 +1175,8 @@ private final class ProcessCard: CardView {
             // As on the Mac: a well in the window's own colour, one step
             // inside the card, that opens on the latest output.
             let output = process["output"].text
-            let well = CodeWell(limit: 220, font: Theme.mono(11), fill: Theme.surface, rim: Theme.hairline, opensAtEnd: true)
-            well.behind = fill
+            let well = CodeWell(limit: 220, font: Theme.mono(11), fill: Theme.Pane.card, rim: Theme.Pane.hairline, opensAtEnd: true)
+            well.behind = .clear
             well.text = output.isEmpty ? (isRunning || status == "stopping" ? "(no output yet)" : "(no output)") : output
             if output.isEmpty { well.ink = Theme.secondaryInk }
             column.add(well)

@@ -56,8 +56,8 @@ final class RosterTests: RemoteTestCase {
         XCTAssertEqual(added?.effort, "high")
         seats.append(added!)
         let run = ChatRosterRun(mode: "task", minutes: "30", tokens: "", contextTokens: 400_000, processes: 4)
-        var answers: [String?] = []
-        model.commitRoster(.team(enabled: true, seats: seats, run: run)) { answers.append($0) }
+        var answers: [(refusal: String?, request: String?)] = []
+        model.commitRoster(.team(enabled: true, seats: seats, run: run)) { answers.append(($0, $1)) }
         let sent = control(transport, "configure_team")
         XCTAssertEqual(sent?.chat, Fixtures.team)
         let arguments = sent?.arguments ?? [:]
@@ -72,13 +72,21 @@ final class RosterTests: RemoteTestCase {
         XCTAssertEqual(arguments["execution"]?["processes"], .number(4))
         XCTAssertTrue(answers.isEmpty, "nothing is answered before the Mac says so")
         ack(model, sent, ok: false, error: "Wait for the active work to stop.")
-        XCTAssertEqual(answers, ["Wait for the active work to stop."])
+        XCTAssertEqual(answers.map(\.refusal), ["Wait for the active work to stop."])
+        XCTAssertEqual(answers.map(\.request), [nil])
+        // Taken: the Team panel that answers it will name this request.
+        model.commitRoster(.team(enabled: true, seats: seats, run: run)) { answers.append(($0, $1)) }
+        let again = control(transport, "configure_team")
+        ack(model, again)
+        XCTAssertEqual(answers.count, 2)
+        XCTAssertNil(answers[1].refusal)
+        XCTAssertEqual(answers[1].request, again?.requestId)
     }
 
     func testOneSeatWithoutATeamConfiguresTheChatItself() {
         let (model, transport) = make("picker-solo")
         var answered = false
-        model.commitRoster(.model(choice: "claude/opus|", effort: "max", speed: "")) { _ in answered = true }
+        model.commitRoster(.model(choice: "claude/opus|", effort: "max", speed: "")) { _, _ in answered = true }
         let sent = control(transport, "configure")
         XCTAssertEqual(sent?.arguments?["choice"], .string("claude/opus|"))
         XCTAssertEqual(sent?.arguments?["effort"], .string("max"))
@@ -235,18 +243,33 @@ final class RosterTests: RemoteTestCase {
 
     // MARK: The popover
 
-    func testATeamChangeWaitsForTheMacAndKeepsItsRefusal() throws {
+    /// An off-screen window with a view to anchor a popover on. Closing must
+    /// not release the window under ARC as well: the over-release crashed a
+    /// later test when the window's order-in animation let go of it.
+    private func anchored() -> (window: NSWindow, anchor: NSView) {
         _ = NSApplication.shared
-        let (model, transport) = make("picker-six")
         let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 600, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
-        // Closing must not release the window under ARC as well: the over-release
-        // crashed a later test when the window's order-in animation let go of it.
         window.isReleasedWhenClosed = false
         window.animationBehavior = .none
         let anchor = NSView(frame: NSRect(x: 200, y: 20, width: 80, height: 26))
         window.contentView?.addSubview(anchor)
         window.orderFrontRegardless()
+        return (window, anchor)
+    }
+
+    /// The six-seat Team as the Mac kept it.
+    private var unchangedSix: [String: Any] {
+        Fixtures.teamPanel(Fixtures.trio + [("Scout", "sol", "Find reference captures"), ("Pax", "mistral", "Packaging"),
+                                            ("Lin", "opus", "Tests")], working: nil)
+    }
+
+    /// A Mac before options version 4 names no request on its Team panels:
+    /// the next notice is the refusal, the next changed Team the answer.
+    func testATeamChangeWaitsForTheMacAndKeepsItsRefusal() throws {
+        let (model, transport) = make("picker-six")
+        let (window, anchor) = anchored()
         defer { window.close() }
+        XCTAssertFalse(model.teamAnswersNamed)
         let popover = RosterPopover(model: model, presets: defaults())
         popover.show(from: anchor)
         guard popover.isShown, let picker = popover.picker else { throw XCTSkip("NSPopover does not show in this test host") }
@@ -259,8 +282,7 @@ final class RosterTests: RemoteTestCase {
         XCTAssertTrue(popover.isShown, "taken, but not yet answered")
 
         // The Mac keeps the Team as it was and says why, in its Team panel.
-        let unchanged = Fixtures.teamPanel(Fixtures.trio + [("Scout", "sol", "Find reference captures"), ("Pax", "mistral", "Packaging"),
-                                                            ("Lin", "opus", "Tests")], working: nil)
+        let unchanged = unchangedSix
         deliver(model, ["event": "control", "chat": Fixtures.team, "panel": "team", "value": unchanged,
                         "notice": "Wait for the active work to stop."])
         popover.update()
@@ -276,6 +298,72 @@ final class RosterTests: RemoteTestCase {
         deliver(model, ["event": "control", "chat": Fixtures.team, "panel": "team", "value": changed, "notice": ""])
         popover.update()
         XCTAssertFalse(popover.isShown)
+    }
+
+    /// From options version 4 the Mac names the request each Team panel
+    /// answers, so neither another update of the Team nor a stray notice is
+    /// taken for the answer.
+    func testATeamChangeTakesOnlyTheAnswerThatNamesIt() throws {
+        let (model, transport) = make("picker-six")
+        deliver(model, ["event": "control", "panel": "options", "value": ["version": 4, "workspaces": [], "host": [:]], "notice": ""])
+        XCTAssertTrue(model.teamAnswersNamed)
+        let (window, anchor) = anchored()
+        defer { window.close() }
+        let popover = RosterPopover(model: model, presets: defaults())
+        popover.show(from: anchor)
+        guard popover.isShown, let picker = popover.picker else { throw XCTSkip("NSPopover does not show in this test host") }
+
+        picker.perform(NSSelectorFromString("commit:"), with: nil)
+        let first = try XCTUnwrap(control(transport, "configure_team"))
+        ack(model, first)
+        popover.update()
+        XCTAssertTrue(popover.isShown, "taken, but not yet answered")
+
+        // Another member starts working, and another notice arrives: neither answers this change.
+        var other = unchangedSix
+        other["status"] = "working"
+        deliver(model, ["event": "control", "chat": Fixtures.team, "panel": "team", "value": other, "notice": ""])
+        deliver(model, ["event": "notice", "chat": Fixtures.team, "message": "Sol finished its contribution."])
+        popover.update()
+        XCTAssertTrue(popover.isShown)
+        XCTAssertNotEqual(picker.shown.status, "Sol finished its contribution.")
+
+        // The answer names it: kept as it was, and why.
+        deliver(model, ["event": "control", "chat": Fixtures.team, "panel": "team", "value": unchangedSix,
+                        "notice": "Wait for the active work to stop.", "request": first.requestId])
+        popover.update()
+        XCTAssertTrue(popover.isShown)
+        XCTAssertEqual(picker.shown.status, "Wait for the active work to stop.")
+        XCTAssertTrue(picker.shown.warning)
+
+        // Asked again and taken: its own answer closes the picker.
+        picker.perform(NSSelectorFromString("commit:"), with: nil)
+        let second = try XCTUnwrap(control(transport, "configure_team"))
+        XCTAssertNotEqual(second.requestId, first.requestId)
+        ack(model, second)
+        popover.update()
+        XCTAssertTrue(popover.isShown, "the earlier answer is not this one's")
+        deliver(model, ["event": "control", "chat": Fixtures.team, "panel": "team", "value": other, "notice": "", "request": second.requestId])
+        popover.update()
+        XCTAssertFalse(popover.isShown)
+        XCTAssertEqual(model.store.controlRequests["team"], second.requestId)
+    }
+
+    /// The pretend Mac answers a Team change with a panel that names it.
+    func testTheDemoMacNamesTheChangeItsTeamPanelAnswers() throws {
+        let host = DemoHost()
+        var events: [[String: Any]] = []
+        host.onMessage = { events.append($0) }
+        var command = RemoteCommand(method: "chat.control", requestId: "team-request", chat: Fixtures.team)
+        command.action = "configure_team"
+        command.arguments = ["enabled": .bool(true), "members": .array([.object(["name": .string("Sol"), "choice": .string("codex/gpt-6.1-sol|")])])]
+        host.send(command)
+        let answered = expectation(description: "the demo Mac answered")
+        DispatchQueue.main.async { answered.fulfill() }
+        wait(for: [answered], timeout: 2)
+        let panel = events.compactMap { ($0["params"] as? [String: Any])?["event"] as? [String: Any] }.first { $0["panel"] as? String == "team" }
+        XCTAssertEqual(panel?["request"] as? String, "team-request")
+        XCTAssertEqual((events.first?["params"] as? [String: Any])?["requestId"] as? String, "team-request", "the ack comes first")
     }
 
     // MARK: The browser and a new chat

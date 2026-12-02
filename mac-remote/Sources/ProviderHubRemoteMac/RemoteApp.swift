@@ -44,12 +44,21 @@ public enum RemoteApp {
 /// the schedule panel alone, at their own sizes; `sched-one` and
 /// `sched-three` draw the window with messages banked. `context` is a chat
 /// whose Mac sends its token use, for the composer's context ring.
+/// The transcript's: `rows` (an error, a notice, a running call),
+/// `rows-team` (a parked member, a checkpoint), `history` (a chat far longer
+/// than one page) and `history-short` (the quiet row waiting for the page before).
+/// `--glass off` (the default) draws the opaque surfaces; `--glass on` draws
+/// the glass over a stand-in for the blurred desktop, since a window drawn off
+/// screen has no desktop behind it; `--glass flat` draws the glass's own
+/// layers on the solid colour a GPU without blur leaves.
 enum Snapshot {
     static let usage = """
         usage: --snapshot <out.png> [--scenario chat|team|approval|pairing|connecting|welcome|connection|new-chat
                                                 |picker-solo|picker-team|picker-six|picker-off|picker-error|picker-run
-                                                |sched-one|sched-three|sched-later|sched-list|context]
+                                                |sched-one|sched-three|sched-later|sched-list|context
+                                                |rows|rows-team|history|history-short]
                [--appearance dark|light] [--size 1120x720] [--pane changes|team|todos|blackboard|side|processes|browser]
+               [--glass off|on|flat]
 
         """
 
@@ -78,6 +87,13 @@ enum Snapshot {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         app.appearance = NSAppearance(named: value("--appearance") == "light" ? .aqua : .darkAqua)
+        let glass = value("--glass") ?? "off"
+        guard ["off", "on", "flat"].contains(glass) else {
+            FileHandle.standardError.write(Data(usage.utf8))
+            return 2
+        }
+        Glass.render = glass == "flat" ? .flat : .backdrop
+        Glass.forced = glass != "off"
 
         let suite = "com.mistralbridge.providerhub.remote.snapshot"
         UserDefaults.standard.removePersistentDomain(forName: suite)
@@ -105,6 +121,8 @@ enum Snapshot {
         window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
         window.orderFrontRegardless()
         if let sheet = sheets[scenario] { controller.perform(sheet, with: nil) }
+        if glass == "on", let root = window.contentView { SnapshotBackdrop.add(to: root) }
+        if glass == "on", let sheet = window.attachedSheet?.contentView { SnapshotBackdrop.add(to: sheet) }
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
 
         // The roster picker and the schedule panel alone, in a window of their own size.
@@ -117,6 +135,7 @@ enum Snapshot {
             panel.contentViewController = content
             panel.setContentSize(content.preferredContentSize)
             panel.setFrameOrigin(NSPoint(x: -30000, y: -29000))
+            if glass == "on", let view = panel.contentView { SnapshotBackdrop.add(to: view) }
             panel.orderFrontRegardless()
             RunLoop.current.run(until: Date().addingTimeInterval(0.4))
             guard let view = panel.contentView else { return 1 }
@@ -139,5 +158,36 @@ enum Snapshot {
         }
         print("wrote \(path) (\(bitmap.pixelsWide) x \(bitmap.pixelsHigh))")
         return 0
+    }
+}
+
+/// A stand-in for the blurred desktop behind a glass window, for snapshots
+/// only: soft colour fields as a wallpaper looks through the blur.
+final class SnapshotBackdrop: NSView {
+    static func add(to view: NSView) {
+        let backdrop = SnapshotBackdrop(frame: view.bounds)
+        backdrop.autoresizingMask = [.width, .height]
+        view.addSubview(backdrop, positioned: .below, relativeTo: nil)
+    }
+    override var isOpaque: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
+            CGColor(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: alpha)
+        }
+        let base = dark ? [color(0x16243F), color(0x3B1D47)] : [color(0xDCE8FA), color(0xF8E3EE)]
+        if let gradient = CGGradient(colorsSpace: space, colors: base as CFArray, locations: [0, 1]) {
+            context.drawLinearGradient(gradient, start: CGPoint(x: bounds.minX, y: bounds.minY), end: CGPoint(x: bounds.maxX, y: bounds.maxY), options: [])
+        }
+        let blobs: [(CGFloat, CGFloat, CGFloat, UInt32)] = dark
+            ? [(0.1, 0.8, 0.45, 0xFF7A2F), (0.55, 0.15, 0.5, 0x1FB5A8), (0.92, 0.55, 0.4, 0xC2185B), (0.4, 0.5, 0.3, 0x3D5AFE)]
+            : [(0.1, 0.8, 0.45, 0xFFB38A), (0.55, 0.15, 0.5, 0x8FE3D8), (0.92, 0.55, 0.4, 0xF7A8C8), (0.4, 0.5, 0.3, 0xA9B8FF)]
+        for (x, y, r, hex) in blobs {
+            let center = CGPoint(x: bounds.width * x, y: bounds.height * y), radius = max(bounds.width, bounds.height) * r
+            if let gradient = CGGradient(colorsSpace: space, colors: [color(hex, dark ? 0.8 : 0.9), color(hex, 0)] as CFArray, locations: [0, 1]) {
+                context.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
+            }
+        }
     }
 }

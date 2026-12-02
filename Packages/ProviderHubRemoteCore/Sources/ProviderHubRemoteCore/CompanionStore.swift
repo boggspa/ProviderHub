@@ -20,6 +20,9 @@ public struct RemoteChat: Codable, Equatable, Identifiable {
     /// banked one failed); both absent when nothing is banked.
     public var scheduledCount: Int?
     public var scheduledNext: Double?
+    /// The folder the chat works in, as the Mac's rail groups it. Hosts
+    /// before the field leave it nil, and the remote shows no Workspaces.
+    public var workspace: String?
     public init(id: String, title: String, status: String, busy: Bool, pendingApproval: Bool) {
         self.id = id
         self.title = title
@@ -120,8 +123,17 @@ public struct CompanionStore: Equatable {
     public private(set) var notices: [String] = []
     public private(set) var needsSnapshot = false
     public private(set) var acks: [String: Bool] = [:]
+    /// The request the latest acknowledgement answered. A control's
+    /// completion runs as its ack is received, so there it names that control.
+    public private(set) var lastAcknowledged: String?
     public private(set) var entries: [RemoteEntry] = []
     public private(set) var controls: [String: RemoteValue] = [:]
+    /// The last request a panel answered, by panel (the Mac names it on a
+    /// Team panel since options version 4), and the notice it came with:
+    /// empty when the change was taken, the reason when it was not. Other
+    /// updates of the panel leave both as they were; another chat clears them.
+    public private(set) var controlRequests: [String: String] = [:]
+    public private(set) var controlNotices: [String: String] = [:]
     public private(set) var turnSummaries: [RemoteValue] = []
     public private(set) var olderEntries: [RemoteEntry] = []
     public private(set) var hasOlder = false
@@ -149,7 +161,7 @@ public struct CompanionStore: Equatable {
             chats = try decode([RemoteChat].self, params["chats"] ?? [])
             approval = try (params["approval"] as? [String: Any]).map { try decode(RemoteApproval.self, $0) }
             let selected = params["selected"] as? [String: Any]
-            if selectedID != selected?["id"] as? String { olderEntries = []; turnSummaries = [] }
+            if selectedID != selected?["id"] as? String { olderEntries = []; turnSummaries = []; controlRequests = [:]; controlNotices = [:] }
             selectedID = selected?["id"] as? String
             selectedBusy = selected?["busy"] as? Bool
             selectedInterrupting = selected?["interrupting"] as? Bool ?? false
@@ -208,6 +220,10 @@ public struct CompanionStore: Equatable {
                 let owner = event["chat"] as? String
                 if owner == nil || owner == selectedID, let panel = event["panel"] as? String {
                     controls[panel] = try decode(RemoteValue.self, event["value"] ?? NSNull())
+                    if let request = event["request"] as? String, !request.isEmpty {
+                        controlRequests[panel] = request
+                        controlNotices[panel] = event["notice"] as? String ?? ""
+                    }
                     if let additional = event["alsoPanel"] as? String {
                         controls[additional] = try decode(RemoteValue.self, event["value"] ?? NSNull())
                     }
@@ -232,7 +248,10 @@ public struct CompanionStore: Equatable {
                 approval = try value.map { try decode(RemoteApproval.self, $0) }
             case "selected", "snapshot":
                 let next = (event["id"] ?? event["chat"]) as? String
-                if next != selectedID { controls = controls.filter { ["version", "extensionVersion", "models", "browserEnabled", "options"].contains($0.key) }; olderEntries = []; turnSummaries = [] }
+                if next != selectedID {
+                    controls = controls.filter { ["version", "extensionVersion", "models", "browserEnabled", "options"].contains($0.key) }
+                    olderEntries = []; turnSummaries = []; controlRequests = [:]; controlNotices = [:]
+                }
                 selectedID = next
                 selectedBusy = event["busy"] as? Bool
                 selectedInterrupting = event["interrupting"] as? Bool ?? false
@@ -273,6 +292,7 @@ public struct CompanionStore: Equatable {
             }
         } else if method == "session.ack", let id = params["requestId"] as? String {
             acks[id] = params["ok"] as? Bool ?? false
+            lastAcknowledged = id
             if let error = params["error"] as? String { note(error) }
         }
     }
@@ -333,7 +353,7 @@ public struct CompanionStore: Equatable {
             if delta.event == "approval" { approval = delta.approval }
             if let message = delta.message { note(message) }
         case "session.ack":
-            if let requestId, let ok { acks[requestId] = ok }
+            if let requestId, let ok { acks[requestId] = ok; lastAcknowledged = requestId }
         default:
             break
         }

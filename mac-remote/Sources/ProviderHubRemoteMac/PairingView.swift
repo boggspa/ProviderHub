@@ -69,7 +69,8 @@ final class PairingView: FillView, NSTextFieldDelegate {
     /// `sheet` adds a Done button and sizes the view to stand alone.
     init(sheet: Bool = false) {
         self.sheet = sheet
-        super.init(Theme.surface)
+        super.init(Theme.pane)
+        GlassBackdrop(.bar).install(in: self)
 
         let icon = NSImageView(image: Resources.appIcon ?? NSApp.applicationIconImage)
         icon.imageScaling = .scaleProportionallyUpOrDown

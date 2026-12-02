@@ -9,7 +9,9 @@ import re
 
 from chat_team import MAX_MEMBERS
 
-VERSION = 3
+# 4: the host answers a remote `git_status` with the header's Git panel, and
+# Team panels name the request they answer.
+VERSION = 4
 FIELDS = {
     "team": ("enabled", "status", "activeMemberID", "activeMemberIDs", "execution", "runUsage", "limitReason", "members"),
     "member": ("id", "name", "label", "choice", "route", "effort", "speed", "responsibility", "status", "nextStep", "contributions", "contributionID", "usage", "context", "failureReason", "waitReason", "pendingChange", "memberStoppedByUser"),
@@ -151,7 +153,7 @@ def project(event, entry_projector):
                 display = bounded(member, 1400)
                 member.clear(); member.update(display); member.update(exact)
             return {"event": "control", "chat": event.get("chat"), "panel": "team", "value": value,
-                    "notice": str(event.get("notice") or "")[:500]}
+                    "notice": str(event.get("notice") or "")[:500], **answered(event)}
     elif kind in {"side", "agents"}:
         def discussion(row):
             result = pick(row, FIELDS["side"])
@@ -161,6 +163,19 @@ def project(event, entry_projector):
         if kind == "agents": value = [discussion(row) for row in event.get("agents", [])[-8:]]
     elif kind == "processes":
         value = [pick(row, FIELDS["process"]) for row in event.get("processes", [])[:32]]
+    elif kind == "git_status":
+        # The header's Git line: the branch and the working tree's counts,
+        # null when the folder is not a repository (chat_git.git_status).
+        status, panel = event.get("status"), "git"
+        if isinstance(status, dict):
+            def count(key):
+                number = status.get(key)
+                return number if type(number) is int and number >= 0 else None
+            def text(key):
+                return str(status[key])[:160] if isinstance(status.get(key), str) else None
+            value = {"branch": text("branch") or "", "files": count("files") or 0, "added": count("added") or 0,
+                     "deleted": count("deleted") or 0, "ahead": count("ahead") or 0, "behind": count("behind"),
+                     "upstream": text("upstream")}
     elif kind == "git_changes":
         changes = event.get("changes") or {}
         panel = "changes"
@@ -212,7 +227,15 @@ def project(event, entry_projector):
     else: return None
     budget = 16000 if panel in {"models", "browser", "team"} else 10000
     return {"event": "control", "chat": event.get("chat"), "panel": panel,
-            "value": bounded(value, budget), "notice": str(event.get("notice") or "")[:500]}
+            "value": bounded(value, budget), "notice": str(event.get("notice") or "")[:500],
+            **(answered(event) if panel == "team" else {})}
+
+
+def answered(event):
+    """The request a Team panel answers, so a companion can tell its own
+    change's outcome from any other update; absent when there is none."""
+    request = event.get("request")
+    return {"request": request} if isinstance(request, str) and 0 < len(request) <= 128 else {}
 
 
 COMMANDS = {
@@ -226,7 +249,7 @@ COMMANDS = {
     "schedule_cancel": ("scheduled",), "schedule_send": ("scheduled",),
     "blackboard": (), "blackboard_post": ("key", "body", "category", "quote"),
     "blackboard_remove": ("post",), "blackboard_attach": ("url", "title"), "blackboard_detach": ("attachment",),
-    "remote_inspect": (), "inspect_git": (), "processes": (), "clear_processes": (),
+    "remote_inspect": (), "inspect_git": (), "git_status": (), "processes": (), "clear_processes": (),
     "configure": ("choice", "effort", "speed", "approvalMode", "expectedWorkspace"),
     "configure_team": ("enabled", "members", "execution"),
     "team_resume": ("member",), "team_member_start": ("member",), "team_member_stop": ("member",),

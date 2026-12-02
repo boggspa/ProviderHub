@@ -107,11 +107,14 @@ enum TranscriptRenderer {
         }
     }
 
-    /// "+2 −1" in the diff colours; nothing when a patch changed no lines.
+    /// "+2 −1" as the Mac's patch label sets it: medium mono, the two counts
+    /// four points apart; nothing when a patch changed no lines.
     private static func counts(_ added: Int, _ removed: Int, _ fonts: TranscriptFonts, _ pen: Pen) {
         guard added + removed > 0 else { return }
-        pen.add("  +\(added)", fonts.smallMono, Theme.added)
-        pen.add(" \u{2212}\(removed)", fonts.smallMono, Theme.removed)
+        pen.add(fonts.space(7, fonts.countMono))
+        pen.add("+\(added)", fonts.countMono, Theme.added)
+        pen.add(fonts.space(4, fonts.countMono))
+        pen.add("\u{2212}\(removed)", fonts.countMono, Theme.removed)
     }
 
     // MARK: Segments
@@ -133,11 +136,7 @@ enum TranscriptRenderer {
             }
         case .fold: fold(key, fonts, out)
         case .changes: changes(key, fonts, out)
-        case .older:
-            let pen = Pen()
-            if key.flags.contains("loading") { pen.add("Loading earlier messages…", fonts.small, Theme.secondaryInk) }
-            else { pen.add("Load earlier messages", fonts.small, Theme.secondaryInk, [.link: "phr:older" as NSString]) }
-            append(pen, style: paragraphStyle(after: fonts.z(4), alignment: .center), to: out)
+        case .older: older(key, fonts, out)
         case .thinking:
             let pen = Pen()
             pen.add("Thinking…", fonts.body, Theme.secondaryInk)
@@ -163,15 +162,54 @@ enum TranscriptRenderer {
         if out.length > start { out.fixAttributes(in: NSRange(location: start, length: out.length - start)) }
     }
 
+    /// The top of what the remote holds while the Mac has more: the page
+    /// before on its way, why it did not come with a way to ask again, or
+    /// that it waits for the Mac. One height whatever it says.
+    private static func older(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
+        let pen = Pen()
+        if key.flags.contains("offline") {
+            pen.add("Earlier messages load when your Mac is connected.", fonts.small, Theme.secondaryInk)
+        } else if key.flags.contains("failed") {
+            let accent = key.accents.first.flatMap { $0.isEmpty ? nil : Theme.accent($0) } ?? Theme.link
+            pen.add("Earlier messages did not load.", fonts.small, Theme.secondaryInk)
+            pen.add(fonts.space(8, fonts.small))
+            pen.add("Try again", Theme.font(fonts.small.pointSize, .semibold), accent, [.link: "phr:older" as NSString])
+        } else {
+            pen.add("Loading earlier messages…", fonts.small, Theme.secondaryInk)
+        }
+        let style = paragraphStyle(after: fonts.z(8), alignment: .center, mode: .byTruncatingTail)
+        style.minimumLineHeight = fonts.z(30); style.maximumLineHeight = fonts.z(30)
+        append(pen, style: style, to: out)
+    }
+
+    /// A speaker's mark and semibold name, as the Mac's header sets them; a
+    /// Team member's model follows their name. The time the section opened
+    /// waits at the trailing edge for the pointer, and the tooltip dates it.
+    /// While the speaker works, a small spinner turns after the name.
     private static func speaker(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
         guard let entry = key.entries.first else { return }
         let pen = Pen()
         pen.add(InlineGlyph.mark(key.brand, size: fonts.z(15), beside: fonts.speaker))
+        pen.add(fonts.space(7, fonts.speaker))
         let member = entry.memberName
-        pen.add("  " + (member.isEmpty ? key.brand.label : member), fonts.speaker, Theme.ink)
-        if !member.isEmpty { pen.add("  " + key.brand.label, fonts.small, Theme.secondaryInk) }
-        if !key.note.isEmpty { pen.add("  " + key.note, fonts.tiny, Theme.tertiaryInk) }
-        append(pen, style: paragraphStyle(before: key.gap, mode: .byTruncatingTail), to: out)
+        pen.add(member.isEmpty ? key.brand.label : member, fonts.speaker, Theme.ink)
+        if !member.isEmpty {
+            pen.add(fonts.space(7, fonts.small))
+            pen.add(key.brand.label, fonts.small, Theme.secondaryInk)
+        }
+        if key.flags.contains("live") {
+            pen.add(fonts.space(7, fonts.speaker))
+            let slot = NSMutableAttributedString(attributedString: InlineGlyph.blank(size: fonts.z(11), beside: fonts.speaker))
+            slot.addAttribute(.spinner, value: key.brand.accentHex as NSString, range: NSRange(location: 0, length: slot.length))
+            pen.add(slot)
+        }
+        var whole: Attributes = [:]
+        if !key.note.isEmpty {
+            whole[.hoverStamp] = NSAttributedString(string: key.note, attributes: [.font: fonts.tiny, .foregroundColor: Theme.secondaryInk])
+        }
+        let help = key.detail.isEmpty ? key.brand.label : key.detail
+        append(pen, style: paragraphStyle(before: key.gap, tail: key.note.isEmpty ? 0 : -fonts.z(110), mode: .byTruncatingTail),
+               inline: [.toolTip: help as NSString], whole: whole, to: out)
     }
 
     private static func user(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
@@ -262,7 +300,7 @@ enum TranscriptRenderer {
         for link in reply.links where !hosts.contains(link.host) { hosts.append(link.host) }
         pen.add("  " + hosts.prefix(3).joined(separator: " · "), fonts.small, Theme.secondaryInk)
         append(pen, style: paragraphStyle(before: fonts.z(8), tail: -fonts.z(20), mode: .byTruncatingTail),
-               inline: [.link: "phr:sources:" + entry.id as NSString], whole: [.disclosure: key.open ? 1 : 0], to: out)
+               inline: [.link: "phr:sources:" + entry.id as NSString], whole: [.disclosure: key.open ? 1 : 2], to: out)
         guard key.open else { return }
         for link in reply.links {
             let row = Pen()
@@ -274,26 +312,39 @@ enum TranscriptRenderer {
         }
     }
 
-    /// One tool call in the Mac's phrasing: its glyph in the speaker's accent,
-    /// a verb, what it acted on and any quieter context.
+    /// One tool call in the Mac's phrasing: its glyph in the speaker's
+    /// accent, a verb (in the accent while the call runs), what it acted on in
+    /// mono when it is code, any quieter context, the lines a patch changed,
+    /// and a triangle when it failed. The disclosure follows the words, shown
+    /// while the pointer is on the row or the row is open.
     private static func toolRow(_ entry: RemoteEntry, brand: Presentation, live: Bool, open: Bool, gap: CGFloat, indent: CGFloat,
                                 rail: CGFloat?, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
         let item = TranscriptItem(entry: entry)
-        let display = ChatToolDisplay.describe(tool: item.tool, summary: item.summary ?? item.text, live: live && entry.detail == "Running…")
+        let running = live && entry.detail == "Running…"
+        let display = ChatToolDisplay.describe(tool: item.tool, summary: item.summary ?? item.text, live: running)
         let pen = Pen()
         pen.add(InlineGlyph.tool(ChatToolDisplay.glyph(item.tool), accentHex: brand.accentHex, size: fonts.z(15), beside: fonts.verb))
-        pen.add("  " + display.verb, fonts.verb, Theme.ink)
-        if !display.subject.isEmpty { pen.add("  " + display.subject, display.code ? fonts.smallMono : fonts.small, Theme.secondaryInk) }
-        if !display.context.isEmpty { pen.add("  " + display.context, fonts.small, Theme.tertiaryInk) }
-        if entry.isError {
-            pen.add("  ", fonts.small, Theme.failure)
-            pen.add(InlineGlyph.symbol("exclamationmark.triangle.fill", tint: .failure, size: fonts.z(10), beside: fonts.verb))
+        pen.add(fonts.space(7, fonts.verb))
+        pen.add(display.verb, fonts.verb, running ? Theme.accent(brand.accentHex) : Theme.ink)
+        if !display.subject.isEmpty {
+            let font = display.code ? fonts.subjectMono : fonts.subject
+            pen.add(fonts.space(7, font))
+            pen.add(display.subject, font, Theme.secondaryInk)
         }
-        if entry.tool == "apply_patch" {
-            if let counted = ChatPatchStats.count(entry.detail.isEmpty ? entry.text : entry.detail) {
-                counts(counted.added, counted.removed, fonts, pen)
-            }
-            if entry.changedFiles.count > 1 { pen.add("  \(entry.changedFiles.count) files", fonts.small, Theme.secondaryInk) }
+        if !display.context.isEmpty {
+            pen.add(fonts.space(7, fonts.caption))
+            pen.add(display.context, fonts.caption, Theme.tertiaryInk)
+        }
+        if entry.tool == "apply_patch", let counted = ChatPatchStats.count(entry.detail.isEmpty ? entry.text : entry.detail) {
+            counts(counted.added, counted.removed, fonts, pen)
+        }
+        if !entry.changedFiles.isEmpty {
+            pen.add(fonts.space(7, fonts.caption))
+            pen.add(entry.changedFiles.count == 1 ? "1 file" : "\(entry.changedFiles.count) files", fonts.caption, Theme.secondaryInk)
+        }
+        if entry.isError {
+            pen.add(fonts.space(7, fonts.caption))
+            pen.add(InlineGlyph.symbol("exclamationmark.triangle.fill", tint: .failure, size: fonts.z(10), beside: fonts.verb))
         }
         var whole: Attributes = [.disclosure: open ? 1 : 0]
         if let rail { whole[.rail] = rail }
@@ -367,19 +418,24 @@ enum TranscriptRenderer {
         let summary = ChatToolFoldSummary.collect(items)
         let live = !key.live.isEmpty
         let pen = Pen()
-        for glyph in summary.glyphs {
+        for (index, glyph) in summary.glyphs.enumerated() {
+            if index > 0 { pen.add(fonts.space(1, fonts.verb)) }
             pen.add(InlineGlyph.tool(glyph, accentHex: key.brand.accentHex, size: fonts.z(15), beside: fonts.verb))
-            pen.add(" ", fonts.tiny, Theme.ink)
         }
-        pen.add(" " + (live ? "Working" : "Worked"), fonts.verb, Theme.ink)
-        pen.add("  · " + summary.activity + (summary.files > 0 ? " · \(summary.files) " + (summary.files == 1 ? "file" : "files") : ""),
+        pen.add(fonts.space(7, fonts.verb))
+        pen.add(live ? "Working" : "Worked", fonts.verb, live ? Theme.accent(key.brand.accentHex) : Theme.ink)
+        pen.add(fonts.space(7, fonts.small))
+        pen.add("· " + summary.activity + (summary.files > 0 ? " · \(summary.files) " + (summary.files == 1 ? "file" : "files") : ""),
                 fonts.small, Theme.secondaryInk)
         if let counted = summary.stats { counts(counted.added, counted.removed, fonts, pen) }
         if summary.failed {
-            pen.add("  ", fonts.small, Theme.failure)
+            pen.add(fonts.space(7, fonts.caption))
             pen.add(InlineGlyph.symbol("exclamationmark.triangle.fill", tint: .failure, size: fonts.z(10), beside: fonts.verb))
         }
-        if !key.open, live, !summary.latest.isEmpty { pen.add("   " + summary.latest, fonts.small, Theme.tertiaryInk) }
+        if !key.open, live, !summary.latest.isEmpty {
+            pen.add(fonts.space(7, fonts.small))
+            pen.add(summary.latest, fonts.small, Theme.tertiaryInk)
+        }
         append(pen, style: paragraphStyle(before: key.gap, tail: -fonts.z(20), mode: .byTruncatingTail),
                inline: [.link: "phr:fold:" + key.id as NSString], whole: [.disclosure: key.open ? 1 : 0], to: out)
         guard key.open else { return }
@@ -418,7 +474,7 @@ enum TranscriptRenderer {
             if !file.members.isEmpty { row.add("  " + file.members.joined(separator: ", "), fonts.small, Theme.secondaryInk) }
             counts(file.added, file.removed, fonts, row)
             append(row, style: paragraphStyle(before: fonts.z(7), first: padX, head: padX, tail: -(padX + fonts.z(20)), mode: .byTruncatingMiddle),
-                   inline: [.link: "phr:change:" + key.id + "|" + file.path as NSString], whole: [.disclosure: open ? 1 : 0], to: out)
+                   inline: [.link: "phr:change:" + key.id + "|" + file.path as NSString], whole: [.disclosure: open ? 1 : 2], to: out)
             guard open else { continue }
             let body = Pen()
             if file.diff.isEmpty { body.add("No textual diff was recorded for this file.", fonts.small, Theme.secondaryInk) }
@@ -448,24 +504,71 @@ enum TranscriptRenderer {
         }
     }
 
-    /// Notices read as quiet centred lines; a Team checkpoint names its
-    /// speaker, and a member whose requests kept failing gets one red line.
+    /// What the Mac draws for a row that is neither a message nor a tool: an
+    /// error as a red triangle beside its words in ink; a member whose
+    /// requests kept failing as one red line that opens to the diagnostics;
+    /// any other notice as a quiet divider, its words centred between
+    /// hairlines, a Team checkpoint naming the member who paused.
     private static func notice(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
         let entry = key.entries[0]
-        let pen = Pen()
-        guard entry.role == "notice" else {
-            pen.add(entry.text, fonts.small, entry.isError ? Theme.failure : Theme.secondaryInk)
-            append(pen, style: paragraphStyle(before: key.gap, lineSpacing: fonts.z(2)), to: out)
-            return
-        }
-        let member = key.note.isEmpty ? nil : key.note
+        guard entry.role == "notice" else { return error(key, fonts, out) }
+        let member = key.note.isEmpty ? (entry.memberName.isEmpty ? nil : entry.memberName) : key.note
         switch ChatNotice.style(entry.text) {
-        case .failure: pen.add(ChatNotice.failureLine(entry.text, member: member), fonts.small, Theme.failure)
-        case .checkpoint: pen.add(ChatNotice.checkpointLine(entry.text, member: member), fonts.small, Theme.secondaryInk)
-        default: pen.add(entry.text, fonts.small, entry.isError ? Theme.failure : Theme.secondaryInk)
+        // The parked member is the notice's own, as the Mac names it.
+        case .failure: return failure(key, member: entry.memberName.isEmpty ? member : entry.memberName, fonts, out)
+        case .checkpoint:
+            divider(ChatNotice.checkpointLine(entry.text, member: member), glyph: "handoff", key, fonts, out)
+        default: divider(entry.text, glyph: nil, key, fonts, out)
         }
-        let inset = fonts.z(40)
-        append(pen, style: paragraphStyle(before: key.gap, first: inset, head: inset, tail: -inset, lineSpacing: fonts.z(2), alignment: .center), to: out)
+    }
+
+    /// Words centred between two hairlines that run out to the column's
+    /// edges, at least twelve points of each in sight.
+    private static func divider(_ text: String, glyph: String?, _ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
+        let pen = Pen()
+        if let glyph {
+            pen.add(InlineGlyph.tool(glyph, accentHex: "", size: fonts.z(14), beside: fonts.caption))
+            pen.add(fonts.space(6, fonts.caption))
+        }
+        pen.add(text, fonts.caption, Theme.secondaryInk)
+        let inset = fonts.z(22)
+        append(pen, style: paragraphStyle(before: key.gap, first: inset, head: inset, tail: -inset, lineSpacing: fonts.z(2), alignment: .center),
+               inline: [.toolTip: key.entries[0].text as NSString], whole: [.divider: NSNumber(value: Double(fonts.z(10)))], to: out)
+    }
+
+    /// An error, as the Mac's row draws it: the triangle in red, the words in ink.
+    private static func error(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
+        let entry = key.entries[0]
+        let pen = Pen()
+        let mark = fonts.z(11), column = fonts.z(11 + 8)
+        pen.add(InlineGlyph.symbol("exclamationmark.triangle.fill", tint: .failure, size: mark, beside: fonts.body))
+        pen.add("\t", fonts.body, Theme.ink)
+        pen.add(entry.text, fonts.body, Theme.ink)
+        append(pen, style: paragraphStyle(before: key.gap + fonts.z(6), after: fonts.z(6), head: column, lineSpacing: fonts.z(2.5),
+                                          tabs: [NSTextTab(textAlignment: .left, location: column, options: [:])]), to: out)
+    }
+
+    /// A member parked after repeated failures: one line in red that opens
+    /// to the attempts' diagnostics, a hairline running on from its words.
+    private static func failure(_ key: SegmentKey, member: String?, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
+        let entry = key.entries[0]
+        let line = ChatNotice.failureLine(entry.text, member: member)
+        let pen = Pen()
+        pen.add(InlineGlyph.symbol("exclamationmark.circle", tint: .failure, size: fonts.z(11), beside: fonts.caption))
+        pen.add(fonts.space(6, fonts.caption))
+        pen.add(line, fonts.caption, Theme.failure)
+        append(pen, style: paragraphStyle(before: key.gap, tail: -fonts.z(20), mode: .byTruncatingTail),
+               inline: [.link: "phr:tool:" + entry.id as NSString, .toolTip: line as NSString],
+               whole: [.disclosure: key.open ? 1 : 2, .trailRule: NSNumber(value: Double(fonts.z(6)))], to: out)
+        guard key.open else { return }
+        let detail = Pen()
+        let text = entry.detail.isEmpty ? entry.text : entry.detail
+        for (index, row) in text.components(separatedBy: "\n").prefix(detailLines).enumerated() {
+            if index > 0 { detail.add("\u{2028}", fonts.smallMono, Theme.secondaryInk) }
+            detail.add(String(row.prefix(400)), Theme.mono(fonts.z(10.5)), Theme.secondaryInk)
+        }
+        append(detail, style: paragraphStyle(before: fonts.z(6), first: fonts.z(17), head: fonts.z(17), lineSpacing: fonts.z(1.5),
+                                             mode: .byCharWrapping), to: out)
     }
 
     /// A question's record in the transcript. While it is pending its

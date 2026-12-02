@@ -3,8 +3,10 @@ import ProviderHubRemoteCore
 
 /// Colours, type and measures for the whole app. The values are the Mac app's
 /// HubTheme.Semantic. Its translucent tints are composited over the surface
-/// once here, because every view in this app is opaque: the Mac it is for has
-/// no GPU worth blending on.
+/// once here, so the transcript blends nothing: the Mac it is for has no GPU
+/// worth blending on. The chrome can be glass (GlassSurface.swift): then the
+/// panes are clear over a glass backdrop and take the tints themselves
+/// (Theme.Pane), and the transcript becomes the Mac's opaque paper.
 enum Theme {
     typealias Pair = (light: NSColor, dark: NSColor)
 
@@ -18,6 +20,30 @@ enum Theme {
     private static func over(_ tint: Pair, _ base: Pair) -> NSColor {
         dynamic((blend(tint.light, base.light), blend(tint.dark, base.dark)))
     }
+    /// A tint for a pane: on glass the tint itself, since composited onto
+    /// glass it would be a solid patch; otherwise composited on the surface.
+    /// Drawn over (NSRect.paint), never copied.
+    private static func glassy(_ tint: Pair) -> NSColor {
+        let solid: Pair = (blend(tint.light, surfacePair.light), blend(tint.dark, surfacePair.dark))
+        return NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return Glass.isOn ? (dark ? tint.dark : tint.light) : (dark ? solid.dark : solid.light)
+        }
+    }
+    /// A tint for the transcript and its dock: opaque either way, composited
+    /// on the surface, or on glass on the paper the transcript becomes.
+    private static func onPaper(_ tint: Pair) -> NSColor {
+        glass((blend(tint.light, paperPair.light), blend(tint.dark, paperPair.dark)),
+              off: (blend(tint.light, surfacePair.light), blend(tint.dark, surfacePair.dark)))
+    }
+    /// One colour while glass is on, another while it is off.
+    private static func glass(_ on: Pair, off: Pair) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let pair = Glass.isOn ? on : off
+            return dark ? pair.dark : pair.light
+        }
+    }
     private static func blend(_ top: NSColor, _ bottom: NSColor) -> NSColor {
         let alpha = top.alphaComponent
         func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a * alpha + b * (1 - alpha) }
@@ -27,20 +53,42 @@ enum Theme {
 
     private static let black = rgb(0, 0, 0), white = rgb(1, 1, 1)
     private static let surfacePair: Pair = (rgb(0.965, 0.965, 0.97), rgb(0.095, 0.098, 0.102))
+    private static let paperPair: Pair = (rgb(244 / 255, 244 / 255, 246 / 255), rgb(18 / 255, 18 / 255, 18 / 255))
+    private static let raisedTint: Pair = (black.withAlphaComponent(0.045), white.withAlphaComponent(0.045))
+    private static let cardTint: Pair = (black.withAlphaComponent(0.065), black.withAlphaComponent(0.12))
+    private static let selectionTint: Pair = (black.withAlphaComponent(0.09), white.withAlphaComponent(0.09))
+    private static let hairlineTint: Pair = (black.withAlphaComponent(0.09), white.withAlphaComponent(0.07))
+    private static let rimTint: Pair = (black.withAlphaComponent(0.14), white.withAlphaComponent(0.12))
     private static let composerPair: Pair = (white, rgb(37 / 255, 38 / 255, 41 / 255))
     private static let inkPair: Pair = (rgb(0.11, 0.11, 0.11), rgb(0.93, 0.93, 0.93))
 
-    /// The window and every pane.
+    /// The window, and every pane while glass is off.
     static let surface = dynamic(surfacePair)
+    /// The sidebar, header, inspector, popovers and sheets: clear on glass,
+    /// where the glass backdrop under them shows, and the surface otherwise.
+    static let pane = glass((rgb(0, 0, 0, 0), rgb(0, 0, 0, 0)), off: surfacePair)
+    /// The transcript and the composer's dock. On glass it is paper, as the
+    /// Mac's Glass style makes it (HubTheme.Glass.transcript): opaque #121212
+    /// on dark, #F4F4F6 on light.
+    static let paper = glass(paperPair, off: surfacePair)
     /// Hover, chips and quiet wells.
-    static let raised = over((black.withAlphaComponent(0.045), white.withAlphaComponent(0.045)), surfacePair)
+    static let raised = onPaper(raisedTint)
     /// Code wells and cards.
-    static let card = over((black.withAlphaComponent(0.065), black.withAlphaComponent(0.12)), surfacePair)
+    static let card = onPaper(cardTint)
     /// The selected row and the user's bubble.
-    static let selection = over((black.withAlphaComponent(0.09), white.withAlphaComponent(0.09)), surfacePair)
-    static let hairline = over((black.withAlphaComponent(0.09), white.withAlphaComponent(0.07)), surfacePair)
+    static let selection = onPaper(selectionTint)
+    static let hairline = onPaper(hairlineTint)
     /// A firmer rule for the rim of a card that sits on the surface.
-    static let rim = over((black.withAlphaComponent(0.14), white.withAlphaComponent(0.12)), surfacePair)
+    static let rim = onPaper(rimTint)
+
+    /// The same five on a pane (sidebar, header, inspector, popover, sheet).
+    enum Pane {
+        static let raised = glassy(raisedTint)
+        static let card = glassy(cardTint)
+        static let selection = glassy(selectionTint)
+        static let hairline = glassy(hairlineTint)
+        static let rim = glassy(rimTint)
+    }
     static let composerFill = dynamic(composerPair)
     static let composerRim = over((black.withAlphaComponent(0.12), white.withAlphaComponent(0.14)), composerPair)
     /// The same edge while the draft has the keyboard: a step brighter, still neutral.
@@ -55,6 +103,11 @@ enum Theme {
     static let added = dynamic((rgb(0.07, 0.39, 0.16), rgb(0.49, 0.91, 0.53)))
     static let removed = dynamic((rgb(0.75, 0.13, 0.16), rgb(1.0, 0.63, 0.6)))
     static let link = dynamic((rgb(0.0, 0.4, 0.85), rgb(0.35, 0.65, 1.0)))
+    /// The header's Git line, in the Mac's colours (ChatGitIndicator).
+    static let gitAdded = NSColor.systemGreen
+    static let gitRemoved = NSColor.systemRed
+    static let gitAhead = dynamic((rgb(0.64, 0.43, 0.04), rgb(1, 0.77, 0.28)))
+    static let gitBehind = NSColor.systemBlue
     /// The rim of a card that is waiting on the user, on the composer's fill.
     static let approvalRim = over((rgb(0.0, 0.45, 0.9, 0.45), rgb(0.44, 0.71, 1.0, 0.45)), composerPair)
 

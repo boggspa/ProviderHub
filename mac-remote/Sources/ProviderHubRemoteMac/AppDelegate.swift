@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
+        Glass.start(preferences: preferences)
         let controller = MainWindowController(model: model, preferences: preferences)
         self.controller = controller
         controller.showWindow(nil)
@@ -94,6 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Find Next", #selector(MainWindowController.findInTranscript(_:)), "g", tag: Int(NSFindPanelAction.next.rawValue)),
             item("Find Previous", #selector(MainWindowController.findInTranscript(_:)), "g", [.command, .shift], tag: Int(NSFindPanelAction.previous.rawValue)),
             item("Use Selection for Find", #selector(MainWindowController.findInTranscript(_:)), "e", tag: Int(NSFindPanelAction.setFindString.rawValue)),
+            .separator(),
+            item("Search Chats", #selector(MainWindowController.searchChats(_:)), "f", [.command, .shift]),
         ])
         let edit = menu("Edit", [
             item("Undo", Selector(("undo:")), "z"),
@@ -112,6 +115,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Zoom In", #selector(MainWindowController.zoomIn(_:)), "+"),
             item("Zoom Out", #selector(MainWindowController.zoomOut(_:)), "-"),
             item("Actual Size", #selector(MainWindowController.actualSize(_:)), "0"),
+            .separator(),
+            item("Glass Effects", #selector(MainWindowController.toggleGlass(_:))),
             .separator(),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ])

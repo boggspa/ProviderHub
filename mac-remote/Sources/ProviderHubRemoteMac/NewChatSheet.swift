@@ -21,7 +21,8 @@ final class NewChatSheet: NSObject {
 
     static let width: CGFloat = 540, browserHeight: CGFloat = 372
 
-    init(model: RemoteModel) {
+    /// `workspace` is the folder the rail asked from; nil starts in the chat's own.
+    init(model: RemoteModel, workspace: String? = nil) {
         self.model = model
         // Start from the chat on screen, as a new chat on the Mac does.
         let choices = model.pickerChoices
@@ -71,8 +72,10 @@ final class NewChatSheet: NSObject {
         column.add(browser)
         column.add(RuleView())
         column.add(footer)
-        let content = FillView(Theme.surface)
+        let content = FillView(Theme.pane)
         content.embed(column)
+        // A sheet floats: on glass it takes the window's glass with a rim.
+        GlassBackdrop(.float, radius: 0).install(in: content)
         NSLayoutConstraint.activate([
             content.widthAnchor.constraint(equalToConstant: Self.width),
             browser.heightAnchor.constraint(equalToConstant: Self.browserHeight),
@@ -80,7 +83,7 @@ final class NewChatSheet: NSObject {
         window.contentView = content
         window.initialFirstResponder = browser.searchField
         update()
-        let folder = model.configuration["workspace"].text
+        let folder = workspace ?? model.configuration["workspace"].text
         workspaces.selectItem(at: max(0, folders.firstIndex { $0["path"].text == folder } ?? 0))
         workspaceChanged(nil)
         window.setContentSize(content.fittingSize)

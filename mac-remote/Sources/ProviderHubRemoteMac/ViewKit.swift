@@ -1,43 +1,61 @@
 import AppKit
 
-// Small pieces every pane uses. Views here paint an opaque fill themselves;
-// nothing in the app asks for a layer, a blur or a shadow.
+// Small pieces every pane uses. Views here paint their own fill: one opaque
+// colour, or on glass (GlassSurface.swift) nothing over the glass backdrop.
 
 extension NSRect {
     /// The part of a dirty rect inside a view's bounds. From macOS 14 views
     /// do not clip their drawing, and AppKit may ask for a rect that reaches
     /// past them; an opaque fill of the whole rect would paint over siblings.
     func within(_ bounds: NSRect) -> NSRect { intersection(bounds) }
+
+    /// Fills the rect over what is already drawn. NSRectFill copies, which
+    /// for a clear or translucent colour would punch through what is under it
+    /// wherever views share one context (a snapshot).
+    func paint(_ color: NSColor) {
+        color.setFill()
+        fill(using: .sourceOver)
+    }
 }
 
-/// A view with one opaque colour behind its subviews.
+extension NSColor {
+    /// Opaque as `view` would draw it now: a glass colour can be clear.
+    func isOpaque(in view: NSView) -> Bool {
+        var alpha: CGFloat = 1
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            alpha = (self.usingColorSpace(.sRGB) ?? self).alphaComponent
+        }
+        return alpha >= 1
+    }
+}
+
+/// A view with one colour behind its subviews: a pane's (Theme.pane, clear on
+/// glass) unless it is given another.
 class FillView: NSView {
     var fill: NSColor { didSet { needsDisplay = true } }
-    init(_ fill: NSColor = Theme.surface) {
+    init(_ fill: NSColor = Theme.pane) {
         self.fill = fill
         super.init(frame: .zero)
     }
     required init?(coder: NSCoder) { nil }
-    override var isOpaque: Bool { true }
+    override var isOpaque: Bool { fill.isOpaque(in: self) }
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        fill.setFill()
-        dirtyRect.within(bounds).fill()
+        dirtyRect.within(bounds).paint(fill)
     }
 }
 
 /// A rounded card on the surface: one fill and a one-point rim.
 class CardView: NSView {
-    var fill = Theme.card { didSet { needsDisplay = true } }
-    var rim: NSColor? = Theme.rim { didSet { needsDisplay = true } }
+    var fill = Theme.Pane.card { didSet { needsDisplay = true } }
+    var rim: NSColor? = Theme.Pane.rim { didSet { needsDisplay = true } }
     var radius = Theme.Radius.card { didSet { needsDisplay = true } }
     /// What shows through the rounded corners.
-    var behind = Theme.surface
+    var behind = Theme.pane
     override var isFlipped: Bool { true }
-    override var isOpaque: Bool { true }
+    override var isOpaque: Bool { behind.isOpaque(in: self) }
     override func draw(_ dirtyRect: NSRect) {
-        behind.setFill()
-        dirtyRect.within(bounds).fill()
+        dirtyRect.within(bounds).paint(behind)
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         fill.setFill()
         path.fill()
@@ -53,8 +71,7 @@ class CardView: NSView {
 final class RuleView: NSView {
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 1) }
     override func draw(_ dirtyRect: NSRect) {
-        Theme.hairline.setFill()
-        bounds.fill()
+        bounds.paint(Theme.Pane.hairline)
     }
 }
 
@@ -235,10 +252,9 @@ final class CodeWell: NSView {
         set { textView.textColor = newValue }
     }
 
-    override var isOpaque: Bool { true }
+    override var isOpaque: Bool { behind.isOpaque(in: self) }
     override func draw(_ dirtyRect: NSRect) {
-        behind.setFill()
-        dirtyRect.within(bounds).fill()
+        dirtyRect.within(bounds).paint(behind)
         let well = NSBezierPath(roundedRect: rim == nil ? bounds : bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
         fill.setFill()
         well.fill()

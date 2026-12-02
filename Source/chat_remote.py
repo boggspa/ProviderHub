@@ -565,6 +565,8 @@ def project_event(event):
                 "accent": row.get("accent") if isinstance(row.get("accent"), str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", row["accent"]) else "",
                 "approvalMode": row.get("approvalMode") if row.get("approvalMode") in {"manual", "accept_edits", "yolo"} else "manual",
                 "route": str(row.get("route") or "")[:160],
+                # The folder the Mac's rail groups the chat under (Workspaces).
+                "workspace": str(row.get("workspace") or "")[:512],
             }
             # Last activity, as the Mac rail shows it ("2 hr ago"), in whole seconds.
             try: projected["updated"] = int(datetime.fromisoformat(row["updated"]).timestamp())

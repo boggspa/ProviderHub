@@ -1,44 +1,30 @@
 import AppKit
 import ProviderHubRemoteCore
 
-/// The split between the panes. Its dividers are one opaque hairline.
+/// The split between the panes. Its dividers are one hairline.
 private final class PaneSplitView: NSSplitView {
     override var dividerThickness: CGFloat { 1 }
-    override var dividerColor: NSColor { Theme.hairline }
-    override var isOpaque: Bool { true }
-    override func drawDivider(in rect: NSRect) {
-        Theme.hairline.setFill()
-        rect.fill()
-    }
+    override var dividerColor: NSColor { Theme.Pane.hairline }
+    override var isOpaque: Bool { !Glass.isOn }
+    override func drawDivider(in rect: NSRect) { rect.paint(Theme.Pane.hairline) }
 }
 
-/// The window's content: a hairline under the toolbar, then the panes or the
-/// pairing view.
+/// The window's content, under a title bar it shares: the panes, or the
+/// pairing view. The traffic lights sit over the rail, or over the header's
+/// leading end while the rail is hidden.
 private final class RootView: FillView {
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        Theme.hairline.setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
-    }
     override func resizeSubviews(withOldSize oldSize: NSSize) {
-        for view in subviews { view.frame = NSRect(x: 0, y: 1, width: bounds.width, height: max(0, bounds.height - 1)) }
+        for view in subviews { view.frame = bounds }
     }
-}
-
-private extension NSToolbarItem.Identifier {
-    static let sidebar = NSToolbarItem.Identifier("sidebar")
-    static let newChat = NSToolbarItem.Identifier("newChat")
-    static let inspector = NSToolbarItem.Identifier("inspector")
 }
 
 /// The one window: the Mac's chats, the selected chat and its inspector. It
 /// owns no state of its own beyond where the panes sit; everything shown is
 /// read from the model, at most once every 80 milliseconds.
-final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitViewDelegate, NSToolbarDelegate,
-                                  NSMenuItemValidation, NSToolbarItemValidation {
+final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitViewDelegate, NSMenuItemValidation {
     let model: RemoteModel
     private let preferences: UserDefaults
-    private let root = RootView(Theme.surface)
+    private let root = RootView(Theme.pane)
     private let split = PaneSplitView()
     private let sidebar = SidebarView()
     private let center = CenterView()
@@ -81,26 +67,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         sidebarHidden = saved?.bool(forKey: "remote-sidebar-hidden") ?? false
         inspectorHidden = saved?.bool(forKey: "remote-inspector-hidden") ?? false
 
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: true)
         super.init(window: window)
         window.title = "Provider Hub Remote"
         window.minSize = NSSize(width: 760, height: 520)
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
-        // The title bar shows the window's own opaque colour: no material, no blur.
-        window.isOpaque = true
+        // The panes run under the title bar, as the Mac's do: the rail and
+        // the header carry the traffic lights' row, glass or opaque alike.
         window.backgroundColor = Theme.surface
         window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.titlebarSeparatorStyle = .none
-        window.toolbarStyle = .unified
         window.delegate = self
-
-        let toolbar = NSToolbar(identifier: "ProviderHubRemoteMain")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        toolbar.allowsUserCustomization = false
-        window.toolbar = toolbar
         window.setFrame(NSRect(origin: .zero, size: size), display: false)
         window.center()
         if !fixed { window.setFrameAutosaveName("ProviderHubRemoteMain") }
@@ -119,16 +100,32 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         wire()
         center.zoom = zoom
         model.onChange = { [weak self] in self?.refresher.signal() }
+        NotificationCenter.default.addObserver(self, selector: #selector(glassChanged(_:)), name: Glass.changed, object: nil)
         arrange()
         refresh()
     }
     required init?(coder: NSCoder) { nil }
+
+    /// Glass turned on or off: every surface, here and in a popover or sheet, draws again.
+    @objc private func glassChanged(_ note: Notification) {
+        for window in NSApp.windows { if let frame = window.contentView?.superview ?? window.contentView { Glass.redraw(frame) } }
+        if let frame = window?.contentView?.superview { Glass.redraw(frame) }
+        refresher.signal()
+    }
 
     // MARK: Wiring
 
     private func wire() {
         sidebar.onSelect = { [weak self] in self?.model.select($0) }
         sidebar.onConnection = { [weak self] in self?.showConnection(nil) }
+        sidebar.onNewChat = { [weak self] in self?.openNewChat(in: $0) }
+
+        let header = center.header
+        header.onToggleSidebar = { [weak self] in self?.toggleSidebar(nil) }
+        header.onNewChat = { [weak self] in self?.newChat(nil) }
+        header.onToggleInspector = { [weak self] in self?.toggleInspector(nil) }
+        header.onShowChanges = { [weak self] in self?.show(.changes) }
+        header.onActualSize = { [weak self] in self?.actualSize(nil) }
 
         pairing.onConnect = { [weak self] in self?.model.connect(text: $0) }
         pairing.onRetry = { [weak self] in self?.model.wake() }
@@ -210,10 +207,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         }
 
         let chat = pairs ? nil : model.selectedChat
+        // Hidden in the title bar, but the Window menu and Mission Control name it.
         window.title = chat?.title ?? "Provider Hub Remote"
-        let folder = model.selectionBound ? (model.configuration["workspace"].text as NSString).lastPathComponent : ""
-        window.subtitle = chat.map { [$0.displayModel, folder].filter { !$0.isEmpty }.joined(separator: " · ") } ?? ""
-        window.toolbar?.validateVisibleItems()
         guard !pairs else {
             roster.close()
             schedule.close()
@@ -225,7 +220,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         if model.isConnected { connection.tone = .connected; connection.title = "Connected" }
         else if model.connectionPhase == "Connecting" { connection.tone = .connecting; connection.title = "Connecting…" }
         sidebar.update(chats: model.store.chats, selected: model.selectedChatID, models: model.models, connection: connection)
-        center.update(centerState(chat))
+        center.update(centerState(chat), header: headerState(chat))
+        followGit()
         inspector.update(model)
         roster.update()
         schedule.update()
@@ -276,6 +272,52 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             state.notice = notice; state.noticeClosable = true
         }
         return state
+    }
+
+    private func headerState(_ chat: RemoteChat?) -> HeaderState {
+        var state = HeaderState()
+        state.zoom = zoom
+        state.sidebarVisible = !sidebarHidden
+        state.inspectorVisible = !inspectorHidden && !squeezed
+        state.connected = model.isConnected
+        guard let chat else { return state }
+        state.hasChat = true
+        state.title = chat.title
+        state.accent = chat.providerAccent
+        guard model.selectionBound else { return state }
+        state.folder = model.configuration["workspace"].text
+        state.git = GitSummary(model.git)
+        let team = model.team
+        state.team = team["enabled"].flag
+        if state.team, model.runIsOpen || team["status"].text == "working" {
+            // Every member's own window while the Team works; never added up.
+            let working = Set(team["activeMemberIDs"].rows.map(\.text) + [team["activeMemberID"].text])
+            state.members = model.members.map { member in
+                MemberUse(id: member["id"].text, name: member["name"].text, model: member["label"].text,
+                          used: member["usage"].optionalInt, limit: member["context"].optionalInt, brand: model.brand(member: member),
+                          active: member["status"].text == "working" || working.contains(member["id"].text))
+            }
+        } else if let use = model.contextUse {
+            state.used = use.used; state.limit = use.limit
+        } else if let used = model.configuration["usage"].optionalInt {
+            state.used = used
+        }
+        return state
+    }
+
+    /// The header's Git line: asked for when a chat opens and when a run
+    /// ends, as the Mac's is, and on a refresh at least thirty seconds after
+    /// the last ask while the app is in front.
+    private var gitAsked: (chat: String, at: Date)?
+    private var gitRunOpen = false
+    private func followGit() {
+        guard model.gitAvailable, model.selectionBound, let chat = model.selectedChatID else { return }
+        let ended = gitRunOpen && !model.runIsOpen
+        gitRunOpen = model.runIsOpen
+        let stale = gitAsked.map { $0.chat != chat || Date().timeIntervalSince($0.at) > 30 } ?? true
+        guard ended || stale, NSApp.isActive || gitAsked?.chat != chat else { return }
+        gitAsked = (chat, Date())
+        model.refreshGit()
     }
 
     private func composerState(_ chat: RemoteChat) -> ComposerState {
@@ -387,40 +429,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         }
     }
 
-    // MARK: Toolbar
+    // MARK: Menus
 
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.sidebar, .newChat, .flexibleSpace, .inspector] }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.sidebar, .newChat, .flexibleSpace, .inspector] }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-        item.target = self
-        item.isBordered = true
-        switch itemIdentifier {
-        case .sidebar:
-            item.label = "Sidebar"; item.toolTip = "Show or hide the chat list"
-            item.image = Symbols.image("sidebar.left", size: 15)
-            item.action = #selector(toggleSidebar(_:))
-            item.isNavigational = true
-        case .newChat:
-            item.label = "New Chat"; item.toolTip = "Start a chat on your Mac"
-            item.image = Symbols.image("square.and.pencil", size: 15)
-            item.action = #selector(newChat(_:))
-        case .inspector:
-            item.label = "Inspector"; item.toolTip = "Show or hide the inspector"
-            item.image = Symbols.image("sidebar.right", size: 15)
-            item.action = #selector(toggleInspector(_:))
-        default: return nil
-        }
-        return item
-    }
-
-    func validateToolbarItem(_ item: NSToolbarItem) -> Bool { item.action.map(allows) ?? true }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(toggleSidebar(_:)): menuItem.title = sidebar.isHidden ? "Show Sidebar" : "Hide Sidebar"
         case #selector(toggleInspector(_:)): menuItem.title = inspector.isHidden ? "Show Inspector" : "Hide Inspector"
+        case #selector(toggleGlass(_:)):
+            menuItem.state = Glass.isOn ? .on : .off
+            // Reduce Transparency turns glass off for as long as it is on.
+            return !Glass.reducedTransparency
         default: break
         }
         return menuItem.action.map(allows) ?? true
@@ -436,6 +454,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         case #selector(stopChat(_:)): return showsChats && model.isConnected && model.selectedChat != nil && model.runIsOpen
         case #selector(nextChat(_:)), #selector(previousChat(_:)): return showsChats && model.store.chats.count > 1
         case #selector(newChat(_:)): return showsChats && model.isConnected && model.extendedControlsAvailable
+        case #selector(searchChats(_:)): return showsChats
         case #selector(attachFiles(_:)): return showsChats && model.isConnected && model.extendedControlsAvailable && model.selectedChat != nil
         case #selector(findInTranscript(_:)): return showsChats && model.selectedChat != nil
         case #selector(showConnection(_:)), #selector(forgetMac(_:)): return model.isPaired
@@ -449,6 +468,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         sidebarHidden.toggle()
         preferences.set(sidebarHidden, forKey: "remote-sidebar-hidden")
         arrange()
+        refresh()
     }
 
     @objc func toggleInspector(_ sender: Any?) {
@@ -463,6 +483,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         inspectorHidden.toggle()
         preferences.set(inspectorHidden, forKey: "remote-inspector-hidden")
         arrange()
+        refresh()
         if !inspector.isHidden { ask(for: inspector.pane) }
     }
 
@@ -483,14 +504,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     @objc func previousChat(_ sender: Any?) { model.selectNeighbour(-1) }
     @objc func findInTranscript(_ sender: Any?) { center.transcript.performFind(sender) }
 
-    @objc func newChat(_ sender: Any?) {
-        guard let window, window.attachedSheet == nil else { return }
+    @objc func newChat(_ sender: Any?) { openNewChat(in: nil) }
+
+    /// The New Chat sheet, in a folder from the rail or the one on screen.
+    private func openNewChat(in folder: String?) {
+        guard let window, window.attachedSheet == nil, model.isConnected, model.extendedControlsAvailable else { return }
         roster.close()
         schedule.close()
-        let sheet = NewChatSheet(model: model)
+        let sheet = NewChatSheet(model: model, workspace: folder)
         newChatSheet = sheet
         window.beginSheet(sheet.window) { [weak self] _ in self?.newChatSheet = nil }
     }
+
+    /// Search all chats: the rail opens if it was hidden, its search field takes the keyboard.
+    @objc func searchChats(_ sender: Any?) {
+        if sidebarHidden { toggleSidebar(nil) }
+        sidebar.beginSearch()
+    }
+
+    /// View ▸ Glass Effects.
+    @objc func toggleGlass(_ sender: Any?) { Glass.preferred = !Glass.preferred }
 
     @objc func attachFiles(_ sender: Any?) {
         guard let window, window.attachedSheet == nil else { return }

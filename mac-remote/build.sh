@@ -95,8 +95,9 @@ xcrun actool "$CATALOG" --compile "$APP/Contents/Resources" --platform macosx --
 [ -f "$APP/Contents/Resources/Assets.car" ] || fail "actool made no Assets.car; see $STAGE/actool.log"
 cp "$SOURCE/provider_branding.json" "$SOURCE/AppIcon.icns" "$APP/Contents/Resources/"
 
-# UIDesignRequiresCompatibility keeps macOS 26 from wrapping the toolbar in
-# translucent glass, so a new Mac shows the same opaque window Big Sur does.
+# UIDesignRequiresCompatibility keeps macOS 26 from restyling the window's
+# controls in its own Liquid Glass, so a new Mac shows the window Big Sur
+# does, with the app's own glass (GlassSurface.swift) or none.
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -173,8 +173,11 @@ enum Fixtures {
         let isTeam = chat == team
         let chosen = choice ?? (chat == idle ? "mistral/mistral-medium|" : chat == other ? "claude/opus|" : "codex/gpt-6.1-sol|")
         var panels: [String: Any] = [
-            "configuration": ["choice": chosen, "approvalMode": approvalMode, "workspace": workspace, "effort": effort, "speed": "",
-                              "busy": busy, "runBusy": busy, "interrupting": false, "status": busy ? "Running" : "Ready"],
+            "configuration": ["choice": chosen, "approvalMode": approvalMode, "workspace": chat == other ? hubWorkspace : workspace,
+                              "effort": effort, "speed": "", "busy": busy, "runBusy": busy, "interrupting": false, "status": busy ? "Running" : "Ready"],
+            // The header's Git line, as the Mac's `git_status` reports it.
+            "git": ["branch": chat == other ? "release/0.5" : "main", "files": 3, "added": 60, "deleted": 7, "ahead": 1, "behind": 0,
+                    "upstream": "origin/main"],
             "changes": ["files": [
                 ["path": "tools/import_kamino.py", "status": "M", "added": 12, "deleted": 7, "binary": false,
                  "diff": "diff --git a/tools/import_kamino.py b/tools/import_kamino.py\n--- a/tools/import_kamino.py\n+++ b/tools/import_kamino.py\n@@ -85,7 +85,9 @@ def load():\n     scene = Scene()\n-    water = 0\n+    water = level.water_height\n+    sun = level.sun_direction\n     return scene"],
@@ -231,18 +234,23 @@ enum Fixtures {
         return panels
     }
 
+    /// The second folder the pretend Mac's chats work in.
+    static let hubWorkspace = "/Users/x/Developer/Provider Hub"
+
     static func chats(approval: Bool = false, busy: Set<String> = [solo, team]) -> [[String: Any]] {
-        [["id": solo, "title": "Fix Kamino's rotation and water height", "status": busy.contains(solo) ? "Running" : "Ready", "busy": busy.contains(solo),
-          "pendingApproval": approval, "modelLabel": "GPT 6.1 Sol", "providerLabel": "Codex", "accent": "#705AFF", "approvalMode": "manual",
-          "route": "codex/gpt-6.1-sol", "active": busy.contains(solo)],
-         ["id": team, "title": "Get Kamino rendering natively", "status": busy.contains(team) ? "Running" : "Ready", "busy": busy.contains(team),
-          "pendingApproval": false, "modelLabel": "Team · 3", "providerLabel": "Team", "accent": "#986781", "approvalMode": "manual",
-          "route": "codex/gpt-6.1-sol", "active": busy.contains(team)],
-         ["id": idle, "title": "Why is the water plane at zero?", "status": "Ready", "busy": false, "pendingApproval": false,
-          "modelLabel": "Mistral Medium 3.5", "providerLabel": "Mistral", "accent": "#D44404", "approvalMode": "accept_edits",
-          "route": "mistral/mistral-medium"],
-         ["id": other, "title": "Release checklist for build 135", "status": "Ready", "busy": false, "pendingApproval": false,
-          "modelLabel": "Claude Opus 5.5", "providerLabel": "Claude", "accent": "#B16105", "approvalMode": "manual", "route": "claude/opus"]]
+        let now = Date().timeIntervalSince1970
+        return [["id": solo, "title": "Fix Kamino's rotation and water height", "status": busy.contains(solo) ? "Running" : "Ready", "busy": busy.contains(solo),
+                 "pendingApproval": approval, "modelLabel": "GPT 6.1 Sol", "providerLabel": "Codex", "accent": "#705AFF", "approvalMode": "manual",
+                 "route": "codex/gpt-6.1-sol", "active": busy.contains(solo), "updated": now - 20, "workspace": workspace],
+                ["id": team, "title": "Get Kamino rendering natively", "status": busy.contains(team) ? "Running" : "Ready", "busy": busy.contains(team),
+                 "pendingApproval": false, "modelLabel": "Team · 3", "providerLabel": "Team", "accent": "#986781", "approvalMode": "manual",
+                 "route": "codex/gpt-6.1-sol", "active": busy.contains(team), "updated": now - 300, "workspace": workspace],
+                ["id": idle, "title": "Why is the water plane at zero?", "status": "Ready", "busy": false, "pendingApproval": false,
+                 "modelLabel": "Mistral Medium 3.5", "providerLabel": "Mistral", "accent": "#D44404", "approvalMode": "accept_edits",
+                 "route": "mistral/mistral-medium", "updated": now - 22 * 3600, "workspace": workspace],
+                ["id": other, "title": "Release checklist for build 135", "status": "Ready", "busy": false, "pendingApproval": false,
+                 "modelLabel": "Claude Opus 5.5", "providerLabel": "Claude", "accent": "#B16105", "approvalMode": "manual", "route": "claude/opus",
+                 "updated": now - 2 * 86400, "workspace": hubWorkspace]]
     }
 
     static let approval: [String: Any] = ["id": approvalID, "summary": "Run in \(workspace):\nrm -rf build && swift build -c release",
@@ -260,7 +268,7 @@ enum Fixtures {
     /// The Mac's opening snapshot with one chat selected. Between turns its
     /// last exchange (the grep still running) is not there yet. `extra`
     /// panels go over the chat's own, as a Mac with that state would send them.
-    private static func snapshot(_ chat: String, busy: Bool, approval: Bool = false, extra: [String: Any] = [:]) -> [String: Any] {
+    static func snapshot(_ chat: String, busy: Bool, approval: Bool = false, extra: [String: Any] = [:]) -> [String: Any] {
         var controls: [String: Any] = ["version": 1, "extensionVersion": 6, "models": models,
                                        "options": ["version": 2, "host": ["version": "0.5.70", "build": "135"],
                                                    "workspaces": [["path": workspace, "name": "BF2-Rework"],
@@ -363,7 +371,7 @@ enum Fixtures {
             var configuration = panels(solo, busy: true)["configuration"] as? [String: Any] ?? [:]
             configuration["usage"] = 172_900
             return [snapshot(solo, busy: true, extra: ["configuration": configuration])]
-        default: return nil
+        default: return transcriptScenario(name)
         }
     }
 }
@@ -527,7 +535,10 @@ final class DemoHost: RemoteTransport {
                 settings[chat, default: (nil, "high", chat == Fixtures.idle ? "accept_edits" : "manual")].choice = first
             }
             ack(command)
-            control("team", chat)
+            // The Team panel names the change it answers, as the Mac's does.
+            if let value = panels(chat)["team"] {
+                emit(["event": "control", "chat": chat, "panel": "team", "value": value, "notice": "", "request": command.requestId])
+            }
             control("configuration", chat)
         case "schedule_edit", "schedule_cancel", "schedule_send":
             let id = arguments["scheduled"]?.text ?? ""
@@ -550,6 +561,7 @@ final class DemoHost: RemoteTransport {
                 begin(chat)
             }
         case "inspect_git": control("changes", chat); ack(command)
+        case "git_status": control("git", chat); ack(command)
         case "processes": control("processes", chat); ack(command)
         case "blackboard": control("blackboard", chat); ack(command)
         case "remote_options": ack(command, result: ["version": 2])

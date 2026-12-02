@@ -124,8 +124,7 @@ final class ScheduledLine: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        Theme.surface.setFill()
-        dirtyRect.within(bounds).fill()
+        dirtyRect.within(bounds).paint(Theme.paper)
         let line = NSMutableAttributedString()
         let font = Theme.font(12 * zoom), strong = Theme.font(12 * zoom, .medium)
         let height = ceil(20 * zoom)
@@ -188,6 +187,7 @@ final class SchedulePanel: NSViewController {
     private var changing: String?
     private let root = FillView()
     private let column = Column(spacing: 0)
+    private let glass = GlassBackdrop(.popover)
     private var shown: [String] = []
     private var later: Date
     private var changed = Date()
@@ -203,6 +203,7 @@ final class SchedulePanel: NSViewController {
 
     override func loadView() {
         root.embed(column)
+        glass.install(in: root)
         root.widthAnchor.constraint(equalToConstant: Self.width).isActive = true
         view = root
         rebuild()
@@ -337,13 +338,11 @@ final class SchedulePanel: NSViewController {
         }
         let document = FillView()
         document.embed(rows)
-        let scroll = NSScrollView()
+        let scroll = PaneScrollView()
         scroll.documentView = document
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
-        scroll.drawsBackground = true
-        scroll.backgroundColor = Theme.surface
         scroll.translatesAutoresizingMaskIntoConstraints = false
         document.translatesAutoresizingMaskIntoConstraints = false
         let natural = scroll.heightAnchor.constraint(equalTo: document.heightAnchor)

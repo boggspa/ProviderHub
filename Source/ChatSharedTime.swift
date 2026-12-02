@@ -1,1 +1,1 @@
-../Packages/ProviderHubRemote/Sources/ProviderHubRemote/ChatSharedTime.swift
+../Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/ChatSharedTime.swift

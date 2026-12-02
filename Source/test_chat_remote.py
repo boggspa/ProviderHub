@@ -69,7 +69,8 @@ class PresentationProjectionTests(unittest.TestCase):
         row = projected["chats"][0]
         self.assertEqual(row["modelLabel"], "Sol")
         self.assertEqual(row["accent"], "#705AFF")
-        self.assertFalse(set(row) & {"account", "scope", "workspace"})
+        self.assertFalse(set(row) & {"account", "scope"})
+        self.assertEqual(row["workspace"], "/private/home")
         entry = project_event({"event":"entry", "chat":"ab"*16, "entry":{
             "id":"tool1", "kind":"tool", "summary":"Read source", "detail":"Returned file", "tool":"read_file",
             "thinking":"secret reasoning", "signature":"opaque", "attachments":[{"path":"/private/home"}]}})["entry"]

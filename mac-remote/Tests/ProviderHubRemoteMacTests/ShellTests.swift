@@ -1,0 +1,242 @@
+import AppKit
+import XCTest
+@testable import ProviderHubRemoteMac
+@testable import ProviderHubRemoteCore
+
+/// The rail, the header and the glass: the parts of the window around the transcript.
+final class ShellTests: RemoteTestCase {
+    /// Every other test draws the opaque surfaces, as before glass.
+    override func tearDown() {
+        Glass.forced = false
+        super.tearDown()
+    }
+
+    private func chat(_ id: String, _ title: String, folder: String?, updated: Double, model: String = "GPT 6.1 Sol") -> RemoteChat {
+        var chat = RemoteChat(id: id, title: title, status: "Ready", busy: false, pendingApproval: false)
+        chat.workspace = folder
+        chat.updated = updated
+        chat.modelLabel = model
+        return chat
+    }
+
+    // MARK: The rail
+
+    func testTheRailListsRecentsThenEveryFolderNewestFirst() {
+        let now = Date().timeIntervalSince1970
+        var chats = (1...12).map { chat("c\($0)", "Chat \($0)", folder: "/Users/x/Developer/BF2-Rework", updated: now - Double($0) * 60) }
+        chats.append(chat("p1", "Release", folder: "/Users/x/Developer/Provider Hub", updated: now - 30, model: "Claude Opus 5.5"))
+        chats.append(chat("loose", "No folder", folder: nil, updated: now - 10))
+        let items = Rail.items(chats, collapsed: [])
+        // Recents: the ten that moved last, wherever they work.
+        guard case .recents(open: true) = items[0] else { return XCTFail("Recents heads the rail") }
+        let recents = items[1...10].compactMap { item -> String? in if case .chat(let id, _, let folder) = item, folder { return id }; return nil }
+        XCTAssertEqual(recents, ["loose", "p1", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"])
+        XCTAssertEqual(items[11], .section("Workspaces"))
+        // Folders in the order their newest chat moved; chats with none last.
+        let folders = items.compactMap { item -> String? in if case .workspace(_, let label, _, _) = item { return label }; return nil }
+        XCTAssertEqual(folders, ["Provider Hub", "BF2-Rework", "Other chats"])
+        // Under its folder a chat shows its model and age, not the folder again.
+        XCTAssertTrue(items.contains(.chat(id: "c12", place: "workspace:/Users/x/Developer/BF2-Rework:c12", showsFolder: false)))
+        XCTAssertEqual(Rail.detail(chats[12], showsFolder: true), "Provider Hub · Claude Opus 5.5")
+        XCTAssertEqual(Rail.detail(chats[12], showsFolder: false), "Claude Opus 5.5")
+        XCTAssertEqual(Rail.age(chats[0], now: Date(timeIntervalSince1970: now)), "1m")
+    }
+
+    func testFoldingAndTwoFoldersWithOneName() {
+        let now = Date().timeIntervalSince1970
+        let chats = [chat("a", "One", folder: "/Users/x/work/app", updated: now), chat("b", "Two", folder: "/Users/x/play/app", updated: now - 5)]
+        var items = Rail.items(chats, collapsed: [Rail.recentsKey, "/Users/x/work/app"])
+        XCTAssertEqual(items.first, .recents(open: false))
+        XCTAssertFalse(items.contains { if case .chat(_, let place, _) = $0 { return place.hasPrefix("recent:") }; return false })
+        // Two folders called "app": each heading also gives its path.
+        XCTAssertTrue(items.contains(.workspace(path: "/Users/x/work/app", label: "app", detail: "/Users/x/work/app", open: false)))
+        XCTAssertTrue(items.contains(.workspace(path: "/Users/x/play/app", label: "app", detail: "/Users/x/play/app", open: true)))
+        XCTAssertFalse(items.contains(.chat(id: "a", place: "workspace:/Users/x/work/app:a", showsFolder: false)), "a folded folder hides its chats")
+        // A Mac that sends no folders gets Recents with every chat, and no Workspaces.
+        let older = (1...14).map { chat("o\($0)", "Old \($0)", folder: nil, updated: now - Double($0)) }
+        items = Rail.items(older, collapsed: [])
+        XCTAssertEqual(items.count, 15)
+        XCTAssertFalse(items.contains(.section("Workspaces")))
+        XCTAssertEqual(Rail.items([], collapsed: [], connected: false), [.note("Your Mac’s chats appear here once it is reachable.")])
+    }
+
+    func testSearchFindsChatsByTitleModelOrFolder() {
+        let now = Date().timeIntervalSince1970
+        let chats = [chat("a", "Fix Kamino's rotation", folder: "/x/BF2-Rework", updated: now),
+                     chat("b", "Release checklist", folder: "/x/Provider Hub", updated: now - 5, model: "Claude Opus 5.5")]
+        XCTAssertEqual(Rail.items(chats, collapsed: [], search: "kamino"), [.chat(id: "a", place: "search:a", showsFolder: true)])
+        XCTAssertEqual(Rail.items(chats, collapsed: [], search: "opus provider"), [.chat(id: "b", place: "search:b", showsFolder: true)])
+        XCTAssertEqual(Rail.items(chats, collapsed: [], search: "nothing like it"), [.note("No matches")])
+    }
+
+    func testTheRailOpensChatsFoldsAndStartsAChatInAFolder() {
+        let (model, _) = make("chat")
+        let sidebar = SidebarView()
+        sidebar.frame = NSRect(x: 0, y: 0, width: 252, height: 700)
+        var selected: [String] = [], started: [String?] = []
+        sidebar.onSelect = { selected.append($0) }
+        sidebar.onNewChat = { started.append($0) }
+        sidebar.update(chats: model.store.chats, selected: Fixtures.solo, models: model.models, connection: ConnectionSummary(tone: .connected, title: "Connected"))
+        XCTAssertEqual(sidebar.listed.first, "Recents")
+        XCTAssertTrue(sidebar.listed.contains("Release checklist for build 135 | Provider Hub · Claude Opus 5.5"))
+        guard let folder = sidebar.items.firstIndex(where: { if case .workspace(_, let label, _, _) = $0 { return label == "Provider Hub" }; return false }) else {
+            return XCTFail("the Provider Hub folder is listed")
+        }
+        sidebar.click(row: folder, onPlus: true)
+        XCTAssertEqual(started, [Fixtures.hubWorkspace])
+        sidebar.click(row: folder)
+        XCTAssertTrue(sidebar.listed.contains("> Provider Hub (folded)"))
+        sidebar.click(row: 1)
+        XCTAssertEqual(selected.count, 1)
+        sidebar.search("water")
+        XCTAssertEqual(sidebar.listed.count, 2, "two titles mention water")
+        sidebar.search("water plane")
+        XCTAssertEqual(sidebar.listed, ["Why is the water plane at zero? | BF2-Rework · Mistral Medium 3.5"])
+    }
+
+    // MARK: The header
+
+    func testTheHeaderShowsWhereTheChatWorksAndWhatItUsed() {
+        let (model, transport) = make("context")
+        let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)
+        defer { controller.window?.close() }
+        let window = try? XCTUnwrap(controller.window)
+        XCTAssertEqual(window?.titleVisibility, .hidden)
+        XCTAssertNil(window?.toolbar, "the header carries the window's buttons now")
+        XCTAssertTrue(window?.styleMask.contains(.fullSizeContentView) ?? false)
+        let header = views(HeaderView.self, in: controller.window!.contentView!).first
+        XCTAssertEqual(header?.state.folder, Fixtures.workspace)
+        XCTAssertEqual(header?.state.git?.branch, "main")
+        XCTAssertEqual(header?.state.git?.files, 3)
+        XCTAssertEqual(header?.state.used, 172_900)
+        XCTAssertEqual(header?.state.limit, 950_000)
+        XCTAssertEqual(header?.shown.buttons, ["Hide saved chats", "Hide inspector"])
+        XCTAssertNil(header?.shown.zoom)
+        // A Mac that answers git_status for a remote is asked when the chat opens.
+        XCTAssertNil(control(transport, "git_status"), "this fixture's Mac is an older one (options version 2)")
+        // Hiding the rail brings New chat into the header, as on the Mac.
+        controller.toggleSidebar(nil)
+        XCTAssertEqual(header?.shown.buttons, ["Show saved chats", "New chat (⌘N)", "Hide inspector"])
+        controller.zoomIn(nil)
+        XCTAssertEqual(header?.shown.zoom, "115%")
+    }
+
+    func testAWorkingTeamShowsARingPerMember() {
+        let (model, _) = make("team")
+        let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)
+        defer { controller.window?.close() }
+        let header = views(HeaderView.self, in: controller.window!.contentView!).first
+        XCTAssertEqual(header?.state.team, true)
+        XCTAssertEqual(header?.state.members.map(\.name), ["Sol", "Opus", "Medium"])
+        XCTAssertEqual(header?.state.members.map(\.used), [172_900, 812_000, nil])
+        XCTAssertEqual(header?.state.members.first { $0.active }?.name, "Opus")
+        XCTAssertNil(header?.state.used, "a working Team's windows are never added up")
+        XCTAssertEqual(header?.height(for: header!.state, width: 900), 58, "a Team puts the folder and Git line on a second row")
+    }
+
+    func testAMacThatAnswersGitIsAskedWhenAChatOpens() {
+        let (model, transport) = make("chat")
+        deliver(model, ["event": "control", "chat": NSNull(), "panel": "options", "value": ["version": 4, "workspaces": []]])
+        XCTAssertTrue(model.gitAvailable)
+        model.refreshGit()
+        XCTAssertNotNil(control(transport, "git_status"))
+        XCTAssertEqual(GitSummary(.object(["branch": .string("main"), "files": .number(1), "added": .number(2), "deleted": .number(0),
+                                           "ahead": .number(0), "behind": .null, "upstream": .null]))?.explanation,
+                       "main · ↑ counts local commits; no upstream; tracked diff totals")
+        XCTAssertNil(GitSummary(.null), "outside a repository there is no Git line")
+    }
+
+    // MARK: Glass
+
+    func testGlassClearsThePanesAndKeepsThePaperOpaque() {
+        let probe = FillView()
+        probe.appearance = NSAppearance(named: .darkAqua)
+        Glass.forced = false
+        var posts = 0
+        let token = NotificationCenter.default.addObserver(forName: Glass.changed, object: nil, queue: nil) { _ in posts += 1 }
+        defer { NotificationCenter.default.removeObserver(token) }
+        XCTAssertTrue(Theme.pane.isOpaque(in: probe))
+        XCTAssertTrue(probe.isOpaque)
+        Glass.forced = true
+        XCTAssertTrue(Glass.isOn)
+        XCTAssertFalse(Theme.pane.isOpaque(in: probe), "on glass the panes are clear over their backdrop")
+        XCTAssertFalse(probe.isOpaque)
+        XCTAssertTrue(Theme.paper.isOpaque(in: probe), "the transcript stays opaque paper")
+        XCTAssertTrue(Theme.raised.isOpaque(in: probe), "tints on the paper stay composited")
+        XCTAssertFalse(Theme.Pane.raised.isOpaque(in: probe), "tints on glass show through")
+        var paper: CGFloat = 0
+        probe.effectiveAppearance.performAsCurrentDrawingAppearance { paper = Theme.paper.usingColorSpace(.sRGB)?.redComponent ?? 0 }
+        XCTAssertEqual(paper * 255, 18, accuracy: 0.6, "the Mac's #121212 paper")
+        let scroll = PaneScrollView()
+        XCTAssertFalse(scroll.drawsBackground)
+        Glass.forced = false
+        XCTAssertTrue(scroll.drawsBackground)
+        XCTAssertEqual(posts, 2)
+    }
+
+    /// The glass is drawn once and again only when its size changes: a reply
+    /// streaming into the transcript beside it never makes it draw.
+    func testAStreamedReplyNeverRedrawsTheGlass() {
+        Glass.render = .flat
+        Glass.forced = true
+        defer { Glass.render = .live }
+        let (model, _) = make("chat")
+        let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)
+        defer { controller.window?.close() }
+        guard let window = controller.window else { return XCTFail("the controller makes its window") }
+        // On screen, off to the side, as RosterTests anchors its popovers: a
+        // window never ordered in draws nothing.
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        let before = GlassBackdrop.sheenDraws
+        window.orderFrontRegardless()
+        // The first drawing happens as the run loop turns; wait until it has
+        // settled, the count unchanged for a few turns.
+        var drawn = before, quiet = 0
+        let deadline = Date().addingTimeInterval(5)
+        while quiet < 4, Date() < deadline {
+            window.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            quiet = GlassBackdrop.sheenDraws == drawn ? quiet + 1 : 0
+            drawn = GlassBackdrop.sheenDraws
+        }
+        XCTAssertGreaterThanOrEqual(drawn - before, 3, "the rail, the header and the inspector each draw their glass once shown")
+        var said = ""
+        for step in 0..<20 {
+            let words = "and \(step) more words "
+            deliver(model, ["event": "delta", "chat": Fixtures.solo, "id": "glass-live", "offset": said.unicodeScalars.count, "text": words])
+            said += words
+            RunLoop.main.run(until: Date().addingTimeInterval(0.09))
+            window.displayIfNeeded()
+        }
+        let transcript = views(TranscriptView.self, in: window.contentView!).first
+        XCTAssertTrue(transcript?.textView.string.contains("and 19 more words") ?? false, "the reply reached the transcript")
+        XCTAssertEqual(GlassBackdrop.sheenDraws, drawn, "a streamed reply never redraws the glass")
+        window.setContentSize(NSSize(width: window.frame.width + 40, height: window.frame.height))
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertGreaterThan(GlassBackdrop.sheenDraws, drawn, "a new size draws it again")
+    }
+
+    func testGlassFollowsThePreferenceAndTheMenu() {
+        let preferences = defaults()
+        Glass.start(preferences: preferences)
+        Glass.forced = nil
+        XCTAssertTrue(Glass.preferred, "on until turned off")
+        XCTAssertEqual(Glass.isOn, !Glass.reducedTransparency)
+        let (model, _) = make("chat")
+        let controller = MainWindowController(model: model, preferences: preferences, fixed: true)
+        defer { controller.window?.close() }
+        let item = NSMenuItem(title: "Glass Effects", action: #selector(MainWindowController.toggleGlass(_:)), keyEquivalent: "")
+        XCTAssertEqual(controller.validateMenuItem(item), !Glass.reducedTransparency)
+        XCTAssertEqual(item.state, Glass.isOn ? .on : .off)
+        controller.toggleGlass(nil)
+        XCTAssertFalse(Glass.preferred)
+        XCTAssertFalse(Glass.isOn)
+        XCTAssertEqual(preferences.object(forKey: Glass.preferenceKey) as? Bool, false)
+        controller.toggleGlass(nil)
+        XCTAssertTrue(Glass.preferred)
+        Glass.start(preferences: .standard)
+    }
+}

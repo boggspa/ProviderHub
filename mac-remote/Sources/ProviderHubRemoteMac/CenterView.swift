@@ -29,6 +29,7 @@ struct CenterState {
 /// waiting on the user, what is banked for later, and the composer. The lines,
 /// the cards and the composer keep to the transcript's reading column.
 final class CenterView: FillView {
+    let header = HeaderView()
     let transcript = TranscriptView(frame: .zero)
     let composer = ComposerView()
     let activity = ActivityStrip()
@@ -39,7 +40,9 @@ final class CenterView: FillView {
     var onAnswer: ((RemoteQuestion, [String: [String]], Bool) -> Void)?
     var onFiles: (([URL]) -> Void)?
 
-    private let dock = FillView()
+    /// The transcript's paper runs under the live line, the cards and the
+    /// composer to the window's bottom edge, as on the Mac.
+    private let dock = FillView(Theme.paper)
     private let column = Column(spacing: 8)
     private let cards = Column(spacing: 8)
     private let cardScroll = NSScrollView()
@@ -47,15 +50,19 @@ final class CenterView: FillView {
     private let emptyDetail = Make.label("", Theme.font(12.5), Theme.secondaryInk, lines: 0)
     private var questionCards: [QuestionCard] = []
     private var columnWidth: NSLayoutConstraint!
+    private var headerHeight: NSLayoutConstraint!
     private var canAttach = false
 
     init() {
-        super.init(Theme.surface)
+        super.init(Theme.paper)
+        header.translatesAutoresizingMaskIntoConstraints = false
         transcript.translatesAutoresizingMaskIntoConstraints = false
         dock.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(header)
         addSubview(transcript)
         addSubview(dock)
         dock.addSubview(column)
+        headerHeight = header.heightAnchor.constraint(equalToConstant: 36)
 
         // The cards take the height they need, up to half the pane; past that
         // they scroll, so a long question never squeezes the transcript out.
@@ -66,7 +73,7 @@ final class CenterView: FillView {
         cardScroll.autohidesScrollers = true
         cardScroll.borderType = .noBorder
         cardScroll.drawsBackground = true
-        cardScroll.backgroundColor = Theme.surface
+        cardScroll.backgroundColor = Theme.paper
         cardScroll.verticalScrollElasticity = .none
         cardScroll.translatesAutoresizingMaskIntoConstraints = false
         column.add(activity)
@@ -91,7 +98,11 @@ final class CenterView: FillView {
         let roomy = transcript.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
         roomy.priority = NSLayoutConstraint.Priority(900)
         NSLayoutConstraint.activate([
-            transcript.topAnchor.constraint(equalTo: topAnchor),
+            header.topAnchor.constraint(equalTo: topAnchor),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerHeight,
+            transcript.topAnchor.constraint(equalTo: header.bottomAnchor),
             transcript.leadingAnchor.constraint(equalTo: leadingAnchor),
             transcript.trailingAnchor.constraint(equalTo: trailingAnchor),
             transcript.bottomAnchor.constraint(equalTo: dock.topAnchor),
@@ -110,7 +121,7 @@ final class CenterView: FillView {
             cardScroll.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, multiplier: 0.5),
             composer.mentionList.widthAnchor.constraint(equalToConstant: 280),
             emptyTitle.centerXAnchor.constraint(equalTo: centerXAnchor),
-            emptyTitle.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -16),
+            emptyTitle.centerYAnchor.constraint(equalTo: centerYAnchor, constant: 2),
             emptyDetail.topAnchor.constraint(equalTo: emptyTitle.bottomAnchor, constant: 6),
             emptyDetail.centerXAnchor.constraint(equalTo: centerXAnchor),
             emptyDetail.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
@@ -120,6 +131,13 @@ final class CenterView: FillView {
     }
     required init?(coder: NSCoder) { nil }
 
+    /// A narrower pane can move the header's folder and Git line to a second row.
+    override func layout() {
+        let height = header.height(for: header.state, width: bounds.width)
+        if headerHeight.constant != height { headerHeight.constant = height }
+        super.layout()
+    }
+
     var zoom: CGFloat = 1 {
         didSet {
             guard zoom != oldValue else { return }
@@ -128,7 +146,10 @@ final class CenterView: FillView {
         }
     }
 
-    func update(_ state: CenterState) {
+    func update(_ state: CenterState, header next: HeaderState) {
+        header.update(next)
+        let height = header.height(for: next, width: bounds.width)
+        if headerHeight.constant != height { headerHeight.constant = height }
         let chosen = state.transcript != nil
         transcript.isHidden = !chosen
         dock.isHidden = !chosen

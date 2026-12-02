@@ -134,6 +134,31 @@ final class ControlTests: XCTestCase {
         XCTAssertEqual(store.controls["version"]?.int, 1)
     }
 
+    func testTeamPanelsNameTheRequestTheyAnswerUntilAnotherChat() throws {
+        var store = CompanionStore()
+        try store.receive(["method": "session.snapshot", "params": ["cursor": 0, "chats": [], "selected": ["id": "a", "entries": []]]])
+        try store.receive(["method": "session.ack", "params": ["requestId": "r1", "ok": true]])
+        XCTAssertEqual(store.lastAcknowledged, "r1")
+        func team(_ cursor: Int, chat: String = "a", request: String?, notice: String) throws {
+            var event: [String: Any] = ["event": "control", "chat": chat, "panel": "team", "value": ["enabled": true], "notice": notice]
+            if let request { event["request"] = request }
+            try store.receive(["method": "session.delta", "params": ["cursor": cursor, "event": event]])
+        }
+        try team(1, request: "r1", notice: "Wait for the active work to stop.")
+        XCTAssertEqual(store.controlRequests["team"], "r1")
+        XCTAssertEqual(store.controlNotices["team"], "Wait for the active work to stop.")
+        try team(2, request: nil, notice: "")
+        XCTAssertEqual(store.controlRequests["team"], "r1", "an update that answers nothing leaves the last answer")
+        try team(3, chat: "b", request: "elsewhere", notice: "")
+        XCTAssertEqual(store.controlRequests["team"], "r1", "another chat's panel answers none of this chat's requests")
+        try team(4, request: "r2", notice: "")
+        XCTAssertEqual(store.controlRequests["team"], "r2")
+        XCTAssertEqual(store.controlNotices["team"], "")
+        try store.receive(["method": "session.delta", "params": ["cursor": 5, "event": ["event": "selected", "id": "b", "entries": []]]])
+        XCTAssertTrue(store.controlRequests.isEmpty)
+        XCTAssertTrue(store.controlNotices.isEmpty)
+    }
+
     func testScalarControlValuesAndNoticesDecode() throws {
         var store = CompanionStore()
         try store.receive(["method": "session.delta", "params": ["cursor": 1, "event": ["event": "control", "panel": "browserEnabled", "value": true, "notice": "Connected"]]])

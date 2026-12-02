@@ -190,6 +190,67 @@ final class TranscriptTextView: NSTextView {
     var message: ((Int) -> String?)?
     var onEscape: (() -> Void)?
     private var clicked = 0
+    private var hoverArea: NSTrackingArea?
+
+    // MARK: The row under the pointer
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        hover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        hover(at: nil)
+    }
+
+    /// Looks again at the row under the pointer, after the rows moved under it.
+    func rehover() {
+        guard let window, window.isKeyWindow else { hover(at: nil); return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        hover(at: visibleRect.contains(point) ? point : nil)
+    }
+
+    /// The row the pointer is on, when it is one the Mac lifts or dates
+    /// under the pointer; nothing is laid out again, only those rows redrawn.
+    private func hover(at point: NSPoint?) {
+        guard let manager = layoutManager as? TranscriptLayoutManager, let storage = textStorage, let container = textContainer else { return }
+        var row: Int?
+        if let point, storage.length > 0 {
+            let inside = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+            let glyph = manager.glyphIndex(for: inside, in: container)
+            let used = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+            if inside.y >= used.minY - 4, inside.y <= used.maxY + 4 {
+                let paragraph = storage.mutableString.paragraphRange(for: NSRange(location: manager.characterIndexForGlyph(at: glyph), length: 0))
+                if TranscriptLayoutManager.lifts(storage, at: paragraph.location)
+                    || storage.attribute(.hoverStamp, at: paragraph.location, effectiveRange: nil) != nil {
+                    row = paragraph.location
+                }
+            }
+        }
+        guard row != manager.hovered else { return }
+        let before = manager.hovered
+        manager.hovered = row
+        for location in [before, row].compactMap({ $0 }) where location < storage.length {
+            let paragraph = storage.mutableString.paragraphRange(for: NSRange(location: location, length: 0))
+            let glyphs = manager.glyphRange(forCharacterRange: paragraph, actualCharacterRange: nil)
+            var rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
+            rect = NSRect(x: 0, y: rect.minY + textContainerOrigin.y - 8, width: bounds.width, height: rect.height + 16)
+            setNeedsDisplay(rect)
+        }
+    }
+
+    /// Forgets the row under the pointer when the text changes under it.
+    func forgetHover() { (layoutManager as? TranscriptLayoutManager)?.hovered = nil }
 
     /// Escape belongs to the window (it denies an approval), not to the
     /// text view's word completion.
@@ -248,11 +309,19 @@ final class TranscriptTextView: NSTextView {
 }
 
 /// The transcript pane: the document in a scroll view, the reader's place in
-/// it, and the links that open folds, load history and copy code.
+/// it, and the links that open folds and copy code.
+///
+/// It lays out a window over the chat (ChatTranscriptWindow, as the Mac and
+/// the iPhone do): the latest page while the reader follows it, held still
+/// once they scroll away, and grown a chunk at a time ahead of them, four
+/// screens ahead while still and two while a scroll moves. Before the rows
+/// the remote holds run out, it asks the Mac for the page before them. Rows
+/// that come or go above the reader never move the line being read.
 final class TranscriptView: NSView, NSTextViewDelegate {
     let document = TranscriptDocument()
     let scroll = NSScrollView()
     let textView: TranscriptTextView
+    /// Asks the Mac for the page before the first row the remote holds.
     var onLoadOlder: (() -> Void)?
     var onEscape: (() -> Void)? {
         get { textView.onEscape }
@@ -263,10 +332,31 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     private var expansion = TranscriptExpansion()
     private var style = TranscriptStyle()
     private var chatID: String?
-    /// Within 40 points of the end: new text keeps the end in view.
+    /// Within 40 points of the end, and the end is the latest row: new text
+    /// keeps the end in view.
     private var pinned = true
     private var adjusting = false
     private lazy var widthChange = Coalescer { [weak self] in self?.widthSettled() }
+
+    /// The run of the outline being laid out, and whether the page before it failed to come.
+    private(set) var page = TranscriptPage()
+    /// The outline of the last update, which the window grows over.
+    private var outline = TranscriptOutline()
+    /// What the document shows now: rows beyond either end of the window,
+    /// and rows drawn above where they belong.
+    private var shown = TranscriptLayout()
+    /// The first row the remote held when it last asked the Mac for the page before it.
+    private var requestedBefore: String?
+    /// A scroll the reader is making (a drag, a wheel or its glide).
+    private var scrolling = false
+    /// A step of the window is queued for the next turn of the run loop.
+    private var growing = false
+    /// Screens of rows kept laid out beyond the view at either end of the
+    /// window, as on the Mac (ChatTranscriptScrollObserver) and the iPhone.
+    static let stillReach: CGFloat = 4, movingReach: CGFloat = 2
+    /// Segments the remote keeps in hand above the window before it asks the
+    /// Mac for the page before its first, as the iPhone does.
+    static let prefetch = ChatTranscriptWindow.page / 2
 
     override init(frame: NSRect) {
         textView = TranscriptTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 400), textContainer: document.container)
@@ -283,7 +373,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         textView.isContinuousSpellCheckingEnabled = false
         textView.isGrammarCheckingEnabled = false
         textView.drawsBackground = true
-        textView.backgroundColor = Theme.surface
+        textView.backgroundColor = Theme.paper
         textView.textContainerInset = NSSize(width: Theme.margin, height: 16)
         textView.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         textView.displaysLinkToolTips = true
@@ -302,7 +392,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.drawsBackground = true
-        scroll.backgroundColor = Theme.surface
+        scroll.backgroundColor = Theme.paper
         scroll.findBarPosition = .aboveContent
         scroll.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scroll)
@@ -313,6 +403,10 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         scroll.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled(_:)), name: NSView.boundsDidChangeNotification,
                                                object: scroll.contentView)
+        NotificationCenter.default.addObserver(self, selector: #selector(scrollStarted(_:)), name: NSScrollView.willStartLiveScrollNotification,
+                                               object: scroll)
+        NotificationCenter.default.addObserver(self, selector: #selector(scrollEnded(_:)), name: NSScrollView.didEndLiveScrollNotification,
+                                               object: scroll)
     }
     required init?(coder: NSCoder) { nil }
 
@@ -332,39 +426,72 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         guard let next else {
             guard chatID != nil || document.storage.length > 0 else { return }
             snapshot = nil; chatID = nil
+            outline = TranscriptOutline(); shown = TranscriptLayout(); page = TranscriptPage()
             document.rebuild([], zoom: style.zoom)
             return
         }
+        let previous = snapshot
         snapshot = next
         if next.chat.id != chatID {
             chatID = next.chat.id
             expansion = TranscriptExpansion()
+            page = TranscriptPage()
+            requestedBefore = nil
             pinned = true
             rebuild()
-        } else { refresh() }
+            return
+        }
+        let fresh = TranscriptBuilder.outline(next)
+        if let previous {
+            if previous.connected != next.connected { page.failed = false; requestedBefore = nil }
+            // The request ended and the first row is still the one it asked
+            // before: the Mac did not answer, or refused. Only Try again asks again.
+            if previous.loadingOlder, !next.loadingOlder, next.hasOlder, let requestedBefore,
+               next.entries.first?.id == requestedBefore { page.failed = true }
+            // The Mac's page before lands above the window, which holds
+            // still. When the quiet row at its top was waiting for it, a
+            // chunk comes in with it, so that place never shows empty.
+            if previous.entries.first?.id != next.entries.first?.id, page.window.start != .tail,
+               page.window.range(in: outline.segments).lowerBound == 0, let grown = page.window.earlier(in: fresh.segments) {
+                page.window = grown
+            }
+        }
+        refresh(fresh)
     }
 
-    private func currentKeys() -> [SegmentKey] {
-        snapshot.map { TranscriptBuilder.keys($0, expansion: expansion, style: style) } ?? []
+    private func layout(_ fresh: TranscriptOutline? = nil) -> TranscriptLayout {
+        guard let snapshot else { return TranscriptLayout() }
+        if let fresh { outline = fresh } else { outline = TranscriptBuilder.outline(snapshot) }
+        return TranscriptBuilder.layout(snapshot, outline: outline, expansion: expansion, style: style, page: page)
     }
 
     private func rebuild() {
-        document.rebuild(currentKeys(), zoom: style.zoom)
+        shown = layout()
+        textView.forgetHover()
+        document.rebuild(shown.keys, zoom: style.zoom)
         settle(anchor: nil)
+        queueReach()
     }
 
-    private func refresh() {
+    private func refresh(_ fresh: TranscriptOutline? = nil) {
+        // The reader's place is read from the document as it stands, before
+        // this update changes what is drawn above it.
         let place = anchor()
-        guard document.apply(currentKeys()) != nil else { return }
+        let made = layout(fresh)
+        shown = made
+        textView.forgetHover()
+        guard document.apply(made.keys) != nil else { textView.rehover(); queueReach(); return }
         settle(anchor: place)
+        queueReach()
     }
 
     // MARK: The reader's place
 
     /// Where the reader is: the first row on screen, how far into it the top
-    /// line starts, and how far that line sits from the top of the view. A row
-    /// is named by its id, so the place survives whatever is added, opened or
-    /// loaded above it.
+    /// line starts, and how far that line's baseline sits from the top of the
+    /// view. A row is named by its id, so the place survives whatever is
+    /// added, opened or loaded above it; the baseline is the words, so it
+    /// holds even when the space above the row changes with its neighbour.
     private typealias Place = (id: String, within: Int, offset: CGFloat)
 
     private func anchor() -> Place? {
@@ -373,14 +500,20 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         var glyph = manager.glyphIndex(for: NSPoint(x: 4, y: max(0, visible.minY - origin.y) + 1), in: document.container)
         var character = manager.characterIndexForGlyph(at: glyph)
         guard var index = document.segment(at: character) else { return nil }
-        // The link at the top gives way to the page it loads; hold on to the first real row.
-        if document.keys[index].kind == .older, index + 1 < document.keys.count {
-            index += 1
+        // The quiet row at the top gives way to the page it waits for, and a
+        // row drawn above where it belongs can have rows arrive beside it:
+        // hold on to the first real row below them.
+        var moved = false
+        while index + 1 < document.keys.count, document.keys[index].kind == .older || shown.borrowed.contains(document.keys[index].id) {
+            index += 1; moved = true
+        }
+        if moved {
             character = document.offset(ofSegment: index)
             glyph = manager.glyphIndexForCharacter(at: character)
         }
         let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-        return (document.keys[index].id, character - document.offset(ofSegment: index), line.minY + origin.y - visible.minY)
+        let baseline = line.minY + manager.location(forGlyphAt: glyph).y
+        return (document.keys[index].id, character - document.offset(ofSegment: index), baseline + origin.y - visible.minY)
     }
 
     /// After a change: the end stays in view if it was, otherwise the line the
@@ -399,36 +532,160 @@ final class TranscriptView: NSView, NSTextViewDelegate {
             target = limit
         } else if let anchor, let index = document.keys.firstIndex(where: { $0.id == anchor.id }), document.lengths[index] > 0 {
             let character = document.offset(ofSegment: index) + min(anchor.within, document.lengths[index] - 1)
-            let line = document.layoutManager.lineFragmentRect(forGlyphAt: document.layoutManager.glyphIndexForCharacter(at: character),
-                                                               effectiveRange: nil)
-            target = min(limit, max(0, line.minY + textView.textContainerOrigin.y - anchor.offset))
+            let manager = document.layoutManager, glyph = manager.glyphIndexForCharacter(at: character)
+            let baseline = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + manager.location(forGlyphAt: glyph).y
+            target = min(limit, max(0, baseline + textView.textContainerOrigin.y - anchor.offset))
         }
+        defer { placeSpinners(); textView.rehover() }
         guard abs(target - clip.bounds.minY) > 0.5 else { return }
         clip.scroll(to: NSPoint(x: 0, y: target))
         scroll.reflectScrolledClipView(clip)
     }
 
+    /// The small spinners after working speakers' names, laid over the room
+    /// their headers keep for them. They move with the text as it scrolls.
+    private var spinners: [SpinnerView] = []
+    private func placeSpinners() {
+        var slots: [(rect: NSRect, accent: String)] = []
+        let storage = document.storage, manager = document.layoutManager, origin = textView.textContainerOrigin
+        storage.enumerateAttribute(.spinner, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard let accent = value as? String else { return }
+            let rect = manager.boundingRect(forGlyphRange: manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil),
+                                            in: document.container)
+            slots.append((rect.offsetBy(dx: origin.x, dy: origin.y), accent))
+        }
+        while spinners.count < slots.count {
+            let view = SpinnerView()
+            textView.addSubview(view)
+            spinners.append(view)
+        }
+        for (index, view) in spinners.enumerated() {
+            guard index < slots.count else { view.isSpinning = false; view.isHidden = true; continue }
+            let rect = slots[index].rect, side = min(rect.width, rect.height)
+            view.frame = NSRect(x: rect.midX - side / 2, y: rect.midY - side / 2, width: side, height: side).integral
+            view.color = Theme.accent(slots[index].accent)
+            view.isHidden = false
+            view.isSpinning = true
+        }
+    }
+
     @objc private func scrolled(_ note: Notification) {
+        textView.rehover()
         guard !adjusting else { return }
         let visible = scroll.contentView.bounds
-        pinned = visible.maxY >= textView.frame.height - 40
-        // Reading back towards the start of what is loaded fetches the page before it.
-        if visible.minY < 300, textView.frame.height > visible.height, let snapshot, snapshot.hasOlder, !snapshot.loadingOlder {
-            onLoadOlder?()
+        // Following is the reader's choice: reaching the latest row resumes
+        // it and scrolling away pauses it. The end of a window that stops
+        // above the latest rows (a jump's) is not the end: there it grows.
+        let following = visible.maxY >= textView.frame.height - 40 && !shown.hasLater
+        if following != pinned {
+            pinned = following
+            if following {
+                // Back at the latest activity, history paged in for reading goes again.
+                if page.window != ChatTranscriptWindow() { page.window = ChatTranscriptWindow(); refresh() }
+            } else {
+                // Away from it the window holds still: rows that arrive below
+                // never push one out of the top being read.
+                page.window = page.window.held(in: outline.segments)
+            }
         }
+        reach()
+    }
+
+    @objc private func scrollStarted(_ note: Notification) { scrolling = true }
+    @objc private func scrollEnded(_ note: Notification) {
+        scrolling = false
+        reach()
+    }
+
+    /// Near either end of the window while the reader is away from the
+    /// latest, a chunk more there: four screens ahead while the rows are
+    /// still, and only two while a scroll moves them, since a step lays out
+    /// again what it adds. Following, only rows too few to fill the view ask
+    /// for more.
+    private func reach() {
+        guard !growing, snapshot != nil, document.storage.length > 0 else { return }
+        let visible = scroll.contentView.bounds
+        let viewport = max(1, visible.height), content = textView.frame.height
+        guard !pinned || content <= viewport + 1 else { return }
+        let reach = viewport * (scrolling ? Self.movingReach : Self.stillReach)
+        let above = visible.minY, below = content - visible.maxY
+        guard let grow = (above < reach ? earlier() : nil) ?? (below < reach && shown.hasLater ? { [weak self] in self?.later() } : nil) else { return }
+        growing = true
+        // Never inside the scroll or layout pass this may be called from.
+        DispatchQueue.main.async { [weak self] in
+            self?.growing = false
+            grow()
+        }
+    }
+
+    private func queueReach() {
+        guard !growing else { return }
+        DispatchQueue.main.async { [weak self] in self?.reach() }
+    }
+
+    /// A chunk more of the rows the remote holds above the window and,
+    /// before those run out, the Mac's page before its first. A page is asked
+    /// for once; after a failure only the top row's Try again asks again.
+    private func earlier() -> (() -> Void)? {
+        guard let snapshot else { return nil }
+        let fetches = snapshot.hasOlder && snapshot.connected && !snapshot.loadingOlder && !page.failed
+            && requestedBefore != snapshot.entries.first?.id
+        // The latest page grows only once held. All the remote holds and too
+        // short to scroll, it still asks the Mac for the page before it,
+        // until the view is full.
+        guard page.window.start != .tail else { return fetches && !shown.hasEarlier ? { [weak self] in self?.askOlder() } : nil }
+        guard shown.hasEarlier || fetches else { return nil }
+        return { [weak self] in
+            guard let self else { return }
+            let grown = self.page.window.earlier(in: self.outline.segments)
+            if let grown, grown != self.page.window { self.page.window = grown; self.refresh() }
+            if fetches, self.page.window.range(in: self.outline.segments).lowerBound <= Self.prefetch { self.askOlder() }
+        }
+    }
+
+    private func later() {
+        guard let grown = page.window.later(in: outline.segments), grown != page.window else { return }
+        page.window = grown
+        refresh()
+    }
+
+    /// The Mac's page before the first row the remote holds.
+    private func askOlder() {
+        guard let first = snapshot?.entries.first?.id else { return }
+        requestedBefore = first
+        if page.failed { page.failed = false; refresh() }
+        onLoadOlder?()
     }
 
     func scrollToEnd() {
         pinned = true
+        if page.window != ChatTranscriptWindow() {
+            page.window = ChatTranscriptWindow()
+            refresh()
+        }
         settle(anchor: nil)
     }
 
     /// Brings a row into view a third of the way down, as the live line's
-    /// jump does; a row inside a closed fold brings the fold. False when the
-    /// row is not loaded.
+    /// jump does; a row inside a closed fold brings the fold. A row outside
+    /// the window brings the rows around it first. False when the row is not
+    /// loaded.
     @discardableResult
     func reveal(entry id: String) -> Bool {
-        guard !id.isEmpty, let index = document.keys.firstIndex(where: { $0.id == id || $0.entries.contains { $0.id == id } }),
+        guard !id.isEmpty else { return false }
+        if !document.keys.contains(where: { $0.id == id || $0.entries.contains { $0.id == id } }) {
+            guard let index = outline.segments.firstIndex(where: { segment in
+                switch segment.content {
+                case .entry(let item): return item.id == id
+                case .fold(let items), .changes(let items): return items.contains { $0.id == id }
+                case .speaker(let item): return item.id == id
+                }
+            }) else { return false }
+            page.window = page.window.around(index, in: outline.segments)
+            pinned = false
+            refresh()
+        }
+        guard let index = document.keys.firstIndex(where: { $0.id == id || $0.entries.contains { $0.id == id } }),
               document.lengths[index] > 0 else { return false }
         document.layout()
         let manager = document.layoutManager
@@ -437,11 +694,17 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         let clip = scroll.contentView
         let limit = max(0, textView.frame.height - clip.bounds.height)
         let target = min(limit, max(0, line.minY + textView.textContainerOrigin.y - (clip.bounds.height / 3).rounded()))
-        pinned = target >= limit - 40
         adjusting = true
         clip.scroll(to: NSPoint(x: 0, y: target))
         scroll.reflectScrolledClipView(clip)
         adjusting = false
+        let following = target >= limit - 40 && !shown.hasLater
+        if following != pinned {
+            pinned = following
+            if !following { page.window = page.window.held(in: outline.segments) }
+            else if page.window != ChatTranscriptWindow() { page.window = ChatTranscriptWindow(); refresh() }
+        }
+        queueReach()
         return true
     }
 
@@ -495,7 +758,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         let parts = action.dropFirst(4).split(separator: ":", maxSplits: 1).map(String.init)
         let argument = parts.count > 1 ? parts[1] : ""
         switch parts.first {
-        case "older": onLoadOlder?()
+        case "older": askOlder(); return true
         case "fold":
             let open = document.keys.first { $0.id == argument }?.open ?? false
             expansion.folds[argument] = !open

@@ -189,6 +189,11 @@ final class InlineGlyph: NSTextAttachment {
         }
     }
 
+    /// Room of a glyph's size with nothing drawn in it: a spinner turns there.
+    static func blank(size: CGFloat, beside font: NSFont) -> NSAttributedString {
+        cached("blank|\(size)|\(font.pointSize)", size: NSSize(width: size, height: size), font: font) { _, _ in }
+    }
+
     enum Tint: String { case failure, manual, secondary, ink }
 
     static func symbol(_ name: String, tint: Tint, size: CGFloat, beside font: NSFont) -> NSAttributedString {

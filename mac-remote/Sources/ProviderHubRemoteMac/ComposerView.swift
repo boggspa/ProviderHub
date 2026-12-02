@@ -314,11 +314,13 @@ final class ComposerView: NSView, NSTextViewDelegate {
     override var isOpaque: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        Theme.surface.setFill()
-        dirtyRect.within(bounds).fill()
+        dirtyRect.within(bounds).paint(Theme.paper)
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.Radius.composer, yRadius: Theme.Radius.composer)
         Theme.composerFill.setFill()
         path.fill()
+        // On glass too the card is the Mac's opaque writing surface
+        // (HubTheme.Semantic.composerFill) on the transcript's paper: a blur
+        // here would punch through the paper, and the Mac draws none.
         // YOLO is the one mode worth marking on the composer itself: a faint
         // red outline. Otherwise the rim is neutral, a step brighter while the
         // draft has the keyboard.

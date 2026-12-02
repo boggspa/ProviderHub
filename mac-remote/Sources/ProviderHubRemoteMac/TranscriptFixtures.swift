@@ -1,0 +1,85 @@
+import Foundation
+
+extension Fixtures {
+    /// Snapshot scenarios for the transcript's rows and its history paging.
+    /// Nil for any other name.
+    ///
+    /// - `rows`: the Mac reference's exchange in a Claude chat: replies under
+    ///   one header, a route error with its triangle, a notice between
+    ///   hairlines, and a command still running (its verb in the accent and
+    ///   a spinner after the speaker's name).
+    /// - `rows-team`: the Team chat with a member parked after repeated
+    ///   failures (its line closed; TranscriptTests draws it open to the
+    ///   attempts), and a checkpoint.
+    /// - `history`: a chat far longer than one page, read at its latest rows.
+    /// - `history-short`: a chat whose first rows are on screen while the Mac
+    ///   has more: the quiet row at the top waits for the page before.
+    static func transcriptScenario(_ name: String) -> [[String: Any]]? {
+        switch name {
+        case "rows":
+            let claude = "claude/opus"
+            let ask = "Run in \(workspace):\ncd \"/Users/x/Desktop/BF2-Rework\" && find . -type f | sed 's|/[^/]*$||' | sort | uniq -c | sort -rn | head -12"
+            let rows: [[String: Any]] = [
+                ["role": "user", "text": "hi"],
+                ["role": "assistant", "text": "You've hit your weekly limit · resets Dec 5 at 8pm (Europe/London)"],
+                ["role": "error", "isError": true,
+                 "text": "Claude (Anthropic API) CLI route failed: claude reported success: You've hit your weekly limit · resets Dec 5 at 8pm (Europe/London)"],
+                ["role": "notice",
+                 "text": "Switched to Claude Opus 5.5. Earlier user messages carried over. Replies and tool results are available in chat history."],
+                ["role": "user", "text": "hi"],
+                ["role": "assistant", "text": "Hi Chris! I'm in the BF2-Rework workspace. What are you working on today? It could be more Bongo or Coruscant work, the Mandator/Venator interior, the next-package checklist, or something new."],
+                ["role": "tool", "tool": "run_shell", "isError": true, "summary": "Run in \(workspace):\nswift test --filter ImporterTests",
+                 "detail": "error: no tests found; call 'swift test --list-tests' to list them"],
+                ["role": "user", "text": "Are there many files in the repo?"],
+                ["role": "assistant", "text": ""],
+                ["role": "tool", "tool": "run_shell", "summary": ask, "detail": "Running…"],
+            ]
+            return [selected(other, busy: true, rows: numberedRows(rows, prefix: "r", route: claude), hasMore: false)]
+        case "rows-team":
+            var rows = entries(team)
+            let parked: [String: Any] = ["id": "t-failed", "role": "notice", "route": "mistral/mistral-medium", "memberID": "m3", "memberName": "Medium",
+                                         "time": Date().timeIntervalSince1970 - 60,
+                                         "text": "Team member stopped after 3 failed requests: Mistral returned HTTP 402.",
+                                         "detail": "Attempt 1: HTTP 402 Payment Required\nAttempt 2: HTTP 402 Payment Required\nAttempt 3: HTTP 402 Payment Required"]
+            rows.insert(parked, at: max(0, rows.count - 1))
+            return [selected(team, busy: true, rows: rows, hasMore: false)]
+        case "history":
+            var rows: [[String: Any]] = []
+            for turn in 1...160 {
+                rows.append(["role": "user", "text": "Step \(turn): what changed in the importer?"])
+                rows.append(["role": "assistant", "text": "Step \(turn) moved the water plane to the level's height and kept every platform's rotation."])
+            }
+            return [selected(solo, busy: false, rows: numberedRows(rows, prefix: "s", route: "codex/gpt-6.1-sol"), hasMore: true)]
+        case "history-short":
+            let rows: [[String: Any]] = [
+                ["role": "user", "text": "Where did we leave the sun direction?"],
+                ["role": "assistant", "text": "In the sky file. The importer still reads it from there; the level only stores the water height."],
+            ]
+            return [selected(solo, busy: false, rows: numberedRows(rows, prefix: "q", route: "codex/gpt-6.1-sol"), hasMore: true)]
+        default: return nil
+        }
+    }
+
+    /// The opening snapshot for `chat` with these rows as its latest page.
+    private static func selected(_ chat: String, busy: Bool, rows: [[String: Any]], hasMore: Bool) -> [String: Any] {
+        var message = snapshot(chat, busy: busy)
+        var params = message["params"] as? [String: Any] ?? [:]
+        var selected = params["selected"] as? [String: Any] ?? [:]
+        selected["entries"] = rows
+        selected["hasMore"] = hasMore
+        params["selected"] = selected
+        message["params"] = params
+        return message
+    }
+
+    /// Ids, a route and a clock for each row, forty seconds apart, ending
+    /// a minute ago.
+    private static func numberedRows(_ rows: [[String: Any]], prefix: String, route: String) -> [[String: Any]] {
+        let start = Date().timeIntervalSince1970 - 60 - Double(rows.count) * 40
+        return rows.enumerated().map { index, row in
+            var value: [String: Any] = ["id": "\(prefix)\(index + 1)", "route": route, "time": start + Double(index) * 40]
+            for (key, item) in row { value[key] = item }
+            return value
+        }
+    }
+}

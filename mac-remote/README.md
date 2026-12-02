@@ -1,15 +1,20 @@
 # Provider Hub Remote
 
-A native Mac client for the chats running in Provider Hub on another Mac. It
-lists that Mac's chats, shows a chat's transcript as it streams, and lets you
+A native Mac client for the chats running in Provider Hub on another Mac. Its
+rail lists that Mac's chats as the Mac's own rail does, the latest under
+Recents and every one under its workspace folder, with Search (⇧⌘F) and New
+chat (⌘N); the header names the chat's folder, branch and Git changes and
+shows how much of its context window it has used, with a ring for each member
+while a Team works. It shows a chat's transcript as it streams, and lets you
 reply, steer a running turn, stop it, allow or deny a tool call, answer a
-model's question, attach files, schedule messages for later, start a chat, and
-see the chat's changes, Team, to-dos, Blackboard and background processes. The
-composer's model chip opens the same roster picker as the Mac and iPhone: pick
-the model, reasoning and speed between turns, or set up and change a Team (its
-members, run settings and presets) at any time. Provider Hub does all the work:
-models, provider keys, tools and files stay on that Mac. This app is a window
-onto it, over the same end-to-end encrypted channel the iPhone companion uses.
+model's question, attach files, schedule messages for later, start a chat,
+and see the chat's changes, Team, to-dos, Blackboard and background
+processes. The composer's model chip opens the same roster picker as the Mac
+and iPhone: pick the model, reasoning and speed between turns, or set up and
+change a Team (its members, run settings and presets) at any time. Provider
+Hub does all the work: models, provider keys, tools and files stay on that
+Mac. This app is a window onto it, over the same end-to-end encrypted channel
+the iPhone companion uses.
 
 It is written for a 2008 MacBook Pro running macOS 11 Big Sur through OpenCore
 Legacy Patcher, and runs on any Mac from Big Sur on, Intel or Apple silicon.
@@ -82,6 +87,7 @@ APP="mac-remote/Provider Hub Remote.app/Contents/MacOS/ProviderHubRemote"
 arch -x86_64 "$APP" --selftest     # the Intel slice, under Rosetta
 "$APP" --demo                      # the app with a built-in pretend Mac
 "$APP" --snapshot out.png --scenario team --appearance dark --pane todos
+"$APP" --snapshot out.png --scenario chat --glass on
 swift test --package-path mac-remote
 ```
 
@@ -94,44 +100,74 @@ two can be laid side by side: `picker-solo`, `picker-team`, `picker-six`,
 `picker-off`, `picker-error` and `picker-run` draw the roster picker alone,
 `sched-later` and `sched-list` the schedule panel alone, and `sched-one` and
 `sched-three` the window with messages banked; `context` shows the composer's
-context ring as it will be once the Mac sends a chat's token use.
+context ring as it will be once the Mac sends a chat's token use. The
+transcript's are `rows` (an error, a notice and a call still running),
+`rows-team` (a member parked after failures, and a checkpoint),
+`history` (a chat far longer than one page) and `history-short` (its first
+rows on screen while the quiet row waits for the page before). `--glass off`
+(the default) draws the opaque window; `--glass on` draws the glass over a
+stand-in for the desktop, which a window drawn off screen does not have; and
+`--glass flat` draws the glass as it looks where the blur comes out as one
+solid colour.
 
 The tests cover the Markdown reader, streamed edits against a full rebuild, the
-commands the app sends, the roster picker and its Team commands, scheduled
-messages, how the pairing keeps its addresses current, and a live pairing and
-send against the real Python host listening on two loopback addresses
-(`Tests/remote_peer.py`, run with `uv`; it exits when the test process does, so
-a crash cannot leave `swift test` waiting), through the app's own connection
-with an identity held in memory. The roster's rules are
-`ProviderHubRemoteCore`'s, shared with the Mac app and the iPhone; the Send
-later times restate the shared `ChatSharedTime.swift`, and `ScheduleTimeTests`
-fails if the two ever differ.
+transcript's rows and the paging of earlier ones, the commands the app sends,
+the roster picker and its Team commands, scheduled messages, the rail, the
+header and the glass, how the pairing keeps its addresses current, and a live
+pairing and send against the real Python host listening on two loopback
+addresses (`Tests/remote_peer.py`, run with `uv`; it exits when the test
+process does, so a crash cannot leave `swift test` waiting), through the app's
+own connection with an identity held in memory. The roster's rules, the Send
+later times and the rail's chat ages are `ProviderHubRemoteCore`'s
+(`ChatPickerRules.swift`, `ChatSharedTime.swift`), shared with the Mac app and
+the iPhone.
 
-## Why AppKit, opaque and plain
+## Why AppKit, and glass that stays still
 
 The MacBook Pro this is for has a Core 2 Duo and a GeForce 9400M without
-Metal. Blur, vibrancy and layered animation cost it frames, so every view
-here paints one opaque colour, nothing uses `NSVisualEffectView`, and the only
-thing that moves is a small spinner beside running work (still with Reduce
-Motion). The transcript is one TextKit 1 text view: a streamed reply edits only
-the characters it changed, and the window redraws at most every 80 ms however
-fast the tokens arrive. The colours are the Mac app's own, composited once into
-opaque light and dark pairs.
+Metal. Layered animation costs it frames, so the only thing that moves is a
+small spinner beside running work (still with Reduce Motion). The transcript is
+one TextKit 1 text view on opaque paper: a streamed reply edits only the
+characters it changed, and the window redraws at most every 80 ms however
+fast the tokens arrive. It lays out a window of the chat, as the Mac and the
+iPhone do (ChatTranscriptWindow): the latest 100 rows while you follow it, a
+chunk more four screens ahead as you read back, at most 200, and the Mac's
+page before once the rows it holds run low, with the line you are reading held
+still. The colours are the Mac app's own, composited once into opaque light
+and dark pairs.
 
-On macOS 26 the app asks for the compatibility design, so a new Mac shows the
-same opaque window as Big Sur instead of a glass toolbar. The roster picker and
-the schedule panel open in popovers, as on the Mac; what they hold is opaque,
-and only the popover's own edge and arrow are drawn by AppKit.
+The chrome around the transcript is glass, as in the Mac app's Glass style:
+the rail, the header, the inspector, the roster picker, the schedule panel and
+the sheets. Each is the window server's blur of what lies behind the window
+(`NSVisualEffectView`, the HUD material on dark and the popover material on
+light, as the Mac uses) under one bitmap drawn once with Core Graphics: the
+Mac's veil over its glass, a faint cool-to-warm wash, a light crest along the
+top, a frost haze and grain, adapted from AVCMeterKit's poor man's glass.
+Nothing in it animates or redraws per frame, only when its size or the
+appearance changes, and nothing blurs inside the window: the transcript and
+the composer stay opaque, as on the Mac. Where the blur comes out as one solid
+colour the layers over it still read as glass. View > Glass Effects turns it
+off (it is on until you do), and it stays off while Reduce Transparency is on
+in Accessibility settings; either way every surface goes back to opaque paint.
+
+On macOS 26 the app asks for the compatibility design, so a new Mac draws the
+same window as Big Sur, with this glass rather than Liquid Glass. The roster
+picker and the schedule panel open in popovers, as on the Mac, with the glass
+inside the popover's own edge and arrow.
 
 ## Known limits
 
 - Side chats and the shared browser stay on the Provider Hub Mac; their places
   in the inspector say so.
-- The context ring before the turn time appears once the Mac sends a chat's
-  token use to its devices, which Provider Hub does not do yet.
+- The context rings need a Provider Hub that sends a chat's token use to its
+  devices (0.5.71 on), the header's Git line one that answers `git_status`
+  for them (options version 4), and the Workspaces folders one that sends
+  each chat's folder; until then the rail lists every chat under Recents.
+- Search looks through the titles, models and folders of the chats the rail
+  holds, not through what they say.
 - Team presets are kept on each device, as on the Mac and iPhone.
 - The Blackboard is read only here. Processes can be watched, not stopped.
-- Older messages load as you scroll up to them, or with the link above the
-  first one.
+- Earlier messages load as you scroll up to them; a quiet row at the top says
+  when they are on their way, did not load, or wait for the Mac to connect.
 - Each ad hoc build is a new app to the Keychain, which asks again before it
   lets the rebuilt app use the pairing identity. A Developer ID build asks once.

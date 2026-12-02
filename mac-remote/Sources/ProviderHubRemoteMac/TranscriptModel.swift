@@ -36,6 +36,8 @@ struct TranscriptSnapshot {
     var teamEnabled = false
     /// The Mac has not sent this chat's entries yet.
     var opening = false
+    /// The link to the Mac is up, so an earlier page can be asked for.
+    var connected = true
 }
 
 extension RemoteModel {
@@ -55,6 +57,7 @@ extension RemoteModel {
         snapshot.activities = liveActivities
         snapshot.workspace = configuration["workspace"].text
         snapshot.teamEnabled = team["enabled"].flag
+        snapshot.connected = isConnected
         return snapshot
     }
 }
@@ -92,6 +95,8 @@ struct SegmentKey: Equatable {
     var live: [String] = []
     var open = false
     var openTools: [String] = []
+    /// A speaker's "live"; the quiet top row's "offline" or "failed"; a
+    /// reply's copied block; a change table's open files.
     var flags: [String] = []
     var note = ""
     var detail = ""
@@ -102,28 +107,88 @@ struct SegmentKey: Equatable {
     var summary: RemoteValue = .null
 }
 
-enum TranscriptBuilder {
-    private static var timeLabels: [Double: String] = [:], timeLabelsMade = 0
+/// The outline of everything the store holds for the chat, and which of its
+/// entries are being worked on now. Built once per update and shared by the
+/// rows and the window over them.
+struct TranscriptOutline {
+    var segments: [ChatTranscriptSegment<TranscriptItem>] = []
+    var live: Set<String> = []
+}
 
-    /// "14:05" today, the date as well before that. A date formatter is slow
-    /// to make and the outline is rebuilt on every refresh, so labels are
-    /// kept until the half hour turns (when a day may have, too).
-    private static func timeLabel(_ time: Double?) -> String {
-        guard let time else { return "" }
+/// The reader's run of the outline (ChatTranscriptWindow, as on the Mac and
+/// the iPhone) and whether the page before it failed to come from the Mac.
+struct TranscriptPage: Equatable {
+    var window = ChatTranscriptWindow()
+    var failed = false
+}
+
+/// The stretches to draw, and what lies beyond the window at either end.
+/// `borrowed` names rows drawn above where they belong (a section's header
+/// kept with its first row, live rows above the latest page): none of them is
+/// a row to hold the reader's place by.
+struct TranscriptLayout {
+    var keys: [SegmentKey] = []
+    var hasEarlier = false
+    var hasLater = false
+    var borrowed: Set<String> = []
+}
+
+enum TranscriptBuilder {
+    private static var timeLabels: [Double: (label: String, help: String)] = [:], timeLabelsMade = 0
+
+    /// "14:05" today, the date as well before that, and the full date for the
+    /// tooltip. A date formatter is slow to make and the outline is rebuilt on
+    /// every refresh, so labels are kept until the half hour turns (when a
+    /// day may have, too).
+    private static func timeLabel(_ time: Double?) -> (label: String, help: String) {
+        guard let time else { return ("", "") }
         let made = Int(Date().timeIntervalSince1970 / 1800)
         if made != timeLabelsMade { timeLabels.removeAll(); timeLabelsMade = made }
         if let known = timeLabels[time] { return known }
-        let label = ChatSectionTime.label(time) ?? ""
+        let label = (ChatSectionTime.label(time) ?? "", ChatSectionTime.help(time) ?? "")
         timeLabels[time] = label
         return label
     }
 
-    static func keys(_ snapshot: TranscriptSnapshot, expansion: TranscriptExpansion, style: TranscriptStyle) -> [SegmentKey] {
-        let zoom = style.zoom
-        if snapshot.opening { return [SegmentKey(id: "~opening", kind: .opening, gap: 60 * zoom)] }
+    static func outline(_ snapshot: TranscriptSnapshot) -> TranscriptOutline {
+        guard !snapshot.opening else { return TranscriptOutline() }
         let live = Activity.liveEntryIDs(entries: snapshot.entries, runIsOpen: snapshot.runIsOpen, activities: snapshot.activities)
-        let segments = ChatTranscriptSegment.outline(snapshot.entries.map(TranscriptItem.init), open: snapshot.runIsOpen,
-                                                     isLive: { live.contains($0.id) })
+        return TranscriptOutline(segments: ChatTranscriptSegment.outline(snapshot.entries.map(TranscriptItem.init), open: snapshot.runIsOpen,
+                                                                         isLive: { live.contains($0.id) }), live: live)
+    }
+
+    /// The latest page, as a reader following the chat sees it.
+    static func keys(_ snapshot: TranscriptSnapshot, expansion: TranscriptExpansion, style: TranscriptStyle) -> [SegmentKey] {
+        layout(snapshot, outline: outline(snapshot), expansion: expansion, style: style, page: TranscriptPage()).keys
+    }
+
+    /// Speakers whose section holds a row being worked on, as the Mac and the
+    /// iPhone mark them.
+    private static func liveSpeakers(_ segments: [ChatTranscriptSegment<TranscriptItem>], live: Set<String>) -> Set<String> {
+        guard !live.isEmpty else { return [] }
+        var result = Set<String>()
+        var speaker: String?
+        for segment in segments {
+            switch segment.content {
+            case .speaker: speaker = segment.id
+            case .entry(let item): if live.contains(item.id), let speaker { result.insert(speaker) }
+            case .fold(let items): if items.contains(where: { live.contains($0.id) }), let speaker { result.insert(speaker) }
+            case .changes: speaker = nil
+            }
+        }
+        return result
+    }
+
+    static func layout(_ snapshot: TranscriptSnapshot, outline: TranscriptOutline, expansion: TranscriptExpansion, style: TranscriptStyle,
+                       page: TranscriptPage) -> TranscriptLayout {
+        let zoom = style.zoom
+        if snapshot.opening { return TranscriptLayout(keys: [SegmentKey(id: "~opening", kind: .opening, gap: 60 * zoom)]) }
+        let live = outline.live
+        // The latest page of a chat no longer than a page is all of it.
+        let shown = page.window == ChatTranscriptWindow() && outline.segments.count <= ChatTranscriptWindow.page
+            ? (segments: outline.segments, hasEarlier: false, hasLater: false, borrowed: Set<String>())
+            : page.window.visible(outline.segments, liveEntryIDs: live)
+        let speaking = liveSpeakers(shown.segments, live: live)
         var keys: [SegmentKey] = []
         if snapshot.entries.isEmpty, !snapshot.hasOlder, !snapshot.runIsOpen {
             let folder = (snapshot.workspace as NSString).lastPathComponent
@@ -132,8 +197,12 @@ enum TranscriptBuilder {
                                    note: folder.isEmpty ? "Message \(who)." : "Message \(who) about \(folder).",
                                    detail: "Tools run on your Mac inside that folder and ask before changing files, unless the chat allows them."))
         }
-        if snapshot.hasOlder {
-            keys.append(SegmentKey(id: "~older", kind: .older, flags: snapshot.loadingOlder ? ["loading"] : []))
+        // Every row the remote holds is laid out and the Mac has more: the
+        // page before is on its way, or the row says why it is not. One
+        // height whatever it says, so nothing below it moves.
+        if snapshot.hasOlder, !shown.hasEarlier {
+            let state = !snapshot.connected ? ["offline"] : page.failed && !snapshot.loadingOlder ? ["failed"] : []
+            keys.append(SegmentKey(id: "~older", kind: .older, flags: state, accents: [snapshot.chat.accent ?? ""]))
         }
         var brands: [String: Presentation] = [:]
         func brand(_ item: TranscriptItem) -> Presentation {
@@ -148,7 +217,7 @@ enum TranscriptBuilder {
             brands[cacheKey] = made
             return made
         }
-        for segment in segments {
+        for segment in shown.segments {
             let gap: CGFloat
             switch segment.spacing {
             case .none: gap = keys.isEmpty ? 0 : 16 * zoom
@@ -158,8 +227,14 @@ enum TranscriptBuilder {
             var key: SegmentKey
             switch segment.content {
             case .speaker(let item):
-                key = SegmentKey(id: segment.id, kind: .speaker, gap: gap, entries: [item.entry], brand: brand(item),
-                                 note: timeLabel(item.time))
+                let time = timeLabel(item.time)
+                // A header draws who and when, never the words: a reply
+                // streaming under it leaves its key, and so its line, alone.
+                var who = item.entry
+                who.text = ""; who.summary = ""; who.detail = ""
+                key = SegmentKey(id: segment.id, kind: .speaker, gap: gap, entries: [who], brand: brand(item),
+                                 note: time.label, detail: time.help)
+                if speaking.contains(segment.id) { key.flags = ["live"] }
             case .entry(let item):
                 key = SegmentKey(id: segment.id, kind: .entry, gap: gap, entries: [item.entry], brand: brand(item), team: snapshot.teamEnabled)
                 if live.contains(item.id) { key.live = [item.id] }
@@ -171,7 +246,9 @@ enum TranscriptBuilder {
                     key.open = expansion.sources.contains(item.id)
                     if let copied = expansion.copied, copied.hasPrefix(item.id + "#") { key.flags = [copied] }
                 case "tool": key.open = expansion.tools.contains(item.id)
-                case "notice": key.note = segment.previousSpeaker?.memberName ?? ""
+                case "notice":
+                    key.note = segment.previousSpeaker?.memberName ?? ""
+                    key.open = expansion.tools.contains(item.id)
                 default: break
                 }
             case .fold(let items):
@@ -191,10 +268,10 @@ enum TranscriptBuilder {
             }
             keys.append(key)
         }
-        if snapshot.runIsOpen, snapshot.activities.isEmpty, live.isEmpty {
+        if snapshot.runIsOpen, snapshot.activities.isEmpty, live.isEmpty, !shown.hasLater {
             keys.append(SegmentKey(id: "~thinking", kind: .thinking, gap: 18 * zoom))
         }
-        return keys
+        return TranscriptLayout(keys: keys, hasEarlier: shown.hasEarlier, hasLater: shown.hasLater, borrowed: shown.borrowed)
     }
 }
 
@@ -217,6 +294,16 @@ extension NSAttributedString.Key {
     static let tableMark = NSAttributedString.Key("ProviderHubRemote.table")
     /// Text a link copies to the clipboard.
     static let payload = NSAttributedString.Key("ProviderHubRemote.payload")
+    /// A speaker header's time, drawn at the row's trailing edge while the
+    /// pointer is on the row, as the Mac shows it.
+    static let hoverStamp = NSAttributedString.Key("ProviderHubRemote.hoverStamp")
+    /// The room after a speaker's name where a small spinner turns while the
+    /// speaker works; the value is the speaker's accent.
+    static let spinner = NSAttributedString.Key("ProviderHubRemote.spinner")
+    /// A notice between hairlines: rules from the column's edges to its words.
+    static let divider = NSAttributedString.Key("ProviderHubRemote.divider")
+    /// A hairline from the end of a row's words to the column's trailing edge.
+    static let trailRule = NSAttributedString.Key("ProviderHubRemote.trailRule")
 }
 
 /// The rounded fill behind a run of paragraphs. Compared by value, so a block
@@ -268,8 +355,12 @@ final class TranscriptFonts {
     let inlineCode: NSFont, code: NSFont, codeLabel: NSFont
     let small: NSFont, smallMedium: NSFont, smallMono: NSFont, tiny: NSFont
     let speaker: NSFont, verb: NSFont
+    /// The Mac's row sizes at 13 point text: a tool's subject at 12 (11.5 in
+    /// mono), its context and counts at 11.
+    let subject: NSFont, subjectMono: NSFont, caption: NSFont, countMono: NSFont
     let headings: [NSFont]
     private var variants: [String: NSFont] = [:]
+    private var spaces: [String: CGFloat] = [:]
 
     init(zoom: CGFloat) {
         self.zoom = zoom
@@ -285,9 +376,25 @@ final class TranscriptFonts {
         smallMedium = Theme.font(size * 0.885, .medium)
         smallMono = Theme.mono(size * 0.85)
         tiny = Theme.font(size * 0.81)
-        speaker = Theme.font(size * 0.96, .semibold)
-        verb = Theme.font(size * 0.925, .medium)
+        speaker = Theme.font(size * 12 / 13, .semibold)
+        verb = Theme.font(size * 12 / 13, .medium)
+        subject = Theme.font(size * 12 / 13)
+        subjectMono = Theme.mono(size * 11.5 / 13)
+        caption = Theme.font(size * 11 / 13)
+        countMono = Theme.mono(size * 11 / 13, .medium)
         headings = [Theme.font(size * 1.25, .semibold), Theme.font(size * 1.12, .semibold), Theme.font(size, .semibold)]
+    }
+
+    /// One space as wide as `points` at 100% zoom, as the Mac's stacks space
+    /// their pieces. It stays a space, so copied text keeps its words apart.
+    func space(_ points: CGFloat, _ font: NSFont) -> NSAttributedString {
+        let key = font.fontName + "|" + String(Double(font.pointSize))
+        let natural: CGFloat
+        if let known = spaces[key] { natural = known } else {
+            natural = (" " as NSString).size(withAttributes: [.font: font]).width
+            spaces[key] = natural
+        }
+        return NSAttributedString(string: " ", attributes: [.font: font, .kern: z(points) - natural])
     }
 
     /// A measure at 100% zoom, scaled and kept on the half-point grid.
