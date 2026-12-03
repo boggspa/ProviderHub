@@ -120,6 +120,13 @@ struct ChatTasksTeam: Identifiable {
         let name = (path as NSString).lastPathComponent
         return name.isEmpty ? path : name
     }
+
+    /// The card's one mark for "this waits on you": an approval or a question
+    /// the Team has put to the user, a task a member has blocked on, or a
+    /// seat that stopped in error. Working, queued and idle Teams need no one.
+    var needsUser: Bool {
+        state == .needsApproval || state == .failed
+    }
 }
 
 struct ChatTaskThread: Decodable, Identifiable {
@@ -868,7 +875,8 @@ private struct ChatTasksBoardGrid: View {
     /// A card's rough height, so the columns come out even.
     private func weight(_ team: ChatTasksTeam) -> CGFloat {
         let unassigned = snapshot.tasks(of: team.id).filter { $0.owner.isEmpty && $0.status != "completed" }.count
-        return 120 + CGFloat(team.seats.count) * 26 + (unassigned > 0 ? 30 + CGFloat(min(unassigned, 2)) * 22 : 0)
+        // The footer is a progress bar and two lines (about 36pt).
+        return 156 + CGFloat(team.seats.count) * 26 + (unassigned > 0 ? 30 + CGFloat(min(unassigned, 2)) * 22 : 0)
             + (team.state == .needsApproval ? 110 : 0) + (team.state == .waiting && !team.waitReason.isEmpty ? 20 : 0)
     }
 }
@@ -985,6 +993,9 @@ private struct ChatTasksTeamCard: View {
                     ChatTasksStack(team: team, routes: routes, size: 20)
                     Text(team.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink).lineLimit(1)
                     Spacer(minLength: 6)
+                    if team.needsUser {
+                        ChatTasksNeedsYou(state: team.state)
+                    }
                     ChatTasksStateChip(team: team, tasks: tasks, routes: routes)
                 }
                 ChatTasksPlace(team: team, limit: 2)
@@ -1087,19 +1098,21 @@ private struct ChatTasksTeamCard: View {
     }
 
     private var footer: some View {
-        let done = tasks.filter { $0.status == "completed" }.count
-        let progress = tasks.isEmpty ? "No tasks yet" : "\(done) of \(tasks.count) done"
-        // A queued Team says what it waits for; the others how recently they moved.
-        let when = team.state == .waiting ? "starts when a slot frees" : ChatRailTime.short(team.updated)
-        // Tasks given and not yet posted wait for this Team's run to end.
-        let held = team.held > 0 ? " · \(team.held) waiting" : ""
-        return HStack(spacing: 8) {
-            Text(progress + held + " · " + when).font(.system(size: 11)).monospacedDigit()
-                .foregroundStyle(Semantic.secondaryInk).lineLimit(1)
-                .help(team.state == .waiting && !team.waitReason.isEmpty ? team.waitReason
-                      : team.held > 0 ? "Given from the board; posted to the Team when its run ends, or now from the menu." : "")
-            Spacer(minLength: 8)
-            ChatTasksOpenInCode(name: team.name) { model?.open(team.id) }
+        let progress = ChatTaskProgress(tasks)
+        let consequence = ChatTasksConsequence(team: team, progress: progress)
+        return VStack(alignment: .leading, spacing: 6) {
+            ChatTasksProgressBar(progress: progress)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(progress.summary).font(.system(size: 11)).monospacedDigit()
+                        .foregroundStyle(Semantic.secondaryInk).lineLimit(1).help(progress.legend)
+                    Text(consequence.text).font(.system(size: 11))
+                        .foregroundStyle(consequence.tone ?? Semantic.secondaryInk).lineLimit(1)
+                        .help(consequence.help)
+                }
+                Spacer(minLength: 8)
+                ChatTasksOpenInCode(name: team.name) { model?.open(team.id) }
+            }
         }
     }
 }
@@ -1448,6 +1461,143 @@ private struct ChatTasksArchive: View {
 }
 
 // MARK: - Pieces shared by the board, a Team and the sheets
+
+/// How a Team's tasks stand, as the parts of one whole: finished, in hand,
+/// held up, and still waiting to be taken. This is the count behind the
+/// card's progress strip, in the board's own status words.
+struct ChatTaskProgress: Equatable {
+    var done = 0
+    var active = 0
+    var stuck = 0
+    var waiting = 0
+
+    init(_ tasks: [ChatTaskItem]) {
+        for task in tasks {
+            switch task.status {
+            case "completed": done += 1
+            case "in_progress": active += 1
+            case "blocked", "paused": stuck += 1
+            default: waiting += 1
+            }
+        }
+    }
+
+    var total: Int { done + active + stuck + waiting }
+
+    /// The parts that draw, in the order the work moves: done, in hand, held
+    /// up, waiting. The order is fixed so every card reads the same way.
+    var parts: [(count: Int, tone: Color)] {
+        [(done, ChatSharedPatchText.added), (active, Semantic.approvalManual),
+         (stuck, ChatSharedPatchText.removed), (waiting, Semantic.secondaryInk.opacity(0.28))]
+            .filter { $0.count > 0 }
+    }
+
+    /// "3 of 7 done · 1 waiting", then the held tasks the board has not sent.
+    var summary: String {
+        guard total > 0 else { return "No tasks yet" }
+        var words = ["\(done) of \(total) done"]
+        if active > 0 { words.append("\(active) in progress") }
+        if stuck > 0 { words.append("\(stuck) need\(stuck == 1 ? "s" : "") attention") }
+        if waiting > 0 { words.append("\(waiting) waiting") }
+        return words.joined(separator: " · ")
+    }
+
+    /// What each colour of the strip means, for the summary's tooltip.
+    var legend: String {
+        // Named parts rather than the drawn ones, so two equal counts still
+        // keep their own meanings.
+        [(done, "done"), (active, "in progress"), (stuck, "blocked or paused"), (waiting, "waiting")]
+            .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
+    }
+}
+
+/// The Team's progress as one thin strip: a segment per part, in the order
+/// the work moves (done, in hand, held up, waiting). An empty Team draws a
+/// quiet track, so every card keeps the same shape.
+private struct ChatTasksProgressBar: View {
+    var progress: ChatTaskProgress
+
+    var body: some View {
+        // Each part as a share of the row's width. The last part takes what
+        // is left, so rounding never leaves a gap or spills past the track.
+        let parts = progress.parts
+        let total = max(1, progress.total)
+        return GeometryReader { proxy in
+            let used = parts.dropLast().reduce(CGFloat(0)) { $0 + (proxy.size.width * CGFloat($1.count) / CGFloat(total)).rounded(.down) }
+            HStack(spacing: 0) {
+                ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
+                    Rectangle().fill(part.tone)
+                        .frame(width: index == parts.count - 1 ? max(0, proxy.size.width - used)
+                                                        : (proxy.size.width * CGFloat(part.count) / CGFloat(total)).rounded(.down))
+                }
+            }
+        }
+        .frame(height: 4)
+        .background(Semantic.secondaryInk.opacity(0.12))
+        .clipShape(Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(progress.summary)
+    }
+}
+
+/// "Needs you" on a card that waits on the user: the word in the approval
+/// blue, so it reads at a glance before the card is opened. It says only that
+/// the Team waits on the user; the chip beside it names the state.
+private struct ChatTasksNeedsYou: View {
+    var state: ChatTasksTeam.State
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "hand.raised.fill").font(.system(size: 8.5))
+            Text("Needs you").font(.system(size: 10.5, weight: .medium))
+        }
+        .foregroundStyle(state == .failed ? Semantic.approvalYolo : Semantic.approvalManual)
+        .lineLimit(1).fixedSize().padding(.horizontal, 7).frame(height: 18)
+        .background(Capsule().fill((state == .failed ? Semantic.approvalYolo : Semantic.approvalManual).opacity(0.14)))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(state == .failed ? "Needs you: this Team failed" : "Needs you")
+    }
+}
+
+/// What happens next for a Team, and whether the user has a part in it: the
+/// one line each card ends on. It leads with the state the user must act on,
+/// and otherwise says the Team is getting on with it, how long ago it moved,
+/// and what it still holds. `tone` is nil for a line that needs no emphasis.
+private struct ChatTasksConsequence {
+    var team: ChatTasksTeam
+    var progress: ChatTaskProgress
+
+    /// Tasks given from the board and not yet posted.
+    private var held: String { team.held > 0 ? " · \(team.held) to send" : "" }
+
+    var text: String {
+        switch team.state {
+        case .needsApproval:
+            return "Waiting for your approval" + held
+        case .failed:
+            return "Stopped. Open it to see why" + held
+        case .working:
+            return "Nothing needed from you · \(progress.active) in hand" + held
+        case .waiting:
+            return team.waitReason.isEmpty ? "Starts when a slot frees" : "Queued: " + team.waitReason
+        case .idle:
+            if progress.total == 0 || progress.done == progress.total { return "Nothing needed from you" }
+            return "Ready for its next task · nothing needed from you"
+        }
+    }
+
+    /// The help that qualifies the line: why a queued Team waits, or where a
+    /// held task goes.
+    var help: String {
+        if team.state == .waiting, !team.waitReason.isEmpty { return team.waitReason }
+        if team.held > 0 { return "Given from the board; posted to the Team when its run ends, or now from the menu." }
+        return "Last moved " + ChatRailTime.short(team.updated) + " ago"
+    }
+
+    /// Red for a Team that stopped on an error, so it is the one line on the
+    /// board that reads as urgent; the rest stay quiet.
+    var tone: Color? { team.state == .failed ? Semantic.approvalYolo : nil }
+}
 
 /// A Team's marks as the composer's roster chip draws them: one plate per
 /// seat in roster order, a seat's ring in its accent while it works.

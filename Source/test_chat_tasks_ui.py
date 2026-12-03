@@ -89,6 +89,30 @@ class TasksViewDesignTests(unittest.TestCase):
             self.assertIn(".accessibilityLabel(", between(self.board, struct, "\n}\n"), struct)
         self.assertIn('.accessibilityHint("Drop an Inbox task here to give it to this Team.")', self.board)
 
+    def test_each_card_ends_with_a_progress_strip_and_a_consequence(self):
+        """A card reports the shape of its work and what happens next, as a
+        status page does: one strip in a fixed order, then one line that says
+        whether the user has a part."""
+        progress = between(self.board, "struct ChatTaskProgress: Equatable {", "\n}\n")
+        # Done, in hand, held up, waiting: the order every card reads in.
+        self.assertIn('[(done, ChatSharedPatchText.added), (active, Semantic.approvalManual),\n         (stuck, ChatSharedPatchText.removed), (waiting, Semantic.secondaryInk.opacity(0.28))]',
+                      progress)
+        self.assertNotIn(".sorted", progress, "the strip must not reorder its parts")
+        for counted in ('case "completed": done += 1', 'case "in_progress": active += 1', 'case "blocked", "paused": stuck += 1'):
+            self.assertIn(counted, progress)
+        # Every Team state has a line of its own, and none falls through.
+        consequence = between(self.board, "private struct ChatTasksConsequence {", "\n}\n")
+        for state in ("case .needsApproval:", "case .failed:", "case .working:", "case .waiting:", "case .idle:"):
+            self.assertIn(state, consequence)
+        self.assertIn('"Nothing needed from you', consequence)
+        # A card that waits on the user is marked before it is opened.
+        self.assertIn("if team.needsUser {", between(self.board, "private struct ChatTasksTeamCard: View {", "\n}\n"))
+        self.assertIn("state == .needsApproval || state == .failed", between(self.board, "var needsUser: Bool {", "\n    }"))
+        # What the footer said before the strip, it still says.
+        self.assertIn("Starts when a slot frees", consequence)
+        self.assertIn("to send", consequence)
+        self.assertIn("ChatRailTime.short(team.updated)", consequence)
+
 
 class TasksWiringTests(unittest.TestCase):
     """Every control sends the Host's command (PLAN 15.3) through the model."""
