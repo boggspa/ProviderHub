@@ -225,7 +225,8 @@ struct ChatWorkspaceRail: View {
                     }
                 }.padding(.horizontal, 6).padding(.bottom, 8)
             }
-            HStack { ChatSettingsMenu(model: model); Spacer() }.padding(.horizontal, 14).padding(.vertical, 12)
+            Divider()
+            HStack { ChatSettingsMenu(model: model) }.padding(.horizontal, 6).padding(.vertical, 8)
         }
         .onAppear { if searchRequest != nil { searching = true } }
         .onChange(of: searchRequest) { _, request in if request != nil { searching = true; searchFocused = true } }

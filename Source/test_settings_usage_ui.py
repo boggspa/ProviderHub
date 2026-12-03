@@ -1,0 +1,220 @@
+"""Tests for the unified Settings sidebar/main pane and Model Usage view."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SOURCE = Path(__file__).parent
+
+
+class SettingsSidebarStructureTests(unittest.TestCase):
+    def test_chat_settings_replaces_popover_menu_and_modal_sheets(self):
+        settings = (SOURCE / "ChatSettings.swift").read_text()
+        menu = settings.split("struct ChatSettingsMenu: View {", 1)[1].split("struct ChatGeneralSettingsView: View {", 1)[0]
+        self.assertIn("@Environment(\\.chatOpenSettings) private var openSettings", menu)
+        self.assertIn("openSettings?(nil)", menu)
+        self.assertNotIn(".sheet(isPresented:", menu)
+        self.assertNotIn("Menu {", menu)
+        # Existing chat notification setting remains in ChatSettings.swift.
+        self.assertIn('Toggle("Notify when a chat finishes or needs you", isOn: $notifications)', settings)
+        self.assertIn('Toggle("Allow web search"', settings)
+
+    def test_settings_workspace_embeds_all_sections_inline(self):
+        workspace = (SOURCE / "HubSettingsView.swift").read_text()
+        for expected in (
+            "ChatGeneralSettingsView(model: chatModel)",
+            "ChatAppearanceSettingsView(chatModel: chatModel)",
+            "ChatHueSettings(embedded: true)",
+            "ChatCapabilitiesSettings(model: chatModel, embedded: true)",
+            "ChatDevicesSettings(model: chatModel, embedded: true)",
+            "HubModelUsageView(",
+            "HubDesktopAppsSettingsView(model: bridgeModel)",
+            "HubGatewaySettingsView(model: bridgeModel)",
+        ):
+            self.assertIn(expected, workspace)
+        self.assertNotIn(".sheet(isPresented:", workspace)
+
+    def test_compact_shell_uses_unified_settings_workspace(self):
+        shell = (SOURCE / "CompactShell.swift").read_text()
+        self.assertIn("HubSettingsWorkspace(", shell)
+        self.assertIn("struct HubDesktopAppsSettingsView: View", shell)
+        self.assertIn("struct HubGatewaySettingsView: View", shell)
+
+    def test_chat_window_hosts_settings_workspace_overlay(self):
+        window = (SOURCE / "ChatWindow.swift").read_text()
+        self.assertIn("HubSettingsWorkspace(", window)
+        self.assertIn(".environment(\\.chatOpenSettings,", window)
+
+    def test_model_usage_view_observes_store_and_renders_tally_and_quotas(self):
+        usage_view = (SOURCE / "HubModelUsageView.swift").read_text()
+        self.assertIn("@StateObject private var usage = HubModelUsageStore()", usage_view)
+        self.assertIn("await usage.observe(root: hubRoot)", usage_view)
+        self.assertIn("Usage by provider & model", usage_view)
+        self.assertIn("Plan Limits & Quotas", usage_view)
+        self.assertIn("Token / cost total", usage_view)
+        self.assertIn("estimated, not billed", usage_view)
+
+    def test_build_script_compiles_settings_and_usage_views(self):
+        build = (SOURCE / "build.sh").read_text()
+        sources = build.split("SWIFT_SOURCES=(", 1)[1].split("\n)", 1)[0]
+        self.assertIn('"$SOURCE_DIR/HubSettingsView.swift"', sources)
+        self.assertIn('"$SOURCE_DIR/HubModelUsageView.swift"', sources)
+
+
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "Swift tests require macOS")
+class SettingsAndUsageSwiftLogicTests(unittest.TestCase):
+    def test_usage_formatting_grouping_and_settings_section_routing(self):
+        stubs = r'''
+import AppKit
+import SwiftUI
+
+let hubVersion = "0.5.75"
+enum Chroma {
+    static let one = Color.blue; static let two = Color.purple; static let three = Color.cyan
+    static let claude = Color.orange; static let codex = Color.indigo; static let vibe = Color.orange
+    static let antigravity = Color.blue; static let ok = Color.green; static let warn = Color.yellow; static let bad = Color.red
+}
+struct ProviderPresentation: Decodable {
+    var runtimeProvider: String = ""
+    var displayProvider: String = ""
+    var hueKey: String = ""
+    var accent: String = "#888888"
+    var shortCode: String = ""
+    var color: Color { .blue }
+}
+struct ProviderDefinition: Identifiable {
+    var id: String
+    var presentation: ProviderPresentation
+}
+struct ChatRoute {
+    var connectionID: String
+    var presentation: ProviderPresentation?
+}
+struct ProviderMark: View { var presentation: ProviderPresentation; var size: CGFloat = 14; var body: some View { EmptyView() } }
+struct ChatHoverFill: ViewModifier { func body(content: Content) -> some View { content } }
+final class HubWindowTabs: ObservableObject {}
+struct HubModeSwitchBand: View { let tabs: HubWindowTabs; var body: some View { EmptyView() } }
+@MainActor final class ChatModel: ObservableObject {
+    var models: [ChatRoute] = []
+    func refreshPlugins() {}
+    func refreshDevices() {}
+}
+@MainActor final class BridgeModel: ObservableObject {
+    let root = URL(fileURLWithPath: "/tmp")
+    var providerDefinitions: [ProviderDefinition] = []
+    var changed = false
+    var busy = false
+    var settingsSaveBlocker: String? = nil
+    func saveFromUI() async {}
+}
+struct ChatGeneralSettingsView: View { var model: ChatModel; var body: some View { EmptyView() } }
+struct ChatAppearanceSettingsView: View { var chatModel: ChatModel?; var body: some View { EmptyView() } }
+struct ChatHueSettings: View { var embedded: Bool = false; var body: some View { EmptyView() } }
+struct ChatCapabilitiesSettings: View { var model: ChatModel; var embedded: Bool = false; var body: some View { EmptyView() } }
+struct ChatDevicesSettings: View { var model: ChatModel; var embedded: Bool = false; var body: some View { EmptyView() } }
+struct HubDesktopAppsSettingsView: View { var model: BridgeModel; var body: some View { EmptyView() } }
+struct HubGatewaySettingsView: View { var model: BridgeModel; var body: some View { EmptyView() } }
+actor HubModelUsageReader {
+    static let shared = HubModelUsageReader()
+    func snapshot(root: URL) async -> HubModelUsageSnapshot { HubModelUsageSnapshot() }
+}
+'''
+        driver = r'''
+import Foundation
+
+@main struct SettingsUsageChecks {
+    static func main() {
+        // Formatting checks
+        precondition(HubModelUsageFormatting.tokens(0) == "—", "zero tokens")
+        precondition(HubModelUsageFormatting.tokens(556_000_000, suffix: "tok") == "556M tok", "millions")
+        precondition(HubModelUsageFormatting.tokens(3_310_000_000, suffix: "tok") == "3.31B tok", "billions")
+        precondition(HubModelUsageFormatting.tokens(42_500, suffix: "tok") == "42.5K tok", "thousands")
+        precondition(HubModelUsageFormatting.cost(nil) == "—", "nil cost")
+        precondition(HubModelUsageFormatting.cost(0) == "—", "zero cost")
+        precondition(HubModelUsageFormatting.cost(1825.69) == "~$1,825.69", "formatted cost")
+
+        // Table grouping, sorting, grand totals & filtering
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let p1 = HubModelUsagePoint(
+            at: now.addingTimeInterval(-600),
+            providerID: "claude",
+            model: "claude-opus-5-5",
+            tokens: HubModelUsageTokens(input: 1_000_000, output: 200_000),
+            requests: 4,
+            estimatedUSD: 12.50,
+            pricedTokens: 1_200_000
+        )
+        let p2 = HubModelUsagePoint(
+            at: now.addingTimeInterval(-3 * 86_400),
+            providerID: "codex",
+            model: "gpt-6.2-sol",
+            tokens: HubModelUsageTokens(input: 5_000_000, output: 1_000_000),
+            requests: 10,
+            estimatedUSD: 45.00,
+            pricedTokens: 6_000_000
+        )
+        let p3 = HubModelUsagePoint(
+            at: now.addingTimeInterval(-20 * 86_400),
+            providerID: "codex",
+            model: "gpt-6.1-terra",
+            tokens: HubModelUsageTokens(input: 500_000, output: 100_000),
+            requests: 2,
+            estimatedUSD: nil,
+            pricedTokens: 0
+        )
+        let snapshot = HubModelUsageSnapshot(points: [p1, p2, p3], quotas: [], source: "Test", now: now)
+        let table = HubModelUsageTableData.build(rows: snapshot.rows, filter: "") { id in
+            id == "claude" ? "Claude" : "Codex"
+        }
+        precondition(table.groups.count == 2, "two providers")
+        precondition(table.groups[0].providerID == "codex", "highest 90d provider first")
+        precondition(table.groups[0].rows.map(\.model) == ["gpt-6.2-sol", "gpt-6.1-terra"], "models sorted desc")
+        precondition(table.totalRequests90d == 16, "90d requests sum")
+        precondition(abs((table.grandTotals[.quarter]?.estimatedUSD ?? 0) - 57.50) < 0.001, "90d cost sum")
+        precondition(abs(table.unpricedTokens90d - 600_000) < 1, "unpriced tokens tracked")
+        precondition(table.grandTotals[.hour]?.requests == 4, "1h window only includes recent point")
+
+        let filtered = HubModelUsageTableData.build(rows: snapshot.rows, filter: "terra") { $0 }
+        precondition(filtered.groups.count == 1 && filtered.groups[0].rows.count == 1, "search filter narrows models")
+
+        // Settings sidebar routing
+        let fullSections = HubSettingsSection.available(hasChat: true, hasBridge: true)
+        precondition(fullSections.contains(.general) && fullSections.contains(.modelUsage) && fullSections.contains(.plugins) && fullSections.contains(.devices) && fullSections.contains(.colours) && fullSections.contains(.desktopApps) && fullSections.contains(.gateway), "all sections available in combined mode")
+        let hubOnly = HubSettingsSection.available(hasChat: false, hasBridge: true)
+        precondition(!hubOnly.contains(.plugins) && !hubOnly.contains(.devices) && hubOnly.contains(.modelUsage) && hubOnly.contains(.appearance) && hubOnly.contains(.desktopApps) && hubOnly.contains(.gateway), "hub-only sections")
+        precondition(HubSettingsSection.defaultSection(hasChat: true, hasBridge: true) == .general, "chat default")
+        precondition(HubSettingsSection.defaultSection(hasChat: false, hasBridge: true) == .modelUsage, "providers default")
+        precondition(HubSettingsSection.modelUsage.usesWideCanvas && !HubSettingsSection.general.usesWideCanvas, "wide canvas for usage")
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "Stubs.swift").write_text(stubs)
+            (tmp / "Driver.swift").write_text(driver)
+            binary = tmp / "settings_usage_checks"
+            cmd = [
+                "xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
+                "-target", "arm64-apple-macosx14.0",
+                "-framework", "AppKit", "-framework", "SwiftUI",
+                str(SOURCE / "HubTheme.swift"),
+                str(SOURCE / "ChatHues.swift"),
+                str(SOURCE / "HubGlass.swift"),
+                str(SOURCE / "HubModelUsage.swift"),
+                str(SOURCE / "HubModelUsageView.swift"),
+                str(SOURCE / "HubSettingsView.swift"),
+                str(tmp / "Stubs.swift"),
+                str(tmp / "Driver.swift"),
+                "-o", str(binary),
+            ]
+            compile = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(compile.returncode, 0, f"swiftc failed:\n{compile.stderr}")
+            run = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, f"binary failed:\n{run.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

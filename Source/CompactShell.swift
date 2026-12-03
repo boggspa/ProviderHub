@@ -128,6 +128,7 @@ struct CompactShell: View {
     @State private var search = ""
     @State private var showAudit = false
     @State private var tabBeforeSettings: ShellTab = .provider("mistral")
+    @State private var settingsSection: HubSettingsSection = .modelUsage
     @Namespace private var rail
     @Environment(\.hubWindow) private var hubWindow
 
@@ -145,7 +146,14 @@ struct CompactShell: View {
             // title row, at the left. The rail is too narrow to hold it.
             if let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
             if tab == .settings {
-                SettingsPage(model: model)
+                HubSettingsWorkspace(
+                    chatModel: nil,
+                    bridgeModel: model,
+                    tabs: nil,
+                    backLabel: "Back to Providers",
+                    section: $settingsSection,
+                    onClose: { tab = tabBeforeSettings }
+                )
             } else {
                 HStack(spacing: 0) {
                     railView.hubGlassPane(.sidebar).frame(width: railOpen ? 176 : 52)
@@ -1126,62 +1134,67 @@ private struct WindowStyleToggle: View {
     }
 }
 
-// MARK: - Settings page (the cog)
+// MARK: - Settings sections (Desktop Apps & Gateway)
 
-/// Every desktop-app preference and the gateway settings, on their own page
-/// so the app tabs stay about the catalogue and launching.
-private struct SettingsPage: View {
+/// Desktop app preferences shared by the unified Settings workspace.
+struct HubDesktopAppsSettingsView: View {
     @ObservedObject var model: BridgeModel
     var body: some View {
-        ScrollView {
-            HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 6) {
-                    PaneHeader(presentation: model.providerDefinitions.first { $0.id == "claude" }?.presentation, title: "Claude Desktop", subtitle: "profile preferences", accent: Chroma.claude, state: nil)
-                    SectionLabel(text: "Claude Code")
-                    option("Teach Claude Code the catalogue ids", "A modelPicker row per catalogue model with behavesAs on its tier, written while the profile is active.", $model.settings.claude_code_settings, Chroma.claude)
-                    option("Enable Ultracode workflows", "Adds enableWorkflows while the profile is active; Fable, Opus and Sonnet tiers only.", $model.settings.claude_workflows, Chroma.claude)
-                    SectionLabel(text: "Permissions")
-                    option("Auto mode", "Claude chooses its approval reviewer internally.", $model.settings.auto_mode, Chroma.claude)
-                    SectionLabel(text: "Features")
-                    option("Dictation", nil, $model.settings.claude_features.dictation, Chroma.claude)
-                    option("Built-in browser", nil, $model.settings.claude_features.builtin_browser, Chroma.claude)
-                    option("Claude in Chrome", nil, $model.settings.claude_features.claude_in_chrome, Chroma.claude)
-                    option("Scheduled tasks", nil, $model.settings.claude_features.scheduled_tasks, Chroma.claude)
-                    option("Cowork tab", "Features apply at the next Claude launch.", $model.settings.claude_features.cowork_tab, Chroma.claude)
-                    Spacer().frame(height: 10)
-                    PaneHeader(presentation: model.providerDefinitions.first { $0.id == "mistral" }?.presentation, title: "Vibe Desktop", subtitle: "app preferences", accent: Chroma.vibe, state: nil)
-                    SectionLabel(text: "Appearance")
-                    option("Provider accent colours and logos", "Launches Vibe through the DevTools-pipe helper that paints provider logos in its model picker and accents its tool steps. Unsupported by Mistral.", $model.settings.vibe_accent, Chroma.vibe)
-                    Spacer().frame(height: 10)
-                    PaneHeader(presentation: model.providerDefinitions.first { $0.id == "antigravity" }?.presentation, title: "Antigravity", subtitle: "app preferences", accent: Chroma.antigravity, state: nil)
-                    SectionLabel(text: "Appearance")
-                    option("Provider accent colours and logos", "Shows provider logos and colours in the model picker, composer and tool groups.", $model.settings.antigravity_accent, Chroma.antigravity)
-                }.frame(maxWidth: .infinity, alignment: .topLeading)
-                VStack(alignment: .leading, spacing: 6) {
-                    PaneHeader(presentation: model.providerDefinitions.first { $0.id == "codex" }?.presentation, title: "Codex / ChatGPT", subtitle: "app preferences", accent: Chroma.codex, state: nil)
-                    CodexDiskRootProjectsWarning(model: model)
-                    SectionLabel(text: "Native ChatGPT capabilities")
-                    option("Use native ChatGPT capabilities", "Keeps ChatGPT sign-in and enables native Voice and image controls. Availability and OpenAI account limits still apply. Save, then launch.", $model.settings.codex_chatgpt_account, Chroma.codex)
-                    CodexNativeCapabilitiesStatus(model: model)
-                    SectionLabel(text: "Appearance")
-                    option("Provider accent colours", "Launches through the DevTools-pipe helper that tints the power slider per model. Unsupported by OpenAI.", $model.settings.codex_accent_slider, Chroma.codex)
-                    option("Recent-thread quick composer", "Floating prompt popover for recent local chats; same helper.", $model.settings.codex_quick_composer, Chroma.codex)
-                    option("Hide the ChatGPT usage banner", model.settings.codex_accent_slider ? "Native mode keeps account and unknown usage notices visible." : "Needs provider accent colours.", $model.settings.codex_hide_usage_banner, Chroma.codex, disabled: !model.settings.codex_accent_slider)
-                    option("Keep sending when usage runs out", model.settings.codex_accent_slider ? "Provider text can continue; native Voice and images retain OpenAI limits." : "Needs provider accent colours.", $model.settings.codex_unlock_composer, Chroma.codex, disabled: !model.settings.codex_accent_slider)
-                    SectionLabel(text: "Tools and goals")
-                    option("Patch-based file editing", "Supported edits appear in Review and Undo.", $model.settings.codex_apply_patch_all, Chroma.codex)
-                    option("Allow goal token budgets", "Off removes token_budget from create_goal and update_goal.", $model.settings.codex_goal_budget, Chroma.codex)
-                    SectionLabel(text: "Gateway")
-                    option("Stop the gateway when both apps close", "The menu bar app stays available.", $model.settings.auto_stop, Chroma.one)
-                    HStack { Text("Port").foregroundStyle(.secondary)
-                        TextField("", value: $model.settings.port, format: .number.grouping(.never)).textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 80)
-                        Spacer() }
-                    Text("Changing shared settings while a desktop app is live requires quitting both apps first.").font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
-                    SectionLabel(text: "Hub")
-                    HStack { Text("Appearance").foregroundStyle(.secondary); Spacer(); AppearanceToggle() }
-                    HStack { Text("Window style").foregroundStyle(.secondary); Spacer(); WindowStyleToggle() }
-                }.frame(maxWidth: .infinity, alignment: .topLeading)
-            }.padding(14)
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                PaneHeader(presentation: model.providerDefinitions.first { $0.id == "claude" }?.presentation, title: "Claude Desktop", subtitle: "profile preferences", accent: Chroma.claude, state: nil)
+                SectionLabel(text: "Claude Code")
+                option("Teach Claude Code the catalogue ids", "A modelPicker row per catalogue model with behavesAs on its tier, written while the profile is active.", $model.settings.claude_code_settings, Chroma.claude)
+                option("Enable Ultracode workflows", "Adds enableWorkflows while the profile is active; Fable, Opus and Sonnet tiers only.", $model.settings.claude_workflows, Chroma.claude)
+                SectionLabel(text: "Permissions")
+                option("Auto mode", "Claude chooses its approval reviewer internally.", $model.settings.auto_mode, Chroma.claude)
+                SectionLabel(text: "Features")
+                option("Dictation", nil, $model.settings.claude_features.dictation, Chroma.claude)
+                option("Built-in browser", nil, $model.settings.claude_features.builtin_browser, Chroma.claude)
+                option("Claude in Chrome", nil, $model.settings.claude_features.claude_in_chrome, Chroma.claude)
+                option("Scheduled tasks", nil, $model.settings.claude_features.scheduled_tasks, Chroma.claude)
+                option("Cowork tab", "Features apply at the next Claude launch.", $model.settings.claude_features.cowork_tab, Chroma.claude)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+
+            VStack(alignment: .leading, spacing: 6) {
+                PaneHeader(presentation: model.providerDefinitions.first { $0.id == "codex" }?.presentation, title: "Codex / ChatGPT", subtitle: "app preferences", accent: Chroma.codex, state: nil)
+                CodexDiskRootProjectsWarning(model: model)
+                SectionLabel(text: "Native ChatGPT capabilities")
+                option("Use native ChatGPT capabilities", "Keeps ChatGPT sign-in and enables native Voice and image controls. Availability and OpenAI account limits still apply. Save, then launch.", $model.settings.codex_chatgpt_account, Chroma.codex)
+                CodexNativeCapabilitiesStatus(model: model)
+                SectionLabel(text: "Appearance")
+                option("Provider accent colours", "Launches through the DevTools-pipe helper that tints the power slider per model. Unsupported by OpenAI.", $model.settings.codex_accent_slider, Chroma.codex)
+                option("Recent-thread quick composer", "Floating prompt popover for recent local chats; same helper.", $model.settings.codex_quick_composer, Chroma.codex)
+                option("Hide the ChatGPT usage banner", model.settings.codex_accent_slider ? "Native mode keeps account and unknown usage notices visible." : "Needs provider accent colours.", $model.settings.codex_hide_usage_banner, Chroma.codex, disabled: !model.settings.codex_accent_slider)
+                option("Keep sending when usage runs out", model.settings.codex_accent_slider ? "Provider text can continue; native Voice and images retain OpenAI limits." : "Needs provider accent colours.", $model.settings.codex_unlock_composer, Chroma.codex, disabled: !model.settings.codex_accent_slider)
+                SectionLabel(text: "Tools and goals")
+                option("Patch-based file editing", "Supported edits appear in Review and Undo.", $model.settings.codex_apply_patch_all, Chroma.codex)
+                option("Allow goal token budgets", "Off removes token_budget from create_goal and update_goal.", $model.settings.codex_goal_budget, Chroma.codex)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+
+            VStack(alignment: .leading, spacing: 6) {
+                PaneHeader(presentation: model.providerDefinitions.first { $0.id == "mistral" }?.presentation, title: "Vibe Desktop", subtitle: "app preferences", accent: Chroma.vibe, state: nil)
+                SectionLabel(text: "Appearance")
+                option("Provider accent colours and logos", "Launches Vibe through the DevTools-pipe helper that paints provider logos in its model picker and accents its tool steps. Unsupported by Mistral.", $model.settings.vibe_accent, Chroma.vibe)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+
+            VStack(alignment: .leading, spacing: 6) {
+                PaneHeader(presentation: model.providerDefinitions.first { $0.id == "antigravity" }?.presentation, title: "Antigravity", subtitle: "app preferences", accent: Chroma.antigravity, state: nil)
+                SectionLabel(text: "Appearance")
+                option("Provider accent colours and logos", "Shows provider logos and colours in the model picker, composer and tool groups.", $model.settings.antigravity_accent, Chroma.antigravity)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
         }
     }
     private func option(_ title: String, _ detail: String?, _ binding: Binding<Bool>, _ accent: Color, disabled: Bool = false) -> some View {
@@ -1189,6 +1202,33 @@ private struct SettingsPage: View {
             OptionRow(title: title, isOn: binding, disabled: disabled, accent: accent)
             if let detail { Text(detail).font(.system(size: 10)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true) }
         }.padding(.vertical, 2)
+    }
+}
+
+/// Shared gateway preferences inside the unified Settings workspace.
+struct HubGatewaySettingsView: View {
+    @ObservedObject var model: BridgeModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionLabel(text: "Gateway")
+                VStack(alignment: .leading, spacing: 2) {
+                    OptionRow(title: "Stop the gateway when both apps close", isOn: $model.settings.auto_stop, disabled: false, accent: Chroma.one)
+                    Text("The menu bar app stays available.").font(.system(size: 10)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+                }.padding(.vertical, 2)
+                HStack {
+                    Text("Port").foregroundStyle(.secondary)
+                    TextField("", value: $model.settings.port, format: .number.grouping(.never))
+                        .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 80)
+                    Spacer()
+                }
+                Text("Changing shared settings while a desktop app is live requires quitting both apps first.")
+                    .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+        }
     }
 }
 

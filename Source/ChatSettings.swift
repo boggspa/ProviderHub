@@ -3,78 +3,226 @@ import SwiftUI
 
 struct ChatSettingsMenu: View {
     @ObservedObject var model: ChatModel
+    @Environment(\.chatOpenSettings) private var openSettings
+
+    var body: some View {
+        Button {
+            openSettings?(nil)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13))
+                    .foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    .frame(width: 15)
+                Text("Settings")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(HubTheme.Semantic.ink)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .modifier(ChatHoverFill())
+        .help("Open Settings (General, Appearance, Colours, Model Usage, Plugins, Devices)")
+        .accessibilityLabel("Chat settings")
+    }
+}
+
+struct ChatGeneralSettingsView: View {
+    @ObservedObject var model: ChatModel
+    @AppStorage(ChatNotifications.defaultsKey) private var notifications = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Web search").font(.system(size: 13, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+                Toggle("Allow web search", isOn: Binding(get: { model.webSearchEnabled }, set: { model.setWebSearchEnabled($0) }))
+                Text("Allow agents to use their provider’s native web search. Applies to the next model request, including helpers and Side Chats.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if model.webSearchEnabled, let route = model.selectedRoute, route.supportsWebSearch != true {
+                    Text("Native search unavailable for this model")
+                        .font(.caption).foregroundStyle(HubTheme.Semantic.contextWarn)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Notifications").font(.system(size: 13, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+                Toggle("Notify when a chat finishes or needs you", isOn: $notifications)
+                Text("A notification when a chat finishes, fails, or waits for approval or an answer while you are looking elsewhere.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+        }
+    }
+}
+
+struct ChatAppearanceSettingsView: View {
+    var chatModel: ChatModel?
     @AppStorage(HubTheme.Appearance.defaultsKey) private var appearance = HubTheme.Appearance.Mode.system
     @AppStorage(HubTheme.WindowStyle.defaultsKey) private var surface = HubTheme.WindowStyle.Mode.glass
     @AppStorage("chatMonospacedText") private var monospaced = false
     @AppStorage("chatFontChoice") private var fontChoice = ""
     @AppStorage("chatCustomFontName") private var customFontName = ""
     @AppStorage("chatTextSize") private var textSize = 13.0
-    @AppStorage(ChatNotifications.defaultsKey) private var notifications = true
     @Environment(\.chatHues) private var hues
-    @State private var showPlugins = false
-    @State private var showDevices = false
-    @State private var showColours = false
+    @Environment(\.chatOpenSettings) private var openSettings
+
     var body: some View {
-        Menu {
-            Toggle("Allow web search", isOn: Binding(get: { model.webSearchEnabled }, set: { model.setWebSearchEnabled($0) }))
-                .help("Allow agents to use their provider’s native web search. Applies to the next model request, including helpers and Side Chats.")
-            if model.webSearchEnabled, let route = model.selectedRoute, route.supportsWebSearch != true {
-                Text("Native search unavailable for this model").font(.caption)
-            }
-            Toggle("Notify when a chat finishes or needs you", isOn: $notifications)
-                .help("A notification when a chat finishes, fails, or waits for approval or an answer while you are looking elsewhere.")
-            Divider()
-            Button("Plugins…") { showPlugins = true; model.refreshPlugins() }
-            Button("Devices…") { showDevices = true; model.refreshDevices() }
-            Divider()
-            Menu("Theme") {
-                ForEach(HubTheme.Appearance.Mode.allCases, id: \.self) { mode in
-                    Button { appearance = mode; HubTheme.Appearance.apply() } label: {
-                        if appearance == mode { Label(mode.title, systemImage: "checkmark") } else { Text(mode.title) }
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Theme & Window").font(.system(size: 13, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Theme").font(.system(size: 12.5, weight: .medium))
+                        Text("Follow macOS or pin Light or Dark.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("Theme", selection: Binding(
+                        get: { appearance },
+                        set: { appearance = $0; HubTheme.Appearance.apply() }
+                    )) {
+                        ForEach(HubTheme.Appearance.Mode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 210)
+                }
+
+                Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Window surface").font(.system(size: 12.5, weight: .medium))
+                        Text("Glass translucency or opaque macOS window chrome.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Picker("Window", selection: Binding(
+                        get: { surface },
+                        set: { surface = $0; chatModel?.onSurfaceChange?(); (NSApp.delegate as? AppDelegate)?.applyWindowStyle() }
+                    )) {
+                        ForEach(HubTheme.WindowStyle.Mode.allCases, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                }
+
+                if chatModel != nil {
+                    Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Custom Colours").font(.system(size: 12.5, weight: .medium))
+                            Text(hues.isDefault ? "Using default Light and Dark palette." : "Custom surface hues active.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Customize Colours…") {
+                            openSettings?(.colours)
+                        }
                     }
                 }
-                Divider()
-                Button { showColours = true } label: {
-                    if hues.isDefault { Text("Custom Colours…") } else { Label("Custom Colours…", systemImage: "checkmark") }
-                }
             }
-            Menu("Window") {
-                ForEach(HubTheme.WindowStyle.Mode.allCases, id: \.self) { mode in
-                    Button { surface = mode; model.onSurfaceChange?() } label: {
-                        if surface == mode { Label(mode.title, systemImage: "checkmark") } else { Text(mode.title) }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+
+            if chatModel != nil {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Typography").font(.system(size: 13, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Font").font(.system(size: 12.5, weight: .medium))
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], spacing: 8) {
+                            ForEach(ChatFonts.choices) { choice in
+                                let on = selectedFont == choice.id
+                                Button {
+                                    ChatFontPanelController.shared.dismiss()
+                                    fontChoice = choice.id
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text(choice.title)
+                                            .font(.system(size: 12, weight: on ? .semibold : .regular))
+                                            .foregroundStyle(HubTheme.Semantic.ink)
+                                        Spacer(minLength: 0)
+                                        if on {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(HubTheme.Semantic.accentOnSurface)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                                        .fill(on ? HubTheme.Semantic.selection : HubTheme.Semantic.raisedSurface))
+                                    .overlay(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                                        .strokeBorder(on ? HubTheme.Semantic.composerRim : HubTheme.Semantic.hairline, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            let customOn = selectedFont == "custom"
+                            Button {
+                                ChatFontPanelController.shared.show(selection: selectedFont, customName: customFontName, size: textSize)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(customFontTitle)
+                                        .font(.system(size: 12, weight: customOn ? .semibold : .regular))
+                                        .foregroundStyle(HubTheme.Semantic.ink)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                    if customOn {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(HubTheme.Semantic.accentOnSurface)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                                    .fill(customOn ? HubTheme.Semantic.selection : HubTheme.Semantic.raisedSurface))
+                                .overlay(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                                    .strokeBorder(customOn ? HubTheme.Semantic.composerRim : HubTheme.Semantic.hairline, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Text size").font(.system(size: 12.5, weight: .medium))
+                            Text("Base reading size before per-window zoom.").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Picker("Text size", selection: $textSize) {
+                            Text("Small").tag(12.0)
+                            Text("Default").tag(13.0)
+                            Text("Large").tag(15.0)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 210)
                     }
                 }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .hubCard(cornerRadius: HubTheme.Radius.panel)
             }
-            Divider()
-            Menu("Font") {
-                ForEach(ChatFonts.choices) { choice in
-                    Button { ChatFontPanelController.shared.dismiss(); fontChoice = choice.id } label: {
-                        if selectedFont == choice.id { Label(choice.title, systemImage: "checkmark") }
-                        else { Text(choice.title) }
-                    }
-                }
-                Divider()
-                Button {
-                    ChatFontPanelController.shared.show(selection: selectedFont, customName: customFontName, size: textSize)
-                } label: {
-                    if selectedFont == "custom" { Label(customFontTitle, systemImage: "checkmark") }
-                    else { Text("Custom…") }
-                }
-            }
-            Menu("Text size") {
-                ForEach([12.0, 13.0, 15.0], id: \.self) { size in
-                    Button { textSize = size } label: {
-                        let name = size == 12 ? "Small" : size == 13 ? "Default" : "Large"
-                        if textSize == size { Label(name, systemImage: "checkmark") } else { Text(name) }
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: "gearshape").font(.system(size: 13)).foregroundStyle(.secondary)
-        }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Chat settings")
-            .sheet(isPresented: $showPlugins) { ChatCapabilitiesSettings(model: model) }
-            .sheet(isPresented: $showDevices) { ChatDevicesSettings(model: model) }
-            .sheet(isPresented: $showColours) { ChatHueSettings() }
+        }
     }
     private var selectedFont: String { ChatFonts.selection(fontChoice, legacyMonospaced: monospaced) }
     private var customFontTitle: String {

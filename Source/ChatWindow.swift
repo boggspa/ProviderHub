@@ -47,6 +47,8 @@ struct ChatWindow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropTargeted = false
     @State private var railSearchRequest: UUID?
+    @State private var settingsOpen = false
+    @State private var settingsSection: HubSettingsSection = .general
     @StateObject private var workspace = ChatWorkspaceController()
     /// The usage history the New Thread room's elements draw, read from
     /// Limit Counter's archive and the Hub's own ledger.
@@ -73,44 +75,62 @@ struct ChatWindow: View {
             GeometryReader { proxy in
                 let panes = ChatPaneSizing.layout(window: proxy.size.width, railPreferred: railPreferred,
                     inspectorVisible: model.inspectorVisible, rail: railWidth, inspector: inspectorWidth)
-                HStack(spacing: 0) {
-                    if panes.rail > 0 {
-                        VStack(spacing: 0) {
-                            // The window's Providers | Code switch heads the rail,
-                            // where the Providers half keeps it too.
-                            if let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
-                            ChatWorkspaceRail(model: model)
+                ZStack {
+                    HStack(spacing: 0) {
+                        if panes.rail > 0 {
+                            VStack(spacing: 0) {
+                                // The window's Providers | Code switch heads the rail,
+                                // where the Providers half keeps it too.
+                                if let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
+                                ChatWorkspaceRail(model: model)
+                            }
+                            .hubGlassPane(.sidebar).frame(width: panes.rail)
+                                .environment(\.chatPaneOpener, ChatPaneOpener(openChats: workspace.chatIDs, split: workspace.layout.panes.count > 1) { chat, below in
+                                    workspace.open(chat: chat, edge: below ? .bottom : .right, model: model)
+                                })
+                            ChatPaneDivider(label: "Workspace rail width", width: panes.rail, direction: 1,
+                                resize: { railWidth = Double(ChatPaneSizing.clamp($0, 150, 360)) },
+                                reset: { railWidth = Double(ChatPaneSizing.railDefault) })
                         }
-                        .hubGlassPane(.sidebar).frame(width: panes.rail)
-                            .environment(\.chatPaneOpener, ChatPaneOpener(openChats: workspace.chatIDs, split: workspace.layout.panes.count > 1) { chat, below in
-                                workspace.open(chat: chat, edge: below ? .bottom : .right, model: model)
-                            })
-                        ChatPaneDivider(label: "Workspace rail width", width: panes.rail, direction: 1,
-                            resize: { railWidth = Double(ChatPaneSizing.clamp($0, 150, 360)) },
-                            reset: { railWidth = Double(ChatPaneSizing.railDefault) })
+                        VStack(spacing: 0) {
+                            // Without the rail the switch keeps its place in a band
+                            // over the panes, so it never leaves the window.
+                            if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
+                            ChatWorkspaceContent(model: model, workspace: workspace, browser: browser,
+                                                 usage: usage,
+                                                 railVisible: panes.rail > 0, railAvailable: panes.railAvailable) { railPreferred.toggle() }
+                                .environment(\.chatPaneTitled, workspace.layout.panes.count > 1 || workspace.focusedOnly)
+                        }
+                        if model.inspectorVisible {
+                            ChatPaneDivider(label: "Inspector width", width: panes.inspector, direction: -1,
+                                resize: { inspectorWidth = Double(ChatPaneSizing.clamp($0, ChatPaneSizing.inspectorMinimum,
+                                    ChatPaneSizing.inspectorMaximum(proxy.size.width))) },
+                                reset: { inspectorWidth = 0 })
+                            ChatInspector(model: model, browserStore: browser,
+                                          browserInPane: model.selectedID.flatMap { workspace.browserPane(for: $0) } != nil)
+                                .hubGlassPane(.inspector)
+                                .frame(width: panes.inspector)
+                        }
                     }
-                    VStack(spacing: 0) {
-                        // Without the rail the switch keeps its place in a band
-                        // over the panes, so it never leaves the window.
-                        if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
-                        ChatWorkspaceContent(model: model, workspace: workspace, browser: browser,
-                                             usage: usage,
-                                             railVisible: panes.rail > 0, railAvailable: panes.railAvailable) { railPreferred.toggle() }
-                            .environment(\.chatPaneTitled, workspace.layout.panes.count > 1 || workspace.focusedOnly)
-                    }
-                    if model.inspectorVisible {
-                        ChatPaneDivider(label: "Inspector width", width: panes.inspector, direction: -1,
-                            resize: { inspectorWidth = Double(ChatPaneSizing.clamp($0, ChatPaneSizing.inspectorMinimum,
-                                ChatPaneSizing.inspectorMaximum(proxy.size.width))) },
-                            reset: { inspectorWidth = 0 })
-                        ChatInspector(model: model, browserStore: browser,
-                                      browserInPane: model.selectedID.flatMap { workspace.browserPane(for: $0) } != nil)
-                            .hubGlassPane(.inspector)
-                            .frame(width: panes.inspector)
+                    .opacity(settingsOpen ? 0 : 1)
+                    .allowsHitTesting(!settingsOpen)
+                    .accessibilityHidden(settingsOpen)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: railPreferred)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: model.inspectorVisible)
+
+                    if settingsOpen {
+                        HubSettingsWorkspace(
+                            chatModel: model,
+                            bridgeModel: hubWindow?.hub,
+                            tabs: hubWindow?.tabs,
+                            backLabel: "Back to Code",
+                            section: $settingsSection,
+                            onClose: { settingsOpen = false }
+                        )
+                        .transition(.opacity)
                     }
                 }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: railPreferred)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: model.inspectorVisible)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: settingsOpen)
             }
             // A launch or gateway notice from the title row shows here, so
             // starting Claude or Codex mid-thread never switches to Providers.
@@ -118,8 +138,12 @@ struct ChatWindow: View {
         }
         .frame(minWidth: 720, minHeight: 500)
         .environment(\.chatSearchRequest, railSearchRequest)
+        .environment(\.chatOpenSettings, ChatOpenSettingsAction { target in
+            if let target { settingsSection = target }
+            settingsOpen = true
+        })
         .background {
-            Button("Search all threads") { railPreferred = true; railSearchRequest = UUID() }
+            Button("Search all threads") { settingsOpen = false; railPreferred = true; railSearchRequest = UUID() }
                 .keyboardShortcut("f", modifiers: [.command, .shift]).frame(width: 0, height: 0).opacity(0)
         }
         .environment(\.hubSurfaceStyle, windowStyle)

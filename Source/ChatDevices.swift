@@ -72,6 +72,7 @@ struct ChatRemoteAddress: Equatable, Identifiable {
 @MainActor
 struct ChatDevicesSettings: View {
     @ObservedObject var model: ChatModel
+    var embedded: Bool = false
     @Environment(\.dismiss) private var dismiss
     /// This Mac's addresses, read again every second while the sheet is open,
     /// so one that comes up (Tailscale connecting) appears without reopening it.
@@ -100,94 +101,21 @@ struct ChatDevicesSettings: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack { Text("Devices").font(.headline); Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
-            Form {
-                Section("Remote access") {
-                    // Only this Mac's own addresses: a typed one it does not have
-                    // could never be listened on. One that is down keeps its row.
-                    ForEach(rows) { row in
-                        Toggle(isOn: isChosen(row)) {
-                            HStack(spacing: 6) {
-                                Text(row.kind)
-                                Text(row.address).monospacedDigit().foregroundStyle(.secondary)
-                                if !row.present { Text("· not on this Mac now").foregroundStyle(.secondary) }
-                            }
-                        }.disabled(listening)
-                    }
-                    if rows.isEmpty {
-                        Text("This Mac has no LAN or Tailscale address right now.").foregroundStyle(.secondary)
-                    }
-                    Text("LAN reaches devices on this network, including Macs that can’t run Tailscale; Tailscale reaches them anywhere. A router can change a LAN address (DHCP); reserve it in the router for devices that use only the LAN.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Text(connectionStatus)
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button(listening ? "Turn off" : "Enable") {
-                            if listening { model.stopRemote() }
-                            else { model.startRemote(hosts: rows.map(\.address).filter(chosen.contains)) }
-                        }.disabled(!model.connected || !listening && chosen.isEmpty)
-                    }
-                    Text("Pair each iPhone, iPad or Mac separately; each keeps its own connection and selected chat. Keep Provider Hub running on this Mac, and allow TCP port 8765 in your tailnet policy.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if listening {
-                    Section("Pair a device") {
-                        HStack(alignment: .center, spacing: 16) {
-                            if let pairingImage {
-                                Image(decorative: pairingImage, scale: 1).resizable().interpolation(.none)
-                                    .frame(width: 168, height: 168)
-                                    .accessibilityLabel("Pairing QR code")
-                            }
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Choose Scan QR code in the iOS companion, then compare the code shown on both devices.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                Button("Copy pairing text") { copyBootstrap() }
-                                Text("The code carries every address switched on above, and each device uses whichever it can reach. You can also copy the pairing text to your phone. On another Mac, paste it into Provider Hub Remote.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        ForEach(Array(pendingPairings.enumerated()), id: \.offset) { _, pairing in
-                            if let identity = pairing["identity"] as? String, let code = pairing["confirmCode"] as? String {
-                                Text(code).font(.system(.title2, design: .monospaced))
-                                HStack {
-                                    Button("Codes match · Pair") { model.confirmDevice(identity: identity, code: code, allow: true) }
-                                    Button("Reject") { model.confirmDevice(identity: identity, code: code, allow: false) }
-                                }
-                            }
-                        }
-                        Text("Removed devices can pair again after you confirm a fresh matching code. Compatible app versions can pair without matching release numbers.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if !devices.isEmpty {
-                    Section("Paired devices") {
-                        ForEach(Array(devices.enumerated()), id: \.offset) { _, device in
-                            if device["revoked"] as? Bool != true, let identity = device["identity"] as? String {
-                                HStack(spacing: 10) {
-                                    // A Mac paired through Provider Hub Remote reports its kind; phones and tablets predate the field.
-                                    Image(systemName: device["kind"] as? String == "mac-remote" ? "laptopcomputer" : "iphone")
-                                        .font(.system(size: 17)).foregroundStyle(.secondary).frame(width: 24)
-                                        .accessibilityHidden(true)
-                                    VStack(alignment: .leading) {
-                                        Text(device["label"] as? String ?? "Device")
-                                        Text(String(identity.prefix(8)) + " · " + (device["connected"] as? Bool == true ? "Connected" : "Offline"))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Button("Remove") { model.revokeDevice(identity: identity) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }.formStyle(.grouped)
-            if !model.remoteNotice.isEmpty { Text(model.remoteNotice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-            if let error = model.remoteStatus["error"] as? String, !error.isEmpty {
-                Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        Group {
+            if embedded {
+                embeddedBody
+            } else {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack { Text("Devices").font(.headline); Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
+                    Form {
+                        Section("Remote access") { remoteAccessControls }
+                        if listening { Section("Pair a device") { pairingControls } }
+                        if !devices.isEmpty { Section("Paired devices") { pairedDevicesControls } }
+                    }.formStyle(.grouped)
+                    notices
+                }.padding(20).frame(width: 520, height: 620)
             }
-        }.padding(20).frame(width: 520, height: 620)
+        }
             .task(id: pairingText) { pairingImage = pairingText.flatMap { ChatPairingCode.image(for: $0) } }
             .task {
                 while !Task.isCancelled {
@@ -206,6 +134,129 @@ struct ChatDevicesSettings: View {
                     model.remoteHosts = [tailscale.address]
                 }
             }
+    }
+
+    private var embeddedBody: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Remote access").font(.system(size: 13, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+                remoteAccessControls
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+
+            if listening {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Pair a device").font(.system(size: 13, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+                    pairingControls
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .hubCard(cornerRadius: HubTheme.Radius.panel)
+            }
+
+            if !devices.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Paired devices").font(.system(size: 13, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+                    pairedDevicesControls
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .hubCard(cornerRadius: HubTheme.Radius.panel)
+            }
+
+            notices
+        }
+    }
+
+    @ViewBuilder
+    private var remoteAccessControls: some View {
+        // Only this Mac's own addresses: a typed one it does not have
+        // could never be listened on. One that is down keeps its row.
+        ForEach(rows) { row in
+            Toggle(isOn: isChosen(row)) {
+                HStack(spacing: 6) {
+                    Text(row.kind)
+                    Text(row.address).monospacedDigit().foregroundStyle(.secondary)
+                    if !row.present { Text("· not on this Mac now").foregroundStyle(.secondary) }
+                }
+            }.disabled(listening)
+        }
+        if rows.isEmpty {
+            Text("This Mac has no LAN or Tailscale address right now.").foregroundStyle(.secondary)
+        }
+        Text("LAN reaches devices on this network, including Macs that can’t run Tailscale; Tailscale reaches them anywhere. A router can change a LAN address (DHCP); reserve it in the router for devices that use only the LAN.")
+            .font(.caption).foregroundStyle(.secondary)
+        HStack {
+            Text(connectionStatus)
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button(listening ? "Turn off" : "Enable") {
+                if listening { model.stopRemote() }
+                else { model.startRemote(hosts: rows.map(\.address).filter(chosen.contains)) }
+            }.disabled(!model.connected || !listening && chosen.isEmpty)
+        }
+        Text("Pair each iPhone, iPad or Mac separately; each keeps its own connection and selected chat. Keep Provider Hub running on this Mac, and allow TCP port 8765 in your tailnet policy.")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private var pairingControls: some View {
+        HStack(alignment: .center, spacing: 16) {
+            if let pairingImage {
+                Image(decorative: pairingImage, scale: 1).resizable().interpolation(.none)
+                    .frame(width: 168, height: 168)
+                    .accessibilityLabel("Pairing QR code")
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Choose Scan QR code in the iOS companion, then compare the code shown on both devices.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Copy pairing text") { copyBootstrap() }
+                Text("The code carries every address switched on above, and each device uses whichever it can reach. You can also copy the pairing text to your phone. On another Mac, paste it into Provider Hub Remote.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        ForEach(Array(pendingPairings.enumerated()), id: \.offset) { _, pairing in
+            if let identity = pairing["identity"] as? String, let code = pairing["confirmCode"] as? String {
+                Text(code).font(.system(.title2, design: .monospaced))
+                HStack {
+                    Button("Codes match · Pair") { model.confirmDevice(identity: identity, code: code, allow: true) }
+                    Button("Reject") { model.confirmDevice(identity: identity, code: code, allow: false) }
+                }
+            }
+        }
+        Text("Removed devices can pair again after you confirm a fresh matching code. Compatible app versions can pair without matching release numbers.")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private var pairedDevicesControls: some View {
+        ForEach(Array(devices.enumerated()), id: \.offset) { _, device in
+            if device["revoked"] as? Bool != true, let identity = device["identity"] as? String {
+                HStack(spacing: 10) {
+                    // A Mac paired through Provider Hub Remote reports its kind; phones and tablets predate the field.
+                    Image(systemName: device["kind"] as? String == "mac-remote" ? "laptopcomputer" : "iphone")
+                        .font(.system(size: 17)).foregroundStyle(.secondary).frame(width: 24)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading) {
+                        Text(device["label"] as? String ?? "Device")
+                        Text(String(identity.prefix(8)) + " · " + (device["connected"] as? Bool == true ? "Connected" : "Offline"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Remove") { model.revokeDevice(identity: identity) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var notices: some View {
+        if !model.remoteNotice.isEmpty { Text(model.remoteNotice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+        if let error = model.remoteStatus["error"] as? String, !error.isEmpty {
+            Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }
     }
     /// A switch adds its address to the saved choice or takes it out, in the
     /// pairing's order. Switching off one this Mac no longer has drops its row.

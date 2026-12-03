@@ -7,6 +7,7 @@ import SwiftUI
 /// repaints as a slider moves. A low-contrast pair is flagged, never fixed.
 struct ChatHueSettings: View {
     private typealias Semantic = HubTheme.Semantic
+    var embedded: Bool = false
     @Environment(\.dismiss) private var dismiss
     @AppStorage(ChatHueSurface.transcript.defaultsKey) private var transcript = ""
     @AppStorage(ChatHueSurface.text.defaultsKey) private var text = ""
@@ -33,19 +34,24 @@ struct ChatHueSettings: View {
             editor(light: light, dark: dark)
             contrast
         }
-        .padding(20).frame(width: 560)
+        .padding(embedded ? 0 : 20)
+        .frame(width: embedded ? nil : 560)
     }
 
     private var header: some View {
         HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Custom Colours").font(.headline)
-                Text("Pick a hue for each surface; its brightness follows Light and Dark.")
-                    .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+            if !embedded {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Custom Colours").font(.headline)
+                    Text("Pick a hue for each surface; its brightness follows Light and Dark.")
+                        .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                }
             }
             Spacer()
             Button("Reset All") { ChatHues.reset() }.disabled(hues.isDefault)
-            Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            if !embedded {
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
         }
     }
 

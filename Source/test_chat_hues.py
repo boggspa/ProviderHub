@@ -366,10 +366,11 @@ class ChatHueWiringTests(unittest.TestCase):
         self.assertNotIn("glassOpacity", hues)
 
     def test_theme_menu_opens_the_picker_with_resets_and_warnings(self):
-        theme = self.section("ChatSettings.swift", 'Menu("Theme") {', 'Menu("Window") {')
-        self.assertIn("Custom Colours…", theme)
         settings = (SOURCE / "ChatSettings.swift").read_text()
-        self.assertIn(".sheet(isPresented: $showColours) { ChatHueSettings() }", settings)
+        self.assertIn("Custom Colours", settings)
+        self.assertIn("openSettings?(.colours)", settings)
+        workspace = (SOURCE / "HubSettingsView.swift").read_text()
+        self.assertIn("ChatHueSettings(embedded: true)", workspace)
         picker = (SOURCE / "ChatHueSettings.swift").read_text()
         self.assertIn('Button("Reset All") { ChatHues.reset() }', picker)
         self.assertIn('Button("Reset") { store("", surface) }', picker)
