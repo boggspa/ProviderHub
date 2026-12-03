@@ -42,6 +42,7 @@ final class ChatTasksModel: ObservableObject {
     @Published private(set) var sheetDone = 0
     /// A refusal of something done on the board itself, shown under its header.
     @Published var notice = ""
+    @Published var requestedChat: String?
     /// "Open in Code": the app switches to Code and selects the chat.
     var openInCode: ((String) -> Void)?
 
@@ -391,9 +392,11 @@ final class ChatTasksModel: ObservableObject {
             let rows = ((raw as? [String: Any])?["tasks"] as? [Any] ?? []).compactMap { decode(WireTask.self, $0) }
             tasks += rows.map { task($0, team: wire.chat) }
         }
+        let activity = (event["activity"] as? [Any] ?? []).compactMap { decode(ChatTaskThread.self, $0) }
         return ChatTasksSnapshot(teams: teams, tasks: tasks, limit: event["limit"] as? Int,
                                  hostCeiling: event["ceiling"] as? Int ?? ChatTasksSnapshot.ceiling,
-                                 hostRunning: event["running"] as? Int, archived: event["archived"] as? Int ?? 0, loaded: true)
+                                 hostRunning: event["running"] as? Int, archived: event["archived"] as? Int ?? 0,
+                                 activity: activity, loaded: true)
     }
 
     static func archived(_ row: [String: Any]) -> ChatArchivedTask? {

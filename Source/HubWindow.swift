@@ -66,6 +66,7 @@ final class HubWindowTabs: ObservableObject {
 struct HubWindowContext {
     let tabs: HubWindowTabs
     let hub: BridgeModel
+    var tasks: ChatTasksModel? = nil
     let attention: @MainActor () -> Void
 }
 

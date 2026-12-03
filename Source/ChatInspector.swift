@@ -215,6 +215,7 @@ private struct ChatChangesPane: View {
 
 private struct ChatAgentsPane: View {
     @ObservedObject var model: ChatModel
+    @Environment(\.hubWindow) private var window
     @State private var showEarlierTasks = false
     private var selected: ChatAgent? { model.agents.first { $0.id == model.inspectedAgentID } }
     var body: some View {
@@ -238,6 +239,9 @@ private struct ChatAgentsPane: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
+                        if let window, let tasks = window.tasks, let chat = model.stateChatID {
+                            ChatTaskInspectorLink(model: tasks, chat: chat, tabs: window.tabs)
+                        }
                         ChatTeamControls(model: model)
                         if let chat = model.selectedID {
                             Divider().padding(.horizontal, 14)

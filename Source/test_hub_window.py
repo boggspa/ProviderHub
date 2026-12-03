@@ -74,7 +74,7 @@ class OneWindowRoutingTests(unittest.TestCase):
         # brings it over the app just launched; a closed window reopens as left.
         self.assertIn("attention: { [weak self] in self?.noticeAttention() })", between(self.delegate, "@objc func launchClaude()", "\n"))
         self.assertIn("attention: { [weak self] in self?.noticeAttention() })", between(self.delegate, "@objc func launchCodex()", "\n"))
-        self.assertIn("HubWindowContext(tabs: tabs, hub: model, attention: { [weak self] in self?.noticeAttention() })", self.delegate)
+        self.assertIn("HubWindowContext(tabs: tabs, hub: model, tasks: tasksModel, attention: { [weak self] in self?.noticeAttention() })", self.delegate)
         attention = between(self.delegate, "func noticeAttention() {", "\n    }\n")
         self.assertIn("guard !windowOpen else { return }", attention)
         self.assertIn("present()", attention)

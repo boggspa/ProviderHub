@@ -46,6 +46,14 @@ Tasks plan's section 15 (`tasks_board`, `tasks_archive`, `task_create`,
   then whenever it changes (diffed like `chats`, after `publish_summaries`).
   Command answers are always sent. It carries no `chat` key.
 - `chats` rows are unchanged: board data never rides them.
+- `tasks_board.activity` lists unpinned chats with Team assignments or member,
+  shared, or solo to-dos. Active chats appear first. Idle chats appear for seven
+  days after the last task update, checklist update, or recorded end of a run
+  with tasks. Each lane gives its owner,
+  current item, state, and completed/total count. The desktop Tasks pane links
+  to the source chat. **View in Tasks** in the chat's Team inspector opens its
+  task activity or its pinned Team board. Activity does not enrol a chat for
+  delivery or count towards the board's run limit.
 
 ## The feeder
 

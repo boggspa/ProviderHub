@@ -1705,7 +1705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// What either half needs from the window: the switch, the hub model for
     /// its title-row controls, and the way back to the Providers half.
     var windowContext: HubWindowContext {
-        HubWindowContext(tabs: tabs, hub: model, attention: { [weak self] in self?.noticeAttention() })
+        HubWindowContext(tabs: tabs, hub: model, tasks: tasksModel, attention: { [weak self] in self?.noticeAttention() })
     }
 
     /// Show the selected part. Code and Tasks are built the first time each is

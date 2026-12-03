@@ -234,6 +234,9 @@ import SwiftUI
         // A board as chat_tasks.Board.snapshot publishes it.
         let board: [String: Any] = [
             "event": "tasks_board", "version": 1, "limit": NSNull(), "ceiling": 16, "running": 1, "archived": 3,
+            "activity": [["chat": "unlisted", "title": "Meter", "active": false, "updated": "2026-12-01T10:00:00Z",
+                          "folders": ["/work"], "lanes": [["owner": "vex", "name": "Vex", "kind": "tasks", "title": "Read meter",
+                          "status": "completed", "done": 1, "total": 1]]], ["chat": 42]],
             "inbox": [["id": "a" + String(repeating: "0", count: 31), "title": "Fix the seam", "detail": "Match the original.",
                        "workspace": "/Users/x/Developer/BF2", "created": "2026-12-01T10:00:00.123456+00:00",
                        "updated": "2026-12-01T10:00:00.123456+00:00",
@@ -255,6 +258,12 @@ import SwiftUI
                 ["chat": 7]]]
         model.consume(board)
         let snapshot = model.snapshot
+        check(snapshot.activity.map(\.id) == ["unlisted"] && snapshot.activity[0].lanes[0].name == "Vex", "activity decoding")
+        check(snapshot.activity[0].lanes[0].progress == "1 of 1 task done", "assignment progress")
+        var opened: String?
+        model.openInCode = { opened = $0 }
+        model.open(snapshot.activity[0].id)
+        check(opened == "unlisted", "activity must open the source chat")
         check(model.loaded && snapshot.loaded, "the board did not load")
         check(snapshot.teams.map(\.id) == ["c1", "c2"], "teams decoded wrong or a damaged one hid the rest")
         check(snapshot.inbox.count == 1 && snapshot.inbox[0].references.map(\.kind) == [.image, .link], "Inbox references wrong")

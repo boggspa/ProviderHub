@@ -122,6 +122,27 @@ struct ChatTasksTeam: Identifiable {
     }
 }
 
+struct ChatTaskThread: Decodable, Identifiable {
+    struct Lane: Decodable, Identifiable {
+        let owner, name, kind, title, status: String
+        let done, total: Int
+        var id: String { kind + "/" + owner }
+        var progress: String {
+            let noun = kind == "tasks" ? "task" : "to-do"
+            return "\(done) of \(total) \(noun)\(total == 1 ? "" : "s") done"
+        }
+    }
+    let chat, title, updated: String
+    let active: Bool
+    let folders: [String]
+    let lanes: [Lane]
+    var id: String { chat }
+    var stateLabel: String {
+        if active { return "Running" }
+        return lanes.allSatisfy { $0.done == $0.total } ? "Work complete" : "Idle"
+    }
+}
+
 /// Everything the board shows at once.
 struct ChatTasksSnapshot {
     var teams: [ChatTasksTeam]
@@ -137,6 +158,7 @@ struct ChatTasksSnapshot {
     var hostRunning: Int?
     /// Finished tasks the archive holds.
     var archived = 0
+    var activity: [ChatTaskThread] = []
     /// Filled from the Host, rather than an empty board waiting for it.
     var loaded = true
     /// Teams mid-run, an approval or a question included.
@@ -172,7 +194,7 @@ enum ChatTaskStatus {
 
 /// What the Tasks part shows: the board, one Team opened out, or the
 /// archive of finished tasks.
-enum ChatTasksFocus: Equatable { case board, team(String), archive }
+enum ChatTasksFocus: Equatable { case board, team(String), thread(String), archive }
 
 /// What a new Team starts from before the user changes it.
 struct ChatTasksTeamDraft: Equatable {
@@ -291,6 +313,7 @@ struct ChatTasksWindow: View {
         guard !filterFolder.isEmpty, ChatTasksHeader.folders(snapshot).contains(filterFolder) else { return snapshot }
         var board = snapshot
         board.teams = snapshot.teams.filter { $0.workspaces.contains(filterFolder) }
+        board.activity = snapshot.activity.filter { $0.folders.contains(filterFolder) }
         let kept = Set(board.teams.map(\.id))
         board.tasks = snapshot.tasks.filter { $0.team.map(kept.contains) ?? ($0.workspace == filterFolder) }
         return board
@@ -344,6 +367,11 @@ struct ChatTasksWindow: View {
                 .disabled(sheet != nil).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
         }
         .onChange(of: model?.sheetDone) { _, _ in sheet = nil }
+        .onChange(of: model?.requestedChat, initial: true) { _, chat in
+            guard let chat else { return }
+            focus = snapshot.team(chat) == nil ? .thread(chat) : .team(chat)
+            model?.requestedChat = nil
+        }
         .environment(\.hubSurfaceStyle, windowStyle)
         .chatHues()
         .background {
@@ -388,22 +416,27 @@ struct ChatTasksWindow: View {
     @ViewBuilder private func content(_ shown: ChatTasksSnapshot) -> some View {
         switch focus {
         case .board:
-            if let connection, shown.teams.isEmpty {
+            if let connection, shown.teams.isEmpty && shown.activity.isEmpty {
                 ChatTasksEmpty(text: connection)
-            } else if shown.teams.isEmpty {
-                ChatTasksEmpty(text: snapshot.teams.isEmpty
-                    ? "No Teams on the board yet. New Team makes one; in Code, “Show on Tasks board” in a chat’s menu adds it."
-                    : "No Team works in this folder.")
+            } else if shown.teams.isEmpty && shown.activity.isEmpty {
+                ChatTasksEmpty(text: filterFolder.isEmpty
+                    ? "Chats appear here when they have tasks or to-dos. Choose New Team to give work to a Team."
+                    : "No Teams or recent task activity in this folder.")
             } else {
-                ChatTasksBoardGrid(snapshot: shown, routes: routes, model: model) { focus = .team($0) }
+                ChatTasksBoardGrid(snapshot: shown, routes: routes, model: model, expand: { focus = .team($0) },
+                                   showThread: { focus = .thread($0) })
             }
-        case .team(let id):
+        case .team(let id), .thread(let id):
             if let team = snapshot.team(id) {
                 ChatTasksTeamBoard(team: team, tasks: snapshot.tasks(of: id), routes: routes, model: model,
                                    own: ownFolders(team), newTask: { newTask(team: id) },
                                    open: { sheet = .task($0) })
+            } else if let thread = snapshot.activity.first(where: { $0.id == id }) {
+                ScrollView {
+                    ChatTaskActivityCard(thread: thread, expanded: true, details: {}, open: { model?.open(id) }).padding(20)
+                }
             } else {
-                ChatTasksEmpty(text: "This Team is no longer on the board.")
+                ChatTasksEmpty(text: "This chat no longer has work on the board.")
             }
         case .archive:
             ChatTasksArchive(rows: archive, loading: model?.archiveLoading ?? false, routes: routes, clear: { model?.clearArchive() })
@@ -487,10 +520,10 @@ private struct ChatTasksHeader: View {
             if !railVisible { iconButton("square.and.pencil", label: "New task", help: "New task (⌘N)", action: newTask) }
             switch focus {
             case .board:
-                Text("Teams").font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
+                Text("Tasks").font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
                     .accessibilityAddTraits(.isHeader)
                 filterMenu.padding(.leading, 4)
-            case .team:
+            case .team, .thread:
                 back
             case .archive:
                 back
@@ -518,7 +551,7 @@ private struct ChatTasksHeader: View {
         Button { focus = .board } label: {
             HStack(spacing: 5) {
                 Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
-                Text("Teams").font(.system(size: 13, weight: .medium))
+                Text("Tasks").font(.system(size: 13, weight: .medium))
             }.foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 6).frame(height: 24).contentShape(Rectangle())
         }
         .buttonStyle(.plain).modifier(ChatHoverFill()).help("Back to every Team").accessibilityLabel("Back to the board")
@@ -528,7 +561,7 @@ private struct ChatTasksHeader: View {
     /// board order.
     static func folders(_ snapshot: ChatTasksSnapshot) -> [String] {
         var seen = Set<String>(), out: [String] = []
-        for folder in snapshot.teams.flatMap(\.workspaces) + snapshot.inbox.compactMap(\.workspace)
+        for folder in snapshot.teams.flatMap(\.workspaces) + snapshot.activity.flatMap(\.folders) + snapshot.inbox.compactMap(\.workspace)
         where seen.insert(folder).inserted { out.append(folder) }
         return out
     }
@@ -630,7 +663,7 @@ private struct ChatTasksHeader: View {
     }
 
     private func limitMenu(words: Bool) -> some View {
-        let running = snapshot.running
+        let running = snapshot.running + snapshot.activity.filter(\.active).count
         let title: String = {
             guard let limit = snapshot.limit else { return "\(running) running" }
             return words ? "Up to \(limit) at once" : "\(limit) at once"
@@ -657,7 +690,7 @@ private struct ChatTasksHeader: View {
             .foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 6).frame(height: 22).contentShape(Rectangle())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().modifier(ChatHoverFill())
-        .accessibilityLabel(snapshot.limit.map { "Teams the board starts at once: up to \($0)" } ?? "\(running) Teams running, no limit")
+        .accessibilityLabel(snapshot.limit.map { "Teams the board starts at once: up to \($0)" } ?? "\(running) chats running, no Team limit")
         .help(snapshot.limit == nil
               ? "No limit: the board starts every Team that has tasks. Choose a limit to queue the rest, first come first served."
               : "How many Teams the board starts at once. The rest wait for a free slot, first come first served. Runs you start in Code are never held.")
@@ -792,15 +825,27 @@ private struct ChatTasksBoardGrid: View {
     var routes: [ChatRoute]
     var model: ChatTasksModel?
     var expand: (String) -> Void
+    var showThread: (String) -> Void
 
     var body: some View {
         GeometryReader { proxy in
             let columns = max(1, min(4, Int((proxy.size.width - 40 + 16) / (300 + 16))))
             ScrollView {
-                ChatTasksColumns(items: ordered, columns: columns, gap: 16, weight: weight) { team in
-                    ChatTasksTeamCard(team: team, tasks: snapshot.tasks(of: team.id), routes: routes, model: model) { expand(team.id) }
-                }
-                .padding(20)
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if !ordered.isEmpty {
+                        ChatTasksColumns(items: ordered, columns: columns, gap: 16, weight: weight) { team in
+                            ChatTasksTeamCard(team: team, tasks: snapshot.tasks(of: team.id), routes: routes, model: model) { expand(team.id) }
+                        }
+                    }
+                    if !snapshot.activity.isEmpty {
+                        Text("Chat activity").font(.headline).foregroundStyle(Semantic.ink).accessibilityAddTraits(.isHeader)
+                            .help("Chats with tasks or to-dos that are running or had activity in the last seven days")
+                        ForEach(snapshot.activity) { thread in
+                            ChatTaskActivityCard(thread: thread, expanded: false,
+                                                 details: { showThread(thread.id) }, open: { model?.open(thread.id) })
+                        }
+                    }
+                }.padding(20)
             }
         }
     }
@@ -825,6 +870,66 @@ private struct ChatTasksBoardGrid: View {
         let unassigned = snapshot.tasks(of: team.id).filter { $0.owner.isEmpty && $0.status != "completed" }.count
         return 120 + CGFloat(team.seats.count) * 26 + (unassigned > 0 ? 30 + CGFloat(min(unassigned, 2)) * 22 : 0)
             + (team.state == .needsApproval ? 110 : 0) + (team.state == .waiting && !team.waitReason.isEmpty ? 20 : 0)
+    }
+}
+
+struct ChatTaskInspectorLink: View {
+    @ObservedObject var model: ChatTasksModel
+    let chat: String
+    let tabs: HubWindowTabs
+
+    var body: some View {
+        if model.snapshot.team(chat) != nil || model.snapshot.activity.contains(where: { $0.id == chat }) {
+            Button {
+                model.requestedChat = chat
+                tabs.select(.tasks)
+            } label: {
+                Label("View in Tasks", systemImage: "checklist")
+            }.buttonStyle(.plain).font(.callout).foregroundStyle(Semantic.accentOnSurface)
+            .help("Show this chat’s work in Tasks").padding(.horizontal, 14).padding(.top, 10)
+        }
+    }
+}
+
+private struct ChatTaskActivityCard: View {
+    let thread: ChatTaskThread
+    let expanded: Bool
+    let details, open: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                if expanded { Text(thread.title).font(.headline) }
+                else {
+                    Button(action: details) {
+                        HStack(spacing: 5) {
+                            Text(thread.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                            Image(systemName: "chevron.right").font(.caption2)
+                        }
+                    }.buttonStyle(.plain).help("Show task activity for \(thread.title)")
+                }
+                Spacer(minLength: 4)
+                Text(thread.stateLabel).font(.caption).foregroundStyle(thread.active ? Semantic.accentOnSurface : Semantic.secondaryInk)
+                ChatTasksOpenInCode(name: thread.title, action: open)
+            }
+            ForEach(expanded ? thread.lanes : Array(thread.lanes.prefix(1))) { lane in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(lane.name) · \(lane.progress)").font(.caption).foregroundStyle(Semantic.secondaryInk)
+                    Label(lane.title, systemImage: ChatTaskStatus.symbol(lane.status))
+                        .font(.system(size: 12)).lineLimit(expanded ? nil : 2)
+                        .accessibilityLabel("\(ChatTaskStatus.label(lane.status)), \(lane.title)")
+                }
+            }
+            HStack(spacing: 8) {
+                if let folder = thread.folders.first, !folder.isEmpty {
+                    Label(ChatTasksTeam.folderName(folder), systemImage: "folder").help(folder)
+                }
+                if let date = ChatTasksModel.date(thread.updated) {
+                    Text(date, style: .relative).help("Last task update or run end: \(date.formatted())")
+                }
+            }.font(.caption).foregroundStyle(Semantic.secondaryInk)
+        }.foregroundStyle(Semantic.ink).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .chatSharedCard(fill: Semantic.cardFill, rim: Semantic.hairline)
     }
 }
 

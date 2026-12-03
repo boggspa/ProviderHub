@@ -77,6 +77,11 @@ class SessionStore:
         self.root = host.store.root
 
     def save(self, chat):
+        if chat.get("status") != "working" and (chat.get("teamTasks") or chat.get("todos")):
+            with self.host._metadata:
+                previous = self.host.headers.get(chat["id"], {})
+            if previous.get("status") == "working":
+                chat["lastTaskRunEnded"] = chat["updated"]
         self.host.store.save(chat)
         self.host.record(chat)
 
@@ -544,6 +549,7 @@ class ChatHost:
                     for row in previous.get("rows", []))
                 if not same_reply: self.publish_remote_activity(service)
         if kind in {"state", "approval", "branch_state", "side", "agents"}: self.publish_summaries()
+        if kind in {"todos", "team_tasks"} and service.chat: self.board.task_event(service.chat, kind)
 
     def new_session(self, chat=None):
         holder = {}

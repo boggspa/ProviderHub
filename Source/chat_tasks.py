@@ -24,7 +24,7 @@ metadata lock, then `Board.lock`; nothing takes a service mutex while holding
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -155,6 +155,41 @@ nothing, so their saved line is unchanged.
     return {"board": board}
 
 
+def _activity_lanes(chat, rows, board):
+    """One representative item per assignment lane or checklist, with its own denominator."""
+    seats = (board or {}).get("seats")
+    names = {seat["id"]: seat["name"] for seat in seats if isinstance(seat, dict)
+             and isinstance(seat.get("id"), str) and isinstance(seat.get("name"), str)} if isinstance(seats, list) else {}
+    priorities = {"blocked": 0, "in_progress": 1, "paused": 2, "pending": 3, "completed": 4}
+    lanes = []
+
+    def append(owner, name, kind, items, updated, title_key):
+        # Among equal states prefer the latest assignment; checklist order is the author's.
+        first = min(items, key=lambda item: priorities[item["status"]])
+        done, total = chat_todos.counts(items)
+        lanes.append({"owner": owner, "name": name, "kind": kind, "title": first[title_key],
+                      "status": first["status"], "done": done, "total": total, "updated": updated})
+
+    assigned = {}
+    for row in sorted(rows, key=lambda row: row.get("updated") or row.get("completedAt") or "", reverse=True):
+        assigned.setdefault(row.get("owner", ""), []).append(row)
+    for owner, items in assigned.items():
+        append(owner, names.get(owner) or ("Former member" if owner else "Unassigned"), "tasks", items,
+               items[0].get("updated") or items[0].get("completedAt") or "", "title")
+    try:
+        lists = chat_todos.lists(chat)
+    except (ValueError, TypeError, KeyError):
+        lists = {}
+    for owner, saved in lists.items():
+        if saved["items"]:
+            name = {chat_todos.MAIN: "This chat", chat_todos.SHARED: "Shared"}.get(owner) or names.get(owner) or "Former member"
+            append(owner, name, "todos", saved["items"], saved["updated"], "content")
+    # Show the most actionable lane on the compact row, newest first for ties.
+    lanes.sort(key=lambda lane: lane["updated"], reverse=True)
+    lanes.sort(key=lambda lane: priorities[lane["status"]])
+    return lanes
+
+
 def _slim(chat, *, saved):
     """What the board keeps of one chat between saves; None when it has nothing."""
     try:
@@ -165,9 +200,13 @@ def _slim(chat, *, saved):
     if not isinstance(board, dict):
         board = None
     own = folders(chat)
-    if not rows and board is None and not own:
+    lanes = _activity_lanes(chat, rows, board)
+    if not lanes and board is None and not own:
         return None
-    return {"teamTasks": rows if saved else copy.deepcopy(rows), "board": board, "folders": own}
+    ended = chat.get("lastTaskRunEnded")
+    updated = max([ended if isinstance(ended, str) else "", *(lane["updated"] for lane in lanes)])
+    return {"teamTasks": rows if saved else copy.deepcopy(rows), "board": board, "folders": own,
+            "activity": lanes, "activityUpdated": updated}
 
 
 def _completed(slim):
@@ -450,6 +489,41 @@ class Board:
         except Exception as exc:
             return str(exc)[:240] or "Waiting for Chat."
 
+    def task_event(self, chat, kind):
+        # A checklist can change between full saves (especially during a Team checkpoint).
+        # Update the projection immediately. Only durable saves advance the completion archive.
+        if kind == "todos":
+            slim = _slim(chat, saved=False)
+            with self.lock:
+                if slim is None: self.cache.pop(chat["id"], None)
+                else: self.cache[chat["id"]] = slim
+        self.publish()
+
+    def _chat_activity(self, pinned):
+        with self.host._metadata:
+            headers = dict(self.host.headers)
+        with self.lock:
+            candidates = [(chat, slim) for chat, slim in self.cache.items()
+                          if chat not in pinned and chat in headers and slim.get("activity")]
+        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        result = []
+        for chat, slim in candidates:
+            service = self.host.sessions.get(chat)
+            active = bool(service and self.host.active(service))
+            updated = slim["activityUpdated"]
+            try:
+                recent = datetime.fromisoformat(updated) >= cutoff
+            except (ValueError, TypeError):
+                recent = False
+            if not active and not recent: continue
+            row = headers[chat]
+            workspace = row.get("workspace") or ""
+            attached = self.host.workspaces.secondaries(workspace) if workspace else []
+            result.append({"chat": chat, "title": row.get("title") or "Untitled chat", "active": active,
+                           "updated": updated, "folders": list(dict.fromkeys([workspace, *slim["folders"], *attached])),
+                           "lanes": slim["activity"]})
+        return sorted(result, key=lambda row: (row["active"], row["updated"], row["chat"]), reverse=True)
+
     def snapshot(self):
         views, _, limit = self._views()
         with self.lock:
@@ -470,7 +544,8 @@ class Board:
                           "tasks": [_task_out(row, names) for row in view["rows"]]})
         return {"event": "tasks_board", "version": VERSION, "limit": limit, "ceiling": self.host.max_active,
                 "running": sum(view["active"] for view in views), "archived": archived,
-                "inbox": [_inbox_out(task) for task in inbox], "teams": teams}
+                "inbox": [_inbox_out(task) for task in inbox], "teams": teams,
+                "activity": self._chat_activity({view["chat"] for view in views})}
 
     def publish(self, *, request=None, created=None, notice=None, force=False):
         """Send `tasks_board` when it changed, or always as a command's answer."""

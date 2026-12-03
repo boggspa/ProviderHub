@@ -594,6 +594,54 @@ class TeamTests(Fixture):
 
 
 class ProjectionTests(Fixture):
+    def test_unpinned_team_activity_follows_task_changes_and_survives_restart(self):
+        chat = self.team(members=("Sol", "Vex"))
+        self.host.handle({"command": "board_remove", "chat": chat})
+        self.assertEqual(self.fresh()["activity"], [])
+        owner = self.members(chat)[1]["id"]
+        self.host.handle({"command": "team_task_user", "chat": chat, "title": "Check the meters", "owner": owner})
+        thread = self.board()["activity"][0]
+        self.assertEqual((thread["chat"], thread["active"], thread["lanes"][0]["name"]), (chat, False, "Vex"))
+        self.assertEqual(self.board()["teams"], [])
+        release = self.busy(chat)
+        self.assertTrue(self.fresh()["activity"][0]["active"])
+        self.assertEqual(self.board()["running"], 0, "automatic activity never occupies a board slot")
+        release.set(); self.idle(chat)
+        self.host.handle({"command": "team_task_user", "chat": chat, "task": self.rows(chat)[0]["id"],
+                          "owner": owner, "expectedOwner": owner, "status": "completed"})
+        lane = self.board()["activity"][0]["lanes"][0]
+        self.assertEqual((lane["kind"], lane["done"], lane["total"], lane["status"]), ("tasks", 1, 1, "completed"))
+        self.host.shutdown()
+        with mock.patch.object(ChatStore, "load", side_effect=AssertionError("read a transcript")):
+            again = self.start()
+            again.handle({"command": "tasks_subscribe"})
+            self.assertEqual(self.board()["activity"][0]["lanes"], [lane])
+        again.handle({"command": "board_add", "chat": chat})
+        self.assertEqual(self.board()["activity"], [], "a pinned Team has its own card")
+
+    def test_solo_checklist_changes_are_live_and_unrelated_chat_saves_do_not_revive_old_work(self):
+        self.host.handle({"command": "create", "choice": self.host.models[0]["id"], "workspace": self.folder("solo")})
+        chat = self.host.view_id
+        service = self.service(chat)
+        self.fresh()
+        todo = {"id": "check", "content": "Verify preset", "status": "in_progress"}
+        chat_todos.write(service.chat, "main", [todo], now=chat_tasks._now())
+        chat_todos.publish(service)
+        thread = self.board()["activity"][0]
+        self.assertEqual((thread["chat"], thread["lanes"][0]["kind"], thread["lanes"][0]["title"]), (chat, "todos", "Verify preset"))
+        chat_todos.write(service.chat, "main", [{**todo, "status": "completed"}], now="2000-01-01T00:00:00+00:00")
+        service.save(); chat_todos.publish(service)
+        self.assertEqual(self.board()["activity"], [])
+        release = self.busy(chat)
+        self.assertTrue(self.fresh()["activity"][0]["active"])
+        release.set(); self.idle(chat)
+        recent = self.fresh()["activity"][0]
+        self.assertFalse(recent["active"])
+        self.assertEqual(recent["updated"], self.store.load(chat)["lastTaskRunEnded"])
+        chat_todos.write(service.chat, "main", [], now=chat_tasks._now())
+        chat_todos.publish(service)
+        self.assertEqual(self.board()["activity"], [])
+
     def test_header_is_saved_read_back_without_transcripts_and_popped_on_load(self):
         chat = self.team(members=("Sol",))
         self.host.handle({"command": "create", "choice": self.host.models[0]["id"], "workspace": self.folder("solo")})
@@ -630,7 +678,7 @@ class ProjectionTests(Fixture):
         self.idle(chat)
         self.create("Inbox one")
         event = self.fresh()
-        self.assertEqual(set(event), {"event", "version", "limit", "ceiling", "running", "archived", "inbox", "teams"})
+        self.assertEqual(set(event), {"event", "version", "limit", "ceiling", "running", "archived", "inbox", "teams", "activity"})
         self.assertNotIn("chat", event)
         team = event["teams"][0]
         self.assertEqual(set(team), {"chat", "title", "updated", "workspace", "folders", "approvalMode", "mode", "enabled",
