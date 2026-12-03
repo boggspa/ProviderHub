@@ -250,6 +250,8 @@ struct ChatUsageSeries: Equatable {
     var startsAt: Date?
     var peak: Double { values.max() ?? 0 }
     var total: Double { values.reduce(0, +) }
+    /// The tiles or bars that carry any usage, for the figure's header.
+    var activeDays: Int { values.reduce(0) { $0 + ($1 > 0 ? 1 : 0) } }
 
     static let day: TimeInterval = 86_400
 
@@ -257,17 +259,15 @@ struct ChatUsageSeries: Equatable {
     /// first with today last.
     static func make(_ element: ChatUsageElement, snapshot: HubModelUsageSnapshot, filter: ChatUsageFilter, now: Date) -> ChatUsageSeries {
         let buckets: [HubModelUsageBucket]
-        var stacks: [[ChatUsageSlice]] = []
         switch element {
         case .heatmapYear: buckets = snapshot.days
         case .heatmapQuarter: buckets = snapshot.twoHours
-        case .chartYear:
-            buckets = snapshot.weeks
-            stacks = buckets.map { chatUsageSlices($0).filter { filter.providerID == nil || $0.provider == filter.providerID } }
-        case .chartQuarter:
-            buckets = snapshot.last90Days
-            stacks = buckets.map { chatUsageSlices($0).filter { filter.providerID == nil || $0.provider == filter.providerID } }
+        case .chartYear: buckets = snapshot.weeks
+        case .chartQuarter: buckets = snapshot.last90Days
         }
+        // Every figure keeps each bucket's providers, largest first, so a
+        // tile takes its dominant provider's colour and a bar stacks them.
+        let stacks = buckets.map { chatUsageSlices($0).filter { filter.providerID == nil || $0.provider == filter.providerID } }
         let values = buckets.map { filter.tokens(in: $0) }
         var providers: [String: Double] = [:]
         for bucket in buckets {
@@ -321,6 +321,8 @@ struct ChatUsageStrip: View {
     var body: some View {
         let series = ChatUsageSeries.make(element, snapshot: store.snapshot, filter: filter, now: now)
         let accents = ChatUsageAccents(routes: routes)
+        // No container: the figure is a satellite of the composer, on the
+        // reading column beneath it, with its heading and chips above.
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(element.title).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink).lineLimit(1)
@@ -328,24 +330,24 @@ struct ChatUsageStrip: View {
                 totals(series)
                 stepButtons
             }
-            if !series.providers.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(series.providers.prefix(6)) { slice in
-                        providerChip(slice, accent: accents.color(for: slice.provider))
-                    }
-                    if series.providers.count > 6 {
-                        Text("+\(series.providers.count - 6)").font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
-                    }
+            HStack(spacing: 6) {
+                ForEach(series.providers.prefix(6)) { slice in
+                    providerChip(slice, accent: accents.color(for: slice.provider))
                 }
+                if series.providers.count > 6 {
+                    Text("+\(series.providers.count - 6)").font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                }
+                Spacer(minLength: 8)
+                Text("\(series.activeDays) active \(element.unit)")
+                    .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                    .padding(.horizontal, 8).frame(height: 20)
+                    .background(Capsule().fill(Semantic.selection))
+                    .lineLimit(1)
             }
             ChatUsageFigure(series: series, accents: accents)
-                .frame(height: element == .heatmapYear ? 40 : element == .heatmapQuarter ? 72 : 54)
+                .frame(height: element.figureHeight)
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(RoundedRectangle(cornerRadius: HubTheme.Radius.panel, style: .continuous).fill(Semantic.raisedSurface))
-        .overlay(RoundedRectangle(cornerRadius: HubTheme.Radius.panel, style: .continuous)
-            .strokeBorder(Semantic.hairline, lineWidth: 1))
-        .frame(maxWidth: 680)
+        .frame(maxWidth: .infinity)
         .onHover { hovering = $0 }
         .task(id: cycleToken) {
             // A tick every `cycle` seconds; a step or a hover restarts it.
@@ -426,13 +428,44 @@ extension ChatUsageElement {
 
 // MARK: - Figure
 
-/// One heatmap or chart. A heatmap is a grid of tiles shaded by their share
-/// of the busiest one; a chart is a row of bars, each stacked by provider in
-/// that provider's accent.
+extension ChatUsageElement {
+    /// The height the figure takes beneath its header and provider chips.
+    var figureHeight: CGFloat {
+        switch self {
+        case .heatmapYear: 112
+        case .heatmapQuarter: 104
+        case .chartYear, .chartQuarter: 60
+        }
+    }
+
+    /// What one tile or bar counts, for the header's active count.
+    var unit: String {
+        switch self {
+        case .heatmapYear: "days"
+        case .heatmapQuarter: "slots"
+        case .chartYear: "weeks"
+        case .chartQuarter: "days"
+        }
+    }
+}
+
+/// One heatmap or chart, drawn as TaskWraith draws its External Activity
+/// grid: square tiles on a calendar grid, each in the accent of the provider
+/// that used most that day and shaded by how busy the day was, with the month
+/// names along the top. A chart is a row of bars stacked by provider.
 struct ChatUsageFigure: View {
     var series: ChatUsageSeries
     var accents: ChatUsageAccents
     private typealias Semantic = HubTheme.Semantic
+
+    /// The month names, for the year grid's header row.
+    private static let monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    /// Buckets are bucketed in UTC, so the calendar that places them is too.
+    private static let utc: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
+        return calendar
+    }()
 
     var body: some View {
         GeometryReader { proxy in
@@ -444,25 +477,34 @@ struct ChatUsageFigure: View {
         }
     }
 
-    /// The year as a calendar: a column a week, a row a weekday, as GitHub
-    /// and Limit Counter draw it. The first column is padded so the oldest
-    /// day lands on its weekday.
+    /// The year as a calendar: a column a week, a row a weekday, Sunday on
+    /// top. The first column is padded so the oldest day lands on its
+    /// weekday, and the month names sit above the weeks they start.
     private func yearHeatmap(size: CGSize) -> some View {
         let gap: CGFloat = 2
         let columns = 53
-        let side = min((size.width - CGFloat(columns - 1) * gap) / CGFloat(columns), (size.height - 6 * gap) / 7)
-        // Sunday is the first row, the calendar's own first weekday.
-        let lead = series.startsAt.map { Calendar(identifier: .gregorian).component(.weekday, from: $0) - 1 } ?? 0
+        let monthRow: CGFloat = 11
+        let spacing: CGFloat = 4
+        let lead = series.startsAt.map { Self.utc.component(.weekday, from: $0) - 1 } ?? 0
         let weeks = min(columns, Int(ceil(Double(lead + series.values.count) / 7)))
-        return HStack(alignment: .top, spacing: gap) {
-            ForEach(0..<weeks, id: \.self) { week in
-                VStack(spacing: gap) {
-                    ForEach(0..<7, id: \.self) { day in
-                        let index = week * 7 + day - lead
-                        if index >= 0 && index < series.values.count {
-                            tile(series.values[index], side: side)
-                        } else {
-                            Color.clear.frame(width: side, height: side)
+        let side = max(1, min((size.width - CGFloat(columns - 1) * gap) / CGFloat(columns),
+                              (size.height - monthRow - spacing - 6 * gap) / 7))
+        let labels = monthLabels(weeks: weeks, lead: lead)
+        return VStack(alignment: .leading, spacing: spacing) {
+            HStack(alignment: .top, spacing: gap) {
+                ForEach(0..<weeks, id: \.self) { week in
+                    Text(labels[week])
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(Semantic.secondaryInk)
+                        .lineLimit(1).fixedSize()
+                        .frame(width: side, height: monthRow, alignment: .leading)
+                }
+            }
+            HStack(alignment: .top, spacing: gap) {
+                ForEach(0..<weeks, id: \.self) { week in
+                    VStack(spacing: gap) {
+                        ForEach(0..<7, id: \.self) { day in
+                            cell(week * 7 + day - lead, side: side)
                         }
                     }
                 }
@@ -471,25 +513,22 @@ struct ChatUsageFigure: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// The last 90 days by two hours: a row a day, a tile a two-hour slot,
-    /// the newest day at the bottom.
+    /// The last 90 days by two hours: a column a day, a row a two-hour slot,
+    /// the oldest day on the left and the earliest slot on top.
     private func quarterHeatmap(size: CGSize) -> some View {
-        let gap: CGFloat = 1
-        let columns = 12
-        let rows = 90
-        let side = min((size.width - CGFloat(columns - 1) * gap) / CGFloat(columns),
-                       (size.height - CGFloat(rows - 1) * gap) / CGFloat(rows))
-        let values = Array(series.values.suffix(rows * columns))
-        return VStack(alignment: .leading, spacing: gap) {
-            ForEach(0..<rows, id: \.self) { row in
-                HStack(spacing: gap) {
-                    ForEach(0..<columns, id: \.self) { column in
-                        let index = row * columns + column
-                        if index < values.count {
-                            tile(values[index], side: side)
-                        } else {
-                            Color.clear.frame(width: side, height: side)
-                        }
+        let gap: CGFloat = 1.5
+        let columns = 90
+        let rows = 12
+        let slots = columns * rows
+        // The newest slot is the last value; a short history starts late.
+        let start = series.values.count - slots
+        let side = max(1, min((size.width - CGFloat(columns - 1) * gap) / CGFloat(columns),
+                              (size.height - CGFloat(rows - 1) * gap) / CGFloat(rows)))
+        return HStack(alignment: .top, spacing: gap) {
+            ForEach(0..<columns, id: \.self) { column in
+                VStack(spacing: gap) {
+                    ForEach(0..<rows, id: \.self) { row in
+                        cell(start + column * rows + row, side: side)
                     }
                 }
             }
@@ -497,12 +536,58 @@ struct ChatUsageFigure: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func tile(_ value: Double, side: CGFloat) -> some View {
-        // Four steps of one ink, as a contribution graph shades its days.
-        let opacity: Double = value <= 0 ? 0 : series.peak <= 0 ? 0 : min(0.25 + 0.75 * value / series.peak, 1)
-        return RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-            .fill(value <= 0 ? Semantic.raisedSurface : Semantic.ink.opacity(opacity))
+    /// One month name above each week the month starts in, unless the last
+    /// name sits within three weeks, so the names never run together.
+    private func monthLabels(weeks: Int, lead: Int) -> [String] {
+        var labels = Array(repeating: "", count: weeks)
+        guard let startsAt = series.startsAt,
+              let first = Self.utc.date(byAdding: .day, value: -lead, to: startsAt) else { return labels }
+        var lastMonth = 0
+        var lastLabelled = -10
+        for week in 0..<weeks {
+            guard let date = Self.utc.date(byAdding: .day, value: 7 * week, to: first) else { continue }
+            let month = Self.utc.component(.month, from: date)
+            guard month != lastMonth else { continue }
+            lastMonth = month
+            if week - lastLabelled >= 3 {
+                labels[week] = Self.monthNames[month - 1]
+                lastLabelled = week
+            }
+        }
+        return labels
+    }
+
+    /// A grid cell for the bucket at `index`, or an empty space past either
+    /// end of the history.
+    @ViewBuilder
+    private func cell(_ index: Int, side: CGFloat) -> some View {
+        if series.values.indices.contains(index) {
+            tile(index, side: side)
+        } else {
+            Color.clear.frame(width: side, height: side)
+        }
+    }
+
+    /// A square in the busiest provider's accent, shaded by its share of the
+    /// busiest bucket. An empty day is an outlined square, so the calendar
+    /// keeps its shape.
+    private func tile(_ index: Int, side: CGFloat) -> some View {
+        let value = series.values[index]
+        let shade = series.peak > 0 ? min(0.28 + 0.72 * value / series.peak, 1) : 0
+        let colour = dominantColour(index)
+        let shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+        return shape
+            .fill(value > 0 ? colour.opacity(shade) : Semantic.raisedSurface)
+            .overlay(shape.strokeBorder(value > 0 ? Color.clear : Semantic.hairline, lineWidth: 0.5))
             .frame(width: side, height: side)
+    }
+
+    /// The accent of the provider with the most tokens in the bucket.
+    private func dominantColour(_ index: Int) -> Color {
+        guard series.stacks.indices.contains(index), let top = series.stacks[index].first else {
+            return Semantic.ink
+        }
+        return accents.color(for: top.provider)
     }
 
     /// A bar a week or a day, stacked by provider; an empty day is a hairline

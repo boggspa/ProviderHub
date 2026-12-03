@@ -320,11 +320,9 @@ struct ChatPane: View {
                 if model.selectedID == nil {
                     ChatWelcome(model: model, open: { model.select($0) }, newChat: { model.newChat() })
                 } else if model.isNewThread {
-                    // The slack above and below the block is what centres
-                    // it. The usage strip below takes room of its own, so
-                    // the welcome and composer sit a little above the
-                    // middle, as a title sits over a composer on other agent
-                    // desks.
+                    // Equal slack above the welcome and below the composer
+                    // centres the pair in the pane; the usage figure sits
+                    // beneath as an uncontained satellite.
                     Spacer(minLength: 0)
                     ChatNewThreadWelcome(model: model)
                         .padding(.horizontal, 20)
@@ -354,6 +352,7 @@ struct ChatPane: View {
                 .padding(.horizontal, 20).padding(.trailing, model.selectedID == nil ? 0 : scrollerInset)
                 .padding(.bottom, 12)
                 if model.isNewThread {
+                    Spacer(minLength: 0)
                     usageStrip
                         .padding(.horizontal, 20).padding(.bottom, 14)
                         .transition(.opacity)
