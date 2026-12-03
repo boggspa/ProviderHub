@@ -145,6 +145,8 @@ struct ChatWorkspaceContent: View {
     @ObservedObject var model: ChatModel
     @ObservedObject var workspace: ChatWorkspaceController
     @ObservedObject var browser: ChatBrowserStore
+    /// The window's usage history, for each pane's New Thread room.
+    var usage: HubModelUsageStore
     var railVisible: Bool
     var railAvailable: Bool
     var toggleRail: () -> Void
@@ -178,13 +180,15 @@ struct ChatWorkspaceContent: View {
             switch assignment {
             case .chat(let chat):
                 GeometryReader { size in
-                    ChatPane(model: model.paneModel(for: chat), railVisible: railVisible, railAvailable: railAvailable,
+                    ChatPane(model: model.paneModel(for: chat), usage: usage,
+                             railVisible: railVisible, railAvailable: railAvailable,
                              compactHeader: size.size.width < 860, toggleRail: toggleRail)
                 }
             case .browser(let chat): ChatBrowserPane(chatID: chat, store: browser)
             case nil:
                 if model.chats.isEmpty && workspace.layout.panes.count == 1 {
-                    ChatPane(model: model, railVisible: railVisible, railAvailable: railAvailable,
+                    ChatPane(model: model, usage: usage,
+                             railVisible: railVisible, railAvailable: railAvailable,
                              compactHeader: true, toggleRail: toggleRail)
                 } else { picker(id) }
             }

@@ -207,9 +207,11 @@ struct ChatTranscript: View {
             }
             .onDisappear { follow.cancel() }
             // A chat with no turns yet says what it would do, in the middle
-            // of the room above the composer.
+            // of the room above the composer. The New Thread room keeps the
+            // transcript off screen and centres its own welcome, so this
+            // only shows while history is still on its way.
             .overlay {
-                if model.entries.isEmpty {
+                if model.entries.isEmpty, !model.isNewThread {
                     ChatInvitation(model: model).padding(.trailing, scrollerInset.wrappedValue).allowsHitTesting(false)
                 }
             }

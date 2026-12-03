@@ -48,6 +48,9 @@ struct ChatWindow: View {
     @State private var dropTargeted = false
     @State private var railSearchRequest: UUID?
     @StateObject private var workspace = ChatWorkspaceController()
+    /// The usage history the New Thread room's elements draw, read from
+    /// Limit Counter's archive and the Hub's own ledger.
+    @StateObject private var usage = HubModelUsageStore()
     @StateObject private var browser = ChatBrowserStore(storageRoot: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent(Bundle.main.object(forInfoDictionaryKey: "BridgeStateName") as? String ?? "Provider Hub", isDirectory: true)
         .appendingPathComponent("browser", isDirectory: true))
@@ -91,6 +94,7 @@ struct ChatWindow: View {
                         // over the panes, so it never leaves the window.
                         if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
                         ChatWorkspaceContent(model: model, workspace: workspace, browser: browser,
+                                             usage: usage,
                                              railVisible: panes.rail > 0, railAvailable: panes.railAvailable) { railPreferred.toggle() }
                             .environment(\.chatPaneTitled, workspace.layout.panes.count > 1 || workspace.focusedOnly)
                     }
@@ -137,6 +141,9 @@ struct ChatWindow: View {
         .overlay { if dropTargeted { dropHint } }
         .onAppear {
             if !model.chats.isEmpty { workspace.reconcile(model) }
+            if let root = hubWindow?.hub.root {
+                Task { await usage.observe(root: root) }
+            }
             model.nativeActionHandler = { event in
                 guard model.browserUseEnabled, let request = event["id"] as? String, let chat = event["chat"] as? String,
                       model.chats.contains(where: { $0.id == chat }), let tool = event["tool"] as? String,
@@ -246,13 +253,29 @@ struct ChatProviderIcon: View {
 
 struct ChatPane: View {
     @ObservedObject var model: ChatModel
+    /// The window's usage history, shared by every pane's New Thread room.
+    @ObservedObject var usage: HubModelUsageStore
     var railVisible: Bool
     var railAvailable: Bool
     var compactHeader: Bool
     var toggleRail: () -> Void
     @Environment(\.chatTextStyle) private var textStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// What the transcript last reported through `chatScrollerInset`.
     @State private var scrollerInset: CGFloat = 0
+    /// The usage element and provider the New Thread room last showed, kept
+    /// for the window so the next thread reopens on them.
+    @AppStorage("chatUsageElement") private var usageElement = ChatUsageElement.heatmapYear.rawValue
+    @AppStorage("chatUsageProvider") private var usageProvider = ""
+
+    init(model: ChatModel, usage: HubModelUsageStore, railVisible: Bool, railAvailable: Bool, compactHeader: Bool, toggleRail: @escaping () -> Void) {
+        self.model = model
+        self.usage = usage
+        self.railVisible = railVisible
+        self.railAvailable = railAvailable
+        self.compactHeader = compactHeader
+        self.toggleRail = toggleRail
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -260,10 +283,28 @@ struct ChatPane: View {
             Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
             // One sheet of paper from the header rule to the window's bottom
             // edge: the live strip and the composer sit on the transcript
-            // rather than on a band of glass under a hard edge.
+            // rather than on a band of glass under a hard edge. A chat with
+            // no turns yet centres its composer in the room with the
+            // repository's name above it and the usage elements below; the
+            // first prompt starts the thread and settles the composer at the
+            // bottom, where it stays.
+            //
+            // The composer is one view in one place in the tree in both
+            // states, so the move is an animation of its frame and the text
+            // view keeps its text, its undo and the caret.
             VStack(spacing: 0) {
                 if model.selectedID == nil {
                     ChatWelcome(model: model, open: { model.select($0) }, newChat: { model.newChat() })
+                } else if model.isNewThread {
+                    // The slack above and below the block is what centres
+                    // it. The usage strip below takes room of its own, so
+                    // the welcome and composer sit a little above the
+                    // middle, as a title sits over a composer on other agent
+                    // desks.
+                    Spacer(minLength: 0)
+                    ChatNewThreadWelcome(model: model)
+                        .padding(.horizontal, 20)
+                        .transition(.opacity)
                 } else {
                     ChatTranscript(model: model).environment(\.chatScrollerInset, $scrollerInset)
                 }
@@ -288,9 +329,25 @@ struct ChatPane: View {
                 .frame(maxWidth: textStyle.scaled(760)).frame(maxWidth: .infinity)
                 .padding(.horizontal, 20).padding(.trailing, model.selectedID == nil ? 0 : scrollerInset)
                 .padding(.bottom, 12)
+                if model.isNewThread {
+                    usageStrip
+                        .padding(.horizontal, 20).padding(.bottom, 14)
+                        .transition(.opacity)
+                }
             }
             .hubGlassPane(.transcript)
+            .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.isNewThread)
         }
+    }
+
+    /// The usage elements, on the reading column with the composer.
+    private var usageStrip: some View {
+        ChatUsageStrip(store: usage, routes: model.models,
+                       element: Binding(get: { ChatUsageElement(rawValue: usageElement) ?? .heatmapYear },
+                                        set: { usageElement = $0.rawValue }),
+                       filter: Binding(get: { usageProvider.isEmpty ? .all : .provider(usageProvider) },
+                                       set: { usageProvider = $0.providerID ?? "" }))
+            .frame(maxWidth: textStyle.scaled(760)).frame(maxWidth: .infinity)
     }
 }
 

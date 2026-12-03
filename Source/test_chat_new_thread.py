@@ -1,0 +1,240 @@
+"""The New Thread room's logic and usage elements, on their real sources.
+
+ChatNewThread.swift's decisions are pure: when a thread counts as fresh, what
+each usage element draws from a snapshot, how a provider filter narrows it,
+and the accent a provider keeps. The views are compiled with the same file
+against stubs of the app types it reads, so the figures are exercised on a
+real hosting view rather than by re-stating their arithmetic.
+"""
+from pathlib import Path
+import platform
+import subprocess
+import tempfile
+import unittest
+
+
+STUBS = r'''
+import AppKit
+import SwiftUI
+
+// The app types ChatNewThread.swift reads, as small as they come.
+enum HubTheme {
+    enum Semantic {
+        static let ink = Color.primary
+        static let secondaryInk = Color.secondary
+        static let raisedSurface = Color.gray.opacity(0.1)
+        static let selection = Color.gray.opacity(0.15)
+        static let hairline = Color.gray.opacity(0.2)
+        static let composerFill = Color.black
+    }
+    enum Radius { static let row: CGFloat = 8; static let panel: CGFloat = 14 }
+    enum Typography { static let rowTitle = Font.system(size: 12, weight: .medium); static let detail = Font.system(size: 11) }
+}
+struct ProviderPresentation { var color: Color }
+struct ChatRoute: Identifiable {
+    var id: String; var route: String; var label: String; var account: String
+    var presentation: ProviderPresentation?
+    var accent: Color { presentation?.color ?? .secondary }
+    var connectionID: String { String(route.split(separator: "/").first ?? "") }
+    var connectionAccent: Color { accent }
+}
+struct ChatProviderIcon: View {
+    var presentation: ProviderPresentation?
+    var size: CGFloat = 14
+    var body: some View { Circle().fill(presentation?.color ?? .secondary).frame(width: size, height: size) }
+}
+struct ChatTeamMember { var route: String; var account: String }
+struct ChatTeamSnapshot { var enabled: Bool; var members: [ChatTeamMember] }
+struct SelectedChat { var workspace: String }
+@MainActor final class ChatModel: ObservableObject {
+    @Published var selectedID: String?
+    @Published var entries: [Int] = []
+    @Published var busy = false
+    @Published var branchBusy = false
+    @Published var scheduled: [Int] = []
+    @Published var connected = true
+    @Published var models: [ChatRoute] = []
+    @Published var recentFolders: [String] = []
+    var team: ChatTeamSnapshot?
+    var selected: SelectedChat? = nil
+    var selectedRoute: ChatRoute? { models.first }
+    func chooseFolder() {}
+    func setFolder(_ path: String) {}
+}
+/// The real store calls the reader, which reads Limit Counter's archive and
+/// the Hub's ledger from disk. The strip is exercised with no history, the
+/// state of a fresh install, so the reader needs only to return that.
+actor HubModelUsageReader {
+    static let shared = HubModelUsageReader()
+    func snapshot(root: URL, now: Date = Date()) -> HubModelUsageSnapshot { HubModelUsageSnapshot() }
+}
+'''
+
+
+CASES = r'''
+import AppKit
+import SwiftUI
+
+func check(_ condition: Bool, _ message: String) { if !condition { fatalError(message) } }
+
+@MainActor func snapshot(now: Date) -> HubModelUsageSnapshot {
+    // One Codex request every day for the last 365 days, and a Claude request
+    // only in the last hour: enough to tell the two apart in every element.
+    // Requests sit at local noon so one day's bucket can never straddle two.
+    let calendar = Calendar(identifier: .gregorian)
+    let noon = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: now)!
+    var points: [HubModelUsagePoint] = []
+    for offset in 0..<365 {
+        let at = calendar.date(byAdding: .day, value: -offset, to: noon)!
+        var tokens = HubModelUsageTokens()
+        tokens.input = 1_000; tokens.output = 500
+        points.append(HubModelUsagePoint(at: at, providerID: "codex", model: "gpt", tokens: tokens))
+    }
+    var claude = HubModelUsageTokens(); claude.output = 9_000
+    // Claude's request is in the newest two-hour tile of today.
+    let slot = floor(now.timeIntervalSince1970 / 7_200) * 7_200 + 60
+    let claudeAt = Date(timeIntervalSince1970: slot)
+    points.append(HubModelUsagePoint(at: claudeAt, providerID: "claude", model: "opus", tokens: claude))
+    return HubModelUsageSnapshot(points: points, quotas: [], source: "test", now: now)
+}
+
+@main struct Cases {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        func settle(_ seconds: Double = 0.1) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+        let now = Date()
+        let snapshot = snapshot(now: now)
+
+        // A thread is fresh until something of it exists.
+        check(ChatNewThreadStage.stage(entries: 0, busy: false, scheduled: 0, connected: true) == .fresh, "an empty chat is not fresh")
+        check(ChatNewThreadStage.stage(entries: 1, busy: false, scheduled: 0, connected: true) == .thread, "a chat with a turn stayed fresh")
+        check(ChatNewThreadStage.stage(entries: 0, busy: true, scheduled: 0, connected: true) == .thread, "a running turn stayed fresh")
+        check(ChatNewThreadStage.stage(entries: 0, busy: false, scheduled: 1, connected: true) == .thread, "a banked message stayed fresh")
+
+        // The model's own stage follows its state, and no chat is never a new thread.
+        let model = ChatModel()
+        model.selectedID = "chat"; model.models = [ChatRoute(id: "a", route: "codex/x", label: "GPT", account: "", presentation: ProviderPresentation(color: .orange))]
+        model.recentFolders = ["/Users/me/Projects/Mistral Bridge", "/Users/me/Other"]
+        check(model.isNewThread, "an open chat with no turns is not a new thread")
+        check(model.newThreadWorkspace == "/Users/me/Projects/Mistral Bridge", "the workspace did not come from the chat's record")
+        model.busy = true
+        check(!model.isNewThread, "a running turn still read as a new thread")
+        model.busy = false; model.selectedID = nil
+        check(!model.isNewThread, "no chat open read as a new thread")
+        model.selectedID = "chat"; model.recentFolders = []
+        check(model.newThreadWorkspace == NSHomeDirectory(), "without a folder the home directory was not used")
+
+        // Each element draws the buckets it promises.
+        let codexDay: Double = 1_500, claudeOnce: Double = 9_000
+        let yearTotal: Double = 365 * codexDay + claudeOnce
+        let year = ChatUsageSeries.make(.heatmapYear, snapshot: snapshot, filter: .all, now: now)
+        check(year.values.count == 365, "the year heatmap drew \(year.values.count) tiles, not 365")
+        check(year.values.allSatisfy { $0 >= 0 }, "a day's tile went negative")
+        // Buckets are cut at UTC midnight, so a request near the boundary can
+        // land in either of two days; the year as a whole keeps every token.
+        let yearSum = year.values.reduce(0, +)
+        check(yearSum == yearTotal, "the year heatmap lost tokens (\(yearSum))")
+        let quarter = ChatUsageSeries.make(.heatmapQuarter, snapshot: snapshot, filter: .all, now: now)
+        check(quarter.values.count == 1_080, "the 90 day heatmap drew \(quarter.values.count) tiles, not 1080")
+        // The quarter heatmap only covers the last 90 days, so it holds 90
+        // Codex requests and Claude's, never the whole year.
+        let quarterTotal: Double = 90 * codexDay + claudeOnce
+        let quarterSum = quarter.values.reduce(0, +)
+        check(quarterSum == quarterTotal, "the 90 day heatmap drew \(quarterSum) tokens, not \(quarterTotal)")
+        // Today's later slots are still empty, so the latest request sits in
+        // the slot that is on now, not in the last tile.
+        check(quarter.values.last == 0, "an empty future two-hour tile drew tokens")
+        let used = quarter.values.filter { $0 > 0 }.count
+        check(used == 91, "the two-hour grid drew \(used) filled tiles, not one per day plus Claude's slot")
+        let weeks = ChatUsageSeries.make(.chartYear, snapshot: snapshot, filter: .all, now: now)
+        check(weeks.values.count >= 52 && weeks.values.count <= 54, "the year chart drew \(weeks.values.count) bars")
+        check(weeks.stacks.count == weeks.values.count, "a chart without a provider split for every bar")
+        let days = ChatUsageSeries.make(.chartQuarter, snapshot: snapshot, filter: .all, now: now)
+        check(days.values.count == 90, "the 90 day chart drew \(days.values.count) bars, not 90")
+
+        // A provider chip narrows every figure to that provider.
+        let codex = ChatUsageSeries.make(.heatmapYear, snapshot: snapshot, filter: .provider("codex"), now: now)
+        check(codex.providers.map(\.provider) == ["codex"], "a filter kept another provider's chip")
+        check(codex.values.reduce(0, +) == 365 * codexDay, "the filter counted another provider's tokens")
+        check(codex.stacks.allSatisfy { $0.map(\.provider) == ["codex"] }, "the filter left another provider in a bar")
+        let claude = ChatUsageSeries.make(.heatmapYear, snapshot: snapshot, filter: .provider("claude"), now: now)
+        check(claude.values.reduce(0, +) == claudeOnce, "the Claude filter did not hold Claude's request alone")
+
+        // The header's windows are the last day, week and month of the same figure.
+        // A window of n days holds n Codex requests at most; near a UTC day
+        // boundary one may fall just outside it, but never more than n.
+        check(year.today >= codexDay && year.today <= codexDay + claudeOnce, "today held the wrong tokens (\(year.today))")
+        check(year.week >= 6 * codexDay && year.week <= 7 * codexDay + claudeOnce, "the week held the wrong tokens (\(year.week))")
+        check(year.month >= 29 * codexDay && year.month <= 30 * codexDay + claudeOnce, "the month held the wrong tokens (\(year.month))")
+        check(year.week <= year.month, "a week held more than the month it is in")
+
+        // The chips list the largest provider first.
+        check(year.providers.map(\.provider) == ["codex", "claude"], "chips are not largest first")
+
+        // The four elements step in a ring, both ways.
+        check(ChatUsageElement.after(.heatmapYear) == .heatmapQuarter, "the ring skipped the 90 day heatmap")
+        check(ChatUsageElement.after(.chartQuarter) == .heatmapYear, "the ring did not close")
+        check(ChatUsageElement.step(.heatmapYear, -1) == .chartQuarter, "back from the first did not reach the last")
+        check(ChatUsageElement.allCases.count == 4, "there are not four usage elements")
+        check(Set(ChatUsageElement.allCases.map(\.rawValue)).count == 4, "two elements share a stored name")
+
+        // A compact count for the header.
+        check(chatUsageCount(999) == "999" && chatUsageCount(1_500) == "1.5K" && chatUsageCount(2_000_000) == "2.0M" && chatUsageCount(3_000_000_000) == "3.0B",
+              "a count did not shorten")
+
+        // A provider the Chat knows takes its route's accent; otherwise a
+        // hue that is stable for its id and distinct between providers.
+        let accents = ChatUsageAccents(routes: model.models)
+        let known = accents.color(for: "codex")
+        check(known == Color.orange, "a known provider did not take its route's accent")
+        let a = accents.color(for: "minimax"), b = accents.color(for: "mistral")
+        check(a == ChatUsageAccents(routes: []).color(for: "minimax"), "an unknown provider's accent is not stable")
+        check(a != b, "two unknown providers share an accent")
+
+        // The strip itself, on a real hosting view with the real store. An
+        // empty history is the state a fresh install shows, so the element
+        // must still mount and lay out rather than collapse.
+        let store = HubModelUsageStore()
+        struct Host: View {
+            @ObservedObject var store: HubModelUsageStore
+            @State var element: ChatUsageElement = .chartQuarter
+            @State var filter: ChatUsageFilter = .all
+            var body: some View {
+                ChatUsageStrip(store: store, routes: [], element: $element, filter: $filter)
+                    .frame(width: 760)
+            }
+        }
+        let host = NSHostingView(rootView: Host(store: store))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host; window.setFrameOrigin(NSPoint(x: -20000, y: -20000)); window.orderFrontRegardless()
+        settle(0.3); host.layoutSubtreeIfNeeded(); settle()
+        let size = host.fittingSize
+        check(size.height > 100, "the strip collapsed to \(size.height) pt with no usage history")
+        check(host.subviews.isEmpty == false, "the strip mounted no views")
+        print("NEW_THREAD_OK")
+        window.orderOut(nil)
+    }
+}
+'''
+
+
+@unittest.skipUnless(platform.system() == "Darwin", "requires native AppKit")
+class NewThreadTests(unittest.TestCase):
+    def test_stage_series_filter_and_accents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stubs, cases = root / "Stubs.swift", root / "Cases.swift"
+            stubs.write_text(STUBS)
+            cases.write_text(CASES)
+            executable = root / "new-thread-test"
+            here = Path(__file__).resolve().parent
+            built = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
+                "-target", platform.machine() + "-apple-macosx14.0",
+                str(here / "ChatNewThread.swift"), str(here / "HubModelUsage.swift"), str(stubs), str(cases),
+                "-framework", "AppKit", "-framework", "SwiftUI", "-o", str(executable)],
+                capture_output=True, text=True, timeout=240)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertIn("NEW_THREAD_OK", ran.stdout)
