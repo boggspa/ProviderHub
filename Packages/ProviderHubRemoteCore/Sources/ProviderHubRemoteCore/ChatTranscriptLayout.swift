@@ -12,6 +12,7 @@ public protocol ChatTranscriptItem {
     var time: Double? { get }
     var kind: String { get }
     var text: String { get }
+    var reasoningSummary: String? { get }
     var route: String { get }
     var tool: String? { get }
     var summary: String? { get }
@@ -29,7 +30,9 @@ extension ChatTranscriptItem {
     public var isError: Bool { false }
     public var time: Double? { nil }
     public var changedFiles: [String] { [] }
+    public var reasoningSummary: String? { nil }
     public var isHiddenReaction: Bool { kind == "tool" && tool == "react_to_message" && !isError }
+    fileprivate var hasReasoningSummary: Bool { reasoningSummary?.isEmpty == false }
 }
 
 /// The visible attribution for one emoji, in the message's recorded arrival
@@ -88,8 +91,8 @@ public enum ChatSectionTime {
 /// Who is speaking, then what they did, the way Claude and Codex Desktop read.
 /// Team tools join their member's current section; each text reply opens a
 /// new section. Solo replies and tool calls share one header; an
-/// assistant record with no text (the gap between tool rounds) draws nothing
-/// unless it is the live reply; a run of local tool rows folds into one
+/// assistant record with no text or summary draws nothing unless it is the
+/// live reply; a run of local tool rows folds into one
 /// "Worked" disclosure; and routine notices that only described housekeeping
 /// stay out of the way.
 public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
@@ -183,7 +186,7 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
             guard let member = item.memberID, item.kind == "assistant" || item.kind == "tool" else {
                 flush(); output.append(item); continue
             }
-            if item.kind == "assistant", ChatReplySources.isBlank(item.text), !isLive(item) { continue }
+            if item.kind == "assistant", ChatReplySources.isBlank(item.text), !item.hasReasoningSummary, !isLive(item) { continue }
             let key = member + "\u{1F}" + item.route
             let reply = item.kind == "assistant" && !ChatReplySources.isBlank(item.text)
             if reply || current[key] == nil {
@@ -243,7 +246,7 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
             if item.kind == "user" { closeTurn() } else { turn.append(item) }
             switch item.kind {
             case "assistant", "tool":
-                if item.kind == "assistant", ChatReplySources.isBlank(item.text), !isLive(item) { continue }
+                if item.kind == "assistant", ChatReplySources.isBlank(item.text), !item.hasReasoningSummary, !isLive(item) { continue }
                 let key = (item.memberID ?? "") + "\u{1F}" + item.route
                 if key != speaker || grouped.starts.contains(item.id) {
                     flush()

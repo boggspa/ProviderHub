@@ -63,6 +63,8 @@ struct ChatEntry: Decodable, Identifiable {
     var time: Double?
     var kind: String
     var text: String
+    /// Provider-published text displayed separately from the assistant reply.
+    var reasoningSummary: String?
     var route: String
     var tool: String?
     var summary: String?

@@ -281,7 +281,7 @@ struct UserRow: View {
     }
 }
 
-/// A reply's text, its live "Thinking…" state, and any source links the
+/// A reply's text, its reasoning disclosure, and any source links the
 /// runtime appended. The speaker header is drawn separately. The text is
 /// natively selectable; its right-click menu adds **Copy Message**, which
 /// copies the reply as saved, sources line included.
@@ -292,6 +292,7 @@ struct AssistantRow: View {
     /// The user's reaction toggle; nil shows reactions without one.
     var onReact: ((String, Bool) -> Void)? = nil
     var mentionAccent: ((String) -> Color)? = nil
+    @State private var showsReasoning = false
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.chatHues) private var hues
 
@@ -311,10 +312,14 @@ struct AssistantRow: View {
 
     var body: some View {
         let reply = ChatReplySources.split(entry.text)
+        let blank = ChatReplySources.isBlank(reply.body)
         VStack(alignment: .leading, spacing: textStyle.scaled(8)) {
-            if ChatReplySources.isBlank(reply.body) {
-                if streaming { ChatShimmerText(text: "Thinking…", active: true, accent: accent).font(textStyle.font) }
-            } else {
+            if let summary = entry.reasoningSummary, !summary.isEmpty {
+                reasoning(summary, thinking: streaming && blank && entry.recorded != true)
+            } else if streaming && blank {
+                ChatShimmerText(text: "Thinking…", active: true, accent: accent).font(textStyle.font)
+            }
+            if !blank {
                 ChatTranscriptText(text: reply.body, streaming: streaming, message: entry.text)
             }
             if let mentionAccent, let mentions = entry.mentions, !mentions.isEmpty {
@@ -328,6 +333,41 @@ struct AssistantRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(ChatMessageCopy(text: entry.text))
         .accessibilityElement(children: .contain)
+    }
+
+    private func reasoning(_ summary: String, thinking: Bool) -> some View {
+        VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
+            Button {
+                showsReasoning.toggle()
+            } label: {
+                HStack(spacing: textStyle.scaled(6)) {
+                    ChatShimmerText(text: thinking ? "Thinking…" : "Reasoning summary", active: thinking, accent: accent)
+                        .font(thinking ? textStyle.font : textStyle.system(11.5, weight: .medium))
+                    Image(systemName: showsReasoning ? "chevron.down" : "chevron.right")
+                        .font(textStyle.system(8.5, weight: .semibold))
+                        .foregroundStyle(Semantic.secondaryInk)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(showsReasoning ? "Hide reasoning summary" : "Show reasoning summary")
+            .accessibilityLabel(thinking ? "Thinking, reasoning summary" : "Reasoning summary")
+            .accessibilityValue(showsReasoning ? "Expanded" : "Collapsed")
+            if showsReasoning {
+                ChatCappedHeight(ceiling: textStyle.scaled(180)) {
+                    ScrollView(.vertical) {
+                        Text(verbatim: summary)
+                            .font(textStyle.system(12))
+                            .foregroundStyle(Semantic.secondaryInk)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(textStyle.scaled(8))
+                    }
+                }
+                .background(Semantic.raisedSurface, in: RoundedRectangle(cornerRadius: textStyle.scaled(6)))
+            }
+        }
     }
 }
 

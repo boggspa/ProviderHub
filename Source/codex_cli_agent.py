@@ -2382,7 +2382,8 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None) -> Iterator[dict]
             timing.mark("model_ready")
         for event in _stream_turn(session, turn_id=turn_id, deadline=deadline,
                                   tools=payload["tools"], thread_id=thread_id,
-                                  summary_only=payload["reasoning_summary"] is not None,
+                                  summary_only=(payload["reasoning_summary"] is not None
+                                                and request.get("chat_reasoning_summaries") is not True),
                                   lease=lease, timing=timing,
                                   search=payload["web_search"] is not None,
                                   native_images=payload["native_image_generation"]):

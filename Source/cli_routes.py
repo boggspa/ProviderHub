@@ -41,6 +41,7 @@ from fast_models import fixed_speed_tier, requested_speed, route_speeds, speed_o
 from cli_images import (IMAGE_COORDINATE_NOTE, CliImageError, image_label,
                         normalize_image, normalize_images)
 from hub_config import CLI_ACCOUNT_PROVIDERS, MODEL_ID
+from model_names import CLAUDE_CLI_ALIASES, CLAUDE_MODEL_LABELS
 from providers import documented_context
 from catalogue import image_input_blocked
 
@@ -569,6 +570,14 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
         if provider_id != "codex" or summary not in {"auto", "concise", "detailed"}:
             raise CliRouteError("This CLI route does not support the requested published reasoning summary mode.")
         request["reasoning_summary"] = summary
+    if payload.get("_provider_hub_surface") == "chat" and request["stream"]:
+        if provider_id == "codex":
+            request["chat_reasoning_summaries"] = True
+            if spec.get("reasoning") is True and effort not in ("none", "off"):
+                request.setdefault("reasoning_summary", "auto")
+        elif provider_id == "claude" and CLAUDE_CLI_ALIASES.get(upstream_model, upstream_model) in CLAUDE_MODEL_LABELS:
+            # Claude Code delivers the visible thinking blocks for these models.
+            request["chat_reasoning_summaries"] = True
     if images:
         request["images"] = images
     if config_dir:
@@ -660,10 +669,23 @@ def run_turn(provider_id: str, request: dict, *, parse_tool_calls: bool = False,
         thinking = request.get("thinking") or {}
         if isinstance(thinking, dict) and (thinking.get("type") == "disabled" or thinking.get("display") == "omitted"):
             return _without_thinking(events)
+        if request.get("chat_reasoning_summaries") is True:
+            return _mark_chat_summaries(events, provider_id)
         return events
 
     return ManagedTurn(start, timing, timeout,
                        inline_close=bool(getattr(adapter, "NONBLOCKING_CLOSE", False)))
+
+
+def _mark_chat_summaries(events, provider_id):
+    try:
+        for event in events:
+            if event.get("type") == "thinking_delta" and (
+                    provider_id == "claude" or (provider_id == "codex" and event.get("thinking_kind") == "summary")):
+                event = {**event, "published_summary": True}
+            yield event
+    finally:
+        events.close()
 
 
 def _without_thinking(events):
@@ -1037,7 +1059,7 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
             "usage": dict(usage)}})
         started = True
 
-    def open(kind, source=None):
+    def open(kind, source=None, *, summary=False):
         nonlocal open_block, open_source, index
         if open_block == kind and open_source == source:
             return
@@ -1046,7 +1068,8 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
             index += 1
         emit({"type": "content_block_start", "index": index,
               "content_block": ({"type": "thinking", "thinking": ""} if kind == "thinking"
-                                else {"type": "text", "text": ""})})
+                                else {"type": "text", "text": ""}),
+              **({"provider_hub_reasoning_summary": True} if summary else {})})
         open_block = kind
         open_source = source
 
@@ -1137,7 +1160,8 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
                     continue
                 if not started:
                     start_message()
-                open("thinking", (event.get("source_id"), event.get("thinking_kind"), event.get("part_index")))
+                open("thinking", (event.get("source_id"), event.get("thinking_kind"), event.get("part_index")),
+                     summary=event.get("published_summary") is True)
                 emit({"type": "content_block_delta", "index": index,
                       "delta": {"type": "thinking_delta", "thinking": text}})
             elif kind == "text_delta":

@@ -1,0 +1,262 @@
+"""Desktop reasoning summaries cross the stream and reload without exposing replay data."""
+import copy
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import cli_routes
+from chat_runtime import ChatService, ChatStore, GatewayClient, MAX_REASONING_SUMMARY
+from provider_requests import prepare_request
+from test_chat_runtime import model
+
+
+def block(index, content, *deltas, published=False):
+    start = {"type": "content_block_start", "index": index, "content_block": content}
+    if published:
+        start["provider_hub_reasoning_summary"] = True
+    return [start, *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+            {"type": "content_block_stop", "index": index}]
+
+
+def wire_message(*blocks):
+    return [{"type": "message_start"}, *(event for events in blocks for event in events),
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"}]
+
+
+def wire_thinking(index, text, *, published=False):
+    return block(index, {"type": "thinking", "thinking": ""},
+                 {"type": "thinking_delta", "thinking": text}, published=published)
+
+
+def wire_answer(index):
+    return block(index, {"type": "text", "text": ""}, {"type": "text_delta", "text": "Answer"})
+
+
+def client(root, scripts, *, wait_for_answer=None):
+    class Response(io.BytesIO):
+        status = 200
+
+        def getheader(self, name, default=None):
+            return "text/event-stream"
+
+        def readline(self, limit):
+            line = super().readline(limit)
+            if wait_for_answer and b'"type": "text_delta"' in line:
+                wait_for_answer()
+            return line
+
+    class Connection:
+        def request(self, method, path, body, headers):
+            gateway.requests.append(json.loads(body))
+
+        def getresponse(self):
+            return Response(b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in next(scripts)))
+
+        def close(self):
+            pass
+
+    scripts = iter(scripts)
+    gateway = GatewayClient(root)
+    gateway.requests = []
+    gateway.connect = Connection
+    gateway.headers = dict
+    return gateway
+
+
+class ReasoningSummaryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.store = ChatStore(self.root, lock=False)
+        self.events = []
+
+    def service(self, gateway, route, *, source, child_factory=None):
+        service = ChatService(self.store, gateway, lambda event: self.events.append(copy.deepcopy(event)),
+                              child_factory=child_factory)
+        service.models = [{**model(route), "source": source}]
+        service.create(service.models[0]["id"], str(self.root))
+        return service
+
+    def send(self, service):
+        service.handle({"command": "send", "id": service.chat["id"], "text": "Inspect the project"})
+
+    def finish(self, service):
+        service.thread.join(5)
+        self.assertFalse(service.busy)
+
+    def test_codex_relay_marks_only_published_parts_and_caps_the_ui_copy(self):
+        long = "🧪" * MAX_REASONING_SUMMARY
+        adapter = SimpleNamespace(NONBLOCKING_CLOSE=True, run_turn=lambda request, **_: iter([
+            {"type": "thinking_delta", "thinking_kind": "reasoning", "text": "private trace"},
+            {"type": "thinking_delta", "thinking_kind": "summary", "part_index": 0, "text": "First <!--"},
+            {"type": "thinking_delta", "thinking_kind": "summary", "part_index": 0, "text": " -->"},
+            {"type": "thinking_delta", "thinking_kind": "summary", "part_index": 1, "text": long},
+            {"type": "text_delta", "text": "Answer"}, {"type": "message_stop", "stop_reason": "end_turn"},
+        ]))
+        route = "codex/gpt-6"
+        payload = {"model": route, "messages": [{"role": "user", "content": "Inspect"}], "stream": True}
+        for surface in ("chat", "responses"):
+            with self.subTest(surface=surface), patch.object(cli_routes, "adapter_for", return_value=adapter):
+                request_payload = {**payload, "_provider_hub_surface": surface}
+                plan = cli_routes.plan_turn("codex", "gpt-6", request_payload, {"reasoning": True}, wanted_output=4096)
+                self.assertEqual(plan["body"].get("reasoning_summary"), "auto" if surface == "chat" else None)
+                events, reasoning = [], []
+                cli_routes.relay_cli_turn(cli_routes.run_turn("codex", plan["body"]), events.append, model=route)
+                result = client(self.root, [events]).stream(request_payload, threading.Event(),
+                    lambda text, *, reasoning_summary=None: reasoning.append(reasoning_summary) if reasoning_summary is not None else None)
+                self.assertEqual(result["content"][:3], [
+                    {"type": "thinking", "thinking": "private trace"},
+                    {"type": "thinking", "thinking": "First <!-- -->"}, {"type": "thinking", "thinking": long}])
+                if surface == "chat":
+                    self.assertEqual(len(reasoning), 2)
+                    self.assertEqual(reasoning[0], "First")
+                    self.assertTrue(reasoning[1].startswith("First\n\n🧪"))
+                    self.assertTrue(reasoning[1].endswith("…"))
+                    self.assertLessEqual(len(reasoning[1]), MAX_REASONING_SUMMARY + 1)
+                else:
+                    self.assertEqual(reasoning, [])
+
+    def test_claude_cli_marks_visible_thinking_and_honors_omitted_display(self):
+        adapter = SimpleNamespace(NONBLOCKING_CLOSE=True, run_turn=lambda request, **_: iter([
+            {"type": "thinking_delta", "text": "Visible thinking"},
+            {"type": "text_delta", "text": "Answer"}, {"type": "message_stop", "stop_reason": "end_turn"},
+        ]))
+        for model_id, display, expected in (("opus", {}, True), ("opus", {"display": "omitted"}, False),
+                                           ("claude-3-7-sonnet-20250219", {}, False)):
+            with self.subTest(model=model_id, display=display), patch.object(cli_routes, "adapter_for", return_value=adapter):
+                payload = {"model": "claude/" + model_id, "messages": [{"role": "user", "content": "Inspect"}],
+                           "stream": True, "_provider_hub_surface": "chat", "thinking": display}
+                plan = cli_routes.plan_turn("claude", model_id, payload, {}, wanted_output=4096)
+                events = []
+                cli_routes.relay_cli_turn(cli_routes.run_turn("claude", plan["body"]), events.append, model=payload["model"])
+                self.assertEqual(any(event.get("provider_hub_reasoning_summary") is True for event in events), expected)
+
+    def test_native_claude_stream_and_reload_keep_signature_and_redaction_in_history(self):
+        summary = block(0, {"type": "thinking", "thinking": "Inspect "},
+                        {"type": "thinking_delta", "thinking": "the files."},
+                        {"type": "signature_delta", "signature": "private-signature"})
+        redacted = {"type": "redacted_thinking", "data": "opaque-envelope"}
+        transport = client(self.root, [wire_message(summary, block(1, redacted), wire_answer(2))])
+        service = self.service(transport, "claude/claude-opus-5-5", source="keychain")
+        self.send(service)
+        self.finish(service)
+        self.assertEqual(transport.requests[0]["thinking"], {"type": "adaptive", "display": "summarized"})
+        plan = prepare_request("claude", {}, "mock-key", transport.requests[0], "claude-opus-5-5", {"reasoning": True})
+        self.assertEqual(plan["body"]["thinking"]["display"], "summarized")
+        visible = [event["entry"] for event in self.events if event["event"] == "entry" and event["entry"]["kind"] == "assistant"]
+        self.assertEqual([(item["text"], item.get("reasoningSummary"), item["recorded"]) for item in visible],
+                         [("", None, False), ("", "Inspect", False), ("", "Inspect the files.", False),
+                          ("Answer", "Inspect the files.", True)])
+        saved = self.store.load(service.chat["id"])
+        self.assertEqual(saved["entries"][-1], visible[-1])
+        self.assertEqual(saved["messages"][-1]["content"][:2], [
+            {"type": "thinking", "thinking": "Inspect the files.", "signature": "private-signature"}, redacted])
+        transcript = json.dumps(self.events)
+        self.assertNotIn("private-signature", transcript)
+        self.assertNotIn("opaque-envelope", transcript)
+
+    def test_parallel_team_streams_and_reload_keep_each_summary_with_its_own_member(self):
+        ready = threading.Barrier(3)
+        release = threading.Event()
+
+        def pause():
+            ready.wait(4)
+            release.wait(4)
+
+        summaries = ["One checks the implementation.", "Two checks the tests."]
+        children = iter(client(self.root, [wire_message(wire_thinking(0, text, published=True),
+                         wire_thinking(1, "private trace"), wire_answer(2))], wait_for_answer=pause) for text in summaries)
+        service = self.service(client(self.root, []), "codex/gpt-6", source="cli", child_factory=lambda: next(children))
+        service.handle({"command": "configure_team", "id": service.chat["id"], "enabled": True,
+                        "members": [{"choice": service.models[0]["id"], "name": name, "effort": "", "responsibility": ""}
+                                    for name in ("One", "Two")]})
+        self.send(service)
+        try:
+            ready.wait(4)
+            live = [item for item in service.chat["entries"] if item["kind"] == "assistant"]
+            self.assertEqual({item["memberName"]: item["reasoningSummary"] for item in live}, dict(zip(("One", "Two"), summaries)))
+            self.assertTrue(all(item["text"] == "" and not item["recorded"] for item in live))
+            self.assertEqual(len({item["contributionID"] for item in live}), 2)
+        finally:
+            release.set()
+            self.finish(service)
+        saved = self.store.load(service.chat["id"])
+        finished = [item for item in saved["entries"] if item["kind"] == "assistant"]
+        self.assertEqual({item["id"]: item["reasoningSummary"] for item in finished},
+                         {item["id"]: item["reasoningSummary"] for item in live})
+        self.assertTrue(all(item["text"] == "Answer" and item["recorded"] for item in finished))
+        self.assertNotIn("private trace", json.dumps(self.events))
+        self.assertTrue(all(member["messages"][-1]["content"][1]["thinking"] == "private trace"
+                            for member in saved["team"]["members"]))
+
+    def test_unsupported_provider_stays_plain_and_corrected_attempt_clears_summary(self):
+        thought = wire_thinking(0, "replay trace", published=True)
+        gateway = client(self.root, [wire_message(thought, wire_answer(1))])
+        service = self.service(gateway, "deepseek/deepseek-reasoner", source="keychain")
+        self.send(service)
+        self.finish(service)
+        saved = self.store.load(service.chat["id"])
+        self.assertNotIn("reasoningSummary", saved["entries"][-1])
+        self.assertEqual(saved["messages"][-1]["content"][0]["thinking"], "replay trace")
+
+        gateway = client(self.root, [wire_message(thought), wire_message(wire_answer(0))])
+        service = self.service(gateway, "codex/gpt-6", source="cli")
+        self.send(service)
+        self.finish(service)
+        self.assertEqual(len(gateway.requests), 2)
+        saved = self.store.load(service.chat["id"])
+        self.assertEqual(saved["entries"][-1]["text"], "Answer")
+        self.assertNotIn("reasoningSummary", saved["entries"][-1])
+
+
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires Swift and SwiftUI")
+class DesktopReasoningTests(unittest.TestCase):
+    def test_desktop_decodes_summaries_invalidates_rows_and_keeps_final_summary_only_rounds(self):
+        source = Path(__file__).parent
+        model_source = (source / "ChatModel.swift").read_text()
+        transcript = (source / "ChatTranscript.swift").read_text()
+        models = model_source[model_source.index("struct ChatQuestionRecord"):model_source.index("struct ChatApproval")]
+        row_key = transcript[transcript.index("private struct ChatTranscriptRowKey"):transcript.index("private struct ErrorRow")]
+        cases = r'''
+import SwiftUI
+struct ChatMention: Decodable, Equatable {}
+extension ChatEntry: ChatTranscriptItem {}
+''' + models + row_key + r'''
+@main struct Cases {
+    static func main() throws {
+        let legacy = Data(#"{"id":"a","kind":"assistant","text":"","route":"codex/gpt-6","isError":false,"changedFiles":[],"memberID":"one","memberName":"One"}"#.utf8)
+        let old = try JSONDecoder().decode(ChatEntry.self, from: legacy)
+        precondition(old.reasoningSummary == nil)
+        var event = try JSONSerialization.jsonObject(with: legacy) as! [String: Any]
+        event["reasoningSummary"] = "Published summary"
+        let entry = try JSONDecoder().decode(ChatEntry.self, from: JSONSerialization.data(withJSONObject: event))
+        precondition(entry.reasoningSummary == "Published summary" && entry.text.isEmpty)
+        precondition(!ChatTranscriptRowKey.same(old, entry))
+        precondition(ChatTranscriptSegment.outline([old]) { _ in false }.isEmpty)
+        var peer = entry
+        peer.id = "b"; peer.memberID = "two"; peer.memberName = "Two"
+        peer.reasoningSummary = nil
+        precondition(ChatTranscriptSegment.outline([entry, peer]) { $0.id == "b" }.map(\.id) == ["speaker-a", "a", "speaker-b", "b"])
+        precondition(ChatTranscriptSegment.outline([entry, peer]) { _ in false }.map(\.id) == ["speaker-a", "a"])
+        var solo = entry
+        solo.memberID = nil; solo.memberName = nil
+        precondition(ChatTranscriptSegment.outline([solo]) { _ in false }.map(\.id) == ["speaker-a", "a"])
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            swift = Path(directory) / "Cases.swift"
+            executable = swift.with_suffix("")
+            swift.write_text(cases)
+            subprocess.run(["xcrun", "swiftc", "-parse-as-library", str(source / "ChatTranscriptLayout.swift"),
+                            str(swift), "-o", str(executable)], check=True, timeout=60)
+            subprocess.run([str(executable)], check=True, timeout=10)

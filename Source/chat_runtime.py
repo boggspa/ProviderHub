@@ -50,6 +50,7 @@ from protocol import compact_conversation, estimated_tokens
 
 MAX_ROUNDS = 24
 MAX_TEXT = 100_000
+MAX_REASONING_SUMMARY = 8_192
 REQUEST_BACKOFF = (2, 5, 10, 20)  # Five attempts total, including the first.
 # Claude Code's own CLAUDE_CODE_MAX_OUTPUT_TOKENS default. A Claude CLI route's
 # budget becomes that variable for the child, which aborts an over-long reply
@@ -731,6 +732,46 @@ class GatewayClient:
         open_blocks = set()
         stopped = False
         reason = None
+        provider = payload.get("model", "").partition("/")[0]
+        chat = payload.get("_provider_hub_surface") == "chat"
+        summarized_claude = (chat and provider == "claude"
+                             and (payload.get("thinking") or {}).get("display") == "summarized")
+        published = set()
+        summary_parts = {}
+        remaining_summary = MAX_REASONING_SUMMARY
+        shown_summary = ""
+
+        def summarize(index, text):
+            nonlocal remaining_summary, shown_summary
+            if not isinstance(text, str) or not text:
+                return
+            if index not in summary_parts:
+                text = text.lstrip()
+                if not text:
+                    return
+                if summary_parts:
+                    remaining_summary = max(0, remaining_summary - 2)  # Paragraph separator.
+            if remaining_summary:
+                summary_parts.setdefault(index, []).append(text[:remaining_summary])
+            elif shown_summary.endswith("…"):
+                return
+            truncated = len(text) > remaining_summary
+            remaining_summary = max(0, remaining_summary - len(text))
+            paragraphs = []
+            for key in sorted(summary_parts):
+                paragraph = "".join(summary_parts[key])
+                if provider == "codex":
+                    # Codex can split empty HTML comment markers across deltas.
+                    paragraph = re.sub(r"<!--[\s-]*-->|\s*<!--[\s-]*$", "", paragraph)
+                if paragraph := paragraph.strip():
+                    paragraphs.append(paragraph)
+            summary = "\n\n".join(paragraphs)
+            if summary and truncated:
+                summary += "…"
+            if summary != shown_summary:
+                shown_summary = summary
+                delta("", reasoning_summary=summary)
+
         try:
             if cancel.is_set():
                 raise InterruptedError("Stopped")
@@ -765,9 +806,15 @@ class GatewayClient:
                     open_blocks.add(index)
                     if blocks[index].get("type") == "text" and blocks[index].get("text"):
                         delta(blocks[index]["text"])
+                    elif blocks[index].get("type") == "thinking" and (summarized_claude or (
+                            chat and provider in {"codex", "claude"} and event.get("provider_hub_reasoning_summary") is True)):
+                        # This local wire flag lives outside the replay block.
+                        published.add(index)
+                        summarize(index, blocks[index].get("thinking"))
                 elif kind == "content_block_delta":
-                    block = blocks.get(event.get("index"))
-                    if block is None or event.get("index") not in open_blocks:
+                    index = event.get("index")
+                    block = blocks.get(index)
+                    if block is None or index not in open_blocks:
                         raise ModelRequestError("The model stream supplied an unknown content block.", code="invalid_stream", retryable=True)
                     change = event.get("delta") or {}
                     dtype = change.get("type")
@@ -775,7 +822,10 @@ class GatewayClient:
                         value = change.get("text", "")
                         block["text"] = block.get("text", "") + value; delta(value)
                     elif dtype == "thinking_delta":
-                        block["thinking"] = block.get("thinking", "") + change.get("thinking", "")
+                        value = change.get("thinking", "")
+                        block["thinking"] = block.get("thinking", "") + value
+                        if index in published:
+                            summarize(index, value)
                     elif dtype == "signature_delta":
                         block["signature"] = block.get("signature", "") + change.get("signature", "")
                     elif dtype == "citations_delta":
@@ -784,7 +834,7 @@ class GatewayClient:
                             raise ModelRequestError("The model stream supplied an invalid citation.", code="invalid_stream", retryable=True)
                         block.setdefault("citations", []).append(copy.deepcopy(citation))
                     elif dtype == "input_json_delta":
-                        fragments[event["index"]] += change.get("partial_json", "")
+                        fragments[index] += change.get("partial_json", "")
                     else:
                         raise ModelRequestError("The model stream used an unsupported content delta.", code="invalid_stream", retryable=True)
                 elif kind == "content_block_stop":
@@ -1498,6 +1548,10 @@ class ChatService:
             memory = {"role": "user", "content": [*(memory["content"] if memory else []), *board["content"]]}
         if chat["effort"]:
             payload["output_config"] = {"effort": chat["effort"]}
+        if chat["route"].startswith("claude/") and choice.get("source") != "cli" and chat["effort"] != "none":
+            from provider_requests import _CLAUDE_DEFAULT_ADAPTIVE
+            if chat["route"].partition("/")[2] in _CLAUDE_DEFAULT_ADAPTIVE:
+                payload["thinking"] = {"type": "adaptive", "display": "summarized"}
         speed = chat.get("speed") or ""
         if speed and speed in {option.get("id") for option in choice.get("speeds") or []}:
             # The gateway's planners read this field and validate it per route.
@@ -1614,6 +1668,7 @@ class ChatService:
                 attempts[-1]["wait"] = round(delay, 3)
                 with self._mutex:
                     current.update(text="", recorded=False)
+                    current.pop("reasoningSummary", None)
                     self.emit({"event": "entry", "chat": self.chat["id"], "entry": current})
                 self.emit({"event": "state", "busy": True, "status": "Retrying with a correction…" if attempts[-1].get("correction")
                            else f"Retrying ({index - corrections + 2}/{limit})…"})
@@ -1660,12 +1715,19 @@ class ChatService:
                 self.emit({"event": "state", "busy": True, "interrupting": False, "status": "Thinking…"})
                 current = self.add(entry("assistant", route=chat["route"], recorded=False))
                 chat_questions.consume(self)
-                def delta(text):
+                def delta(text, *, reasoning_summary=None):
                     with self._mutex:
-                        offset = len(current["text"])
-                        current["text"] += text
                         chat["_transcriptToken"] = uuid.uuid4().hex
-                        self.emit({"event": "delta", "chat": chat["id"], "id": current["id"], "text": text, "offset": offset})
+                        if reasoning_summary is not None:
+                            if reasoning_summary:
+                                current["reasoningSummary"] = reasoning_summary
+                            else:
+                                current.pop("reasoningSummary", None)
+                            self.emit({"event": "entry", "chat": chat["id"], "entry": current})
+                        else:
+                            offset = len(current["text"])
+                            current["text"] += text
+                            self.emit({"event": "delta", "chat": chat["id"], "id": current["id"], "text": text, "offset": offset})
                 with chat_team.model_request(self):
                     message = self.request_round(chat_team.round_payload(self, choice, round_index), current, delta)
                 content = message["content"]
