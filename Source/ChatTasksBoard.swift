@@ -144,9 +144,21 @@ struct ChatTaskThread: Decodable, Identifiable {
     let folders: [String]
     let lanes: [Lane]
     var id: String { chat }
+    /// The card's one mark, as a Team card has one: running in Code, held up
+    /// on a blocked or paused item, every lane finished, or idle.
+    enum State: Equatable { case running, attention, done, idle }
+    var state: State {
+        if active { return .running }
+        if lanes.contains(where: { $0.done < $0.total && ($0.status == "blocked" || $0.status == "paused") }) { return .attention }
+        return lanes.allSatisfy { $0.done >= $0.total } ? .done : .idle
+    }
     var stateLabel: String {
-        if active { return "Running" }
-        return lanes.allSatisfy { $0.done == $0.total } ? "Work complete" : "Idle"
+        switch state {
+        case .running: return "Running"
+        case .attention: return "Needs attention"
+        case .done: return "Work complete"
+        case .idle: return "Idle"
+        }
     }
 }
 
@@ -828,8 +840,9 @@ struct ChatTaskMeta: View {
 
 // MARK: - Board
 
-/// One card per Team, in even columns across the pane: Teams waiting on the
-/// user first, then working ones, then the queued and the idle.
+/// One card per Team, and one per chat with tasks or to-dos, in even columns
+/// across the pane: cards waiting on the user first, then working ones, then
+/// the queued, the idle and the finished.
 private struct ChatTasksBoardGrid: View {
     var snapshot: ChatTasksSnapshot
     var routes: [ChatRoute]
@@ -837,45 +850,73 @@ private struct ChatTasksBoardGrid: View {
     var expand: (String) -> Void
     var showThread: (String) -> Void
 
+    private enum Card: Identifiable {
+        case team(ChatTasksTeam)
+        case thread(ChatTaskThread)
+        var id: String {
+            switch self {
+            case .team(let team): return "team/" + team.id
+            case .thread(let thread): return "chat/" + thread.id
+            }
+        }
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let columns = max(1, min(4, Int((proxy.size.width - 40 + 16) / (300 + 16))))
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if !ordered.isEmpty {
-                        ChatTasksColumns(items: ordered, columns: columns, gap: 16, weight: weight) { team in
-                            ChatTasksTeamCard(team: team, tasks: snapshot.tasks(of: team.id), routes: routes, model: model) { expand(team.id) }
-                        }
+                ChatTasksColumns(items: ordered, columns: columns, gap: 16, weight: weight) { card in
+                    switch card {
+                    case .team(let team):
+                        ChatTasksTeamCard(team: team, tasks: snapshot.tasks(of: team.id), routes: routes, model: model) { expand(team.id) }
+                    case .thread(let thread):
+                        ChatTaskActivityCard(thread: thread, expanded: false,
+                                             details: { showThread(thread.id) }, open: { model?.open(thread.id) })
                     }
-                    if !snapshot.activity.isEmpty {
-                        Text("Chat activity").font(.headline).foregroundStyle(Semantic.ink).accessibilityAddTraits(.isHeader)
-                            .help("Chats with tasks or to-dos that are running or had activity in the last seven days")
-                        ForEach(snapshot.activity) { thread in
-                            ChatTaskActivityCard(thread: thread, expanded: false,
-                                                 details: { showThread(thread.id) }, open: { model?.open(thread.id) })
-                        }
-                    }
-                }.padding(20)
+                }
+                .padding(20)
             }
         }
     }
 
-    private var ordered: [ChatTasksTeam] {
-        func rank(_ state: ChatTasksTeam.State) -> Int {
-            switch state {
-            case .needsApproval: return 0
-            case .failed: return 1
-            case .working: return 2
-            case .waiting: return 3
-            case .idle: return 4
+    private var ordered: [Card] {
+        func rank(_ card: Card) -> Int {
+            switch card {
+            case .team(let team):
+                switch team.state {
+                case .needsApproval: return 0
+                case .failed: return 1
+                case .working: return 2
+                case .waiting: return 3
+                case .idle: return 4
+                }
+            case .thread(let thread):
+                switch thread.state {
+                case .attention: return 1
+                case .running: return 2
+                case .idle: return 4
+                case .done: return 5
+                }
             }
         }
-        return snapshot.teams.enumerated().sorted {
-            rank($0.element.state) == rank($1.element.state) ? $0.offset < $1.offset : rank($0.element.state) < rank($1.element.state)
+        // A chat the board already has as a Team draws once, as its Team.
+        let cards = snapshot.teams.map(Card.team)
+            + snapshot.activity.filter { snapshot.team($0.id) == nil }.map(Card.thread)
+        return cards.enumerated().sorted {
+            rank($0.element) == rank($1.element) ? $0.offset < $1.offset : rank($0.element) < rank($1.element)
         }.map(\.element)
     }
 
     /// A card's rough height, so the columns come out even.
+    private func weight(_ card: Card) -> CGFloat {
+        switch card {
+        case .team(let team): return weight(team)
+        case .thread(let thread):
+            return 132 + CGFloat(min(thread.lanes.count, ChatTaskActivityCard.compactLanes)) * 26
+                + (thread.lanes.count > ChatTaskActivityCard.compactLanes ? 20 : 0)
+        }
+    }
+
     private func weight(_ team: ChatTasksTeam) -> CGFloat {
         let unassigned = snapshot.tasks(of: team.id).filter { $0.owner.isEmpty && $0.status != "completed" }.count
         // The footer is a progress bar and two lines (about 36pt).
@@ -902,45 +943,156 @@ struct ChatTaskInspectorLink: View {
     }
 }
 
+/// A chat with tasks or to-dos and no Team of the board's own, drawn as a
+/// Team's card is: its mark, name and state; the folders it works in; each
+/// lane (a member's tasks, or the chat's to-dos) with the item in hand; then
+/// the strip, the line on what happens next, and the way to its thread.
+/// Opened out it shows every lane in full.
 private struct ChatTaskActivityCard: View {
     let thread: ChatTaskThread
     let expanded: Bool
     let details, open: () -> Void
+    /// Lanes a board card shows before "N more".
+    static let compactLanes = 4
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: HubTheme.Radius.panel, style: .continuous) }
+    private var lanes: [ChatTaskThread.Lane] { expanded ? thread.lanes : Array(thread.lanes.prefix(Self.compactLanes)) }
+    private var folders: [String] { thread.folders.filter { !$0.isEmpty } }
+    private var attention: Bool { thread.state == .attention }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                if expanded { Text(thread.title).font(.headline) }
-                else {
-                    Button(action: details) {
-                        HStack(spacing: 5) {
-                            Text(thread.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                            Image(systemName: "chevron.right").font(.caption2)
-                        }
-                    }.buttonStyle(.plain).help("Show task activity for \(thread.title)")
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    mark
+                    Text(thread.title).font(.system(size: expanded ? 17 : 13, weight: .semibold)).foregroundStyle(Semantic.ink)
+                        .lineLimit(1).accessibilityAddTraits(expanded ? .isHeader : [])
+                    Spacer(minLength: 6)
+                    stateChip
                 }
-                Spacer(minLength: 4)
-                Text(thread.stateLabel).font(.caption).foregroundStyle(thread.active ? Semantic.accentOnSurface : Semantic.secondaryInk)
+                place
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(lanes) { laneRow($0) }
+                if thread.lanes.count > lanes.count {
+                    Text("\(thread.lanes.count - lanes.count) more").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                        .padding(.leading, 22)
+                }
+                if thread.lanes.isEmpty {
+                    Text("No tasks yet").font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk)
+                }
+            }
+            footer
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(Semantic.cardFill))
+        .overlay(shape.strokeBorder(attention ? ChatSharedPatchText.removed.opacity(0.45) : Semantic.hairline,
+                                    lineWidth: attention ? 1 : 0.5))
+        .contentShape(shape)
+        .onTapGesture { if !expanded { details() } }
+        .contextMenu {
+            if !expanded { Button("Show Details", action: details) }
+            Button("Open in Code", action: open)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(thread.title)
+        .accessibilityAction(named: Text("Show task activity")) { if !expanded { details() } }
+    }
+
+    /// A chat's mark: one plate, as a one-seat Team's stack draws it, its
+    /// ring in the accent while the chat runs.
+    private var mark: some View {
+        let size: CGFloat = expanded ? 24 : 20
+        return Image(systemName: "text.bubble").font(.system(size: (size * 0.5).rounded(), weight: .medium))
+            .foregroundStyle(thread.active ? Semantic.accentOnSurface : Semantic.secondaryInk)
+            .frame(width: size, height: size)
+            .background(Circle().fill(Semantic.composerFill))
+            .overlay(Circle().strokeBorder(thread.active ? Semantic.accentOnSurface : Semantic.composerRim,
+                                           lineWidth: thread.active ? 1.2 : 0.5))
+            .accessibilityHidden(true)
+    }
+
+    /// The chat's one state, in the capsule a Team card uses.
+    private var stateChip: ChatSharedStatusChip {
+        switch thread.state {
+        case .running: return chip("Working", .spinner, Semantic.accentOnSurface)
+        case .attention: return chip("Needs attention", .warning, ChatSharedPatchText.removed)
+        case .done: return chip("Done", .check, ChatSharedPatchText.added, quiet: true)
+        case .idle: return chip("Idle", .none, nil, quiet: true)
+        }
+    }
+
+    private func chip(_ label: String, _ mark: ChatSharedStatusChip.Mark, _ tone: Color?, quiet: Bool = false) -> ChatSharedStatusChip {
+        ChatSharedStatusChip(label: label, mark: mark, tone: tone, quiet: quiet, ink: Semantic.ink, secondary: Semantic.secondaryInk)
+    }
+
+    /// Where the chat works, then a quiet capsule saying it is a chat rather
+    /// than a board Team.
+    private var place: some View {
+        let shown = expanded ? folders : Array(folders.prefix(2))
+        return HStack(spacing: 6) {
+            ForEach(Array(shown.enumerated()), id: \.offset) { index, folder in
+                ChatTasksFolderChip(path: folder, primary: index == 0)
+            }
+            if folders.count > shown.count {
+                Text("+\(folders.count - shown.count)").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+            }
+            Spacer(minLength: 6)
+            Text("Chat").font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).fixedSize()
+                .padding(.horizontal, 7).frame(height: 18)
+                .overlay(Capsule().strokeBorder(Semantic.hairline, lineWidth: 0.5))
+                .help("A Code chat with tasks or to-dos. Its work shows here; it is not a board Team.")
+        }
+        .lineLimit(1)
+    }
+
+    /// The lane's owner, then the item it holds or last finished, then how
+    /// far through its list it is.
+    private func laneRow(_ lane: ChatTaskThread.Lane) -> some View {
+        let working = thread.active && lane.status == "in_progress"
+        return HStack(spacing: 8) {
+            ChatTasksTaskGlyph(status: lane.status, accent: working ? Semantic.accentOnSurface : nil).frame(width: 14)
+            Text(lane.name).font(.system(size: 12, weight: .medium)).foregroundStyle(Semantic.ink)
+                .lineLimit(1).frame(width: 58, alignment: .leading)
+            Text(lane.title).font(.system(size: 12))
+                .foregroundStyle(lane.status == "in_progress" ? Semantic.ink : Semantic.secondaryInk)
+                .lineLimit(expanded ? 3 : 1).truncationMode(.tail)
+            Spacer(minLength: 4)
+            Text("\(lane.done)/\(lane.total)").font(.system(size: 10.5)).monospacedDigit().foregroundStyle(Semantic.secondaryInk)
+                .help(lane.progress)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(lane.name), \(ChatTaskStatus.label(lane.status)), \(lane.title), \(lane.progress)")
+    }
+
+    private var consequence: String {
+        switch thread.state {
+        case .running: return "Running in Code · nothing needed from you"
+        case .attention: return "Held up. Open it in Code to see why"
+        case .done: return "Work complete · nothing needed from you"
+        case .idle: return "Idle · continue it in Code"
+        }
+    }
+
+    private var footer: some View {
+        let progress = thread.progress
+        let date = ChatTasksModel.date(thread.updated)
+        let line = date.map { Text(consequence + " · ") + Text($0, style: .relative) + Text(" ago") } ?? Text(consequence)
+        return VStack(alignment: .leading, spacing: 6) {
+            ChatTasksProgressBar(progress: progress)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(progress.summary).font(.system(size: 11)).monospacedDigit()
+                        .foregroundStyle(Semantic.secondaryInk).lineLimit(1).help(progress.legend)
+                    line.font(.system(size: 11))
+                        .foregroundStyle(attention ? ChatSharedPatchText.removed : Semantic.secondaryInk).lineLimit(1)
+                        .help(date.map { "Last task update or run end: \($0.formatted())" } ?? "")
+                }
+                Spacer(minLength: 8)
                 ChatTasksOpenInCode(name: thread.title, action: open)
             }
-            ForEach(expanded ? thread.lanes : Array(thread.lanes.prefix(1))) { lane in
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("\(lane.name) · \(lane.progress)").font(.caption).foregroundStyle(Semantic.secondaryInk)
-                    Label(lane.title, systemImage: ChatTaskStatus.symbol(lane.status))
-                        .font(.system(size: 12)).lineLimit(expanded ? nil : 2)
-                        .accessibilityLabel("\(ChatTaskStatus.label(lane.status)), \(lane.title)")
-                }
-            }
-            HStack(spacing: 8) {
-                if let folder = thread.folders.first, !folder.isEmpty {
-                    Label(ChatTasksTeam.folderName(folder), systemImage: "folder").help(folder)
-                }
-                if let date = ChatTasksModel.date(thread.updated) {
-                    Text(date, style: .relative).help("Last task update or run end: \(date.formatted())")
-                }
-            }.font(.caption).foregroundStyle(Semantic.secondaryInk)
-        }.foregroundStyle(Semantic.ink).padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .chatSharedCard(fill: Semantic.cardFill, rim: Semantic.hairline)
+        }
     }
 }
 
@@ -1580,6 +1732,25 @@ struct ChatTaskProgress: Equatable {
         // keep their own meanings.
         [(done, "done"), (active, "in progress"), (stuck, "blocked or paused"), (waiting, "waiting")]
             .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
+    }
+}
+
+extension ChatTaskThread {
+    /// The lanes as one strip, in the board's parts: what each lane finished,
+    /// the item it holds (in hand or held up), and the rest still waiting.
+    var progress: ChatTaskProgress {
+        var out = ChatTaskProgress([])
+        for lane in lanes {
+            let left = max(0, lane.total - lane.done)
+            out.done += min(lane.done, lane.total)
+            guard left > 0 else { continue }
+            switch lane.status {
+            case "in_progress": out.active += 1; out.waiting += left - 1
+            case "blocked", "paused": out.stuck += 1; out.waiting += left - 1
+            default: out.waiting += left
+            }
+        }
+        return out
     }
 }
 
