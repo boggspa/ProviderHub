@@ -56,6 +56,9 @@ class SettingsSidebarStructureTests(unittest.TestCase):
         self.assertIn("Plan Limits & Quotas", usage_view)
         self.assertIn("Token / cost total", usage_view)
         self.assertIn("estimated, not billed", usage_view)
+        self.assertIn("drawTaskWraithTile(", usage_view)
+        self.assertIn("HubModelUsageFormatting.logIntensity(", usage_view)
+        self.assertIn("active days", usage_view)
 
     def test_build_script_compiles_settings_and_usage_views(self):
         build = (SOURCE / "build.sh").read_text()
@@ -135,6 +138,11 @@ import Foundation
         precondition(HubModelUsageFormatting.cost(nil) == "—", "nil cost")
         precondition(HubModelUsageFormatting.cost(0) == "—", "zero cost")
         precondition(HubModelUsageFormatting.cost(1825.69) == "~$1,825.69", "formatted cost")
+        precondition(HubModelUsageFormatting.logIntensity(tokens: 0, peak: 1000) == 0, "empty tile intensity is 0")
+        precondition(abs(HubModelUsageFormatting.logIntensity(tokens: 1, peak: 1_000_000_000) - 0.18) < 0.001, "minimum active tile intensity floors at 0.18")
+        precondition(abs(HubModelUsageFormatting.logIntensity(tokens: 1_000_000, peak: 1_000_000) - 1.0) < 0.001, "peak tile intensity is 1.0")
+        let midIntensity = HubModelUsageFormatting.logIntensity(tokens: 1_000, peak: 1_000_000)
+        precondition(midIntensity > 0.45 && midIntensity < 0.55, "log10 scaling keeps mid-range usage visible")
 
         // Table grouping, sorting, grand totals & filtering
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -166,6 +174,9 @@ import Foundation
             pricedTokens: 0
         )
         let snapshot = HubModelUsageSnapshot(points: [p1, p2, p3], quotas: [], source: "Test", now: now)
+        precondition(HubModelUsageFormatting.activeBucketCount(snapshot.days, provider: nil) == 3, "3 active days across all providers")
+        precondition(HubModelUsageFormatting.activeBucketCount(snapshot.days, provider: "codex") == 2, "2 active days for codex")
+        precondition(abs(HubModelUsageFormatting.bucketTotal(snapshot.days, provider: "claude") - 1_200_000) < 1, "provider bucket total")
         let table = HubModelUsageTableData.build(rows: snapshot.rows, filter: "") { id in
             id == "claude" ? "Claude" : "Codex"
         }

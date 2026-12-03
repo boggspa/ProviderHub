@@ -62,6 +62,39 @@ enum HubModelUsageFormatting {
         formatter.dateFormat = "MMM"
         return formatter.string(from: date)
     }
+
+    /// Logarithmic tile intensity matching TaskWraith's UsageHeatmap / DailyActivityHeatmap:
+    /// `log10(tokens + 1) / log10(peak + 1)` clamped to `[0.18, 1.0]` for active buckets.
+    static func logIntensity(tokens: Double, peak: Double) -> Double {
+        guard tokens.isFinite, tokens > 0, peak.isFinite, peak > 0 else { return 0 }
+        let maxWeight = log10(peak + 1)
+        guard maxWeight > 0 else { return 0 }
+        let weight = log10(tokens + 1)
+        return min(1.0, max(0.18, weight / maxWeight))
+    }
+
+    /// Active day count for a bucket sequence under an optional provider filter.
+    static func activeBucketCount(_ buckets: [HubModelUsageBucket], provider: String?) -> Int {
+        buckets.reduce(0) { count, bucket in
+            let tokens: Double
+            if let provider {
+                tokens = bucket.tokensByProvider[provider] ?? 0
+            } else {
+                tokens = bucket.tokensByProvider.values.reduce(0, +)
+            }
+            return count + (tokens > 0 ? 1 : 0)
+        }
+    }
+
+    /// Total tokens across a bucket sequence under an optional provider filter.
+    static func bucketTotal(_ buckets: [HubModelUsageBucket], provider: String?) -> Double {
+        buckets.reduce(0) { total, bucket in
+            if let provider {
+                return total + (bucket.tokensByProvider[provider] ?? 0)
+            }
+            return total + bucket.tokensByProvider.values.reduce(0, +)
+        }
+    }
 }
 
 struct HubModelUsageProviderGroup: Identifiable {
@@ -303,7 +336,7 @@ struct HubModelUsageView: View {
                 if !usage.snapshot.quotas.isEmpty {
                     quotasCard
                 }
-                activityCard
+                activitySection
                 tallyTableCard
                 footnote
             }
@@ -491,10 +524,10 @@ struct HubModelUsageView: View {
 
     // MARK: - Activity Overview (Heatmaps + Bar Charts)
 
-    private var activityCard: some View {
+    private var activitySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("Activity")
+                Text(activityTitle)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(UsageSemantic.ink)
                 Spacer(minLength: 8)
@@ -518,21 +551,77 @@ struct HubModelUsageView: View {
                 .overlay(Capsule().strokeBorder(UsageSemantic.hairline, lineWidth: 1))
             }
 
-            if !activityProviders.isEmpty {
+            HStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
-                        providerChip(id: nil, title: "All", accent: UsageSemantic.accentOnSurface)
+                        providerChip(id: nil, title: "All", accent: UsageSemantic.ink)
                         ForEach(activityProviders, id: \.self) { id in
                             providerChip(id: id, title: branding.displayName(for: id), accent: branding.accent(for: id))
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                activityStatPills
             }
 
             activityVisualization
         }
-        .padding(14)
-        .hubCard(cornerRadius: HubTheme.Radius.panel)
+        .padding(.vertical, 4)
+    }
+
+    private var activityTitle: String {
+        switch activityMode {
+        case .heatmap90d: return "Activity · 90 Days"
+        case .bars90d: return "Tokens · 90 Days"
+        case .heatmap365d: return "Activity · Year"
+        case .bars365d: return "Tokens · Year"
+        }
+    }
+
+    @ViewBuilder
+    private var activityStatPills: some View {
+        HStack(spacing: 6) {
+            switch activityMode {
+            case .heatmap365d:
+                let total365 = HubModelUsageFormatting.bucketTotal(usage.snapshot.days, provider: selectedProvider)
+                let activeDays = HubModelUsageFormatting.activeBucketCount(usage.snapshot.days, provider: selectedProvider)
+                statPill(prefix: "365D", value: HubModelUsageFormatting.tokens(total365))
+                statPill(prefix: nil, value: "\(activeDays) active days")
+            case .heatmap90d:
+                let t24 = HubModelUsageFormatting.bucketTotal(Array(usage.snapshot.days.suffix(1)), provider: selectedProvider)
+                let t7 = HubModelUsageFormatting.bucketTotal(Array(usage.snapshot.days.suffix(7)), provider: selectedProvider)
+                let t90 = HubModelUsageFormatting.bucketTotal(usage.snapshot.last90Days, provider: selectedProvider)
+                statPill(prefix: "24h", value: HubModelUsageFormatting.tokens(t24))
+                statPill(prefix: "7D", value: HubModelUsageFormatting.tokens(t7))
+                statPill(prefix: "90D", value: HubModelUsageFormatting.tokens(t90))
+            case .bars90d:
+                let t90 = HubModelUsageFormatting.bucketTotal(usage.snapshot.last90Days, provider: selectedProvider)
+                statPill(prefix: "90D", value: HubModelUsageFormatting.tokens(t90))
+            case .bars365d:
+                let t365 = HubModelUsageFormatting.bucketTotal(usage.snapshot.weeks, provider: selectedProvider)
+                statPill(prefix: "365D", value: HubModelUsageFormatting.tokens(t365))
+            }
+        }
+        .fixedSize()
+    }
+
+    private func statPill(prefix: String?, value: String) -> some View {
+        HStack(spacing: 4) {
+            if let prefix {
+                Text(prefix)
+                    .font(.system(size: 10, weight: .regular))
+                    .foregroundStyle(UsageSemantic.secondaryInk.opacity(0.8))
+            }
+            Text(value)
+                .font(.system(size: 10, weight: prefix != nil ? .semibold : .regular, design: prefix != nil ? .monospaced : .default))
+                .foregroundStyle(prefix != nil ? UsageSemantic.ink : UsageSemantic.secondaryInk)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.clear))
+        .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
+            .strokeBorder(UsageSemantic.ink.opacity(0.17), lineWidth: 1))
     }
 
     private func providerChip(id: String?, title: String, accent: Color) -> some View {
@@ -540,20 +629,16 @@ struct HubModelUsageView: View {
         return Button {
             selectedProvider = id
         } label: {
-            HStack(spacing: 5) {
-                if id != nil {
-                    Circle().fill(accent).frame(width: 6, height: 6)
-                }
-                Text(title)
-                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                    .foregroundStyle(active ? UsageSemantic.ink : UsageSemantic.secondaryInk)
-            }
+            Text(title)
+                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? (id == nil ? UsageSemantic.ink : accent) : UsageSemantic.secondaryInk.opacity(0.86))
             .padding(.horizontal, 8)
             .padding(.vertical, 3.5)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(active ? accent.opacity(0.18) : UsageSemantic.raisedSurface))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(active ? accent.opacity(0.65) : UsageSemantic.hairline, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(active ? accent.opacity(0.08) : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .strokeBorder(active ? accent.opacity(0.58) : UsageSemantic.ink.opacity(0.15), lineWidth: 1))
+            .shadow(color: active ? accent.opacity(0.14) : .clear, radius: 4)
         }
         .buttonStyle(.plain)
     }
@@ -594,21 +679,21 @@ struct HubModelUsageView: View {
         let columns = 90
         let rows = 12
         let values = buckets.map(bucketDisplay)
-        let maxVal = max(values.map(\.total).max() ?? 0, 1)
-        return VStack(alignment: .leading, spacing: 4) {
+        let peak = values.map(\.total).max() ?? 0
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .trailing, spacing: 0) {
                     ForEach(["00", "04", "08", "12", "16", "20"], id: \.self) { label in
                         Text(label)
                             .font(.system(size: 8.5, design: .monospaced))
-                            .foregroundStyle(UsageSemantic.secondaryInk.opacity(0.7))
+                            .foregroundStyle(UsageSemantic.secondaryInk.opacity(0.65))
                             .frame(maxHeight: .infinity, alignment: .center)
                     }
                 }
-                .frame(width: 16, height: 108)
+                .frame(width: 16, height: 120)
 
                 Canvas { context, size in
-                    let gap: CGFloat = 1.5
+                    let gap: CGFloat = 2
                     let cellW = max(2, (size.width - CGFloat(columns - 1) * gap) / CGFloat(columns))
                     let cellH = max(2, (size.height - CGFloat(rows - 1) * gap) / CGFloat(rows))
                     for col in 0..<columns {
@@ -621,18 +706,13 @@ struct HubModelUsageView: View {
                                 width: cellW,
                                 height: cellH
                             )
-                            let path = Path(roundedRect: rect, cornerRadius: 1.5)
                             let entry = values[index]
-                            if entry.total > 0 {
-                                let intensity = 0.25 + 0.75 * pow(entry.total / maxVal, 0.42)
-                                context.fill(path, with: .color(entry.color.opacity(intensity)))
-                            } else {
-                                context.fill(path, with: .color(UsageSemantic.raisedSurface))
-                            }
+                            let intensity = HubModelUsageFormatting.logIntensity(tokens: entry.total, peak: peak)
+                            drawTaskWraithTile(in: &context, rect: rect, cornerRadius: 2, color: entry.color, intensity: intensity)
                         }
                     }
                 }
-                .frame(height: 108)
+                .frame(height: 120)
             }
             if let first = buckets.first?.start, let last = buckets.last?.start {
                 HStack {
@@ -653,76 +733,141 @@ struct HubModelUsageView: View {
             guard let start = buckets.first?.start else { return 0 }
             var cal = Calendar(identifier: .gregorian)
             cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
-            // Monday = 0 ... Sunday = 6
-            return (cal.component(.weekday, from: start) + 5) % 7
+            // Sunday = 0 ... Saturday = 6 (matches TaskWraith DailyActivityHeatmap)
+            return cal.component(.weekday, from: start) - 1
         }()
         let totalCells = firstWeekday + buckets.count
         let columns = max(1, (totalCells + rows - 1) / rows)
         let values = buckets.map(bucketDisplay)
-        let maxVal = max(values.map(\.total).max() ?? 0, 1)
+        let peak = values.map(\.total).max() ?? 0
+        let monthStops = yearMonthLabels(buckets: buckets, firstWeekday: firstWeekday)
 
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: 5) {
             Canvas { context, size in
-                let gap: CGFloat = 2
+                let gap: CGFloat = 3
                 let cellW = max(3, (size.width - CGFloat(columns - 1) * gap) / CGFloat(columns))
                 let cellH = max(3, (size.height - CGFloat(rows - 1) * gap) / CGFloat(rows))
+                let side = min(cellW, cellH)
+                let xStep = (size.width - side) / CGFloat(max(columns - 1, 1))
+                let yOffset = max(0, (size.height - (side * CGFloat(rows) + gap * CGFloat(rows - 1))) / 2)
                 for i in 0..<values.count {
                     let slot = firstWeekday + i
                     let col = slot / rows
                     let row = slot % rows
                     let rect = CGRect(
-                        x: CGFloat(col) * (cellW + gap),
-                        y: CGFloat(row) * (cellH + gap),
-                        width: cellW,
-                        height: cellH
+                        x: CGFloat(col) * xStep,
+                        y: yOffset + CGFloat(row) * (side + gap),
+                        width: side,
+                        height: side
                     )
-                    let path = Path(roundedRect: rect, cornerRadius: 2)
                     let entry = values[i]
-                    if entry.total > 0 {
-                        let intensity = 0.25 + 0.75 * pow(entry.total / maxVal, 0.42)
-                        context.fill(path, with: .color(entry.color.opacity(intensity)))
-                    } else {
-                        context.fill(path, with: .color(UsageSemantic.raisedSurface))
-                    }
+                    let intensity = HubModelUsageFormatting.logIntensity(tokens: entry.total, peak: peak)
+                    drawTaskWraithTile(in: &context, rect: rect, cornerRadius: 2.5, color: entry.color, intensity: intensity)
                 }
             }
-            .frame(height: 92)
+            .frame(height: 112)
 
-            if !buckets.isEmpty {
-                HStack {
-                    let step = max(1, buckets.count / 11)
-                    ForEach(Array(stride(from: 0, to: buckets.count, by: step)), id: \.self) { idx in
-                        Text(HubModelUsageFormatting.monthLabel(buckets[idx].start))
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(UsageSemantic.secondaryInk.opacity(0.75))
-                        if idx + step < buckets.count { Spacer(minLength: 0) }
+            if !monthStops.isEmpty {
+                GeometryReader { proxy in
+                    ZStack(alignment: .topLeading) {
+                        ForEach(monthStops, id: \.column) { stop in
+                            let x = columns > 1 ? proxy.size.width * CGFloat(stop.column) / CGFloat(columns) : 0
+                            Text(stop.label)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(UsageSemantic.secondaryInk.opacity(0.75))
+                                .position(x: min(max(12, x + 10), max(12, proxy.size.width - 14)), y: 6)
+                        }
                     }
                 }
+                .frame(height: 13)
             }
+        }
+    }
+
+    private func yearMonthLabels(buckets: [HubModelUsageBucket], firstWeekday: Int) -> [(column: Int, label: String)] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        var stops: [(column: Int, label: String)] = []
+        var lastMonth = -1
+        var lastColumn = -4
+        for (idx, bucket) in buckets.enumerated() {
+            let month = cal.component(.month, from: bucket.start)
+            let col = (firstWeekday + idx) / 7
+            if month != lastMonth {
+                if col - lastColumn >= 3 {
+                    stops.append((column: col, label: HubModelUsageFormatting.monthLabel(bucket.start)))
+                    lastColumn = col
+                }
+                lastMonth = month
+            }
+        }
+        return stops
+    }
+
+    /// Draws a single TaskWraith-styled heatmap tile: hollow 16%-ink rim when empty;
+    /// logarithmic fill, bright provider rim (24%+64%*i), top sheen, and soft outer glow when active.
+    private func drawTaskWraithTile(
+        in context: inout GraphicsContext,
+        rect: CGRect,
+        cornerRadius: CGFloat,
+        color: Color,
+        intensity: Double
+    ) {
+        let insetRect = rect.insetBy(dx: 0.5, dy: 0.5)
+        let path = Path(roundedRect: insetRect, cornerRadius: cornerRadius)
+        if intensity > 0 {
+            let glowRect = rect.insetBy(dx: -1.5, dy: -1.5)
+            context.fill(
+                Path(roundedRect: glowRect, cornerRadius: cornerRadius + 1.5),
+                with: .color(color.opacity(intensity * 0.16))
+            )
+            context.fill(path, with: .color(color.opacity(intensity)))
+            context.stroke(
+                path,
+                with: .color(color.opacity(min(1.0, 0.24 + intensity * 0.64))),
+                lineWidth: 1
+            )
+            let sheen = CGRect(x: insetRect.minX + 1, y: insetRect.minY + 0.5, width: max(0, insetRect.width - 2), height: 1)
+            context.fill(Path(sheen), with: .color(UsageSemantic.ink.opacity(0.22 * intensity)))
+        } else {
+            context.stroke(path, with: .color(UsageSemantic.ink.opacity(0.16)), lineWidth: 1)
         }
     }
 
     private func barChart(buckets: [HubModelUsageBucket]) -> some View {
         let values = buckets.map(bucketDisplay)
         let maxVal = max(values.map(\.total).max() ?? 0, 1)
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: 5) {
             Canvas { context, size in
                 guard !values.isEmpty else { return }
-                let gap: CGFloat = values.count > 60 ? 1.5 : 3
+                let gap: CGFloat = values.count > 60 ? 2 : 3.5
                 let barW = max(2, (size.width - CGFloat(values.count - 1) * gap) / CGFloat(values.count))
+                let baseline = Path { path in
+                    path.move(to: CGPoint(x: 0, y: size.height - 0.5))
+                    path.addLine(to: CGPoint(x: size.width, y: size.height - 0.5))
+                }
+                context.stroke(baseline, with: .color(UsageSemantic.ink.opacity(0.10)), lineWidth: 1)
+
                 for (idx, entry) in values.enumerated() {
                     guard entry.total > 0 else { continue }
-                    let h = max(2, size.height * CGFloat(entry.total / maxVal))
+                    let h = max(3, (size.height - 4) * CGFloat(entry.total / maxVal))
                     let rect = CGRect(
                         x: CGFloat(idx) * (barW + gap),
                         y: size.height - h,
                         width: barW,
                         height: h
                     )
-                    context.fill(Path(roundedRect: rect, cornerRadius: min(2, barW / 2)), with: .color(entry.color))
+                    let glowRect = rect.insetBy(dx: -2, dy: -2)
+                    context.fill(
+                        Path(roundedRect: glowRect, cornerRadius: 3),
+                        with: .color(entry.color.opacity(0.14))
+                    )
+                    let barPath = Path(roundedRect: rect, cornerRadius: min(2, barW / 2))
+                    context.fill(barPath, with: .color(entry.color.opacity(0.92)))
+                    context.stroke(barPath, with: .color(entry.color), lineWidth: 0.75)
                 }
             }
-            .frame(height: 100)
+            .frame(height: 112)
 
             if let first = buckets.first?.start, let last = buckets.last?.start {
                 HStack {
@@ -730,7 +875,7 @@ struct HubModelUsageView: View {
                     Spacer()
                     Text(HubModelUsageFormatting.shortDate(last))
                 }
-                .font(.system(size: 9.5))
+                .font(.system(size: 10))
                 .foregroundStyle(UsageSemantic.secondaryInk.opacity(0.75))
             }
         }
