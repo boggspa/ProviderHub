@@ -430,8 +430,11 @@ struct ChatTasksWindow: View {
                     ? "Chats appear here when they have tasks or to-dos. Choose New Team to give work to a Team."
                     : "No Teams or recent task activity in this folder.")
             } else {
-                ChatTasksBoardGrid(snapshot: shown, routes: routes, model: model, expand: { focus = .team($0) },
-                                   showThread: { focus = .thread($0) })
+                VStack(spacing: 0) {
+                    ChatTasksKey().padding(.horizontal, 20).padding(.top, 10)
+                    ChatTasksBoardGrid(snapshot: shown, routes: routes, model: model, expand: { focus = .team($0) },
+                                       showThread: { focus = .thread($0) })
+                }
             }
         case .team(let id), .thread(let id):
             if let team = snapshot.team(id) {
@@ -1081,7 +1084,7 @@ private struct ChatTasksTeamCard: View {
 
     private var unassignedRows: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Unassigned · \(unassigned.count)").font(.system(size: 11, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+            Text("Unassigned · \(unassigned.count)").chatTasksCaption()
             ForEach(unassigned.prefix(2)) { task in
                 HStack(spacing: 8) {
                     ChatTasksTaskGlyph(status: task.status).frame(width: 14)
@@ -1294,7 +1297,7 @@ private struct ChatTasksTeamBoard: View {
     @ViewBuilder private func group(_ title: String, _ rows: [ChatTaskItem], accent: Color?) -> some View {
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Text(title).font(.system(size: 10, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+                Text(title).chatTasksCaption()
                 ForEach(rows) { card($0, accent: accent) }
             }
         }
@@ -1461,6 +1464,75 @@ private struct ChatTasksArchive: View {
 }
 
 // MARK: - Pieces shared by the board, a Team and the sheets
+
+/// The board's section label: small, tracked capitals in the quiet ink.
+extension View {
+    func chatTasksCaption() -> some View {
+        font(.system(size: 10, weight: .semibold)).tracking(0.7).textCase(.uppercase)
+            .foregroundStyle(Semantic.secondaryInk)
+    }
+}
+
+/// The board's key: each status's glyph with its word, drawn with the same
+/// glyphs the cards and rows use, so the shapes read without colour.
+private struct ChatTasksKey: View {
+    private struct Item: Identifiable {
+        var id: String
+        var label: String
+    }
+    private let items = [Item(id: "completed", label: "Done"), Item(id: "in_progress", label: "In progress"),
+                         Item(id: "blocked", label: "Blocked or paused"), Item(id: "pending", label: "Waiting")]
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ForEach(items) { item in
+                HStack(spacing: 5) {
+                    ChatTasksTaskGlyph(status: item.id, accent: Semantic.approvalManual)
+                    Text(item.label)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Key: done, in progress, blocked or paused, waiting")
+    }
+}
+
+/// How a Team's seats split between writers and reviewers. A seat's
+/// responsibility is free text, so a seat counts as a reviewer when its line
+/// opens with a review word and as a writer otherwise: a reading, not a setting.
+enum ChatTasksRoles {
+    private static let reviewWords: Set<String> = ["review", "reviews", "reviewer", "reviewers", "reviewing", "audit", "auditor", "qa", "verify"]
+
+    static func counts(_ seats: [ChatTasksTeam.Seat]) -> (writers: Int, reviewers: Int) {
+        var writers = 0, reviewers = 0
+        for seat in seats {
+            let first = seat.responsibility.lowercased().split(whereSeparator: { !$0.isLetter }).first.map(String.init) ?? ""
+            if reviewWords.contains(first) { reviewers += 1 } else { writers += 1 }
+        }
+        return (writers, reviewers)
+    }
+
+    static func label(_ seats: [ChatTasksTeam.Seat]) -> String {
+        let (writers, reviewers) = counts(seats)
+        return "\(writers) writer\(writers == 1 ? "" : "s") · \(reviewers) reviewer\(reviewers == 1 ? "" : "s")"
+    }
+}
+
+/// The Team's roles in one quiet capsule, shown when it has more than one seat.
+private struct ChatTasksRolesChip: View {
+    var seats: [ChatTasksTeam.Seat]
+
+    var body: some View {
+        Text(ChatTasksRoles.label(seats)).font(.system(size: 10.5)).monospacedDigit()
+            .foregroundStyle(Semantic.secondaryInk).lineLimit(1).fixedSize()
+            .padding(.horizontal, 7).frame(height: 18)
+            .overlay(Capsule().strokeBorder(Semantic.hairline, lineWidth: 0.5))
+            .help("Writers and reviewers, read from each member's responsibility")
+            .accessibilityLabel("Roles: " + ChatTasksRoles.label(seats))
+    }
+}
 
 /// How a Team's tasks stand, as the parts of one whole: finished, in hand,
 /// held up, and still waiting to be taken. This is the count behind the
@@ -1679,6 +1751,7 @@ private struct ChatTasksPlace: View {
                 Text("+\(team.workspaces.count - shown.count)").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
             }
             if limit != nil { Spacer(minLength: 6) }
+            if team.seats.count > 1 { ChatTasksRolesChip(seats: team.seats) }
             ChatTasksApprovalLabel(mode: team.approvalMode).padding(.leading, limit == nil ? 4 : 0)
         }
     }

@@ -113,6 +113,22 @@ class TasksViewDesignTests(unittest.TestCase):
         self.assertIn("to send", consequence)
         self.assertIn("ChatRailTime.short(team.updated)", consequence)
 
+    def test_key_roles_and_section_labels_follow_the_status_glyphs(self):
+        # The key draws the glyphs the cards draw, in the words the strip uses.
+        key = between(self.board, "private struct ChatTasksKey: View {", "\n}\n")
+        for status in ('"completed"', '"in_progress"', '"blocked"', '"pending"'):
+            self.assertIn(status, key)
+        self.assertIn("ChatTasksTaskGlyph(status: item.id, accent: Semantic.approvalManual)", key)
+        self.assertIn("ChatTasksKey().padding(.horizontal, 20)", self.board)
+        # Roles are read from the responsibility line, and the chip shows only for Teams.
+        roles = between(self.board, "enum ChatTasksRoles {", "\n}\n")
+        self.assertIn("split(whereSeparator: { !$0.isLetter })", roles)
+        self.assertIn("if team.seats.count > 1 { ChatTasksRolesChip(seats: team.seats) }", self.board)
+        # Section labels share one caption style, so tracked capitals read the same everywhere.
+        self.assertIn('Text("Unassigned · \\(unassigned.count)").chatTasksCaption()', self.board)
+        self.assertIn("Text(title).chatTasksCaption()", self.board)
+        self.assertIn(".tracking(0.7).textCase(.uppercase)", self.board)
+
 
 class TasksWiringTests(unittest.TestCase):
     """Every control sends the Host's command (PLAN 15.3) through the model."""
@@ -368,6 +384,7 @@ struct ChatTeamExecution {
     func refresh() {}
 }
 '''
+
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "the model test compiles Swift")
