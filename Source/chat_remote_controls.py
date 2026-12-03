@@ -162,6 +162,41 @@ def _fill(row, extras, budget):
     return complete
 
 
+def _activity_rows(chats, budget):
+    """Keep each chat's leading lane before spending space on its other lanes."""
+    def lane_row(lane):
+        return {"owner": clip(lane.get("owner"), 128), "name": clip(lane.get("name"), 120), "kind": lane["kind"],
+                "title": clip(lane.get("title"), 200), "status": lane.get("status") if lane.get("status") in TASK_STATUSES else "pending",
+                "done": lane["done"] if type(lane.get("done")) is int else 0,
+                "total": lane["total"] if type(lane.get("total")) is int else 0, "updated": epoch(lane.get("updated"))}
+
+    kept, used, truncated = [], 2, False
+    for chat in chats:
+        if not isinstance(chat, dict) or not isinstance(chat.get("chat"), str) or not chat["chat"]: continue
+        lanes = [lane for lane in chat.get("lanes") or [] if isinstance(lane, dict) and lane.get("kind") in ("tasks", "todos")]
+        if not lanes: continue
+        row = {"chat": chat["chat"], "title": clip(chat.get("title"), 120), "active": chat.get("active") is True,
+               "updated": epoch(chat.get("updated")), "folders": [], "lanes": [lane_row(lanes[0])], "truncated": False}
+        cost = size(row) + 2
+        if used + cost > budget:
+            truncated = True
+            break
+        used += cost
+        kept.append((row, chat, lanes))
+    for row, chat, lanes in kept:
+        for key, items in (("folders", (folder(path) for path in chat.get("folders") or [])),
+                           ("lanes", (lane_row(lane) for lane in lanes[1:]))):
+            for item in items:
+                if item is None: continue
+                cost = size(item) + 2
+                if used + cost > budget:
+                    row["truncated"] = truncated = True
+                    break
+                row[key].append(item)
+                used += cost
+    return [row for row, _, _ in kept], truncated
+
+
 def project_tasks_board(event, budget=TASKS_BYTES - 700):
     """`tasks_board` → the global `tasks` panel: at most 24,000 bytes, every
     Team's identity and every Inbox title before descriptions, members and task
@@ -173,7 +208,7 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
              "ceiling": event.get("ceiling") if type(event.get("ceiling")) is int else 16,
              "running": event.get("running") if type(event.get("running")) is int else 0,
              "archived": event.get("archived") if type(event.get("archived")) is int else 0,
-             "inbox": [], "teams": []}
+             "inbox": [], "teams": [], "activity": []}
     for key in ("request", "created"):
         if isinstance(event.get(key), str): value[key] = event[key][:128]
     budget -= 100  # Room for the truncation marks.
@@ -203,9 +238,16 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
     # Identity first: every Team, then every Inbox task's title and workspace.
     used = size(value)
     for core in cores:
-        if used + size(core) + 2 > budget: value["truncated"] = True; break
-        value["teams"].append(core); used += size(core) + 2
+        cost = size(core) + 2 + 20  # Also reserve this Team's optional truncation flag.
+        if used + cost > budget: value["truncated"] = True; break
+        value["teams"].append(core); used += cost
     inbox_cores = []
+    # Reserve room for activity after Team identities. Small boards spend only
+    # what their activity actually costs, and can reclaim unused room below.
+    activity = event.get("activity") or []
+    activity_budget = (budget - used) // (3 if teams or inbox else 1)
+    value["activity"], shortened = _activity_rows(activity, activity_budget)
+    used += size(value["activity"]) - 2
     # A long Inbox may take at most half of what the Teams' identities left.
     ceiling = used + (budget - used) // 2 if value["teams"] else budget
     for task in inbox:
@@ -228,7 +270,7 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
                 field = "detail" if pending["detail"] else "summary"
                 pending[field] = pending[field][:len(pending[field]) // 2]
         if not _fill(core, extras, start + share): core["truncated"] = True
-        used += size(core) - start
+        used += size(core) - start - 20
     for core, task in inbox_cores:
         room = budget - used
         if room <= 64: value["truncated"] = True; break
@@ -237,6 +279,10 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
                             ("detail", clip(task.get("detail"), COMPANION_DETAIL))], start + min(room, 2400)):
             value["truncated"] = True
         used += size(core) - start
+    if shortened:
+        room = budget - size(value) + size(value["activity"])
+        value["activity"], shortened = _activity_rows(activity, room)
+        if shortened: value["truncated"] = True
     return value
 
 

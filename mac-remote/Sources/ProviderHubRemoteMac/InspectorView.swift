@@ -85,6 +85,7 @@ struct InspectorState: Equatable {
     var teamTasks = RemoteValue.null
     /// The chat is a Team on the Tasks board; nil without Tasks or before the board arrives.
     var onBoard: Bool?
+    var canViewInTasks = false
     var models: [RemoteValue] = []
     var route = ""
     var label = ""
@@ -108,6 +109,7 @@ struct InspectorState: Equatable {
         blackboard = controls["blackboard"] ?? .null
         teamTasks = controls["teamTasks"] ?? .null
         onBoard = model.selectedOnBoard
+        canViewInTasks = model.board?.contains(chat: chat.id) == true
         models = model.models
         let choice = model.configuration["choice"].text
         route = choice.isEmpty ? chat.route ?? "" : Branding.route(ofChoice: choice)
@@ -120,7 +122,7 @@ struct InspectorState: Equatable {
         switch pane {
         case .changes: return [changes]
         case .team: return [team, todos, blackboard, teamTasks, onBoard.map(RemoteValue.bool) ?? .null, .array(models), .bool(editable),
-                            .bool(extended), .bool(connected)]
+                            .bool(extended), .bool(connected), .bool(canViewInTasks)]
         case .processes: return [processes, team, .array(models)]
         case .side, .browser: return []
         }
@@ -174,6 +176,7 @@ final class InspectorView: FillView {
     var onEditHeldTask: ((RemoteTaskItem) -> Void)?
     /// Show on Tasks Board (true) or Remove from Board (false), for this chat.
     var onBoardChange: ((Bool) -> Void)?
+    var onViewInTasks: ((String) -> Void)?
     private(set) var pane = InspectorPane.changes
 
     private let tabs = InspectorTabs()
@@ -483,6 +486,9 @@ final class InspectorView: FillView {
         let members = state.team["members"].rows
         let working = members.filter { $0["status"].text == "working" }.count
         summary.stringValue = members.isEmpty ? "Team" : "\(members.count) members" + (working > 0 ? " · \(working) working" : "")
+        if state.canViewInTasks {
+            column.add(TextButton("View in Tasks", symbol: "checklist", target: self, action: #selector(viewInTasks)), fill: false)
+        }
         teamSection(members)
         rule()
         todosSection()
@@ -588,6 +594,7 @@ final class InspectorView: FillView {
         add(Make.stack(.horizontal, spacing: 6, [words, Make.spacer(), button]), gap: 8)
     }
     @objc private func boardPressed(_ sender: NSButton) { onBoardChange?(sender.identifier?.rawValue == "add") }
+    @objc private func viewInTasks() { onViewInTasks?(state.chatID) }
 
     /// One of the Team task board's lanes, sized to the pane's width.
     private func taskLane(_ kind: TaskLane.Kind, _ team: RemoteBoardTeam) -> TaskLane {

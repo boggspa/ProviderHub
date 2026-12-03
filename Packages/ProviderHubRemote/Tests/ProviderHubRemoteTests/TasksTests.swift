@@ -73,6 +73,33 @@ final class TasksTests: XCTestCase {
         XCTAssertEqual(refused.notices, [], "a refusal the Mac's own sheet asked for is not the phone's notice")
     }
 
+    func testActivityDecodesInHostOrderAndResolvesChatsIndependentlyOfTeamMembership() throws {
+        var store = try store()
+        XCTAssertEqual(store.tasksBoard?.activity, [], "Older hosts omit activity")
+        let lanes: [[String: Any]] = [["owner": "m1", "name": "Sol", "kind": "tasks", "title": "Fix", "status": "blocked", "done": 1, "total": 3, "updated": 19],
+                                      ["owner": "m1", "name": "Sol", "kind": "todos", "title": "Review", "status": "completed", "done": 1, "total": 1]]
+        var panel = board
+        panel["activity"] = [["chat": "b", "title": "Crew", "active": true, "updated": 20, "folders": [["path": "/work/art"]], "lanes": lanes],
+                             ["chat": "a", "title": "Crew", "lanes": [lanes[1]]], ["title": "Missing ID", "lanes": lanes]]
+        try store.receive(["method": "session.delta", "params": ["cursor": 2, "event": ["event": "control", "panel": "tasks", "value": panel]]])
+        let board = try XCTUnwrap(store.tasksBoard)
+        XCTAssertEqual(board.activity.map(\.chat), ["b", "a"])
+        XCTAssertTrue(board.contains(chat: team)); XCTAssertTrue(board.contains(chat: "b")); XCTAssertFalse(board.contains(chat: "missing"))
+        XCTAssertNil(board.team("b")); XCTAssertNil(board.thread(team))
+        let thread = try XCTUnwrap(board.thread("b"))
+        XCTAssertEqual(thread.stateLabel, "Running"); XCTAssertEqual(thread.updated, 20)
+        XCTAssertEqual(thread.folders.first?.name, "art")
+        XCTAssertEqual(thread.lanes.map(\.progress), ["1 of 3 tasks done", "1 of 1 to-do done"])
+        XCTAssertEqual(Set(thread.lanes.map(\.id)).count, 2)
+        XCTAssertEqual(thread.lanes.first?.updated, 19)
+        XCTAssertEqual(board.thread("a")?.stateLabel, "Work complete")
+        XCTAssertTrue(store.chats.isEmpty)
+        XCTAssertEqual(store.chatForCode("b")?.workspace, "/work/art")
+        XCTAssertEqual(store.chatForCode(team)?.pendingApproval, true)
+        XCTAssertNil(store.chatForCode("missing"))
+        XCTAssertEqual(board.running, 1, "Read-only activity leaves the host's scheduled count intact")
+    }
+
     func testTheBoardSurvivesSelectionAndTeamTasksDoNot() throws {
         var store = try store()
         try store.receive(["method": "session.delta", "params": ["cursor": 2, "event": ["event": "control", "chat": "a", "panel": "teamTasks", "value": [

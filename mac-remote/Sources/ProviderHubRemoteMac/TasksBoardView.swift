@@ -816,6 +816,55 @@ struct BoardState: Equatable {
     var railVisible = true
 }
 
+/// A chat's leading lane on the board, or all its lanes in the detail view.
+final class ChatActivityCard: NSView {
+    let thread: RemoteChatActivity
+    var onExpand: (() -> Void)?
+    var onOpen: (() -> Void)?
+
+    init(_ thread: RemoteChatActivity, expanded: Bool, width: CGFloat) {
+        self.thread = thread
+        super.init(frame: .zero)
+        let pad: CGFloat = 12, inner = max(1, width - 2 * pad)
+        let column = Column(spacing: 5)
+        let title: NSView
+        if expanded { title = Make.label(thread.title, Theme.font(14, .semibold)) }
+        else {
+            let button = NSButton(title: thread.title + " ›", target: self, action: #selector(details))
+            button.isBordered = false
+            button.font = Theme.font(13, .semibold)
+            button.lineBreakMode = .byTruncatingTail
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            button.toolTip = "Show task activity for \(thread.title)"
+            title = button
+        }
+        let open = OpenInCodeButton(team: thread.title, target: self, action: #selector(openChat))
+        column.add(Make.stack(.horizontal, spacing: 6, [title, Make.spacer(), open]))
+        let metadata = [thread.stateLabel, thread.folders.first?.name ?? "", Theme.relativeTime(thread.updated)].filter { !$0.isEmpty }
+        column.add(Make.label(metadata.joined(separator: " · "), Theme.font(11), Theme.secondaryInk))
+        for lane in expanded ? thread.lanes : Array(thread.lanes.prefix(1)) {
+            let summary = "\(lane.name) · \(lane.progress) · \(TaskStatus.label(lane.status))"
+            column.add(Make.label(summary, Theme.font(11), Theme.secondaryInk))
+            let label = Make.label(lane.title, Theme.font(12), lines: expanded ? 0 : 2)
+            label.preferredMaxLayoutWidth = inner
+            column.add(label)
+        }
+        addSubview(column)
+        column.widthAnchor.constraint(equalToConstant: inner).isActive = true
+        column.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad).isActive = true
+        column.topAnchor.constraint(equalTo: topAnchor, constant: pad).isActive = true
+        frame.size = NSSize(width: width, height: ceil(column.fittingSize.height) + 2 * pad)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Theme.card.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.card, yRadius: Theme.Radius.card).fill()
+    }
+    @objc private func details() { onExpand?() }
+    @objc private func openChat() { onOpen?() }
+}
+
 /// The board's pane: the header band on glass, then every Team's card in
 /// even columns on the transcript's paper, or one Team opened out.
 final class TasksBoardView: FillView {
@@ -859,7 +908,11 @@ final class TasksBoardView: FillView {
         addSubview(header)
         header.onToggleRail = { [weak self] in self?.onToggleRail?() }
         header.onBack = { [weak self] in self?.expand(nil) }
-        header.onFolder = { [weak self] in self?.folder = $0; self?.rebuild(force: true) }
+        header.onFolder = { [weak self] folder in
+            guard let self else { return }
+            self.folder = folder
+            self.update(self.state)
+        }
         header.onLimit = { [weak self] in self?.onLimit?($0) }
         header.onNewTask = { [weak self] in self?.onNewTask?(nil) }
     }
@@ -867,8 +920,9 @@ final class TasksBoardView: FillView {
 
     func update(_ next: BoardState) {
         state = next
-        if let expanded, next.board?.team(expanded) == nil { self.expanded = nil }
-        header.update(next, expanded: expanded.flatMap { next.board?.team($0) }, folder: folder, archive: archive != nil)
+        if let expanded, next.board?.contains(chat: expanded) != true { self.expanded = nil }
+        if let folder, next.board?.folders.contains(where: { $0.path == folder }) != true { self.folder = nil }
+        header.update(next, expanded: expanded, folder: folder, archive: archive != nil)
         rebuild()
     }
 
@@ -876,7 +930,7 @@ final class TasksBoardView: FillView {
     func expand(_ chat: String?) {
         expanded = chat
         archive = nil
-        header.update(state, expanded: chat.flatMap { state.board?.team($0) }, folder: folder, archive: archive != nil)
+        header.update(state, expanded: chat, folder: folder, archive: archive != nil)
         scroll.contentView.scroll(to: .zero)
         rebuild(force: true)
     }
@@ -908,6 +962,9 @@ final class TasksBoardView: FillView {
             height = layoutArchive(archive.rows, loading: archive.loading, width: width)
         } else if let board = state.board, let chat = expanded, let team = board.team(chat) {
             height = layoutTeam(team, width: width)
+        } else if let chat = expanded, let thread = state.board?.thread(chat) {
+            height = addActivity(thread, expanded: true, y: 20, width: width)
+            if thread.truncated { height = addNote(Self.truncatedNote, y: height, width: width) }
         } else if let board = state.board {
             height = layoutBoard(board, width: width)
         } else {
@@ -932,13 +989,14 @@ final class TasksBoardView: FillView {
 
     private func layoutBoard(_ board: RemoteTasksBoard, width: CGFloat) -> CGFloat {
         let teams = board.ordered(in: folder)
-        guard !teams.isEmpty else {
-            let label = Make.label(board.teams.isEmpty ? "No Teams yet. New Team (⇧⌘N) makes one, in a Code thread of its name." : "No Team works in that folder.",
+        let activity = board.activity.filter { thread in folder == nil || thread.folders.contains { $0.path == folder } }
+        if teams.isEmpty && activity.isEmpty {
+            let label = Make.label(folder == nil ? "No Teams or recent chat activity. New Team (⇧⌘N) makes a Team." : "No Teams or recent chat activity in that folder.",
                                    Theme.font(12), Theme.secondaryInk, lines: 0)
             label.translatesAutoresizingMaskIntoConstraints = true
             label.frame = NSRect(x: 20, y: 24, width: width - 40, height: 40)
             document.addSubview(label)
-            return 100
+            return board.truncated ? addNote(Self.truncatedNote, y: 70, width: width) : 100
         }
         let columns = max(1, min(4, Int((width - 40 + 16) / (300 + 16))))
         let cardWidth = floor((width - 40 - CGFloat(columns - 1) * 16) / CGFloat(columns))
@@ -958,6 +1016,14 @@ final class TasksBoardView: FillView {
             heights[column] += height + 16
         }
         var bottom = (heights.max() ?? 0) + 4
+        if !activity.isEmpty {
+            let heading = Make.label("Chat activity", Theme.font(14, .semibold))
+            heading.translatesAutoresizingMaskIntoConstraints = true
+            heading.frame = NSRect(x: 20, y: bottom, width: width - 40, height: 20)
+            document.addSubview(heading)
+            bottom += 28
+            for thread in activity { bottom = addActivity(thread, expanded: false, y: bottom, width: width) }
+        }
         // A board the Mac cut to fit says so, quietly, under the cards.
         if board.truncated || teams.contains(where: \.truncated) {
             bottom = addNote(Self.truncatedNote, y: bottom, width: width)
@@ -966,6 +1032,15 @@ final class TasksBoardView: FillView {
     }
 
     static let truncatedNote = "Some lists are shortened to fit. Provider Hub on your Mac shows them in full."
+
+    private func addActivity(_ thread: RemoteChatActivity, expanded: Bool, y: CGFloat, width: CGFloat) -> CGFloat {
+        let card = ChatActivityCard(thread, expanded: expanded, width: width - 40)
+        card.frame.origin = NSPoint(x: 20, y: y)
+        card.onExpand = { [weak self] in self?.expand(thread.chat) }
+        card.onOpen = { [weak self] in self?.onOpenInCode?(thread.chat) }
+        document.addSubview(card)
+        return card.frame.maxY + 12
+    }
 
     private func addNote(_ text: String, y: CGFloat, width: CGFloat) -> CGFloat {
         let note = Make.label(text, Theme.font(11), Theme.secondaryInk, lines: 0)
@@ -1130,9 +1205,9 @@ final class TasksHeader: FillView {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
         }
-        filter.toolTip = "Show only the Teams that work in one folder"
-        filter.setAccessibilityLabel("Show Teams working in")
-        back.toolTip = "Back to every Team"
+        filter.toolTip = "Filter Teams and chat activity by folder"
+        filter.setAccessibilityLabel("Filter Tasks by folder")
+        back.toolTip = "Back to the board"
         back.setAccessibilityLabel("Back to the board")
         railButton.toolTip = "Inbox (⌃⌘S)"
         setAccessibilityElement(true)
@@ -1143,19 +1218,20 @@ final class TasksHeader: FillView {
 
     override var mouseDownCanMoveWindow: Bool { true }
 
-    func update(_ next: BoardState, expanded: RemoteBoardTeam?, folder: String?, archive: Bool = false) {
+    func update(_ next: BoardState, expanded: String?, folder: String?, archive: Bool = false) {
         state = next
         folders = next.board?.folders ?? []
         railButton.setAccessibilityLabel(next.railVisible ? "Hide the Inbox" : "Show the Inbox")
         newTask.isHidden = next.railVisible
         back.isHidden = expanded == nil && !archive
-        title.stringValue = archive ? "Archive" : "Teams"
+        back.title = next.board?.activity.isEmpty == false ? "Tasks" : "Teams"
+        title.stringValue = archive ? "Archive" : back.title
         title.isHidden = expanded != nil
         filter.isHidden = expanded != nil || archive || next.board == nil
         filter.title = folder.map(folderLabel) ?? "All workspaces"
         summary.attributedStringValue = Self.summary(next.board)
         limit.isHidden = next.board == nil
-        if let board = next.board { limit.title = board.limit.map { "Up to \($0) at once" } ?? "\(board.running) running" }
+        if let board = next.board { limit.title = board.limit.map { "Up to \($0) at once" } ?? "\(board.running + board.activity.filter(\.active).count) running" }
         limit.toolTip = next.board?.limit == nil
             ? "No limit: the board starts every Team that has tasks. Choose a limit to queue the rest, first come first served."
             : "How many Teams the board starts at once. The rest wait for a free slot, first come first served. Runs you start in Code are never held."
@@ -1175,7 +1251,7 @@ final class TasksHeader: FillView {
             out.append(NSAttributedString(attachment: attachment))
             out.append(NSAttributedString(string: " " + text + "   ", attributes: [.font: font, .foregroundColor: ink]))
         }
-        let needs = board.count(.needsApproval), failed = board.count(.failed), working = board.count(.working), queued = board.count(.queued)
+        let needs = board.count(.needsApproval), failed = board.count(.failed), working = board.count(.working) + board.activity.filter(\.active).count, queued = board.count(.queued)
         if needs > 0 { mark("hand.raised.fill", Theme.approvalManual, needs == 1 ? "1 needs you" : "\(needs) need you") }
         if failed > 0 { mark("exclamationmark.triangle.fill", Theme.failure, "\(failed) failed") }
         let counts = [working > 0 && board.limit != nil ? "\(working) working" : nil, queued > 0 ? "\(queued) queued" : nil].compactMap { $0 }

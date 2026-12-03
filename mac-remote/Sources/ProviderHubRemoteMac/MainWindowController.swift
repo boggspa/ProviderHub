@@ -229,6 +229,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             self.openTask(TaskSheet.draft(editingHeld: task, team: chat))
         }
         inspector.onBoardChange = { [weak self] on in self?.setOnBoard(on) }
+        inspector.onViewInTasks = { [weak self] chat in
+            guard let self, self.model.board?.contains(chat: chat) == true else { return }
+            self.setTasksMode(true)
+            self.tasks.board.expand(chat)
+        }
         wireTasks()
     }
 

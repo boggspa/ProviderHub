@@ -125,7 +125,7 @@ public final class RemoteModel {
 
     // MARK: Reading the session
 
-    public var selectedChat: RemoteChat? { store.chats.first { $0.id == selectedChatID } }
+    public var selectedChat: RemoteChat? { store.chatForCode(selectedChatID) }
     public var isConnected: Bool { status == "Connected" }
     public var isPaired: Bool { !pairingText.isEmpty }
     /// The Mac is showing the code and waiting for the user to approve it.
@@ -384,7 +384,7 @@ public final class RemoteModel {
                 }
             }
             if method == "session.snapshot" {
-                let saved = selectedChatID.flatMap { id in store.chats.contains(where: { $0.id == id }) ? id : nil }
+                let saved = selectedChat?.id
                 let next = saved ?? store.selectedID ?? store.chats.first?.id
                 selectedChatID = next
                 // A full snapshot restores presentation, not the server's
@@ -399,12 +399,12 @@ public final class RemoteModel {
                 if tasksAvailable { refreshTasks() }
             } else if method == "session.delta", let event = params?["event"] as? [String: Any],
                       ["selected", "snapshot"].contains(event["event"] as? String ?? ""), let next = store.selectedID {
-                if selectedChatID == nil || !store.chats.contains(where: { $0.id == selectedChatID }) { selectedChatID = next }
+                if selectedChat == nil { selectedChatID = next }
                 if next == selectedChatID { requestControls(next) }
             }
             // The store saw a hole in the event sequence and will not guess.
             if store.needsSnapshot { transport.snapshot() }
-            if let selected = selectedChatID, !store.chats.contains(where: { $0.id == selected }),
+            if selectedChatID != nil, selectedChat == nil,
                let replacement = store.selectedID, store.chats.contains(where: { $0.id == replacement }) {
                 selectedChatID = replacement
                 requestControls(replacement)

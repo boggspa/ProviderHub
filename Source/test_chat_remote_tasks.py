@@ -64,6 +64,38 @@ def size(value):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_chat_activity_keeps_identity_order_lane_progress_and_only_projected_fields(self):
+        lane = {"owner": "m1", "name": "Sol", "title": "Fix the seam", "kind": "tasks", "status": "blocked",
+                "done": 1, "total": 3, "updated": ISO, "detail": "private detail"}
+        chat = {"chat": CHAT, "title": "Renderer", "active": True, "folders": ["", "/work/app"], "updated": ISO,
+                "lanes": [lane, {**lane, "kind": "todos", "status": "completed", "done": 2, "total": 2}]}
+        value = project_event(board_event(activity=[chat, {**chat, "chat": OTHER, "active": False}]))["value"]
+        self.assertEqual([row["chat"] for row in value["activity"]], [CHAT, OTHER])
+        first = value["activity"][0]
+        self.assertEqual((first["title"], first["updated"], first["active"], first["folders"]),
+                         ("Renderer", EPOCH, True, [{"path": "/work/app", "name": "app"}]))
+        self.assertEqual(first["lanes"][0], {k: v for k, v in {**lane, "updated": EPOCH}.items() if k != "detail"})
+        self.assertEqual([(l["kind"], l["done"], l["total"]) for l in first["lanes"]], [("tasks", 1, 3), ("todos", 2, 2)])
+        self.assertFalse(value.get("truncated"))
+        self.assertEqual(value["running"], 1)
+        self.assertEqual(project_event(board_event())["value"]["activity"], [])
+
+    def test_crowded_activity_frame_preserves_teams_inbox_and_leading_lanes(self):
+        huge = '\x00\\"😀' * 80
+        lane = {"kind": "todos", "owner": "main", "name": huge, "title": huge, "done": 3, "total": 4, "status": "in_progress"}
+        chats = [{"chat": f"{i:032x}", "title": huge, "active": True, "folders": ["/" + huge], "lanes": [lane] * 20} for i in range(100)]
+        frame = project_event(board_event(activity=chats, notice=huge * 2))
+        self.assertLessEqual(size(frame), TASKS_BYTES)
+        board = frame["value"]
+        self.assertEqual(board["teams"][0]["approval"]["id"], APPROVAL)
+        self.assertEqual(board["inbox"][0]["id"], TASK)
+        self.assertTrue(board["truncated"])
+        kept = board["activity"]
+        self.assertGreater(len(kept), 1)
+        self.assertLess(len(kept), len(chats))
+        self.assertEqual([row["chat"] for row in kept], [row["chat"] for row in chats[:len(kept)]])
+        self.assertTrue(all(row["lanes"] and row["truncated"] for row in kept))
+
     def test_tasks_board_projects_to_the_global_tasks_panel_without_paths(self):
         projected = project_event(board_event(request="req", created=TASK, notice="Nothing changed."))
         self.assertEqual((projected["event"], projected["chat"], projected["panel"]), ("control", None, "tasks"))

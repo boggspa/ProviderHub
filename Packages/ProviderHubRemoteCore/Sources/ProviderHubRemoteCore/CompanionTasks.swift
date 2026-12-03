@@ -214,6 +214,50 @@ public struct RemoteBoardTeam: Equatable, Identifiable {
     public var heldTasks: [RemoteTaskItem] { tasks.filter(\.isHeld) }
 }
 
+/// Read-only work in a chat outside the board's scheduled Teams.
+public struct RemoteChatActivity: Equatable, Identifiable {
+    public struct Lane: Equatable, Identifiable {
+        public enum Kind: String { case tasks, todos }
+        public let owner, name, title, status: String
+        public let kind: Kind
+        public let done, total: Int
+        public let updated: Double?
+        public var id: String { kind.rawValue + ":" + owner }
+        public var progress: String {
+            let noun = kind == .tasks ? "task" : "to-do"
+            return "\(done) of \(total) \(noun)\(total == 1 ? "" : "s") done"
+        }
+
+        init?(_ value: RemoteValue) {
+            guard let kind = Kind(rawValue: value["kind"].text) else { return nil }
+            self.kind = kind
+            owner = value["owner"].text; name = value["name"].text; title = value["title"].text
+            status = value["status"].text; done = value["done"].int; total = value["total"].int
+            updated = RemoteTaskItem.seconds(value["updated"])
+        }
+    }
+
+    public let chat, title: String
+    public let active, truncated: Bool
+    public let updated: Double?
+    public let folders: [RemoteFolder]
+    public let lanes: [Lane]
+    public var id: String { chat }
+    public var stateLabel: String {
+        if active { return "Running" }
+        return !truncated && lanes.allSatisfy { $0.done == $0.total } ? "Work complete" : "Idle"
+    }
+
+    init?(_ value: RemoteValue) {
+        chat = value["chat"].text
+        lanes = value["lanes"].rows.compactMap(Lane.init)
+        guard !chat.isEmpty, !lanes.isEmpty else { return nil }
+        title = value["title"].text; active = value["active"].flag; truncated = value["truncated"].flag
+        updated = RemoteTaskItem.seconds(value["updated"])
+        folders = value["folders"].rows.compactMap(RemoteFolder.init)
+    }
+}
+
 /// The global `tasks` panel.
 public struct RemoteTasksBoard: Equatable {
     public var version: Int
@@ -229,6 +273,7 @@ public struct RemoteTasksBoard: Equatable {
     public var inbox: [RemoteTaskItem]
     /// The user's board order.
     public var teams: [RemoteBoardTeam]
+    public var activity: [RemoteChatActivity]
     /// On a command's answer: its request ID and what it made.
     public var request: String?
     public var created: String?
@@ -242,6 +287,7 @@ public struct RemoteTasksBoard: Equatable {
         ceiling = value["ceiling"].optionalInt ?? 16; running = value["running"].int; archived = value["archived"].int
         inbox = value["inbox"].rows.map(RemoteTaskItem.init)
         teams = value["teams"].rows.map(RemoteBoardTeam.init)
+        activity = value["activity"].rows.compactMap(RemoteChatActivity.init)
         request = value["request"].text.isEmpty ? nil : value["request"].text
         created = value["created"].text.isEmpty ? nil : value["created"].text
         truncated = value["truncated"].flag
@@ -253,6 +299,8 @@ public struct RemoteTasksBoard: Equatable {
         teams.enumerated().sorted { ($0.element.state.rank, $0.offset) < ($1.element.state.rank, $1.offset) }.map(\.element)
     }
     public func team(_ chat: String) -> RemoteBoardTeam? { teams.first { $0.chat == chat } }
+    public func thread(_ chat: String) -> RemoteChatActivity? { activity.first { $0.chat == chat } }
+    public func contains(chat: String) -> Bool { team(chat) != nil || thread(chat) != nil }
     public var held: Int { teams.reduce(0) { $0 + $1.held } }
     public var queued: Int { teams.filter { $0.state == .queued }.count }
     /// Board Teams waiting on the user.
@@ -455,6 +503,23 @@ extension CompanionStore {
     public var tasksAvailable: Bool { (controls["extensionVersion"]?.int ?? 0) >= companionTasksExtension }
     /// The global `tasks` panel; nil until the Mac sends it (after `RemoteTasksCommand.subscribe`).
     public var tasksBoard: RemoteTasksBoard? { controls["tasks"].flatMap(RemoteTasksBoard.init) }
+    /// The recent-chat list and Tasks panel have independent byte limits. A
+    /// board destination may still have a header when it falls outside recents.
+    public func chatForCode(_ id: String?) -> RemoteChat? {
+        guard let id else { return nil }
+        if let recent = chats.first(where: { $0.id == id }) { return recent }
+        guard tasksAvailable, let panel = controls["tasks"],
+              let row = panel["activity"].rows.first(where: { $0["chat"].text == id })
+                ?? panel["teams"].rows.first(where: { $0["chat"].text == id }) else { return nil }
+        let bound = selectedID == id
+        var chat = RemoteChat(id: id, title: row["title"].text, status: bound ? selectedStatus : "",
+                              busy: (bound ? selectedBusy : nil) ?? row["busy"].flag,
+                              pendingApproval: !row["approval"]["id"].text.isEmpty)
+        chat.active = row["active"].flag || chat.busy
+        chat.updated = RemoteTaskItem.seconds(row["updated"])
+        chat.workspace = row["folders"].rows.first?["path"].text
+        return chat
+    }
     /// The selected chat's Team task board; nil for a chat without a Team or before `remote_inspect`.
     public var teamTasks: RemoteTeamTasks? { controls["teamTasks"].flatMap(RemoteTeamTasks.init) }
 }

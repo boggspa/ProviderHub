@@ -41,7 +41,7 @@ public final class CompanionModel: ObservableObject {
     private let connection: CompanionTransport
     private let preferences: UserDefaults
     private var resumeEnabled = true
-    public var selectedChat: RemoteChat? { store.chats.first { $0.id == selectedChatID } }
+    public var selectedChat: RemoteChat? { store.chatForCode(selectedChatID) }
     public var isConnected: Bool { status == "Connected" }
     public var canSend: Bool { isConnected && selectedChat != nil && !runIsOpen && draftReady }
     /// A draft typed during a run is an update that steers it, as the Mac's
@@ -130,7 +130,7 @@ public final class CompanionModel: ObservableObject {
             }
             if message["method"] as? String == "session.snapshot" {
                 snapshots += 1
-                let saved = selectedChatID.flatMap { id in store.chats.contains(where: { $0.id == id }) ? id : nil }
+                let saved = selectedChat?.id
                 let next = saved ?? store.selectedID ?? store.chats.first?.id
                 selectedChatID = next
                 // A full snapshot restores presentation, not the server's
@@ -141,7 +141,7 @@ public final class CompanionModel: ObservableObject {
                       let event = (message["params"] as? [String: Any])?["event"] as? [String: Any],
                       ["selected", "snapshot"].contains(event["event"] as? String ?? ""),
                       let next = store.selectedID {
-                if selectedChatID == nil || !store.chats.contains(where: { $0.id == selectedChatID }) {
+                if selectedChat == nil {
                     selectedChatID = next
                 }
                 if next == selectedChatID {
@@ -149,7 +149,7 @@ public final class CompanionModel: ObservableObject {
                 }
             }
             if store.needsSnapshot { connection.snapshot() }
-            if let selected = selectedChatID, !store.chats.contains(where: { $0.id == selected }),
+            if selectedChatID != nil, selectedChat == nil,
                let replacement = store.selectedID, store.chats.contains(where: { $0.id == replacement }) {
                 selectedChatID = replacement
                 requestControls(replacement)
@@ -295,6 +295,7 @@ public struct CompanionView: View {
     @State private var scheduleOpen = false
     @State private var creatingChat = false
     @State private var tasksOpen = false
+    @State private var tasksChat: String?
     @State private var importingFiles = false
     @StateObject private var mentionMenu = CompanionMentionMenu()
     #if os(iOS)
@@ -364,7 +365,7 @@ public struct CompanionView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 if !horizontalInspectorIsSheet && inspector, model.selectedChat != nil {
                     CompanionTheme.hairline.frame(width: 1)
-                    CompanionInspector(model: model, tab: $inspectorTab).frame(width: min(370, geometry.size.width * 0.32))
+                    CompanionInspector(model: model, tab: $inspectorTab, viewInTasks: viewInTasks).frame(width: min(370, geometry.size.width * 0.32))
                 }
             }
             .onChange(of: geometry.size.width, initial: true) { _, width in viewWidth = width }
@@ -384,9 +385,8 @@ public struct CompanionView: View {
             model.subscribeTasks()
         }
         .sheet(isPresented: $creatingChat) { CompanionNewChat(model: model) }
-        .sheet(isPresented: $tasksOpen) {
-            // Open in Code: the Team's chat, then the chat view.
-            CompanionTasksView(model: model) { chat in model.select(chat) }
+        .sheet(isPresented: $tasksOpen, onDismiss: { tasksChat = nil }) {
+            CompanionTasksView(model: model, initialChat: tasksChat) { chat in model.select(chat) }
         }
         .fileImporter(isPresented: $importingFiles, allowedContentTypes: [.image, .pdf, .text, .sourceCode, .json, .data], allowsMultipleSelection: true) { result in
             do {
@@ -424,9 +424,11 @@ public struct CompanionView: View {
         .sheet(isPresented: $settings, onDismiss: {
             if scanAfterSettings { scanAfterSettings = false; scanning = true }
         }) { settingsSheet }
-        .sheet(isPresented: Binding(get: { inspector && horizontalInspectorIsSheet }, set: { inspector = $0 })) {
+        .sheet(isPresented: Binding(get: { inspector && horizontalInspectorIsSheet }, set: { inspector = $0 }), onDismiss: {
+            if tasksChat != nil { tasksOpen = true }
+        }) {
             NavigationStack {
-                CompanionInspector(model: model, tab: $inspectorTab)
+                CompanionInspector(model: model, tab: $inspectorTab, viewInTasks: viewInTasks)
                     .navigationTitle("Inspector").companionInlineTitle()
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { inspector = false } } }
             }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
@@ -518,6 +520,11 @@ public struct CompanionView: View {
             Label(folder, systemImage: "folder").font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
                 .accessibilityLabel("Working folder " + folder)
         }
+    }
+
+    private func viewInTasks(_ chat: String) {
+        tasksChat = chat
+        if horizontalInspectorIsSheet { inspector = false } else { tasksOpen = true }
     }
 
     private var horizontalInspectorIsSheet: Bool {

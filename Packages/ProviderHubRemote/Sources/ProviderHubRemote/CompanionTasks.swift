@@ -188,8 +188,9 @@ public struct CompanionTasksView: View {
     @State private var editing: RemoteTaskItem?
     @State private var path: [String] = []
 
-    public init(model: CompanionModel, openInCode: @escaping (String) -> Void) {
+    public init(model: CompanionModel, initialChat: String? = nil, openInCode: @escaping (String) -> Void) {
         self.model = model; self.openInCode = openInCode
+        _path = State(initialValue: initialChat.map { [$0] } ?? [])
     }
 
     public var body: some View {
@@ -207,7 +208,15 @@ public struct CompanionTasksView: View {
             }
             .navigationTitle("Tasks").companionInlineTitle()
             .navigationDestination(for: String.self) { chat in
-                CompanionTasksTeam(model: model, chat: chat) { openInCode(chat); dismiss() }
+                if let thread = model.store.tasksBoard?.thread(chat) {
+                    ScrollView {
+                        activityCard(thread, expanded: true).modifier(CompanionColumn()).padding(.vertical, 14)
+                    }.navigationTitle(thread.title).companionInlineTitle()
+                } else if model.store.tasksBoard?.team(chat) != nil {
+                    CompanionTasksTeam(model: model, chat: chat) { openInCode(chat); dismiss() }
+                } else {
+                    Text("This chat is no longer on the board.").font(.callout).foregroundStyle(CompanionTheme.secondary)
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
@@ -244,6 +253,12 @@ public struct CompanionTasksView: View {
                     }
                     ForEach(board.orderedTeams) { team in teamCard(team) }
                 }
+                if !board.activity.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Chat activity").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                        ForEach(board.activity) { thread in activityCard(thread, expanded: false) }
+                    }
+                }
                 if board.truncated {
                     Text("Some of the board did not fit on the phone. Your Mac shows all of it.").font(.caption).foregroundStyle(CompanionTheme.secondary)
                 }
@@ -252,10 +267,40 @@ public struct CompanionTasksView: View {
         .refreshable { model.subscribeTasks() }
     }
 
+    private func activityCard(_ thread: RemoteChatActivity, expanded: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                if !expanded {
+                    Button { path.append(thread.chat) } label: {
+                        HStack { Text(thread.title).lineLimit(2); Image(systemName: "chevron.right").font(.caption2) }
+                    }.font(.subheadline.weight(.semibold)).buttonStyle(.plain)
+                }
+                Spacer()
+                CompanionTaskChip(text: thread.stateLabel, color: thread.active ? CompanionTheme.brand : CompanionTheme.secondary)
+            }
+            ForEach(expanded ? thread.lanes : Array(thread.lanes.prefix(1))) { lane in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(lane.name) · \(lane.progress)").font(.caption).foregroundStyle(CompanionTheme.secondary)
+                    HStack(alignment: .top) {
+                        CompanionTaskChip.status(lane.status)
+                        Text(lane.title).font(.footnote).lineLimit(expanded ? nil : 2)
+                    }
+                }
+            }
+            HStack {
+                if let folder = thread.folders.first { Label(folder.name, systemImage: "folder").lineLimit(1) }
+                if let updated = thread.updated { Text(Date(timeIntervalSince1970: updated), style: .relative) }
+            }.font(.caption).foregroundStyle(CompanionTheme.secondary)
+            Button { openInCode(thread.chat); dismiss() } label: { Label("Open in Code", systemImage: "bubble.left.and.text.bubble.right") }
+                .font(.footnote).disabled(!model.isConnected)
+            if expanded && thread.truncated { Text("More activity is on your Mac.").font(.caption) }
+        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).companionCard(cornerRadius: CompanionTheme.rowRadius)
+    }
+
     /// "2 held · 1 queued · 3 running", and the limit's menu.
     private func summary(_ board: RemoteTasksBoard) -> some View {
         HStack(spacing: 8) {
-            Text(["\(board.held) held", "\(board.queued) queued", "\(board.running) running"].joined(separator: " · "))
+            Text(["\(board.held) held", "\(board.queued) queued", "\(board.running + board.activity.filter(\.active).count) running"].joined(separator: " · "))
                 .font(.footnote).foregroundStyle(CompanionTheme.secondary).monospacedDigit()
             Spacer()
             Menu {

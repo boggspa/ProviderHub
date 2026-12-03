@@ -140,6 +140,55 @@ final class TasksTests: RemoteTestCase {
         XCTAssertEqual(board.header.shown.title, "Teams")
     }
 
+    func testChatActivityRoundTripUsesTheChatIDEvenWithMatchingTitles() throws {
+        let (model, transport) = make("tasks")
+        let offList = String(repeating: "ed", count: 16)
+        XCTAssertFalse(model.store.chats.contains { $0.id == offList })
+        let first: [String: Any] = ["kind": "tasks", "owner": "m1", "name": "Sol", "title": "Fix the seam", "status": "blocked", "done": 1, "total": 3]
+        let second: [String: Any] = ["kind": "todos", "owner": "m1", "name": "Sol", "title": "Review", "status": "pending", "done": 0, "total": 1]
+        func activity(_ chat: String, folder: String) -> [String: Any] {
+            ["chat": chat, "title": "Renderer", "active": true, "folders": [["path": folder]], "lanes": [first, second]]
+        }
+        let board = ["activity": [activity(offList, folder: "/work/art"), activity(Fixtures.team, folder: "/work/models")]]
+        deliver(model, ["event": "control", "panel": "tasks", "value": board])
+        let window = controller(model)
+        defer { window.window?.close() }
+        window.setTasksMode(true)
+        let view = window.tasks.board
+        let cards = views(ChatActivityCard.self, in: view)
+        XCTAssertEqual(cards.map(\.thread.chat), [offList, Fixtures.team])
+        view.header.onFolder?("/work/art")
+        let filtered = views(ChatActivityCard.self, in: view)
+        XCTAssertEqual(filtered.map(\.thread.chat), [offList])
+        let compact = try XCTUnwrap(filtered.first)
+        XCTAssertFalse(views(NSTextField.self, in: compact).contains { $0.stringValue == "Review" })
+        let details = try XCTUnwrap(views(NSButton.self, in: compact).first { $0.title.contains("Renderer") })
+        details.performClick(nil)
+        XCTAssertEqual(view.expanded, offList)
+        let expanded = try XCTUnwrap(views(ChatActivityCard.self, in: view).first)
+        XCTAssertTrue(views(NSTextField.self, in: expanded).contains { $0.stringValue == "Review" })
+        try XCTUnwrap(views(OpenInCodeButton.self, in: expanded).first).performClick(nil)
+        XCTAssertFalse(window.tasksMode)
+        XCTAssertEqual(transport.sent.last { $0.method == "chat.select" }?.chat, offList)
+        deliver(model, ["event": "selected", "id": Fixtures.team, "chat": Fixtures.team, "entries": [Any]()])
+        XCTAssertEqual(model.selectedChat?.id, offList, "A late response for the previous chat cannot redirect Code")
+        deliver(model, ["event": "selected", "id": offList, "chat": offList, "entries": [Any](), "hasMore": false, "busy": false])
+        let content = try XCTUnwrap(window.window?.contentView)
+        let inspector = try XCTUnwrap(views(InspectorView.self, in: content).first)
+        if inspector.isHidden { window.toggleInspector(nil) }
+        content.layoutSubtreeIfNeeded()
+        inspector.show(.team)
+        inspector.update(model)
+        inspector.layoutSubtreeIfNeeded()
+        try XCTUnwrap(views(TextButton.self, in: inspector).first { $0.title == "View in Tasks" }).performClick(nil)
+        XCTAssertTrue(window.tasksMode)
+        XCTAssertEqual(view.expanded, offList)
+        XCTAssertNil(control(transport, "board_add"))
+        view.update(BoardState(board: RemoteTasksBoard(.object([:])), connected: true, available: true))
+        XCTAssertNil(view.expanded)
+        XCTAssertNil(view.folder)
+    }
+
     func testTheTaskSheetGivesATaskToATeamMember() throws {
         let (model, transport) = make("tasks")
         let sheet = TaskSheet(model: model, draft: TaskDraft())

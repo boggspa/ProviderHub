@@ -9,6 +9,7 @@ import AppKit
 struct CompanionInspector: View {
     @ObservedObject var model: CompanionModel
     @Binding var tab: RemoteInspectorTab
+    var viewInTasks: (String) -> Void
     @State private var sideDraft = ""
     @State private var sideChoice = ""
     @State private var sideEffort = ""
@@ -48,6 +49,11 @@ struct CompanionInspector: View {
                     .font(.system(size: tab == .agents ? 13 : 11.5, weight: tab == .agents ? .semibold : .regular))
                     .foregroundStyle(tab == .agents ? CompanionTheme.ink : CompanionTheme.secondary)
                 Spacer()
+                if tab == .agents, model.tasksAvailable, let chat = model.selectedChatID,
+                   model.store.tasksBoard?.contains(chat: chat) == true {
+                    Button { viewInTasks(chat) } label: { Label("View in Tasks", systemImage: "checklist") }
+                        .font(.footnote).buttonStyle(.plain).companionHover()
+                }
                 if model.extendedControlsAvailable {
                     Button { blackboard = true } label: { headerGlyph("pin") }
                         .buttonStyle(.plain).companionHover().accessibilityLabel("Open Blackboard")

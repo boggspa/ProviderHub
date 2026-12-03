@@ -25,7 +25,7 @@ extension RemoteTasksBoard {
     /// Every folder a Team works in, once each, in board order: the filter's.
     var folders: [RemoteFolder] {
         var seen = Set<String>()
-        return teams.flatMap(\.folders).filter { seen.insert($0.path).inserted }
+        return (teams.flatMap(\.folders) + activity.flatMap(\.folders)).filter { seen.insert($0.path).inserted }
     }
 
     /// The board's order, narrowed to the Teams that work in one folder.
