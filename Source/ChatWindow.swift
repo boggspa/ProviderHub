@@ -275,6 +275,41 @@ struct ChatProviderIcon: View {
 
 // MARK: - Pane
 
+/// Place the composer independently of the selected usage figure's height.
+/// On a short pane, give up the space between the composer and figure first.
+private struct ChatNewThreadPaneLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
+        let height = proposal.height ?? subviews.reduce(CGFloat.zero) { height, view in
+            height + view.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 3 else { return }
+        let row = ProposedViewSize(width: bounds.width, height: nil)
+        let welcome = subviews[0].sizeThatFits(row).height
+        let composer = subviews[1].sizeThatFits(row).height
+        let earliestComposer = bounds.minY + welcome
+        let centeredComposer = max(earliestComposer, bounds.midY - composer / 2)
+        let roomBelow = max(0, bounds.maxY - centeredComposer - composer)
+        let preferredGap: CGFloat = 28
+        let compactUsage = ProposedViewSize(width: bounds.width, height: max(0, roomBelow - preferredGap))
+        let usage = subviews[2].sizeThatFits(compactUsage).height
+        let gap = min(preferredGap, max(0, bounds.height - welcome - composer - usage) / 2)
+        let latestComposer = max(earliestComposer, bounds.maxY - usage - gap - composer)
+        let composerTop = min(centeredComposer, latestComposer)
+        let satelliteTop = bounds.minY + bounds.height * 0.73 - usage / 2
+        let usageTop = max(composerTop + composer + gap, min(satelliteTop, bounds.maxY - usage))
+
+        subviews[0].place(at: CGPoint(x: bounds.midX, y: composerTop - welcome), anchor: .top, proposal: row)
+        subviews[1].place(at: CGPoint(x: bounds.midX, y: composerTop), anchor: .top, proposal: row)
+        subviews[2].place(at: CGPoint(x: bounds.midX, y: usageTop), anchor: .top,
+                          proposal: ProposedViewSize(width: bounds.width, height: usage))
+    }
+}
+
 struct ChatPane: View {
     @ObservedObject var model: ChatModel
     /// The window's usage history, shared by every pane's New Thread room.
@@ -316,14 +351,11 @@ struct ChatPane: View {
             // The composer is one view in one place in the tree in both
             // states, so the move is an animation of its frame and the text
             // view keeps its text, its undo and the caret.
-            VStack(spacing: 0) {
+            let contentLayout = model.isNewThread ? AnyLayout(ChatNewThreadPaneLayout()) : AnyLayout(VStackLayout(spacing: 0))
+            contentLayout {
                 if model.selectedID == nil {
                     ChatWelcome(model: model, open: { model.select($0) }, newChat: { model.newChat() })
                 } else if model.isNewThread {
-                    // Equal slack above the welcome and below the composer
-                    // centres the pair in the pane; the usage figure sits
-                    // beneath as an uncontained satellite.
-                    Spacer(minLength: 0)
                     ChatNewThreadWelcome(model: model)
                         .padding(.horizontal, 20)
                         .transition(.opacity)
@@ -352,7 +384,6 @@ struct ChatPane: View {
                 .padding(.horizontal, 20).padding(.trailing, model.selectedID == nil ? 0 : scrollerInset)
                 .padding(.bottom, 12)
                 if model.isNewThread {
-                    Spacer(minLength: 0)
                     usageStrip
                         .padding(.horizontal, 20).padding(.bottom, 14)
                         .transition(.opacity)
@@ -370,7 +401,7 @@ struct ChatPane: View {
                                         set: { usageElement = $0.rawValue }),
                        filter: Binding(get: { usageProvider.isEmpty ? .all : .provider(usageProvider) },
                                        set: { usageProvider = $0.providerID ?? "" }))
-            .frame(maxWidth: textStyle.scaled(760)).frame(maxWidth: .infinity)
+            .frame(maxWidth: min(textStyle.scaled(760), 748)).frame(maxWidth: .infinity)
     }
 }
 

@@ -323,29 +323,48 @@ struct ChatUsageStrip: View {
         let accents = ChatUsageAccents(routes: routes)
         // No container: the figure is a satellite of the composer, on the
         // reading column beneath it, with its heading and chips above.
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text(element.title).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink).lineLimit(1)
-                Spacer(minLength: 8)
-                totals(series)
-                stepButtons
-            }
-            HStack(spacing: 6) {
-                ForEach(series.providers.prefix(6)) { slice in
-                    providerChip(slice, accent: accents.color(for: slice.provider))
+        ViewThatFits(in: .vertical) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    title
+                    Spacer(minLength: 8)
+                    totals(series)
+                    stepButtons
                 }
-                if series.providers.count > 6 {
-                    Text("+\(series.providers.count - 6)").font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                HStack(spacing: 6) {
+                    ForEach(series.providers.prefix(6)) { slice in
+                        providerChip(slice, accent: accents.color(for: slice.provider))
+                    }
+                    if series.providers.count > 6 {
+                        Text("+\(series.providers.count - 6)").font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                    }
+                    Spacer(minLength: 8)
+                    Text("\(series.activeDays) active \(element.unit)")
+                        .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                        .padding(.horizontal, 8).frame(height: 20)
+                        .background(Capsule().fill(Semantic.selection))
+                        .lineLimit(1)
                 }
-                Spacer(minLength: 8)
-                Text("\(series.activeDays) active \(element.unit)")
-                    .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
-                    .padding(.horizontal, 8).frame(height: 20)
-                    .background(Capsule().fill(Semantic.selection))
-                    .lineLimit(1)
+                ChatUsageFigure(series: series, accents: accents).frame(height: element.figureHeight)
             }
-            ChatUsageFigure(series: series, accents: accents)
-                .frame(height: element.figureHeight)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    title
+                    Spacer(minLength: 4)
+                    Menu {
+                        Button("All providers") { filter = .all }
+                        ForEach(series.providers) { slice in
+                            Button(slice.provider) { filter = .provider(slice.provider) }
+                        }
+                    } label: {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    .fixedSize().accessibilityLabel("Usage provider filter")
+                    stepButtons
+                }
+                ChatUsageFigure(series: series, accents: accents).frame(height: 38)
+            }
         }
         .frame(maxWidth: .infinity)
         .onHover { hovering = $0 }
@@ -360,6 +379,10 @@ struct ChatUsageStrip: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Model usage: " + element.title)
+    }
+
+    private var title: some View {
+        Text(element.title).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink).lineLimit(1)
     }
 
     /// The tokens of the last day, week and month, as Limit Counter heads
