@@ -58,6 +58,10 @@ enum HubTheme {
 struct ProviderMark: View { var presentation: ProviderPresentation; var size: CGFloat; var body: some View { Text("provider") } }
 struct ChatSharedSpinner: View { var accent: Color; var size: CGFloat = 12; var body: some View { Text("working") } }
 struct ChatSettingsMenu: View { var model: ChatModel; var body: some View { Text("settings") } }
+struct ChatSchedulePanel: View {
+    var model: ChatModel; var draft: Bool; var chatID: String?; var dismiss: () -> Void
+    var body: some View { Text("schedule") }
+}
 @MainActor final class BridgeModel {
     var python: String? = nil
     var helper = URL(fileURLWithPath: "/unused/gateway.py")
@@ -205,6 +209,44 @@ import Combine
         let capped = ChatWorkspaceGroup.rail(chats: many, folders: [])
         check(capped.recents.count == 10 && capped.recents.first?.id == "c13" && capped.recents.last?.id == "c4",
               "recents not capped at the ten newest chats")
+        var scheduledChats = many
+        scheduledChats[0].scheduledCount = 1; scheduledChats[0].scheduledNext = 100
+        scheduledChats[8].scheduledCount = 2; scheduledChats[8].scheduledNext = 200
+        scheduledChats[13].scheduledCount = 1
+        let scheduledRail = ChatWorkspaceGroup.rail(chats: scheduledChats, folders: [])
+        check(scheduledRail.scheduled.map(\.id) == ["c0", "c8", "c13"], "Scheduled should include older chats and put failed-only chats last")
+        check(scheduledRail.recents.map(\.id) == capped.recents.map(\.id) && scheduledRail.workspaces[0].chats.count == many.count,
+              "Scheduled membership must leave both other placements intact")
+
+        var scheduleCommands: [[String: Any]] = []
+        let scheduleModel = ChatModel(sendCommand: { scheduleCommands.append($0); return true }, preferences: preferences)
+        scheduleModel.connected = true
+        scheduleModel.selectedID = "A"
+        scheduleModel.draft = "Foreground draft"
+        func scheduleEvent(_ event: [String: Any]) throws {
+            scheduleModel.consume(try JSONSerialization.data(withJSONObject: event) + Data([10]))
+        }
+        scheduleModel.refreshSchedule(in: "B")
+        let loadRequest = scheduleCommands.last?["request"] as? String
+        check(loadRequest != nil && scheduleCommands.last?["command"] as? String == "schedule_list" &&
+              scheduleCommands.last?["chat"] as? String == "B" && scheduleModel.selectedID == "A",
+              "The rail clock must ask for the row's schedule without selecting it")
+        let message: [String: Any] = ["id": "later", "text": "Background message", "due": 200.0, "state": "scheduled",
+                                      "reason": "", "attachments": [[String: Any]]()]
+        try scheduleEvent(["event": "scheduled", "chat": "B", "request": loadRequest!, "scheduled": [message]])
+        let backgroundSchedule = scheduleModel.scheduleState(in: "B")
+        check(backgroundSchedule.request == nil && backgroundSchedule.messages.map(\.id) == ["later"] && scheduleModel.scheduled.isEmpty,
+              "A sidebar response must settle its own request and leave the foreground schedule alone")
+        scheduleModel.reschedule(backgroundSchedule.messages[0], at: Date(timeIntervalSince1970: 300), in: "B")
+        check(scheduleCommands.last?["command"] as? String == "schedule_edit" && scheduleCommands.last?["chat"] as? String == "B",
+              "Changing time must target the row's chat")
+        let changeRequest = scheduleCommands.last?["request"] as! String
+        try scheduleEvent(["event": "scheduled", "chat": "B", "request": changeRequest, "notice": "Choose a later time.", "scheduled": [message]])
+        check(scheduleModel.scheduleState(in: "B").notice == "Choose a later time." && scheduleModel.notice.isEmpty,
+              "An off-screen schedule refusal belongs to the sidebar popover")
+        check(scheduleModel.editScheduled(backgroundSchedule.messages[0], in: "B") && scheduleModel.draft == "Foreground draft" &&
+              scheduleModel.paneModel(for: "B").draft == "Background message" && scheduleCommands.last?["chat"] as? String == "B",
+              "Edit must restore only the target chat's draft and cancel its scheduled copy")
         // A row's age: short, and never a ticking count while a chat works.
         let railNow = Date(timeIntervalSince1970: 1_800_000_000)
         func age(_ seconds: Double) -> String { ChatRailTime.short(railNow.addingTimeInterval(-seconds), now: railNow) }

@@ -105,6 +105,14 @@ struct ChatScheduledMessage: Decodable, Identifiable {
     var reason: String
 }
 
+struct ChatScheduleState {
+    /// The bank in delivery order, as the Host last sent it.
+    var messages: [ChatScheduledMessage] = []
+    /// The latest command and its refusal, if any.
+    var request: String?
+    var notice: String?
+}
+
 /// One emoji a Team member or the user left on a message, iMessage tapback
 /// style. `author` is the member ID, or "user".
 struct ChatReaction: Decodable, Identifiable {
@@ -197,13 +205,10 @@ private struct ChatSessionState {
     var processes: [ChatProcess] = []
     var processesNotice = ""
     var pendingSend: (chat: String, request: String, text: String, attachments: [ChatAttachment])?
-    /// The chat's banked messages, in delivery order, as the Host last sent them.
-    var scheduled: [ChatScheduledMessage] = []
+    var schedule = ChatScheduleState()
     /// A draft being banked: cleared from the composer like a send, and put
     /// back if the Host refuses it.
     var pendingSchedule: (request: String, text: String, attachments: [ChatAttachment])?
-    /// The newest command on the bank, whose refusal the composer shows.
-    var scheduleRequest: String?
     /// The newest reply or error as one line, kept for chats in no pane too,
     /// so a notification can say how a turn ended.
     var lastLine = ""
@@ -361,7 +366,8 @@ final class ChatModel: ObservableObject {
         if key == \ChatSessionState.entries { state.transcriptVersion &+= 1 }
         let rowChanged = previous.busy != state.busy || previous.active != state.active || previous.approval?.id != state.approval?.id
         let owner = paneOwner ?? self
-        owner.invalidateSession(stateChatID, rowChanged: background && rowChanged)
+        // The sidebar can show a schedule for any chat, including one with no pane.
+        owner.invalidateSession(stateChatID, rowChanged: (background && rowChanged) || key == \ChatSessionState.schedule)
         if let id = stateChatID {
             sessions[id] = state
         } else { unselected = state }
@@ -412,9 +418,9 @@ final class ChatModel: ObservableObject {
     var processes: [ChatProcess] { get { value(\.processes) } set { update(\.processes, newValue, background: true) } }
     var processesNotice: String { get { value(\.processesNotice) } set { update(\.processesNotice, newValue) } }
     private var pendingSend: (chat: String, request: String, text: String, attachments: [ChatAttachment])? { get { value(\.pendingSend) } set { update(\.pendingSend, newValue) } }
-    var scheduled: [ChatScheduledMessage] { get { value(\.scheduled) } set { update(\.scheduled, newValue) } }
+    var scheduled: [ChatScheduledMessage] { scheduleState.messages }
+    private var scheduleState: ChatScheduleState { get { value(\.schedule) } set { update(\.schedule, newValue) } }
     private var pendingSchedule: (request: String, text: String, attachments: [ChatAttachment])? { get { value(\.pendingSchedule) } set { update(\.pendingSchedule, newValue) } }
-    private var scheduleRequest: String? { get { value(\.scheduleRequest) } set { update(\.scheduleRequest, newValue) } }
     var sideRequests: [String: String] {
         get { storage.sideRequests } set { storage.sideRequests = newValue }
     }
@@ -880,20 +886,42 @@ final class ChatModel: ObservableObject {
               !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
         let text = draft, files = attachments, request = UUID().uuidString
         draft = ""; attachments = []; notice = ""
-        pendingSchedule = (request, text, files); scheduleRequest = request
+        pendingSchedule = (request, text, files); scheduleState.request = request
         let mentions = ChatMentions.resolve(text, members: mentionTargets).map(\.wire)
         if !write(["command": "schedule", "id": selectedID, "chat": selectedID, "request": request, "text": text,
-                   "attachments": files.map(\.request), "mentions": mentions, "due": due.timeIntervalSince1970]) { restorePendingSchedule() }
+                   "attachments": files.map(\.request), "mentions": mentions, "due": due.timeIntervalSince1970]) {
+            restorePendingSchedule(); scheduleState.request = nil
+        }
     }
-    func reschedule(_ item: ChatScheduledMessage, at due: Date) { scheduleCommand("schedule_edit", item, due: due) }
-    func cancelScheduled(_ item: ChatScheduledMessage) { scheduleCommand("schedule_cancel", item) }
+    func scheduleState(in chat: String?) -> ChatScheduleState {
+        guard let chat else { return scheduleState }
+        return sessions[chat]?.schedule ?? ChatScheduleState()
+    }
+    func canEditScheduled(in chat: String?) -> Bool {
+        guard let chat else { return draft.isEmpty && attachments.isEmpty }
+        let state = sessions[chat] ?? ChatSessionState()
+        return state.draft.isEmpty && state.attachments.isEmpty
+    }
+    func refreshSchedule(in chat: String) { scheduleCommand("schedule_list", in: chat) }
+    func reschedule(_ item: ChatScheduledMessage, at due: Date, in chat: String? = nil) {
+        scheduleCommand("schedule_edit", in: chat, item: item, due: due)
+    }
+    func cancelScheduled(_ item: ChatScheduledMessage, in chat: String? = nil) {
+        scheduleCommand("schedule_cancel", in: chat, item: item)
+    }
     /// Sends a banked message now, as an ordinary Send.
-    func sendScheduledNow(_ item: ChatScheduledMessage) { scheduleCommand("schedule_send", item) }
+    func sendScheduledNow(_ item: ChatScheduledMessage, in chat: String? = nil) {
+        scheduleCommand("schedule_send", in: chat, item: item)
+    }
     /// Puts a banked message back in the empty composer and cancels it. The
     /// cancel deletes the Host's copies of its files, so the composer attaches
     /// copies of its own first.
-    func editScheduled(_ item: ChatScheduledMessage) {
-        guard draft.isEmpty, attachments.isEmpty else { return }
+    @discardableResult
+    func editScheduled(_ item: ChatScheduledMessage, in chat: String? = nil) -> Bool {
+        guard connected, let owner = chat ?? stateChatID, canEditScheduled(in: owner) else { return false }
+        return withChat(owner) { restoreScheduledDraft(item) }
+    }
+    private func restoreScheduledDraft(_ item: ChatScheduledMessage) -> Bool {
         var copies: [URL] = []
         do {
             for file in item.attachments {
@@ -904,18 +932,36 @@ final class ChatModel: ObservableObject {
                 try FileManager.default.copyItem(at: URL(fileURLWithPath: file.path), to: copy)
                 copies.append(copy)
             }
-        } catch { notice = "Could not keep this message's attachments: " + error.localizedDescription; return }
+        } catch {
+            let refusal = "Could not keep this message's attachments: " + error.localizedDescription
+            scheduleState.notice = refusal; notice = refusal
+            return false
+        }
+        guard scheduleCommand("schedule_cancel", item: item) else { return false }
         draft = item.text
         addAttachments(copies)
-        cancelScheduled(item)
+        return true
     }
-    private func scheduleCommand(_ command: String, _ item: ChatScheduledMessage, due: Date? = nil) {
-        guard connected, let owner = stateChatID else { return }
+    @discardableResult
+    private func scheduleCommand(_ command: String, in chat: String? = nil, item: ChatScheduledMessage? = nil, due: Date? = nil) -> Bool {
+        guard connected, let owner = chat ?? stateChatID else { return false }
         let request = UUID().uuidString
-        scheduleRequest = request; notice = ""
-        var message: [String: Any] = ["command": command, "id": owner, "chat": owner, "scheduled": item.id, "request": request]
+        withChat(owner) {
+            var state = scheduleState
+            state.request = request; state.notice = nil
+            scheduleState = state
+            if item != nil { notice = "" }
+        }
+        var message: [String: Any] = ["command": command, "id": owner, "chat": owner, "request": request]
+        if let item { message["scheduled"] = item.id }
         if let due { message["due"] = due.timeIntervalSince1970 }
-        write(message)
+        guard !write(message) else { return true }
+        withChat(owner) {
+            var state = scheduleState
+            state.request = nil; state.notice = "Could not reach Chat."
+            scheduleState = state
+        }
+        return false
     }
     private func restorePendingSchedule() {
         guard let pendingSchedule else { return }
@@ -1092,10 +1138,10 @@ final class ChatModel: ObservableObject {
         attachments = pendingSend.attachments + attachments
         self.pendingSend = nil
     }
-    private func withChat(_ id: String, _ operation: () -> Void) {
+    private func withChat<T>(_ id: String, _ operation: () -> T) -> T {
         let previous = routedChatID; routedChatID = id
         defer { routedChatID = previous }
-        operation()
+        return operation()
     }
     /// A transport failure settles every owner, including unacknowledged input
     /// in hidden chats. Accepted input has already cleared its pending record.
@@ -1113,6 +1159,7 @@ final class ChatModel: ObservableObject {
                 let orphaned = runningProcessCount > 0
                 storage.sessions[id]?.transcriptToken = nil
                 restorePendingSend(); restorePendingSchedule(); setBusy(false); approval = nil
+                if scheduleState.request != nil { scheduleState.request = nil }
                 resetInspector(clearSessions: true); notice = message
                 // Only an orderly worker shutdown is known to end them.
                 if orphaned { processesNotice = "Chat disconnected while background processes were running. They may still be running." }
@@ -1342,15 +1389,17 @@ final class ChatModel: ObservableObject {
         case "scheduled":
             // The chat's whole list replaces this copy. An answer to this
             // window's own command settles it, and a refusal says why.
-            if let rows = try? payload([ChatScheduledMessage].self, "scheduled") { scheduled = rows }
+            var state = scheduleState
+            if let rows = try? payload([ChatScheduledMessage].self, "scheduled") { state.messages = rows }
             let request = event["request"] as? String, refusal = event["notice"] as? String
             if let pending = pendingSchedule, pending.request == request {
                 if refusal == nil { pendingSchedule = nil } else { restorePendingSchedule() }
             }
-            if request != nil, request == scheduleRequest {
-                scheduleRequest = nil
+            if request != nil, request == state.request {
+                state.request = nil; state.notice = refusal
                 if let refusal { notice = refusal }
             }
+            scheduleState = state
         case "git_status":
             if (event["workspace"] as? String).map({ $0 == selected?.workspace }) ?? true { gitStatus = decode(ChatGitStatus.self, event["status"]) }
         case "git_overview", "git_pull_requests": consumeGitOverview(event)

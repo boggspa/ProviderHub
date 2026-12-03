@@ -91,22 +91,24 @@ struct ChatScheduledLine: View {
     }
 }
 
-/// The popover behind the clock and the docked line: Send later while there
-/// is a draft to bank, then each banked message. Changing a message's time
-/// uses the same picker in place of the list.
+/// The composer can also schedule a draft. The sidebar opens this panel for
+/// a specific chat and lets the user pick a message before showing its actions.
 struct ChatSchedulePanel: View {
     @ObservedObject var model: ChatModel
     var draft: Bool
+    var chatID: String? = nil
     var dismiss: () -> Void
-    /// The banked message whose time is being changed.
-    @State private var changing: ChatScheduledMessage?
+    @State private var selectedMessage: String?
+    @State private var changingTime: String?
 
     var body: some View {
+        let state = model.scheduleState(in: chatID)
+        let items = state.messages
         VStack(alignment: .leading, spacing: 0) {
-            if let changing {
+            if let changing = items.first(where: { $0.id == changingTime }) {
                 ChatSendLater(title: "New time", action: "Change time", initial: Date(timeIntervalSince1970: max(changing.due, Date().timeIntervalSince1970 + 60 * 60)),
-                              back: { self.changing = nil }) { due in
-                    model.reschedule(changing, at: due); self.changing = nil
+                              back: { changingTime = nil }) { due in
+                    model.reschedule(changing, at: due, in: chatID); changingTime = nil
                 }
             } else {
                 if draft {
@@ -114,30 +116,90 @@ struct ChatSchedulePanel: View {
                         model.schedule(at: due); dismiss()
                     }
                 }
-                if !model.scheduled.isEmpty {
+                if !items.isEmpty {
                     if draft { Divider().padding(.vertical, 4) }
-                    Text("Scheduled").font(.system(size: 11, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
-                        .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 2)
-                    ChatCappedHeight(ceiling: 360) {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 2) {
-                                ForEach(model.scheduled) { item in
-                                    ChatScheduledRow(item: item, editable: model.draft.isEmpty && model.attachments.isEmpty,
-                                                     change: { changing = item }, sendNow: { model.sendScheduledNow(item) },
-                                                     edit: { model.editScheduled(item); dismiss() }, cancel: { model.cancelScheduled(item) })
-                                }
-                            }.padding(.horizontal, 8).padding(.bottom, 8)
-                        }
-                    }
+                    messageList(items).disabled(chatID != nil && state.request != nil)
+                } else if chatID != nil && state.request != nil {
+                    Label("Loading scheduled messages…", systemImage: "clock")
+                        .font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk).padding(16)
+                }
+                if chatID != nil, let notice = state.notice {
+                    Text(notice).font(.system(size: 11)).foregroundStyle(Semantic.approvalYolo)
+                        .fixedSize(horizontal: false, vertical: true).padding(12)
                 }
             }
         }
         .frame(width: 340)
         .onExitCommand(perform: dismiss)
-        .onChange(of: model.scheduled.map(\.id)) { _, ids in
-            if let changing, !ids.contains(changing.id) { self.changing = nil }
-            if ids.isEmpty && !draft { dismiss() }
+        .onAppear { if let chatID { model.refreshSchedule(in: chatID) } }
+        .onChange(of: items.map(\.id)) { _, ids in
+            if let changingTime, !ids.contains(changingTime) { self.changingTime = nil }
+            if let selectedMessage, !ids.contains(selectedMessage) { self.selectedMessage = nil }
+            if ids.isEmpty && !draft && state.request == nil && state.notice == nil { dismiss() }
         }
+        .onChange(of: state.request) { _, request in
+            if chatID != nil && request == nil && items.isEmpty && state.notice == nil { dismiss() }
+        }
+        .onChange(of: model.connected) { _, connected in
+            if !connected { dismiss() }
+        }
+    }
+
+    private func messageList(_ items: [ChatScheduledMessage]) -> some View {
+        let selected = items.count == 1 ? items[0] : items.first { $0.id == selectedMessage }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                if chatID != nil && items.count > 1 && selected != nil {
+                    Button { selectedMessage = nil } label: {
+                        Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
+                            .frame(width: 18, height: 18).contentShape(Rectangle())
+                    }.buttonStyle(.plain).modifier(ChatHoverFill())
+                        .help("Back to scheduled messages").accessibilityLabel("Back to scheduled messages")
+                }
+                Text("Scheduled").font(.system(size: 11, weight: .semibold))
+            }.foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 16).padding(.top, 10)
+            ChatCappedHeight(ceiling: 360) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if chatID == nil {
+                            ForEach(items) { messageOptions($0) }
+                        } else if let selected {
+                            messageOptions(selected)
+                        } else {
+                            ForEach(items) { item in
+                                Button { selectedMessage = item.id } label: {
+                                    HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 6) {
+                                                Text(ChatScheduleTime.label(Date(timeIntervalSince1970: item.due)))
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                ChatScheduledState(item: item, size: 10.5)
+                                            }
+                                            Text(ChatScheduledRow.firstLine(item)).font(.system(size: 11))
+                                                .foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+                                        }
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(Semantic.secondaryInk).accessibilityHidden(true)
+                                    }.padding(8).contentShape(Rectangle())
+                                }.buttonStyle(.plain).modifier(ChatHoverFill())
+                            }
+                        }
+                    }.padding(.horizontal, 8).padding(.bottom, 8)
+                }
+            }
+        }
+    }
+
+    private func messageOptions(_ item: ChatScheduledMessage) -> some View {
+        ChatScheduledRow(item: item, editable: model.canEditScheduled(in: chatID),
+                         change: { changingTime = item.id }, sendNow: { model.sendScheduledNow(item, in: chatID) },
+                         edit: {
+                             if model.editScheduled(item, in: chatID) {
+                                 if let chatID, chatID != (model.pendingSelection ?? model.selectedID) { model.select(chatID) }
+                                 dismiss()
+                             }
+                         }, cancel: { model.cancelScheduled(item, in: chatID) })
     }
 }
 

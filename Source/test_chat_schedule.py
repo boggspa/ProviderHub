@@ -539,6 +539,26 @@ class AttachmentTests(Fixture):
 
 
 class PublicationTests(Fixture):
+    def test_sidebar_reads_and_updates_a_saved_chat_without_selecting_it(self):
+        saved = self.create("saved")
+        second = self.schedule(saved, "Second", due=120)
+        first = self.schedule(saved, "First", due=60)
+        foreground = self.create("foreground")
+        self.assertNotIn(saved, self.host.sessions)
+        self.events.clear()
+
+        self.host.handle({"command": "schedule_list", "chat": saved, "request": "sidebar"})
+        self.assertEqual([event["event"] for event in self.events], ["scheduled"])
+        event = self.published(saved)
+        self.assertEqual(event["request"], "sidebar")
+        self.assertEqual([item["id"] for item in event["scheduled"]], [first, second])
+        self.assertEqual(self.host.view_id, foreground)
+        self.assertEqual(self.host.watched_chats(), set())
+
+        self.host.handle({"command": "schedule_cancel", "chat": saved, "scheduled": first})
+        self.assertEqual([item["id"] for item in self.published(saved)["scheduled"]], [second])
+        self.assertEqual(self.host.view_id, foreground)
+
     def test_first_pictures_and_chat_rows_carry_the_bank(self):
         chat = self.create()
         self.events.clear()

@@ -45,10 +45,13 @@ struct ChatWorkspaceGroup: Identifiable {
         }
         // Promotion is purely a function of attachment: any workspace with at
         // least one connected folder is a project; the last disconnect demotes it.
-        let recents = chats.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }.prefix(10)
+        let recentFirst = chats.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }
+        let scheduled = recentFirst.filter { ($0.scheduledCount ?? 0) > 0 }.sorted {
+            ($0.scheduledNext ?? .infinity) < ($1.scheduledNext ?? .infinity)
+        }
         return ChatRailGroups(projects: all.filter { !$0.secondaries.isEmpty },
                               workspaces: all.filter { $0.secondaries.isEmpty },
-                              recents: Array(recents))
+                              recents: Array(recentFirst.prefix(10)), scheduled: scheduled)
     }
 
     static func groups(chats: [ChatSummary], folders: [String], projects: [String: [String]] = [:]) -> [ChatWorkspaceGroup] {
@@ -61,6 +64,7 @@ struct ChatRailGroups {
     var projects: [ChatWorkspaceGroup]
     var workspaces: [ChatWorkspaceGroup]
     var recents: [ChatSummary]
+    var scheduled: [ChatSummary]
 }
 
 /// Which rail sections are folded, and which open projects/workspaces have
@@ -133,6 +137,7 @@ struct ChatWorkspaceRail: View {
     @State private var renaming: String?
 
     private static let recentsKey = "chat-rail-recents"
+    private static let scheduledKey = "chat-rail-scheduled"
 
     var body: some View {
         let rail = ChatWorkspaceGroup.rail(chats: model.chats, folders: model.recentFolders, projects: model.workspaceProjects)
@@ -176,8 +181,7 @@ struct ChatWorkspaceRail: View {
                                 .padding(.horizontal, 12).padding(.vertical, 8)
                         }
                     } else {
-                    // A chat appears in both its workspace and Recents. Give
-                    // each placement its own lazy-stack identity; commands
+                    // Give each placement its own lazy-stack identity; commands
                     // continue to use the original ChatSummary.id.
                     if !rail.projects.isEmpty {
                         sectionHeader("Projects")
@@ -199,9 +203,15 @@ struct ChatWorkspaceRail: View {
                         }
                     }
                     if !rail.recents.isEmpty {
-                        recentsHeader
+                        collapsibleSection("Recents", key: Self.recentsKey)
                         if expansion.isOpen(Self.recentsKey) {
                             ForEach(rail.recents) { chat in chatRow(chat, place: "recent:\(chat.id)", showWorkspace: true) }
+                        }
+                    }
+                    if !rail.scheduled.isEmpty {
+                        collapsibleSection("Scheduled", key: Self.scheduledKey)
+                        if expansion.isOpen(Self.scheduledKey) {
+                            ForEach(rail.scheduled) { chat in chatRow(chat, place: "scheduled:\(chat.id)", showWorkspace: true) }
                         }
                     }
                     sectionHeader("Workspaces")
@@ -283,20 +293,20 @@ struct ChatWorkspaceRail: View {
         Text("No chats yet").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).padding(.leading, 36).padding(.vertical, 4)
     }
 
-    private var recentsHeader: some View {
-        let open = expansion.isOpen(Self.recentsKey)
+    private func collapsibleSection(_ title: String, key: String) -> some View {
+        let open = expansion.isOpen(key)
         return Button {
-            expansion.toggle(Self.recentsKey)
+            expansion.toggle(key)
         } label: {
             HStack(spacing: 5) {
-                Text("Recents").font(.system(size: 11, weight: .semibold))
+                Text(title).font(.system(size: 11, weight: .semibold))
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
                     .rotationEffect(.degrees(open ? 90 : 0)).opacity(0.7).frame(width: 16, height: 16)
             }.foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
         }.buttonStyle(.plain)
         .padding(.leading, 12).padding(.trailing, 6).padding(.top, 12).padding(.bottom, 2)
-        .accessibilityLabel("Recents").accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityLabel(title).accessibilityValue(open ? "Expanded" : "Collapsed")
     }
 
     private func workspaceHeader(_ group: ChatWorkspaceGroup, duplicate: Bool) -> some View {
@@ -310,8 +320,10 @@ struct ChatWorkspaceRail: View {
                 HStack(spacing: 8) {
                     Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
                         .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 16, height: 16)
+                    Image(systemName: "folder").font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Semantic.secondaryInk).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(label).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Text(label).font(.system(size: 15.6, weight: .semibold)).lineLimit(1)
                         if duplicate { Text(group.id).font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle) }
                     }
                     Spacer(minLength: 0)
@@ -375,8 +387,7 @@ struct ChatWorkspaceRail: View {
     }
 }
 
-/// One chat in the rail: the provider's mark, the title, where and when it
-/// last moved, and a single state mark at the trailing edge.
+/// One chat in the rail, with its schedule control and activity at the trailing edge.
 private struct ChatRailRow: View {
     @ObservedObject var model: ChatModel
     var chat: ChatSummary
@@ -388,6 +399,7 @@ private struct ChatRailRow: View {
     var delete: () -> Void
     @Environment(\.chatPaneOpener) private var paneOpener
     @State private var renameText = ""
+    @State private var showingSchedule = false
     @FocusState private var renameFocused: Bool
 
     private static let insets = EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 6)
@@ -395,12 +407,25 @@ private struct ChatRailRow: View {
     var body: some View {
         let selected = chat.id == (model.pendingSelection ?? model.selectedID)
         let route = model.models.first { $0.route == chat.route && $0.account == chat.account }
-        Group {
-            // The title becomes its own field in place: nothing else in the row moves.
-            if renaming { content(route) } else {
-                Button { model.select(chat.id) } label: { content(route) }.buttonStyle(.plain).disabled(!model.connected)
+        HStack(alignment: .top, spacing: 4) {
+            Group {
+                if renaming { content(route) } else {
+                    Button { model.select(chat.id) } label: { content(route) }.buttonStyle(.plain).disabled(!model.connected)
+                }
             }
+            .onDrag {
+                let provider = NSItemProvider()
+                guard !renaming else { return provider }
+                provider.registerDataRepresentation(forTypeIdentifier: "com.mistralbridge.providerhub.chat-id", visibility: .ownProcess) { completion in
+                    completion(Data(chat.id.utf8), nil)
+                    return nil
+                }
+                return provider
+            }
+            if let count = chat.scheduledCount, count > 0 { scheduleButton(count, route: route) }
+            ZStack { status(route) }.frame(width: 16, height: 16).padding(.top, 1)
         }
+        .padding(Self.insets)
         .modifier(ChatRailBacking(selected: selected))
         // The selected row carries its model's accent as a 2pt leading bar,
         // the rail's one touch of colour; an unbranded route keeps it neutral.
@@ -411,15 +436,6 @@ private struct ChatRailRow: View {
             }
         }
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .onDrag {
-            let provider = NSItemProvider()
-            guard !renaming else { return provider }
-            provider.registerDataRepresentation(forTypeIdentifier: "com.mistralbridge.providerhub.chat-id", visibility: .ownProcess) { completion in
-                completion(Data(chat.id.utf8), nil)
-                return nil
-            }
-            return provider
-        }
         .contextMenu {
             if paneOpener.open != nil {
                 Menu("Open in") {
@@ -443,22 +459,17 @@ private struct ChatRailRow: View {
         HStack(alignment: .top, spacing: 8) {
             mark(route)
             VStack(alignment: .leading, spacing: 2) {
-                // The state mark's place is kept beside the title whether or not
-                // there is one, so a title does not reflow as a chat starts and stops.
-                HStack(spacing: 8) {
-                    if renaming {
-                        TextField("Title", text: $renameText).textFieldStyle(.plain).font(.system(size: 13, weight: .medium))
-                            .focused($renameFocused).onAppear { renameFocused = true }
-                            .onSubmit {
-                                let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !title.isEmpty, title != chat.title { model.rename(chat.id, title: title) }
-                                renaming = false
-                            }.onExitCommand { renaming = false }
-                    } else {
-                        Text(chat.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Semantic.ink)
-                            .lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    ZStack { status(route) }.frame(width: 16, height: 16)
+                if renaming {
+                    TextField("Title", text: $renameText).textFieldStyle(.plain).font(.system(size: 13, weight: .medium))
+                        .focused($renameFocused).onAppear { renameFocused = true }
+                        .onSubmit {
+                            let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !title.isEmpty, title != chat.title { model.rename(chat.id, title: title) }
+                            renaming = false
+                        }.onExitCommand { renaming = false }
+                } else {
+                    Text(chat.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Semantic.ink)
+                        .lineLimit(1).truncationMode(.tail).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 // The age never gives way: the place and model truncate before it.
                 // It keeps its own time, so an idle window does not show a stale one.
@@ -467,26 +478,29 @@ private struct ChatRailRow: View {
                     TimelineView(.everyMinute) { _ in
                         if let age = ChatRailTime.short(chat.updated) { Text(" · " + age).fixedSize() }
                     }
-                    scheduledMark
                 }.font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
             }.frame(maxWidth: .infinity, alignment: .leading)
-        }.padding(Self.insets).contentShape(Rectangle())
+        }.contentShape(Rectangle())
     }
 
-    /// A small clock while the chat holds messages banked for later, with
-    /// their count once there are several. It never gives way, as the age does not.
-    @ViewBuilder private var scheduledMark: some View {
-        if let count = chat.scheduledCount, count > 0 {
-            // Without a next time, every one of them failed.
-            let next = chat.scheduledNext.map { " · next " + ChatScheduleTime.label(Date(timeIntervalSince1970: $0)) } ?? " · failed"
+    private func scheduleButton(_ count: Int, route: ChatRoute?) -> some View {
+        let label = count == 1 ? "1 scheduled message" : "\(count) scheduled messages"
+        let timing = chat.scheduledNext.map { "Next " + ChatScheduleTime.label(Date(timeIntervalSince1970: $0)) } ?? "Failed"
+        return Button { showingSchedule = true } label: {
             HStack(spacing: 2) {
-                Image(systemName: "clock").font(.system(size: 9.5, weight: .medium))
-                if count > 1 { Text("\(count)").monospacedDigit() }
+                Image(systemName: "clock").font(.system(size: 12, weight: .medium))
+                if count > 1 { Text("\(count)").font(.system(size: 10, weight: .semibold)).monospacedDigit() }
             }
-            .padding(.leading, 6).fixedSize()
-            .help("\(count) scheduled" + next)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(count) scheduled" + next)
+            .foregroundStyle(route?.accent ?? Semantic.secondaryInk)
+            .fixedSize().padding(.horizontal, 3).frame(minWidth: 20, minHeight: 18).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).modifier(ChatRailBacking()).disabled(!model.connected)
+        .help(label + " · " + timing)
+        .accessibilityLabel(label).accessibilityValue(timing)
+        .accessibilityHint("Opens scheduled messages for this thread")
+        .popover(isPresented: $showingSchedule, arrowEdge: .trailing) {
+            ChatSchedulePanel(model: model, draft: false, chatID: chat.id) { showingSchedule = false }
+                .id(chat.id)
         }
     }
 

@@ -688,7 +688,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             return
         identifier = command.get("chat") or (command.get("id") if action != "approve" else self.view_id)
         service = self.sessions.get(identifier)
-        if action in chat_schedule.COMMANDS:
+        if action in chat_schedule.COMMANDS or action == "schedule_list":
             # The bank answers for itself: the composer keeps its draft, and a
             # loaded chat's list is resent so the client shows what is true.
             if service is not None and service.chat:
@@ -994,6 +994,9 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                 self.emit({"event": "selected", "id": None, "entries": [], "busy": False, "approval": None})
             return
         service = self.session(identifier)
+        if action == "schedule_list":
+            chat_schedule.publish(service, request=command.get("request"))
+            return
         if action in chat_schedule.COMMANDS:
             # Banking never waits for, or touches, the running turn.
             return chat_schedule.handle(self, service, command)
