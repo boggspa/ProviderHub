@@ -298,6 +298,8 @@ struct HubModelUsageView: View {
     @State private var searchText = ""
     @State private var includeYearColumn = false
     @State private var collapsedProviders: Set<String> = []
+    @State private var choosingQuotaMeters = false
+    @AppStorage("hubModelUsageHiddenQuotaMeters") private var hiddenQuotaMeters = Data()
 
     private var branding: HubModelUsageBranding {
         HubModelUsageBranding(providers: providers, routes: routes)
@@ -448,24 +450,70 @@ struct HubModelUsageView: View {
     // MARK: - Plan Limits / Quota Meters
 
     private var quotasCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let quotas = usage.snapshot.quotas
+        let visibility = HubQuotaMeterVisibility(data: hiddenQuotaMeters)
+        let visible = quotas.filter(visibility.includes)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Plan Limits & Quotas")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(UsageSemantic.ink)
                 Spacer()
-                Text("\(usage.snapshot.quotas.count) \(usage.snapshot.quotas.count == 1 ? "meter" : "meters")")
+                Text("\(visible.count) of \(quotas.count) shown")
                     .font(.system(size: 10.5))
                     .foregroundStyle(UsageSemantic.secondaryInk)
+                Button("Choose Meters…", systemImage: "eye") { choosingQuotaMeters.toggle() }
+                    .controlSize(.small)
+                    .popover(isPresented: $choosingQuotaMeters, arrowEdge: .bottom) { quotaMeterPicker }
             }
-            VStack(spacing: 8) {
-                ForEach(usage.snapshot.quotas) { quota in
-                    quotaRow(quota)
+            if visible.isEmpty {
+                Text("All quota meters are hidden.")
+                    .font(.system(size: 11.5)).foregroundStyle(UsageSemantic.secondaryInk)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(visible) { quota in quotaRow(quota) }
                 }
             }
         }
         .padding(14)
         .hubCard(cornerRadius: HubTheme.Radius.panel)
+    }
+
+    private var quotaMeterPicker: some View {
+        let quotas = usage.snapshot.quotas
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Quota meters").font(.headline)
+                Spacer()
+                Button("Show All") { hiddenQuotaMeters = Data() }
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(quotas) { quota in
+                        Toggle(quotaTitle(quota), isOn: Binding(
+                            get: { HubQuotaMeterVisibility(data: hiddenQuotaMeters).includes(quota) },
+                            set: { visible in
+                                var visibility = HubQuotaMeterVisibility(data: hiddenQuotaMeters)
+                                visibility.setVisible(visible, for: quota)
+                                hiddenQuotaMeters = visibility.data
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: min(CGFloat(quotas.count) * 26, 320))
+        }
+        .padding(14)
+        .frame(width: 340)
+    }
+
+    private func quotaTitle(_ quota: HubModelUsageQuota) -> String {
+        let provider = branding.displayName(for: quota.providerID)
+        return quota.account.isEmpty || quota.account == "Default"
+            ? "\(provider) · \(quota.label)"
+            : "\(provider) · \(quota.account) · \(quota.label)"
     }
 
     private func quotaRow(_ quota: HubModelUsageQuota) -> some View {
@@ -477,13 +525,10 @@ struct HubModelUsageView: View {
             if pct >= 75 { return Chroma.warn }
             return accent
         }()
-        let title = quota.account.isEmpty || quota.account == "Default"
-            ? "\(branding.displayName(for: quota.providerID)) · \(quota.label)"
-            : "\(branding.displayName(for: quota.providerID)) · \(quota.account) · \(quota.label)"
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 providerBadge(for: quota.providerID, size: 15)
-                Text(title)
+                Text(quotaTitle(quota))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(UsageSemantic.ink)
                     .lineLimit(1)

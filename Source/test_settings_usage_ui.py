@@ -144,6 +144,24 @@ import Foundation
         let midIntensity = HubModelUsageFormatting.logIntensity(tokens: 1_000, peak: 1_000_000)
         precondition(midIntensity > 0.45 && midIntensity < 0.55, "log10 scaling keeps mid-range usage visible")
 
+        let first = HubModelUsageQuota(providerID: "codex", account: "Work", label: "Weekly",
+                                       usedPercent: 5, resetsAt: nil, fetchedAt: Date(), accountID: "work", windowID: "old-uuid")
+        var refreshed = HubModelUsageQuota(providerID: "codex", account: "Renamed", label: "Weekly",
+                                           usedPercent: 30, resetsAt: Date(), fetchedAt: Date(), accountID: "work", windowID: "new-uuid")
+        let otherAccount = HubModelUsageQuota(providerID: "codex", account: "Personal", label: "Weekly",
+                                              usedPercent: 15, resetsAt: nil, fetchedAt: Date(), accountID: "personal")
+        var visibility = HubQuotaMeterVisibility(data: Data())
+        precondition(visibility.includes(first) && visibility.includes(otherAccount), "meters start visible")
+        visibility.setVisible(false, for: first)
+        visibility = HubQuotaMeterVisibility(data: visibility.data)
+        precondition(!visibility.includes(refreshed), "hiding survives a new reading UUID and an account rename")
+        precondition(visibility.includes(otherAccount), "a similarly named meter on another account remains visible")
+        refreshed.windowID = "balance/new-uuid"
+        precondition(visibility.includes(refreshed), "a balance and limit can share a label")
+        visibility.setVisible(true, for: first)
+        precondition(HubQuotaMeterVisibility(data: visibility.data).includes(first), "showing a meter survives reload")
+        precondition(HubQuotaMeterVisibility(data: Data("bad preference".utf8)).includes(first), "invalid preferences reset visibility")
+
         // Table grouping, sorting, grand totals & filtering
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let p1 = HubModelUsagePoint(

@@ -73,6 +73,30 @@ struct HubModelUsageQuota: Identifiable, Sendable {
     var accountID: String? = nil
     var windowID: String? = nil
     var id: String { "\(providerID)/\(accountID ?? account)/\(windowID ?? label)" }
+
+    /// Limit Counter can issue a fresh UUID each time it samples the same meter.
+    var visibilityID: String {
+        let kind = windowID?.hasPrefix("balance/") == true ? "balance" : "window"
+        return [providerID, accountID ?? account, kind, label]
+            .map { "\($0.utf8.count):\($0)" }.joined()
+    }
+}
+
+struct HubQuotaMeterVisibility {
+    private var hidden: Set<String>
+
+    init(data: Data) {
+        hidden = Set((try? JSONDecoder().decode([String].self, from: data)) ?? [])
+    }
+
+    var data: Data { (try? JSONEncoder().encode(hidden.sorted())) ?? Data() }
+
+    func includes(_ quota: HubModelUsageQuota) -> Bool { !hidden.contains(quota.visibilityID) }
+
+    mutating func setVisible(_ visible: Bool, for quota: HubModelUsageQuota) {
+        if visible { hidden.remove(quota.visibilityID) }
+        else { hidden.insert(quota.visibilityID) }
+    }
 }
 
 struct HubModelUsageSnapshot: Sendable {
