@@ -148,7 +148,16 @@ final class BridgeModel: ObservableObject {
     var gatewayProcess: Process?
     var parentPipe: Pipe?
     var processBuffer = Data()
+    private var gatewayWaiters: [CheckedContinuation<Void, Error>] = []
+    private var gatewayStartupDeadline: Task<Void, Never>?
+    // All workers put their own bytecode outside the signed app. A single
+    // background pass cleans up any caches left by earlier versions.
+    private lazy var workerPreparation = {
+        let path = helper.path
+        return Task.detached(priority: .userInitiated) { Self.scrubWorkerCaches(helper: path) }
+    }()
     var pollTimer: Timer?
+    private var polling = false
     var checkingStatus = false
     var finishingSession = false
     var hasObservedOwnedClaude = false
@@ -441,7 +450,6 @@ final class BridgeModel: ObservableObject {
     nonisolated static func execute(python: String, helper: String, environment: [String: String], command: String, provider: String?, input: Data?) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                scrubWorkerCaches(helper: helper)
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: python)
                 process.arguments = [helper, command]
@@ -472,6 +480,7 @@ final class BridgeModel: ObservableObject {
 
     func command(_ name: String, provider: String? = nil, input: Data? = nil) async throws -> [String: Any] {
         guard let python else { throw WorkerError(message: "Provider Hub needs Python 3.11 or newer. Install a supported Python runtime, then click Reconnect.") }
+        await workerPreparation.value
         let data = try await Self.execute(python: python, helper: helper.path, environment: workerEnvironment, command: name, provider: provider, input: input)
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
@@ -675,7 +684,7 @@ final class BridgeModel: ObservableObject {
             return
         }
         if running { try await checkIdleGateway() }
-        if gatewayProcess?.isRunning == true { await stopGateway() }
+        if gatewayProcess != nil { await stopGateway() }
         try await writeSettings()
     }
 
@@ -726,10 +735,11 @@ final class BridgeModel: ObservableObject {
     }
 
     func refreshDesktopState() {
-        updateClaudeRunning()
-        updateCodexRunning()
-        updateVibeRunning()
-        updateAntigravityRunning()
+        let runningApps = Set(NSWorkspace.shared.runningApplications.lazy.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
+        if claudeRunning != runningApps.contains("com.anthropic.claudefordesktop") { claudeRunning.toggle() }
+        if codexRunning != runningApps.contains("com.openai.codex") { codexRunning.toggle() }
+        if vibeRunning != runningApps.contains("ai.mistral.lechat.desktop") { vibeRunning.toggle() }
+        if antigravityRunning != runningApps.contains("com.google.antigravity") { antigravityRunning.toggle() }
     }
 
     func checkIdleGateway() async throws {
@@ -750,46 +760,93 @@ final class BridgeModel: ObservableObject {
     }
 
     func startGateway() async throws {
-        // Chat's own start calls this, so an already-running gateway must not
-        // announce itself again: that would schedule another Chat start, which
-        // calls back here, without end.
         if running { return }
-        guard gatewayProcess == nil else { throw WorkerError(message: "The gateway is still starting or stopping.") }
+        guard !shuttingDown else { throw WorkerError(message: "Provider Hub is closing.") }
+        if gatewayState == "Starting" {
+            // Code and desktop session recovery can request the same launch.
+            return try await withCheckedThrowingContinuation { gatewayWaiters.append($0) }
+        }
+        guard gatewayProcess == nil else { throw WorkerError(message: "The gateway is still stopping.") }
         guard let python else { throw WorkerError(message: "Provider Hub needs Python 3.11 or newer. Install a supported Python runtime, then reconnect.") }
-        Self.scrubWorkerCaches(helper: helper.path)
         let process = Process()
+        try await withCheckedThrowingContinuation { continuation in
+            gatewayWaiters.append(continuation)
+            gatewayProcess = process
+            gatewayState = "Starting"
+            Task {
+                await workerPreparation.value
+                guard gatewayProcess === process, gatewayState == "Starting" else { return }
+                launchGateway(process, python: python)
+            }
+        }
+    }
+
+    private func completeGatewayStartup(_ result: Result<Void, Error>) {
+        gatewayStartupDeadline?.cancel()
+        gatewayStartupDeadline = nil
+        let waiters = gatewayWaiters
+        gatewayWaiters.removeAll()
+        for waiter in waiters { waiter.resume(with: result) }
+    }
+
+    private func gatewayExited(_ process: Process) {
+        guard gatewayProcess === process, gatewayState != "Stopping" else { return }
+        gatewayProcess = nil
+        parentPipe = nil
+        if gatewayState != "Error" { gatewayState = "Stopped" }
+    }
+
+    private func launchGateway(_ process: Process, python: String) {
         process.executableURL = URL(fileURLWithPath: python)
         process.arguments = [helper.path, "serve", "--parent-pipe"]
         process.environment = workerEnvironment
         let stdout = Pipe(), stderr = Pipe(), stdin = Pipe()
         process.standardOutput = stdout; process.standardError = stderr; process.standardInput = stdin
-        parentPipe = stdin; processBuffer = Data(); gatewayState = "Starting"
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        parentPipe = stdin; processBuffer = Data()
+        let startupError = WorkerError(message: "The gateway could not start. Check the runtime and gateway port.")
+        stdout.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
-            Task { @MainActor in self?.consumeOutput(data) }
+            if data.isEmpty { handle.readabilityHandler = nil }
+            DispatchQueue.main.async { [weak self, weak process] in
+                guard let self, let process, self.gatewayProcess === process else { return }
+                if data.isEmpty {
+                    if self.gatewayState == "Starting" {
+                        self.gatewayState = "Error"
+                        self.completeGatewayStartup(.failure(startupError))
+                        if process.isRunning { process.terminate() }
+                    }
+                    if !process.isRunning { self.gatewayExited(process) }
+                } else if self.gatewayState == "Starting" || self.running {
+                    self.consumeOutput(data)
+                }
+            }
         }
         stderr.fileHandleForReading.readabilityHandler = { handle in
             // Worker errors are returned as redacted JSON on stdout.
             if handle.availableData.isEmpty { handle.readabilityHandler = nil }
         }
-        process.terminationHandler = { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.gatewayProcess === process else { return }
-                self.gatewayProcess = nil; self.parentPipe = nil
-                if self.gatewayState != "Error" { self.gatewayState = "Stopped" }
+        process.terminationHandler = { [weak self] process in
+            DispatchQueue.main.async {
+                // The pipe can still have a startup error to deliver on exit.
+                guard let self, self.gatewayState != "Starting" else { return }
+                self.gatewayExited(process)
             }
         }
-        do { try process.run(); gatewayProcess = process }
-        catch { gatewayState = "Error"; parentPipe = nil; throw error }
-        for _ in 0..<150 {
-            if running { return }
-            if gatewayState == "Error" || !process.isRunning { break }
-            try await Task.sleep(nanoseconds: 200_000_000)
+        do { try process.run() }
+        catch {
+            stdout.fileHandleForReading.readabilityHandler = nil
+            stderr.fileHandleForReading.readabilityHandler = nil
+            gatewayState = "Error"
+            gatewayExited(process)
+            completeGatewayStartup(.failure(error))
+            return
         }
-        if !running {
+        gatewayStartupDeadline = Task { [weak self, weak process] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            guard let self, let process, self.gatewayProcess === process, self.gatewayState == "Starting" else { return }
+            self.gatewayState = "Error"
+            self.completeGatewayStartup(.failure(startupError))
             if process.isRunning { process.terminate() }
-            throw WorkerError(message: noticeIsError ? notice : "The gateway could not start. Check the runtime and gateway port.")
         }
     }
 
@@ -803,10 +860,12 @@ final class BridgeModel: ObservableObject {
                 let announced = running
                 gatewayState = "Ready"
                 credentialSource = json["credential_source"] as? String ?? credentialSource
+                completeGatewayStartup(.success(()))
                 // Only the transition to Ready brings Chat and remote access up.
                 if !announced { onGatewayStarted?() }
             } else if let error = json["error"] as? String {
                 gatewayState = "Error"; tell(error, error: true)
+                completeGatewayStartup(.failure(WorkerError(message: error)))
             }
         }
     }
@@ -814,6 +873,7 @@ final class BridgeModel: ObservableObject {
     func stopGateway() async {
         guard let process = gatewayProcess else { return }
         gatewayState = "Stopping"
+        completeGatewayStartup(.failure(WorkerError(message: "The gateway was stopped during startup.")))
         try? parentPipe?.fileHandleForWriting.close()
         parentPipe = nil
         for _ in 0..<30 {
@@ -821,6 +881,7 @@ final class BridgeModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         if process.isRunning { process.terminate() }
+        guard gatewayProcess === process else { return }
         gatewayProcess = nil; gatewayState = "Stopped"; activeRequests = 0
     }
 
@@ -950,14 +1011,13 @@ final class BridgeModel: ObservableObject {
     }
 
     func poll() async {
-        guard !shuttingDown else { return }
-        updateClaudeRunning()
-        updateCodexRunning()
-        updateVibeRunning()
-        updateAntigravityRunning()
+        guard !shuttingDown, !polling else { return }
+        polling = true; defer { polling = false }
+        refreshDesktopState()
         let metaPath = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/Claude-3p/configLibrary/_meta.json")
         if let data = try? Data(contentsOf: metaPath), let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            profileActive = meta["appliedId"] as? String == hubProfileID
+            let active = meta["appliedId"] as? String == hubProfileID
+            if profileActive != active { profileActive = active }
         }
         if profileActive && claudeRunning { hasObservedOwnedClaude = true }
         let launchFailed = profileActive && !claudeRunning && !hasObservedOwnedClaude && Date().timeIntervalSince(lastLaunchTime) > 20
@@ -987,10 +1047,16 @@ final class BridgeModel: ObservableObject {
             request.timeoutInterval = 2
             let (data, _) = try await URLSession.shared.data(for: request)
             guard let status = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-            activeRequests = status["active"] as? Int ?? 0; completed = status["completed"] as? Int ?? 0
-            failures = status["failed"] as? Int ?? 0
-            inputTokens = status["total_input_tokens"] as? Int ?? status["input_tokens"] as? Int ?? 0
-            outputTokens = status["output_tokens"] as? Int ?? 0
+            let active = status["active"] as? Int ?? 0
+            let succeeded = status["completed"] as? Int ?? 0
+            let failed = status["failed"] as? Int ?? 0
+            let input = status["total_input_tokens"] as? Int ?? status["input_tokens"] as? Int ?? 0
+            let output = status["output_tokens"] as? Int ?? 0
+            if activeRequests != active { activeRequests = active }
+            if completed != succeeded { completed = succeeded }
+            if failures != failed { failures = failed }
+            if inputTokens != input { inputTokens = input }
+            if outputTokens != output { outputTokens = output }
         } catch { }
     }
 
@@ -1667,7 +1733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             // Chat up exactly as Code does.
             if tab == .code || tab == .tasks { self.openChat() }
         }
-        applyDesign()
+        applyTab()
         // One remembered frame. The first launch after the merge takes the
         // Chat window's, the only one saved before.
         if !window.setFrameUsingName(Self.frameName), !window.setFrameUsingName("ProviderHubChat") { window.center() }
@@ -1694,12 +1760,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Providers half is rebuilt; Code is untouched.
     var design: String { UserDefaults.standard.string(forKey: "hubDesign") ?? "compact" }
     func applyDesign() {
+        if tabs.current == .providers || content.has(.providers) { installProviders() }
+        applyTab()
+    }
+
+    private func installProviders() {
         if design == "classic" {
             content.install(ClassicHubFrame(model: model, tabs: tabs), for: .providers)
         } else {
             content.install(CompactShell(model: model).environment(\.hubWindow, windowContext), for: .providers)
         }
-        applyTab()
     }
 
     /// What either half needs from the window: the switch, the hub model for
@@ -1708,11 +1778,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         HubWindowContext(tabs: tabs, hub: model, tasks: tasksModel, attention: { [weak self] in self?.noticeAttention() })
     }
 
-    /// Show the selected part. Code and Tasks are built the first time each is
+    /// Show the selected part. Each part is built the first time it is
     /// needed and kept from then on, like the Chat window Code replaces; a
     /// part is always installed before it shows, so the window is never blank.
     func applyTab() {
         let tab = tabs.current
+        if tab == .providers, !content.has(.providers) { installProviders() }
         if tab == .code, !content.has(.code) {
             content.install(ChatWindow(model: chatModel).environment(\.hubWindow, windowContext), for: .code)
         }
