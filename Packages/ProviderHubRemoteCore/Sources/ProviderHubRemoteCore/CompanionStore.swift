@@ -145,6 +145,8 @@ public struct CompanionStore: Equatable {
     public private(set) var selectedBusy: Bool?
     public private(set) var selectedInterrupting = false
     public private(set) var selectedStatus = ""
+    /// The host's start time for the selected run, available even with an empty transcript tail.
+    public private(set) var selectedTurnStartedAt: Date?
     public var visibleEntries: [RemoteEntry] {
         let latest = Set(entries.map(\.id))
         return olderEntries.filter { !latest.contains($0.id) } + entries
@@ -170,9 +172,7 @@ public struct CompanionStore: Equatable {
             let selected = params["selected"] as? [String: Any]
             if selectedID != selected?["id"] as? String { olderEntries = []; turnSummaries = []; controlRequests = [:]; controlNotices = [:] }
             selectedID = selected?["id"] as? String
-            selectedBusy = selected?["busy"] as? Bool
-            selectedInterrupting = selected?["interrupting"] as? Bool ?? false
-            selectedStatus = selected?["status"] as? String ?? ""
+            applySelectedRun(selected)
             if olderEntries.isEmpty { hasOlder = selected?["hasMore"] as? Bool ?? false }
             controls = try decode([String: RemoteValue].self, params["controls"] ?? [:])
             setEntries(selected?["entries"])
@@ -195,9 +195,7 @@ public struct CompanionStore: Equatable {
             switch kind {
             case "state":
                 if event["chat"] as? String == selectedID {
-                    selectedBusy = event["busy"] as? Bool
-                    selectedInterrupting = event["interrupting"] as? Bool ?? false
-                    selectedStatus = event["status"] as? String ?? ""
+                    applySelectedRun(event)
                 }
             case "history":
                 if event["chat"] as? String == selectedID,
@@ -236,7 +234,15 @@ public struct CompanionStore: Equatable {
                     }
                     if panel == "activity" || panel == "configuration", let value = controls[panel] {
                         let busy = panel == "configuration" ? value["runBusy"] : value["busy"]
-                        if case .bool(let running) = busy { selectedBusy = running }
+                        if case .bool(let running) = busy {
+                            selectedBusy = running
+                            if panel == "activity" {
+                                let activity = event["value"] as? [String: Any]
+                                updateSelectedTurnStart(activity?["turnStartedAt"] as? Double)
+                            } else if !running {
+                                selectedTurnStartedAt = nil
+                            }
+                        }
                         if case .bool(let interrupting) = value["interrupting"] { selectedInterrupting = interrupting }
                         if case .string(let status) = value["status"] { selectedStatus = status }
                     }
@@ -262,9 +268,7 @@ public struct CompanionStore: Equatable {
                     olderEntries = []; turnSummaries = []; controlRequests = [:]; controlNotices = [:]
                 }
                 selectedID = next
-                selectedBusy = event["busy"] as? Bool
-                selectedInterrupting = event["interrupting"] as? Bool ?? false
-                selectedStatus = event["status"] as? String ?? ""
+                applySelectedRun(event)
                 if olderEntries.isEmpty { hasOlder = event["hasMore"] as? Bool ?? false }
                 setEntries(event["entries"])
             case "delta":
@@ -315,6 +319,21 @@ public struct CompanionStore: Equatable {
         if notices.count > 20 { notices.removeFirst(notices.count - 20) }
     }
 
+    private mutating func applySelectedRun(_ state: [String: Any]?) {
+        selectedBusy = state?["busy"] as? Bool
+        selectedInterrupting = state?["interrupting"] as? Bool ?? false
+        selectedStatus = state?["status"] as? String ?? ""
+        updateSelectedTurnStart(state?["turnStartedAt"] as? Double)
+    }
+
+    private mutating func updateSelectedTurnStart(_ timestamp: Double?) {
+        if selectedBusy == true, let timestamp, (0..<10_000_000_000).contains(timestamp) {
+            selectedTurnStartedAt = Date(timeIntervalSince1970: timestamp)
+        } else {
+            selectedTurnStartedAt = nil
+        }
+    }
+
     private mutating func setEntries(_ value: Any?) {
         let incoming = (value as? [[String: Any]] ?? []).enumerated().map { RemoteEntry.decode($0.element, fallback: "snapshot-\($0.offset)") }
         // A fresh tail snapshot can advance while the user reads history.
@@ -349,6 +368,7 @@ public struct CompanionStore: Equatable {
             chats = snapshot.chats
             approval = snapshot.approval
             selectedID = snapshot.selectedID
+            selectedTurnStartedAt = nil
             needsSnapshot = false
         case "session.delta":
             guard let delta else { return }

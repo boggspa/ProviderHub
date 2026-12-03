@@ -602,19 +602,18 @@ def project_event(event):
     if kind == "entry" and isinstance(event.get("entry"), dict):
         entry = event["entry"]
         return {"event": "entry", "chat": event.get("chat"), "entry": project_entry(entry)}
-    if kind == "state":
-        return {"event": "state", "chat": event.get("chat"), "busy": event.get("busy") is True,
-                "interrupting": event.get("interrupting") is True, "status": str(event.get("status") or "")[:160]}
-    if kind in {"selected", "snapshot"}:
+    if kind in {"state", "selected", "snapshot"}:
+        from chat_remote_controls import project_run_state
+        projected = {"event": kind, "chat": event.get("chat"), **project_run_state(event)}
+        if kind == "state":
+            return projected
         entries = []
         for index, entry in enumerate((event.get("entries") or [])[-30:]):
             if isinstance(entry, dict):
                 entries.append(project_entry(entry, "snapshot-" + str(index)))
         bounded_entries = bound_entries(entries)
-        return {"event": kind, "chat": event.get("chat") or event.get("id"), "id": event.get("id"),
-                "entries": bounded_entries, "hasMore": len(event.get("entries") or []) > len(bounded_entries),
-                "busy": bool(event.get("busy")), "interrupting": event.get("interrupting") is True,
-                "status": str(event.get("status") or "")[:160]}
+        return {**projected, "chat": event.get("chat") or event.get("id"), "id": event.get("id"),
+                "entries": bounded_entries, "hasMore": len(event.get("entries") or []) > len(bounded_entries)}
     if kind in {"notice", "rejected", "error"} and isinstance(event.get("message"), str):
         return {"event": kind, "chat": event.get("chat"), "message": event["message"][:500]}
     from chat_remote_controls import project
@@ -771,12 +770,10 @@ class MacBridge:
         if kind == "control":
             self.view["controls"][projected["panel"]] = projected["value"]
             self.view["controls"]["version"] = 1
-            if projected["panel"] == "activity" and self.view.get("selected") and self.view["selected"].get("id") == projected.get("chat"):
-                for key in ("busy", "interrupting", "status"):
-                    self.view["selected"][key] = projected["value"].get(key)
-        elif kind == "state" and self.view.get("selected") and self.view["selected"].get("id") == projected.get("chat"):
-            for key in ("busy", "interrupting", "status"):
-                self.view["selected"][key] = projected.get(key)
+            if projected["panel"] == "activity":
+                self._apply_selected_state(projected.get("chat"), projected["value"])
+        elif kind == "state":
+            self._apply_selected_state(projected.get("chat"), projected)
         elif kind == "side_delta":
             side = self.view["controls"].get("side")
             if isinstance(side, dict) and side.get("id") == projected.get("side"):
@@ -802,6 +799,7 @@ class MacBridge:
                 "busy": projected.get("busy"),
                 "interrupting": projected.get("interrupting", False),
                 "status": projected.get("status") or "",
+                "turnStartedAt": projected.get("turnStartedAt"),
                 "live": "",
                 "liveID": None,
                 "hasMore": projected.get("hasMore", False),
@@ -830,6 +828,12 @@ class MacBridge:
             if projected["entry"].get("role") == "assistant":
                 self.view["selected"]["live"] = ""
                 self.view["selected"]["liveID"] = None
+
+    def _apply_selected_state(self, chat, state):
+        selected = self.view.get("selected")
+        if selected and selected.get("id") == chat:
+            for key in ("busy", "interrupting", "status", "turnStartedAt"):
+                selected[key] = state.get(key)
 
     def _snapshot(self):
         # Refresh images on demand; snapshots prioritize text, control state and

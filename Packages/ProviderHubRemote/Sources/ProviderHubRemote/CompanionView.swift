@@ -15,6 +15,7 @@ public final class CompanionModel: ObservableObject {
         didSet {
             if let oldValue { drafts[oldValue] = draft }
             draft = selectedChatID.flatMap { drafts[$0] } ?? ""
+            if oldValue != selectedChatID, !selectionBound { updateTurnClock(resumed: false) }
         }
     }
     private var drafts: [String: String] = [:]
@@ -160,15 +161,18 @@ public final class CompanionModel: ObservableObject {
         } catch { status = "Invalid server event" }
     }
 
-    /// The Mac's turn clock starts when its run opens and is not reset by a
-    /// steer. A run the phone sees open starts now; one already under way when
-    /// the phone arrives (a reconnect, another chat) counts from the message
-    /// that opened it, which is the closest the phone can know.
+    /// Use the host's clock even if it arrives after an older-host estimate.
     private func updateTurnClock(resumed: Bool) {
         guard runIsOpen, let chat = selectedChatID, store.selectedID == chat else {
             if turnStartedAt != nil { turnStartedAt = nil }
             turnChatID = nil; return
         }
+        if let started = store.selectedTurnStartedAt {
+            if turnStartedAt != started { turnStartedAt = started }
+            turnChatID = chat
+            return
+        }
+        // Older hosts can only supply an estimate from the transcript or receipt time.
         guard turnStartedAt == nil || turnChatID != chat else { return }
         turnChatID = chat
         let opened = resumed ? store.visibleEntries.last(where: { $0.role == "user" })?.time.map(Date.init(timeIntervalSince1970:)) : nil

@@ -50,6 +50,33 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(transport.sent.filter { $0.action == "remote_options" }.count, 1)
     }
 
+    func testTurnClockUsesTheHostStartAcrossSelectionAndLiveUpdates() {
+        let (model, _) = make("chat")
+        let started = Date(timeIntervalSince1970: 1000.25)
+        model.select(Fixtures.idle)
+        XCTAssertNil(model.turnStartedAt)
+        deliver(model, ["event": "snapshot", "id": Fixtures.idle, "busy": true, "entries": [],
+                        "turnStartedAt": started.timeIntervalSince1970])
+        XCTAssertEqual(model.turnStartedAt, started)
+
+        deliver(model, ["event": "state", "chat": Fixtures.idle, "busy": true, "interrupting": true,
+                        "turnStartedAt": started.timeIntervalSince1970])
+        XCTAssertEqual(model.turnStartedAt, started)
+        deliver(model, ["event": "state", "chat": Fixtures.idle, "busy": false])
+        XCTAssertNil(model.turnStartedAt)
+
+        let retry = started.addingTimeInterval(120)
+        deliver(model, ["event": "state", "chat": Fixtures.idle, "busy": true,
+                        "turnStartedAt": retry.timeIntervalSince1970])
+        XCTAssertEqual(model.turnStartedAt, retry)
+
+        let resumed = retry.addingTimeInterval(120)
+        model.receive(["method": "session.snapshot", "params": ["cursor": model.store.cursor + 1, "chats": [],
+            "selected": ["id": Fixtures.idle, "busy": true, "entries": [],
+                         "turnStartedAt": resumed.timeIntervalSince1970]]])
+        XCTAssertEqual(model.turnStartedAt, resumed)
+    }
+
     func testADraftClearsOnlyWhenTheMacAcceptsIt() {
         let (model, transport) = make("chat")
         openIdle(model)

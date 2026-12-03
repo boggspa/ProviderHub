@@ -922,7 +922,7 @@ class ChatService:
         self.chat = None
         self.cancel = chat_processes.OwnerEvent(self)
         self.thread = None
-        self._working = False
+        self.turn_started_at = None
         self._git_working = False
         self._steering = False
         self._resume_after_interrupt = False
@@ -942,6 +942,18 @@ class ChatService:
         self.process_registry = None
         # The shared Team to-do revision this member's context last showed.
         self.todo_seen = 0
+
+    @property
+    def _working(self):
+        return self.turn_started_at is not None
+
+    @_working.setter
+    def _working(self, value):
+        # Steering can restart a provider request inside the same logical turn.
+        if not value:
+            self.turn_started_at = None
+        elif self.turn_started_at is None:
+            self.turn_started_at = time.time()
 
     @property
     def busy(self):

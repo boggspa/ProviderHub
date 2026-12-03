@@ -476,10 +476,12 @@ class ChatHost:
             self.emit(event)
 
     def state(self, service):
-        status = "Needs approval" if service.approval else getattr(service, "display_status", "Thinking…") if service.busy else {
+        started = service.turn_started_at
+        busy = started is not None
+        status = "Needs approval" if service.approval else getattr(service, "display_status", "Thinking…") if busy else {
             "error": "Request failed", "stopped": "Stopped", "interrupted": "Interrupted"}.get(service.chat.get("status"), "Ready")
-        return {"busy": service.busy, "interrupting": service._steering or service.busy and service.cancel.is_set(), "status": status,
-                "approval": copy.deepcopy(service.approval), "usage": service.chat.get("usage")}
+        return {"busy": busy, "interrupting": service._steering or busy and service.cancel.is_set(), "status": status,
+                "turnStartedAt": started, "approval": copy.deepcopy(service.approval), "usage": service.chat.get("usage")}
 
     def publish_remote_configuration(self, service):
         chat = service.chat
@@ -497,7 +499,8 @@ class ChatHost:
         from chat_remote_actions import activity
         state = self.state(service)
         event = {"event": "remote_activity", "chat": service.chat["id"], "busy": state["busy"],
-                 "interrupting": state["interrupting"], "status": state["status"], "rows": activity(service)}
+                 "interrupting": state["interrupting"], "status": state["status"],
+                 "turnStartedAt": state["turnStartedAt"], "rows": activity(service)}
         # Streaming token deltas seldom change the activity label. Do not copy
         # the same status frame for each token; still publish every real change.
         if getattr(service, "_last_remote_activity", None) != event:
@@ -536,6 +539,8 @@ class ChatHost:
                 if kind in {"entry", "delta"} and service.chat:
                     service.chat["_transcriptToken"] = uuid.uuid4().hex
                 event = {**event, "chat": identifier}
+                if kind == "state":
+                    event["turnStartedAt"] = service.turn_started_at if event.get("busy") else None
                 if identifier != self.view_id and identifier not in self.watched_chats():
                     if kind in {"delta", "agent_delta", "side_delta"}: return
                     if kind == "entry" and event.get("entry", {}).get("kind") != "user": return

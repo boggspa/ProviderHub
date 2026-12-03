@@ -36,6 +36,15 @@ def pick(value, fields):
     return {key: value[key] for key in fields if key in value} if isinstance(value, dict) else {}
 
 
+def project_run_state(event):
+    state = {"busy": event.get("busy") is True, "interrupting": event.get("interrupting") is True,
+             "status": str(event.get("status") or "")[:160]}
+    started = event.get("turnStartedAt")
+    if state["busy"] and type(started) in (int, float) and 0 <= started < 10_000_000_000:
+        state["turnStartedAt"] = started
+    return state
+
+
 def presentation(value):
     result = pick(value, ("runtimeProvider", "displayProvider", "accent", "shortCode", "modelLabel"))
     logo = pick(value.get("logo"), ("light", "dark", "template", "tint", "scale", "leadingMarkAspectRatio", "trailingMarkAspectRatio")) if isinstance(value, dict) else {}
@@ -432,8 +441,7 @@ def project(event, entry_projector):
         # Each record is already built from the owning service's live state.
         # No provider history, input arguments or process environment are used.
         return {"event": "control", "chat": event.get("chat"), "panel": "activity",
-                "value": {"busy": event.get("busy") is True, "interrupting": event.get("interrupting") is True,
-                          "status": str(event.get("status") or "")[:160],
+                "value": {**project_run_state(event),
                           "rows": [bounded(pick(row, ("id", "name", "route", "status", "entryID", "kind", "tool", "summary", "runningTool", "streaming", "reason", "stopping")), 2400)
                                    for row in event.get("rows", [])[:MAX_MEMBERS] if isinstance(row, dict)]}, "notice": ""}
     elif kind == "team":

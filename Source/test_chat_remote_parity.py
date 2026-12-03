@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from chat_remote import MacBridge, PhoneClient, exchange, project_event
@@ -60,6 +61,49 @@ class RemoteParityTests(unittest.TestCase):
         self.assertTrue(self.mac._snapshot()["selected"]["busy"])
         self.mac.publish({"event": "state", "chat": self.desktop, "busy": False, "status": "Ready"})
         self.assertFalse(self.mac._snapshot()["selected"]["busy"])
+
+    def test_host_projects_active_turn_start_after_trimming_and_steering(self):
+        service = self.host.sessions[self.desktop]
+        first, steered, retried = (threading.Event() for _ in range(3))
+
+        def hold(opened):
+            def stream(payload, cancel, delta):
+                opened.set()
+                if not cancel.wait(10):
+                    raise AssertionError("Timed out waiting to interrupt the test turn")
+                raise InterruptedError("Stopped")
+            return stream
+
+        service.transport.client.responses[:] = [hold(opened) for opened in (first, steered, retried)]
+        self.host.handle({"command": "send", "chat": self.desktop, "text": "Open the turn"})
+        self.assertTrue(first.wait(5))
+        started = service.turn_started_at
+        self.assertIsNotNone(started)
+
+        with service._mutex:
+            service.chat["entries"].extend(entry("assistant", f"Progress {i}") for i in range(30))
+        self.select(self.desktop)
+        selected = self.mac._snapshot()["selected"]
+        self.assertTrue(selected["hasMore"])
+        self.assertFalse(any(row["role"] == "user" for row in selected["entries"]))
+        self.assertEqual(selected["turnStartedAt"], started)
+
+        self.host.handle({"command": "steer", "chat": self.desktop, "text": "Keep going"})
+        self.assertTrue(steered.wait(5))
+        self.assertEqual(self.mac._snapshot()["selected"]["turnStartedAt"], started)
+
+        self.phone._send("session.resume", {})
+        exchange(self.mac, self.phone)
+        self.assertEqual(self.phone.selected["turnStartedAt"], started)
+
+        self.host.handle({"command": "stop", "chat": self.desktop})
+        service.thread.join(5)
+        self.assertFalse(service.thread.is_alive())
+        self.assertIsNone(self.mac._snapshot()["selected"]["turnStartedAt"])
+
+        self.host.handle({"command": "retry", "chat": self.desktop})
+        self.assertTrue(retried.wait(5))
+        self.assertGreater(self.mac._snapshot()["selected"]["turnStartedAt"], started)
 
     def test_turn_changes_uses_complete_turn_instead_of_tail(self):
         from chat_remote_actions import turn_changes

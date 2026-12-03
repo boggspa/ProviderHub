@@ -208,6 +208,34 @@ final class ControlTests: XCTestCase {
     }
 
     @MainActor
+    func testTurnClockFollowsTheHostWithoutAnOpeningMessage() {
+        let model = CompanionModel()
+        let started = Date(timeIntervalSince1970: 1000.25)
+        model.receiveRemote(["method": "session.snapshot", "params": ["cursor": 1, "chats": [],
+            "selected": ["id": "a", "busy": true, "entries": []]]])
+        XCTAssertNotNil(model.turnStartedAt)
+
+        // Authoritative start can arrive after the initial selection has already started an estimate.
+        model.receiveRemote(["method": "session.delta", "params": ["cursor": 2, "event": [
+            "event": "control", "chat": "a", "panel": "activity",
+            "value": ["busy": true, "turnStartedAt": started.timeIntervalSince1970]]]])
+        XCTAssertEqual(model.turnStartedAt, started)
+
+        // A reconnect may only include the latest steer, well after the turn began.
+        model.receiveRemote(["method": "session.snapshot", "params": ["cursor": 5, "chats": [],
+            "selected": ["id": "a", "busy": true, "turnStartedAt": started.timeIntervalSince1970,
+                         "entries": [["id": "u2", "role": "user", "text": "Keep going", "time": 1010.0]]]]])
+        XCTAssertEqual(model.turnStartedAt, started)
+
+        model.select("b")
+        XCTAssertNil(model.turnStartedAt)
+        let retry = started.addingTimeInterval(120)
+        model.receiveRemote(["method": "session.delta", "params": ["cursor": 6, "event": [
+            "event": "selected", "id": "b", "busy": true, "entries": [], "turnStartedAt": retry.timeIntervalSince1970]]])
+        XCTAssertEqual(model.turnStartedAt, retry)
+    }
+
+    @MainActor
     func testHeaderAndFooterReadOneApprovalModeAndOnlyAMissingConnection() throws {
         let model = CompanionModel()
         model.receiveRemote(["method": "session.snapshot", "params": ["cursor": 1,

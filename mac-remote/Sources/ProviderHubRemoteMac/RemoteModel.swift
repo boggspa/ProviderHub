@@ -415,14 +415,18 @@ public final class RemoteModel {
         changed()
     }
 
-    /// The Mac's turn clock starts when its run opens and is not reset by a
-    /// steer. A run seen opening starts now; one already under way when this
-    /// client arrives counts from the message that opened it.
+    /// Use the host's clock even if it arrives after an older-host estimate.
     private func updateTurnClock(resumed: Bool) {
         guard runIsOpen, let chat = selectedChatID, store.selectedID == chat else {
             turnStartedAt = nil; turnChatID = nil
             return
         }
+        if let started = store.selectedTurnStartedAt {
+            if turnStartedAt != started { turnStartedAt = started }
+            turnChatID = chat
+            return
+        }
+        // Older hosts can only supply an estimate from the transcript or receipt time.
         guard turnStartedAt == nil || turnChatID != chat else { return }
         turnChatID = chat
         let opened = resumed ? store.visibleEntries.last(where: { $0.role == "user" })?.time.map(Date.init(timeIntervalSince1970:)) : nil
@@ -434,6 +438,7 @@ public final class RemoteModel {
     public func select(_ id: String) {
         if id != selectedChatID { store.clearNotices(); composeNotice = "" }
         selectedChatID = id
+        if !selectionBound { updateTurnClock(resumed: false) }
         transport.send(RemoteCommand(method: "chat.select", requestId: UUID().uuidString, chat: id))
         changed()
     }
