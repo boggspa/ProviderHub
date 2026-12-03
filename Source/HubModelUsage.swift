@@ -1,0 +1,189 @@
+import Combine
+import Foundation
+
+enum HubModelUsageWindow: CaseIterable, Hashable, Sendable {
+    case hour, day, week, month, quarter, year
+
+    var label: String {
+        switch self {
+        case .hour: "1h"
+        case .day: "24h"
+        case .week: "7d"
+        case .month: "30d"
+        case .quarter: "90d"
+        case .year: "365d"
+        }
+    }
+
+    var seconds: TimeInterval {
+        switch self {
+        case .hour: 3_600
+        case .day: 86_400
+        case .week: 7 * 86_400
+        case .month: 30 * 86_400
+        case .quarter: 90 * 86_400
+        case .year: 365 * 86_400
+        }
+    }
+}
+
+struct HubModelUsageTotals: Sendable {
+    var tokens: Double = 0
+    var input: Double = 0
+    var output: Double = 0
+    var requests: Int = 0
+    var estimatedUSD: Double?
+    var unpricedTokens: Double = 0
+    var inferredTokens: Double = 0
+
+    mutating func add(_ point: HubModelUsagePoint) {
+        tokens += point.tokens.total
+        input += point.tokens.prompt
+        output += point.tokens.output
+        requests += point.requests
+        unpricedTokens += max(0, point.tokens.total - point.pricedTokens)
+        if point.inferred { inferredTokens += point.tokens.total }
+        if let cost = point.estimatedUSD { estimatedUSD = (estimatedUSD ?? 0) + cost }
+    }
+}
+
+struct HubModelUsageBucket: Identifiable, Sendable {
+    let start: Date
+    var tokensByProvider: [String: Double] = [:]
+    var id: Date { start }
+}
+
+struct HubModelUsageRow: Identifiable, Sendable {
+    let providerID: String
+    let model: String
+    var windows: [HubModelUsageWindow: HubModelUsageTotals] = [:]
+    var id: String { "\(providerID)/\(model)" }
+}
+
+struct HubModelUsageQuota: Identifiable, Sendable {
+    let providerID: String
+    let account: String
+    let label: String
+    let usedPercent: Double?
+    let resetsAt: Date?
+    let fetchedAt: Date
+    var used: Double? = nil
+    var total: Double? = nil
+    var unit: String? = nil
+    var accountID: String? = nil
+    var windowID: String? = nil
+    var id: String { "\(providerID)/\(accountID ?? account)/\(windowID ?? label)" }
+}
+
+struct HubModelUsageSnapshot: Sendable {
+    var source = "Loading usage…"
+    var refreshedAt: Date?
+    var days: [HubModelUsageBucket] = []
+    var twoHours: [HubModelUsageBucket] = []
+    var weeks: [HubModelUsageBucket] = []
+    var last90Days: [HubModelUsageBucket] = []
+    var rows: [HubModelUsageRow] = []
+    var quotas: [HubModelUsageQuota] = []
+
+    init() {}
+
+    init(points: [HubModelUsagePoint], quotas: [HubModelUsageQuota], source: String, now: Date) {
+        self.source = source
+        refreshedAt = now
+        self.quotas = quotas
+
+        // Align the chart with Limit Counter's UTC rollups. The last column is
+        // today, including the empty two-hour slots later in the day.
+        let day: TimeInterval = 86_400
+        let today = floor(now.timeIntervalSince1970 / day) * day
+        let firstDay = today - 364 * day
+        let firstRecentDay = today - 89 * day
+        let week = 7 * day
+        let mondayAnchor = 4 * day  // 1970-01-05, the first Monday after the epoch.
+        let firstWeek = floor((firstDay - mondayAnchor) / week) * week + mondayAnchor
+        let weekCount = Int((today - firstWeek) / week) + 1
+        days = Self.buckets(start: firstDay, step: day, count: 365)
+        twoHours = Self.buckets(start: firstRecentDay, step: 7_200, count: 90 * 12)
+        weeks = Self.buckets(start: firstWeek, step: week, count: weekCount)
+
+        let windows = HubModelUsageWindow.allCases.map { ($0, now.addingTimeInterval(-$0.seconds)) }
+        var byModel: [String: HubModelUsageRow] = [:]
+        for point in points where point.at <= now {
+            let stamp = point.at.timeIntervalSince1970
+            if point.tokens.total > 0, stamp >= firstDay {
+                days[Int((stamp - firstDay) / day)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
+                weeks[Int((stamp - firstWeek) / week)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
+                if stamp >= firstRecentDay {
+                    twoHours[Int((stamp - firstRecentDay) / 7_200)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
+                }
+            }
+            let row = HubModelUsageRow(providerID: point.providerID, model: point.model)
+            for (window, cutoff) in windows where point.at >= cutoff || point.at.addingTimeInterval(point.resolution) > cutoff {
+                byModel[row.id, default: row].windows[window, default: HubModelUsageTotals()].add(point)
+            }
+        }
+        last90Days = Array(days.suffix(90))
+        rows = byModel.values.sorted { ($0.providerID, $0.model) < ($1.providerID, $1.model) }
+    }
+
+    private static func buckets(start: TimeInterval, step: TimeInterval, count: Int) -> [HubModelUsageBucket] {
+        (0..<count).map { HubModelUsageBucket(start: Date(timeIntervalSince1970: start + Double($0) * step)) }
+    }
+}
+
+struct HubModelUsageTokens: Decodable, Sendable {
+    var input: Double = 0
+    var cacheRead: Double = 0
+    var cacheWrite: Double = 0
+    var output: Double = 0
+    var unsplit: Double = 0
+    var prompt: Double { input + cacheRead + cacheWrite }
+    var total: Double { prompt + output + unsplit }
+    var isValid: Bool { [input, cacheRead, cacheWrite, output, unsplit, total].allSatisfy { $0.isFinite && $0 >= 0 } }
+
+    init(input: Double = 0, cacheRead: Double = 0, cacheWrite: Double = 0, output: Double = 0, unsplit: Double = 0) {
+        self.input = input
+        self.cacheRead = cacheRead
+        self.cacheWrite = cacheWrite
+        self.output = output
+        self.unsplit = unsplit
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(input: try values.decodeIfPresent(Double.self, forKey: .input) ?? 0,
+                  cacheRead: try values.decodeIfPresent(Double.self, forKey: .cacheRead) ?? 0,
+                  cacheWrite: try values.decodeIfPresent(Double.self, forKey: .cacheWrite) ?? 0,
+                  output: try values.decodeIfPresent(Double.self, forKey: .output) ?? 0,
+                  unsplit: try values.decodeIfPresent(Double.self, forKey: .unsplit) ?? 0)
+    }
+
+    private enum CodingKeys: String, CodingKey { case input, cacheRead, cacheWrite, output, unsplit }
+}
+
+struct HubModelUsagePoint: Sendable {
+    var at: Date
+    var providerID: String
+    var model: String
+    var tokens: HubModelUsageTokens
+    var requests = 1
+    var resolution: TimeInterval = 0
+    var inferred = false
+    var estimatedUSD: Double?
+    var pricedTokens: Double = 0
+}
+
+/// Views subscribe for as long as their usage surface is visible. The actor shares
+/// reads across Settings, New Thread, split panes and windows in the same process.
+@MainActor final class HubModelUsageStore: ObservableObject {
+    @Published private(set) var snapshot = HubModelUsageSnapshot()
+
+    func observe(root: URL) async {
+        while !Task.isCancelled {
+            let next = await HubModelUsageReader.shared.snapshot(root: root)
+            guard !Task.isCancelled else { return }
+            snapshot = next
+            try? await Task.sleep(for: .seconds(120))
+        }
+    }
+}

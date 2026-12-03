@@ -19,6 +19,8 @@ SWIFT_SOURCES=(
   "$SOURCE_DIR/MistralBridge.swift" "$SOURCE_DIR/HubWindow.swift"
   "$SOURCE_DIR/ChatPaneSizing.swift" "$SOURCE_DIR/ChatPaneDivider.swift"
   "$SOURCE_DIR/ChatGitOverview.swift" "$SOURCE_DIR/ChatTeamControls.swift" "$SOURCE_DIR/HubTokenUsage.swift"
+  "$SOURCE_DIR/HubModelUsage.swift" "$SOURCE_DIR/HubModelUsageReader.swift" "$SOURCE_DIR/HubModelUsageLocal.swift"
+  "$SOURCE_DIR/HubModelUsageView.swift" "$SOURCE_DIR/HubSettingsView.swift" "$SOURCE_DIR/ChatNewThread.swift"
   "$SOURCE_DIR/ChatTasksModel.swift" "$SOURCE_DIR/ChatTasksBoard.swift" "$SOURCE_DIR/ChatTasksSheets.swift" "$SOURCE_DIR/ChatTasksFixtures.swift"
   "$SOURCE_DIR/ChatWorkspaceLayout.swift" "$SOURCE_DIR/ChatSplitWorkspace.swift" "$SOURCE_DIR/ChatWorkspaceUI.swift"
   "$SOURCE_DIR/ChatCapabilities.swift" "$SOURCE_DIR/ChatBrowser.swift"
@@ -50,7 +52,7 @@ done
 cp "$SOURCE_DIR/plugin-dependencies.lock.json" "$APP_DIR/Contents/Resources/worker/"
 # The launch-decision policy is now canonical in Swift
 # (Source/LaunchPlan.swift). There is no Python policy to ship.
-cp "$SOURCE_DIR/provider_branding.json" "$APP_DIR/Contents/Resources/worker/"
+cp "$SOURCE_DIR/provider_branding.json" "$SOURCE_DIR/model-usage-rates.json" "$APP_DIR/Contents/Resources/worker/"
 xcrun swiftc -swift-version 5 -O -target arm64-apple-macosx14.0 \
   -module-cache-path "$BUILD_DIR/ModuleCache" -framework PDFKit \
   "$SOURCE_DIR/ChatBlackboardPDF.swift" -o "$APP_DIR/Contents/MacOS/blackboard-pdf"
