@@ -1418,6 +1418,98 @@ import Combine
                                      (.question, "Which folder?", "Which folder?")] {
             check(ChatNotifications.body(moment(kind, "A", detail, notify: true)) == text, "A notification does not say what happened: " + text)
         }
+
+        // Sidebar pagination: 8 per project/workspace with 'Show more…', resetting to 8 on collapse.
+        let twelve = (0..<12).map { n in
+            railChat(String(format: "w%02d", n), String(format: "2026-11-%02dT12:00:00Z", n + 1), workspace: "/var/tmp/proj")
+        }
+        let eightOnly = Array(twelve.prefix(8))
+        let pagedRail = ChatWorkspaceGroup.rail(chats: twelve, folders: ["/var/tmp/proj", "/tmp"], projects: ["/var/tmp/proj": ["/tmp/shared"]])
+        let pagedProj = pagedRail.projects[0]
+        var railState = ChatRailExpansion()
+        check(ChatWorkspaceGroup.threadPageSize == 8, "workspace thread page size must be 8")
+        check(pagedProj.visibleChats(showingAll: railState.showsAll(pagedProj.id)).count == 8 &&
+              pagedProj.visibleChats(showingAll: false).first?.id == "w11" &&
+              pagedProj.visibleChats(showingAll: false).last?.id == "w04" &&
+              pagedProj.hasMoreChats(showingAll: railState.showsAll(pagedProj.id)),
+              "project with >8 chats must default to the 8 newest and offer Show more")
+        let exactGroup = ChatWorkspaceGroup(id: plainID, chats: eightOnly)
+        check(exactGroup.visibleChats(showingAll: false).count == 8 && !exactGroup.hasMoreChats(showingAll: false),
+              "workspace with <=8 chats must not offer Show more")
+        railState.showMore(pagedProj.id)
+        check(pagedProj.visibleChats(showingAll: railState.showsAll(pagedProj.id)).count == 12 &&
+              !pagedProj.hasMoreChats(showingAll: railState.showsAll(pagedProj.id)),
+              "Show more must reveal all chats in that project/workspace")
+        railState.toggle(pagedProj.id)
+        check(!railState.isOpen(pagedProj.id), "first toggle must collapse the workspace")
+        railState.toggle(pagedProj.id)
+        check(railState.isOpen(pagedProj.id) && !railState.showsAll(pagedProj.id) &&
+              pagedProj.visibleChats(showingAll: railState.showsAll(pagedProj.id)).count == 8 &&
+              pagedProj.hasMoreChats(showingAll: railState.showsAll(pagedProj.id)),
+              "re-expanding a collapsed project/workspace must default back to 8 with Show more")
+        railState.showMore(pagedProj.id)
+        railState.toggle(pagedProj.id)
+        railState.openWorkspace(pagedProj.id)
+        check(railState.isOpen(pagedProj.id) && !railState.showsAll(pagedProj.id),
+              "auto-opening a collapsed workspace on selection must also default back to 8")
+
+        // Thread switching speed: immediate pendingSelection, no duplicate single-pane subscribe,
+        // single-pass snapshot decoding, knownTranscript cache reuse, and bounded LRU eviction.
+        var switchCmds: [[String: Any]] = []
+        let switchModel = ChatModel(sendCommand: { switchCmds.append($0); return true }, preferences: preferences)
+        func feedSwitch(_ event: [String: Any]) throws {
+            switchModel.consume(try JSONSerialization.data(withJSONObject: event) + Data([10]))
+        }
+        var switchSummaries: [[String: Any]] = []
+        for n in 0..<11 { switchSummaries.append(summary("T\(n)")) }
+        try feedSwitch(["event": "chats", "chats": switchSummaries])
+        try feedSwitch(["event": "selected", "id": "T0", "transcriptToken": "tok-0",
+                        "entries": [["id": "e0", "kind": "assistant", "text": "Zero", "route": "ollama/test", "isError": false, "changedFiles": [String]()]]])
+        switchModel.observe(chats: ["T0"])
+        try feedSwitch(["event": "ready"])
+        check(!switchCmds.contains { $0["command"] as? String == "subscribe" },
+              "single-pane startup and observe must not re-subscribe the already-selected view_id")
+        switchCmds.removeAll()
+        switchModel.select("T1")
+        check(switchModel.pendingSelection == "T1" && switchModel.selectedID == "T0",
+              "pendingSelection must update immediately while selectedID awaits acknowledgement")
+        check(switchCmds.last?["knownTranscript"] == nil, "uncached thread must not send knownTranscript")
+        try feedSwitch(["event": "selected", "id": "T1", "transcriptToken": "tok-1",
+                        "entries": [["id": "e1", "kind": "assistant", "text": "One", "route": "ollama/test", "isError": false, "changedFiles": [String]()]]])
+        switchModel.observe(chats: ["T1"])
+        check(switchModel.pendingSelection == nil && switchModel.selectedID == "T1", "acknowledged selection clears pendingSelection")
+        check(!switchCmds.contains { $0["command"] as? String == "subscribe" },
+              "switching single-pane threads must not send a duplicate subscribe round-trip")
+        switchCmds.removeAll()
+        switchModel.observe(chats: ["T0", "T1"])
+        check(switchCmds.last?["command"] as? String == "subscribe" &&
+              (switchCmds.last?["known"] as? [String]) == ["T1"],
+              "split-pane subscribe must mark the already-selected pane as known")
+        switchModel.observe(chats: ["T1"])
+        switchCmds.removeAll()
+        switchModel.select("T0")
+        check(switchCmds.last?["knownTranscript"] as? String == "tok-0", "cached thread switch must send knownTranscript")
+        try feedSwitch(["event": "selected", "id": "T0", "entriesUnchanged": true, "transcriptToken": "tok-0", "busy": false, "status": "Ready"])
+        check(switchModel.entries.count == 1 && switchModel.entries.first?.text == "Zero",
+              "entriesUnchanged must retain the cached transcript without resending entries")
+        try feedSwitch(["event": "delta", "chat": "T0", "id": "e0", "text": "!", "offset": 4])
+        switchModel.select("T1")
+        try feedSwitch(["event": "selected", "id": "T1", "entriesUnchanged": true, "transcriptToken": "tok-1"])
+        switchCmds.removeAll()
+        switchModel.select("T0")
+        check(switchCmds.last?["knownTranscript"] == nil, "mutated transcript must clear knownTranscript until refreshed")
+        for n in 1...10 {
+            switchModel.select("T\(n)")
+            try feedSwitch(["event": "selected", "id": "T\(n)", "transcriptToken": "tok-\(n)",
+                            "entries": [["id": "en-\(n)", "kind": "assistant", "text": "Body \(n)", "route": "ollama/test", "isError": false, "changedFiles": [String]()]]])
+            switchModel.observe(chats: ["T\(n)"])
+        }
+        switchCmds.removeAll()
+        switchModel.select("T1")
+        check(switchCmds.last?["knownTranscript"] == nil, "LRU transcript cache must evict unpinned chats past the 8-chat cap")
+        switchCmds.removeAll()
+        switchModel.select("T9")
+        check(switchCmds.last?["knownTranscript"] as? String == "tok-9", "recent unpinned chats within the 8-chat cap remain cached")
         print("ChatModel state transitions passed")
     }
 }

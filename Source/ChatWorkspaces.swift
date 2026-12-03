@@ -4,9 +4,18 @@ import SwiftUI
 /// Paths are identities; labels are presentation only. Resolve aliases using
 /// the same filesystem rule as the worker, without creating any directory.
 struct ChatWorkspaceGroup: Identifiable {
+    static let threadPageSize = 8
     var id: String
     var chats: [ChatSummary]
     var secondaries: [String] = []
+
+    func visibleChats(showingAll: Bool) -> [ChatSummary] {
+        showingAll || chats.count <= Self.threadPageSize ? chats : Array(chats.prefix(Self.threadPageSize))
+    }
+
+    func hasMoreChats(showingAll: Bool) -> Bool {
+        !showingAll && chats.count > Self.threadPageSize
+    }
 
     static func identity(_ path: String) -> String {
         URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
@@ -54,6 +63,34 @@ struct ChatRailGroups {
     var recents: [ChatSummary]
 }
 
+/// Which rail sections are folded, and which open projects/workspaces have
+/// expanded past their default 8-thread slice. Folding a project/workspace
+/// clears its 'Show more…' state so re-expanding defaults back to 8 threads.
+struct ChatRailExpansion {
+    var collapsed: Set<String> = []
+    var shownAll: Set<String> = []
+
+    func isOpen(_ id: String) -> Bool { !collapsed.contains(id) }
+    func showsAll(_ id: String) -> Bool { shownAll.contains(id) }
+
+    mutating func toggle(_ id: String) {
+        if collapsed.insert(id).inserted {
+            shownAll.remove(id)
+        } else {
+            collapsed.remove(id)
+            shownAll.remove(id)
+        }
+    }
+
+    mutating func showMore(_ id: String) {
+        shownAll.insert(id)
+    }
+
+    mutating func openWorkspace(_ id: String) {
+        collapsed.remove(id)
+    }
+}
+
 /// What the Chat window's panes offer the sidebar, as Claude Desktop's does:
 /// which chats are on screen and a way to open one beside the focused pane.
 /// Outside the Chat window it offers nothing and the sidebar shows no pane items.
@@ -87,7 +124,7 @@ struct ChatWorkspaceRail: View {
     @State private var searching = false
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
-    @State private var collapsed: Set<String> = []
+    @State private var expansion = ChatRailExpansion()
     @State private var pendingDelete: ChatSummary?
     /// The workspace header under the pointer; its + stays quiet until then.
     @State private var hoveredGroup: String?
@@ -146,26 +183,38 @@ struct ChatWorkspaceRail: View {
                         sectionHeader("Projects")
                         ForEach(rail.projects) { group in
                             workspaceHeader(group, duplicate: (names[(group.id as NSString).lastPathComponent]?.count ?? 0) > 1)
-                            if !collapsed.contains(group.id) {
+                            if expansion.isOpen(group.id) {
+                                let showingAll = expansion.showsAll(group.id)
                                 ForEach(group.secondaries, id: \.self) { folder in
                                     secondaryRow(folder, primary: group.id)
                                 }
-                                ForEach(group.chats) { chat in chatRow(chat, place: "project:\(group.id):\(chat.id)") }
+                                ForEach(group.visibleChats(showingAll: showingAll)) { chat in
+                                    chatRow(chat, place: "project:\(group.id):\(chat.id)")
+                                }
+                                if group.hasMoreChats(showingAll: showingAll) {
+                                    showMoreRow(group, place: "project-more:\(group.id)")
+                                }
                                 if group.chats.isEmpty { noChats }
                             }
                         }
                     }
                     if !rail.recents.isEmpty {
                         recentsHeader
-                        if !collapsed.contains(Self.recentsKey) {
+                        if expansion.isOpen(Self.recentsKey) {
                             ForEach(rail.recents) { chat in chatRow(chat, place: "recent:\(chat.id)", showWorkspace: true) }
                         }
                     }
                     sectionHeader("Workspaces")
                     ForEach(rail.workspaces) { group in
                         workspaceHeader(group, duplicate: (names[(group.id as NSString).lastPathComponent]?.count ?? 0) > 1)
-                        if !collapsed.contains(group.id) {
-                            ForEach(group.chats) { chat in chatRow(chat, place: "workspace:\(group.id):\(chat.id)") }
+                        if expansion.isOpen(group.id) {
+                            let showingAll = expansion.showsAll(group.id)
+                            ForEach(group.visibleChats(showingAll: showingAll)) { chat in
+                                chatRow(chat, place: "workspace:\(group.id):\(chat.id)")
+                            }
+                            if group.hasMoreChats(showingAll: showingAll) {
+                                showMoreRow(group, place: "workspace-more:\(group.id)")
+                            }
                             if group.chats.isEmpty { noChats }
                         }
                     }
@@ -186,7 +235,7 @@ struct ChatWorkspaceRail: View {
             model.searchTranscripts(searchText)
         }
         .onChange(of: model.selectedID) { _, _ in
-            if let path = model.selected?.workspace { collapsed.remove(ChatWorkspaceGroup.identity(path)) }
+            if let path = model.selected?.workspace { expansion.openWorkspace(ChatWorkspaceGroup.identity(path)) }
         }
         .confirmationDialog("Delete “\(pendingDelete?.title ?? "")”?", isPresented: Binding(
             get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }
@@ -234,9 +283,9 @@ struct ChatWorkspaceRail: View {
     }
 
     private var recentsHeader: some View {
-        let open = !collapsed.contains(Self.recentsKey)
+        let open = expansion.isOpen(Self.recentsKey)
         return Button {
-            if !collapsed.insert(Self.recentsKey).inserted { collapsed.remove(Self.recentsKey) }
+            expansion.toggle(Self.recentsKey)
         } label: {
             HStack(spacing: 5) {
                 Text("Recents").font(.system(size: 11, weight: .semibold))
@@ -252,10 +301,10 @@ struct ChatWorkspaceRail: View {
     private func workspaceHeader(_ group: ChatWorkspaceGroup, duplicate: Bool) -> some View {
         let name = (group.id as NSString).lastPathComponent
         let label = group.id == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
-        let open = !collapsed.contains(group.id)
+        let open = expansion.isOpen(group.id)
         return HStack(spacing: 2) {
             Button {
-                if !collapsed.insert(group.id).inserted { collapsed.remove(group.id) }
+                expansion.toggle(group.id)
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
@@ -303,6 +352,26 @@ struct ChatWorkspaceRail: View {
                     renaming: Binding(get: { renaming == place }, set: { renaming = $0 ? place : nil })) { pendingDelete = chat }
             .id(place)
     }
+
+    private func showMoreRow(_ group: ChatWorkspaceGroup, place: String) -> some View {
+        let name = (group.id as NSString).lastPathComponent
+        let label = group.id == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
+        return Button {
+            expansion.showMore(group.id)
+        } label: {
+            Text("Show more…")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Semantic.secondaryInk)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 36).padding(.trailing, 8).padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .modifier(ChatRailBacking())
+        .accessibilityLabel("Show more chats in \(label)")
+        .id(place)
+    }
 }
 
 /// One chat in the rail: the provider's mark, the title, where and when it
@@ -323,7 +392,7 @@ private struct ChatRailRow: View {
     private static let insets = EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 6)
 
     var body: some View {
-        let selected = chat.id == model.selectedID
+        let selected = chat.id == (model.pendingSelection ?? model.selectedID)
         let route = model.models.first { $0.route == chat.route && $0.account == chat.account }
         Group {
             // The title becomes its own field in place: nothing else in the row moves.

@@ -823,5 +823,55 @@ class ConcurrentChatTests(unittest.TestCase):
         self.assertNotIn("pending_update", saved)
         self.assertEqual(saved["entries"][-2]["clientRequest"], "update")
 
+    def test_select_known_transcript_and_subscribe_known_skip_duplicate_payloads(self):
+        a, b = self.create("a"), self.create("b")
+        sa = self.send(a, [response("Alpha reply")])
+        self.wait(lambda: not sa.busy)
+        sb = self.send(b, [response("Beta reply")])
+        self.wait(lambda: not sb.busy)
+        self.events.clear()
+        self.host.handle({"command": "select", "id": a})
+        first_select = next(e for e in self.events if e.get("event") == "selected")
+        token_a = first_select["transcriptToken"]
+        self.assertTrue(token_a and len(first_select["entries"]) >= 2)
+        self.events.clear()
+        self.host.handle({"command": "select", "id": b})
+        token_b = next(e for e in self.events if e.get("event") == "selected")["transcriptToken"]
+        # Split-pane subscribe with `known` skips re-sending `b`'s transcript.
+        self.events.clear()
+        self.host.handle({"command": "subscribe", "client": "desktop", "chats": [a, b], "known": [b]})
+        snapshots = [e["chat"] for e in self.events if e.get("event") == "snapshot"]
+        self.assertEqual(snapshots, [a])
+        # Switching back to `a` with matching knownTranscript omits entries on desktop wire,
+        # while still delivering full entries if a remote listener is active.
+        remote_received = []
+        class DummyRemote:
+            listener = True
+            selections = {}
+            @staticmethod
+            def publish(ev): remote_received.append(ev)
+        self.host.dispatch_event = lambda cb: (cb(), True)[1]
+        self.host.remote = DummyRemote()
+        try:
+            self.events.clear()
+            self.host.handle({"command": "select", "id": a, "knownTranscript": token_a})
+            cached_select = next(e for e in self.events if e.get("event") == "selected")
+            self.assertTrue(cached_select.get("entriesUnchanged"))
+            self.assertNotIn("entries", cached_select)
+            remote_select = next(e for e in remote_received if e.get("event") == "selected")
+            self.assertNotIn("entriesUnchanged", remote_select)
+            self.assertTrue(len(remote_select.get("entries", [])) >= 2)
+        finally:
+            self.host.remote = None
+            self.host.dispatch_event = None
+        # After new activity in `b`, the old token_b no longer matches and full entries are sent.
+        sb = self.send(b, [response("Second beta reply")])
+        self.wait(lambda: not sb.busy)
+        self.events.clear()
+        self.host.handle({"command": "select", "id": b, "knownTranscript": token_b})
+        refreshed_select = next(e for e in self.events if e.get("event") == "selected")
+        self.assertFalse(refreshed_select.get("entriesUnchanged", False))
+        self.assertTrue(any(e.get("text") == "Second beta reply" for e in refreshed_select["entries"]))
+
 
 if __name__ == "__main__": unittest.main()

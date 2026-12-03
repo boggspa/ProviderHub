@@ -107,6 +107,48 @@ private struct ChatTranscriptFindBar: View {
 }
 
 @MainActor
+private final class ChatTranscriptOutlineCache: ObservableObject {
+    struct Entry {
+        var version: UInt64
+        var busy: Bool
+        var live: Set<String>
+        var segments: [ChatTranscriptSegment<ChatEntry>]
+        var hasMemberNames: Bool
+    }
+    private var entries: [String: Entry] = [:]
+    private var order: [String] = []
+    private static let limit = 8
+
+    func cachedHasMemberNames(chatID: String?, version: UInt64) -> Bool? {
+        guard let cached = entries[chatID ?? ""], cached.version == version else { return nil }
+        return cached.hasMemberNames
+    }
+
+    func resolve(chatID: String?, entries items: [ChatEntry], version: UInt64, busy: Bool,
+                 live: Set<String>) -> (segments: [ChatTranscriptSegment<ChatEntry>], hasMemberNames: Bool) {
+        let key = chatID ?? ""
+        if let cached = entries[key], cached.version == version, cached.busy == busy, cached.live == live {
+            if let index = order.firstIndex(of: key), index != order.count - 1 {
+                order.remove(at: index); order.append(key)
+            }
+            return (cached.segments, cached.hasMemberNames)
+        }
+        let segments = ChatTranscriptSegment<ChatEntry>.outline(items, open: busy) { live.contains($0.id) }
+        let hasMemberNames = items.contains { $0.memberName?.isEmpty == false }
+        if !key.isEmpty {
+            entries[key] = Entry(version: version, busy: busy, live: live, segments: segments, hasMemberNames: hasMemberNames)
+            order.removeAll { $0 == key }
+            order.append(key)
+            while order.count > Self.limit {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+        }
+        return (segments, hasMemberNames)
+    }
+}
+
+@MainActor
 struct ChatTranscript: View {
     @ObservedObject var model: ChatModel
     @State private var searching = false
@@ -119,6 +161,7 @@ struct ChatTranscript: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chatTextStyle) private var textStyle
     @StateObject private var follow = ChatTranscriptFollow()
+    @StateObject private var outlineCache = ChatTranscriptOutlineCache()
     /// The run of the outline the eager stack holds: the latest page while
     /// following, held still while the reader reads history and grown as they
     /// near either end of it, or around a row they jumped to, so the stack
@@ -212,12 +255,15 @@ struct ChatTranscript: View {
     /// close-out waits; it appears once the turn ends.
     private func outline(_ liveEntryIDs: Set<String>? = nil) -> [ChatTranscriptSegment<ChatEntry>] {
         let live = liveEntryIDs ?? model.streamingEntryIDs()
-        return ChatTranscriptSegment<ChatEntry>.outline(model.entries, open: model.busy) { live.contains($0.id) }
+        return outlineCache.resolve(chatID: model.stateChatID, entries: model.entries,
+                                    version: model.transcriptVersion, busy: model.busy, live: live).segments
     }
 
     private func content() -> some View {
         let liveEntryIDs = model.streamingEntryIDs()
-        let segments = outline(liveEntryIDs)
+        let resolved = outlineCache.resolve(chatID: model.stateChatID, entries: model.entries,
+                                            version: model.transcriptVersion, busy: model.busy, live: liveEntryIDs)
+        let segments = resolved.segments
         // Streaming belongs to a member's current section, which can sit
         // above sections opened by peers. Do not assume the bottom row is live.
         var liveSpeakers: Set<String> = []
@@ -326,7 +372,10 @@ struct ChatTranscript: View {
     /// with it: while a Team is on, and over turns a Team took before it went
     /// off. A solo chat's bubble is only the message.
     private var labelsUser: Bool {
-        model.team?.enabled == true || model.entries.contains { $0.memberName?.isEmpty == false }
+        if let cached = outlineCache.cachedHasMemberNames(chatID: model.stateChatID, version: model.transcriptVersion) {
+            return model.team?.enabled == true || cached
+        }
+        return model.team?.enabled == true || model.entries.contains { $0.memberName?.isEmpty == false }
     }
 
     /// Wide between speakers, tight inside one speaker's block.

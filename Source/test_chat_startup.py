@@ -97,6 +97,34 @@ class ChatStartupTests(unittest.TestCase):
         self.assertEqual(service.chat["status"], "interrupted")
         self.assertEqual(service.chat["id"], older["id"])
 
+    def test_lazy_messages_and_stat_validated_cache_preserve_roundtrip(self):
+        chat = self.save("c", updated=3)
+        chat["entries"] = [entry("user", "Hello"), entry("assistant", "World")]
+        chat["messages"] = [{"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+                            {"role": "assistant", "content": [{"type": "text", "text": "World"}]}]
+        chat["archives"] = [{"route": "ollama/old", "messages": [{"role": "user", "content": [{"type": "text", "text": "Old"}]}]}]
+        self.store.save(chat)
+        loaded = self.store.load(chat["id"])
+        # Display selection reads entries without decoding provider messages or archives.
+        self.assertIsNotNone(loaded._raw_messages)
+        self.assertIsNotNone(loaded._raw_archives)
+        self.assertEqual([e["text"] for e in loaded["entries"]], ["Hello", "World"])
+        # Saving an unmaterialized chat (e.g. rename) keeps raw provider messages/archives intact.
+        loaded["title"] = "Renamed"
+        self.store.save(loaded)
+        reloaded = self.store.load(chat["id"])
+        self.assertEqual(reloaded["title"], "Renamed")
+        token = reloaded["_transcriptToken"]
+        # Warm cache hit returns independent entry dicts and the same transcript token.
+        warm = self.store.load(chat["id"])
+        self.assertEqual(warm["_transcriptToken"], token)
+        warm["entries"][0]["text"] = "Mutated in memory"
+        again = self.store.load(chat["id"])
+        self.assertEqual(again["entries"][0]["text"], "Hello")
+        # Accessing messages/archives materializes them transparently.
+        self.assertEqual(len(again["messages"]), 2)
+        self.assertEqual(again["archives"][0]["route"], "ollama/old")
+
 
 if __name__ == "__main__":
     unittest.main()

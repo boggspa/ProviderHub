@@ -151,6 +151,7 @@ struct ChatGitStatus: Decodable {
 /// contains no provider credentials; the existing authenticated gateway owns them.
 private struct ChatSessionState {
     var entries: [ChatEntry] = []
+    var transcriptToken: String?
     var transcriptVersion: UInt64 = 0
     var draft = ""
     var attachments: [ChatAttachment] = []
@@ -220,6 +221,7 @@ private final class ChatSessionStorage {
     var sessions: [String: ChatSessionState] = [:]
     var unselected = ChatSessionState()
     var sideRequests: [String: String] = [:]
+    var cachedTranscriptOrder: [String] = []
 }
 
 /// A request to show one transcript row, from the activity strip; the token
@@ -282,7 +284,7 @@ final class ChatModel: ObservableObject {
             if let selectedID { markRead(selectedID) }
         }
     }
-    private var pendingSelection: String?
+    @Published private(set) var pendingSelection: String?
     private var pendingSelectionRequest: String?
     private var paneFocusManaged = false
     private var focusedViewChatID: String?
@@ -339,6 +341,7 @@ final class ChatModel: ObservableObject {
     var rootModel: ChatModel { paneOwner ?? self }
     private var paneModels: [String: ChatModel] = [:]
     private var observedChats: Set<String> = []
+    private var desktopSubscribed: Set<String> = []
     private var sessions: [String: ChatSessionState] {
         get { storage.sessions } set { storage.sessions = newValue }
     }
@@ -509,11 +512,62 @@ final class ChatModel: ObservableObject {
     func observe(chats: Set<String>) {
         if let paneOwner { paneOwner.observe(chats: chats); return }
         let valid = chats.intersection(Set(self.chats.map(\.id)))
-        guard valid != observedChats else { return }
+        let hadObserved = observedChats
         observedChats = valid
-        if connected { write(["command": "subscribe", "client": "desktop", "chats": valid.sorted()]) }
+        let needed = (valid.count == 1 && valid.first == selectedID) ? Set<String>() : valid
+        if needed != desktopSubscribed {
+            desktopSubscribed = needed
+            if connected {
+                var alreadyLoaded = hadObserved.intersection(needed)
+                if let selectedID, needed.contains(selectedID), !(sessions[selectedID]?.entries.isEmpty ?? true) {
+                    alreadyLoaded.insert(selectedID)
+                }
+                var command: [String: Any] = ["command": "subscribe", "client": "desktop", "chats": needed.sorted()]
+                if !alreadyLoaded.isEmpty { command["known"] = alreadyLoaded.sorted() }
+                write(command)
+            }
+        }
         for id in Array(paneModels.keys) where !valid.contains(id) { paneModels[id] = nil }
-        for id in Array(sessions.keys) where !valid.contains(id) && id != selectedID { sessions[id]?.entries = [] }
+        trimTranscriptCache()
+    }
+
+    private static let transcriptCacheCountLimit = 8
+    private static let transcriptCacheUTF8Limit = 48 * 1024 * 1024
+
+    private func noteTranscriptAccess(_ id: String) {
+        storage.cachedTranscriptOrder.removeAll { $0 == id }
+        storage.cachedTranscriptOrder.append(id)
+    }
+
+    private func trimTranscriptCache() {
+        let owner = paneOwner ?? self
+        let pinned = owner.observedChats.union(owner.selectedID.map { [$0] } ?? [])
+        for id in Array(sessions.keys) where !pinned.contains(id) {
+            if sessions[id]?.transcriptToken == nil || isActive(id) {
+                sessions[id]?.entries = []
+                sessions[id]?.transcriptToken = nil
+            }
+        }
+        storage.cachedTranscriptOrder.removeAll { sessions[$0]?.entries.isEmpty ?? true }
+        func utf8Cost(_ id: String) -> Int {
+            var total = 0
+            for row in sessions[id]?.entries ?? [] {
+                total += row.text.utf8.count
+                total += row.detail?.utf8.count ?? 0
+                total += row.summary?.utf8.count ?? 0
+                total += 128
+            }
+            return total
+        }
+        var unpinnedKept = storage.cachedTranscriptOrder.filter { !pinned.contains($0) }
+        var unpinnedBytes = unpinnedKept.reduce(0) { $0 + utf8Cost($1) }
+        while unpinnedKept.count > Self.transcriptCacheCountLimit || (unpinnedKept.count > 1 && unpinnedBytes > Self.transcriptCacheUTF8Limit) {
+            let victim = unpinnedKept.removeFirst()
+            unpinnedBytes = max(0, unpinnedBytes - utf8Cost(victim))
+            sessions[victim]?.entries = []
+            sessions[victim]?.transcriptToken = nil
+            storage.cachedTranscriptOrder.removeAll { $0 == victim }
+        }
     }
 
     func isObserved(_ chat: String?) -> Bool {
@@ -733,7 +787,11 @@ final class ChatModel: ObservableObject {
         pendingSelection = id
         let request = UUID().uuidString
         pendingSelectionRequest = request
-        if !write(["command": "select", "id": id, "chat": id, "request": request]) {
+        var command: [String: Any] = ["command": "select", "id": id, "chat": id, "request": request]
+        if let cached = sessions[id], !cached.entries.isEmpty, let token = cached.transcriptToken {
+            command["knownTranscript"] = token
+        }
+        if !write(command) {
             pendingSelection = nil; pendingSelectionRequest = nil
         }
     }
@@ -1022,11 +1080,13 @@ final class ChatModel: ObservableObject {
         // The remote listener ran inside the worker that just went away.
         remoteStatus = [:]
         pendingSelection = nil; pendingSelectionRequest = nil
+        desktopSubscribed = []
         for task in nativeTasks.values { task.cancel() }
         nativeTasks.removeAll()
         for id in Array(sessions.keys) {
             withChat(id) {
                 let orphaned = runningProcessCount > 0
+                storage.sessions[id]?.transcriptToken = nil
                 restorePendingSend(); restorePendingSchedule(); setBusy(false); approval = nil
                 resetInspector(clearSessions: true); notice = message
                 // Only an orderly worker shutdown is known to end them.
@@ -1084,7 +1144,15 @@ final class ChatModel: ObservableObject {
                 // worker start asks once.
                 write(["command": "tasks_subscribe"])
                 write(["command": "preferences", "webSearch": webSearchEnabled])
-                if !observedChats.isEmpty { write(["command": "subscribe", "client": "desktop", "chats": observedChats.sorted()]) }
+                let needed = (observedChats.count == 1 && observedChats.first == selectedID) ? Set<String>() : observedChats
+                desktopSubscribed = needed
+                if !needed.isEmpty {
+                    var command: [String: Any] = ["command": "subscribe", "client": "desktop", "chats": needed.sorted()]
+                    if let selectedID, needed.contains(selectedID), !(sessions[selectedID]?.entries.isEmpty ?? true) {
+                        command["known"] = [selectedID]
+                    }
+                    write(command)
+                }
                 autoStartRemoteIfConfigured()
             case "tasks_board", "tasks_archive":
                 // Board events carry no `chat` key: Code keeps membership and
@@ -1151,12 +1219,8 @@ final class ChatModel: ObservableObject {
                 let id = event["id"] as? String
                 if let pendingSelection, id != pendingSelection { return }
                 pendingSelection = nil; pendingSelectionRequest = nil
-                if id != selectedID {
-                    // Keep control state and drafts; only the visible transcript
-                    // needs a Swift cache. Selection snapshots rebuild it.
-                    if let selectedID, !observedChats.contains(selectedID) { sessions[selectedID]?.entries = [] }
-                }
                 selectedID = id; applySnapshot(event)
+                trimTranscriptCache()
                 if let pending = pendingSearchJump, pending.chat == id {
                     pendingSearchJump = nil
                     let pane = paneModel(for: pending.chat)
@@ -1174,12 +1238,28 @@ final class ChatModel: ObservableObject {
     }
 
     private func applySnapshot(_ event: [String: Any]) {
-        entries = (try? payload([ChatEntry].self, "entries")) ?? []
+        let unchanged = event["entriesUnchanged"] as? Bool == true
+        let incomingToken = event["transcriptToken"] as? String
+        if unchanged, let incomingToken, let id = stateChatID,
+           sessions[id]?.transcriptToken == incomingToken, !(sessions[id]?.entries.isEmpty ?? true) {
+            // Cached entries already match the worker's current transcript.
+        } else {
+            entries = (try? payload([ChatEntry].self, "entries")) ?? []
+            if let id = stateChatID { storage.sessions[id]?.transcriptToken = incomingToken }
+        }
+        if let id = stateChatID, !(sessions[id]?.entries.isEmpty ?? true) { noteTranscriptAccess(id) }
         tokenUsage = event["usage"] as? Int; contextLimit = selectedRoute?.context
         if let current = event["busy"] as? Bool { setBusy(current) }
         if let current = event["interrupting"] as? Bool { interrupting = current }
         if let current = event["status"] as? String { status = current }
-        if event.keys.contains("approval") { approval = decodeApproval(event["approval"]) }
+        if event.keys.contains("approval") {
+            if var decoded = preparedFields["approval"] as? ChatApproval {
+                decoded.chat = stateChatID
+                approval = decoded
+            } else {
+                approval = decodeApproval(event["approval"])
+            }
+        }
         if !busy || interrupting { approval = nil }
         if let pendingSend, entries.contains(where: { $0.kind == "user" && $0.clientRequest == pendingSend.request }) { self.pendingSend = nil }
     }
@@ -1196,11 +1276,16 @@ final class ChatModel: ObservableObject {
             } else if ["assistant", "error"].contains(entry.kind), !entry.text.isEmpty, let stateChatID {
                 storage.sessions[stateChatID, default: ChatSessionState()].lastLine = ChatAttention.line(String(entry.text.prefix(600)))
             }
-            guard isObserved(stateChatID) else { return }
+            if let id = stateChatID { storage.sessions[id]?.transcriptToken = nil }
+            guard isObserved(stateChatID) else {
+                if let id = stateChatID { storage.sessions[id]?.entries = [] }
+                return
+            }
             if let index = entries.firstIndex(where: { $0.id == entry.id }) { entries[index] = entry } else { entries.append(entry) }
         case "delta":
             guard isObserved(stateChatID), let id = event["id"] as? String,
                   let index = entries.firstIndex(where: { $0.id == id }) else { return }
+            if let chatID = stateChatID { storage.sessions[chatID]?.transcriptToken = nil }
             entries[index].text = streamedText(entries[index].text, event: event, baseOffset: entries[index].textOffset ?? 0)
         case "approval":
             let previous = approval?.id
@@ -1209,6 +1294,10 @@ final class ChatModel: ObservableObject {
         case "state":
             let wasBusy = busy, previous = approval?.id
             setBusy(event["busy"] as? Bool ?? false); status = event["status"] as? String ?? "Ready"
+            if busy, !isObserved(stateChatID), let id = stateChatID {
+                storage.sessions[id]?.transcriptToken = nil
+                storage.sessions[id]?.entries = []
+            }
             interrupting = event["interrupting"] as? Bool ?? (busy && interrupting)
             tokenUsage = event["usage"] as? Int ?? tokenUsage
             if event.keys.contains("approval") { approval = decodeApproval(event["approval"]) }
@@ -1278,11 +1367,70 @@ final class ChatModel: ObservableObject {
 
 /// A complete wire event with its expensive fields already decoded.
 struct ChatParsedEvent {
+    private static let selectedTag = Data("\"selected\"".utf8)
+    private static let snapshotTag = Data("\"snapshot\"".utf8)
+
+    private struct SnapshotEnvelope: Decodable {
+        let event: String
+        let id: String?
+        let chat: String?
+        let entries: [ChatEntry]?
+        let entriesUnchanged: Bool?
+        let transcriptToken: String?
+        let usage: Int?
+        let busy: Bool?
+        let interrupting: Bool?
+        let status: String?
+        let hasApproval: Bool
+        let approval: ChatApproval?
+
+        private enum CodingKeys: String, CodingKey {
+            case event, id, chat, entries, entriesUnchanged, transcriptToken, usage, busy, interrupting, status, approval
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            event = try c.decode(String.self, forKey: .event)
+            guard event == "selected" || event == "snapshot" else {
+                throw DecodingError.dataCorruptedError(forKey: .event, in: c, debugDescription: "Not a snapshot")
+            }
+            id = try? c.decodeIfPresent(String.self, forKey: .id)
+            chat = try? c.decodeIfPresent(String.self, forKey: .chat)
+            entries = try? c.decodeIfPresent([ChatEntry].self, forKey: .entries)
+            entriesUnchanged = try? c.decodeIfPresent(Bool.self, forKey: .entriesUnchanged)
+            transcriptToken = try? c.decodeIfPresent(String.self, forKey: .transcriptToken)
+            usage = try? c.decodeIfPresent(Int.self, forKey: .usage)
+            busy = try? c.decodeIfPresent(Bool.self, forKey: .busy)
+            interrupting = try? c.decodeIfPresent(Bool.self, forKey: .interrupting)
+            status = try? c.decodeIfPresent(String.self, forKey: .status)
+            hasApproval = c.contains(.approval)
+            approval = try? c.decodeIfPresent(ChatApproval.self, forKey: .approval)
+        }
+    }
+
     let line: Data
     let event: [String: Any]
     var fields: [String: Any] = [:]
 
     init?(line: Data) {
+        if line.range(of: Self.selectedTag) != nil || line.range(of: Self.snapshotTag) != nil,
+           let snapshot = try? JSONDecoder().decode(SnapshotEnvelope.self, from: line) {
+            var meta: [String: Any] = ["event": snapshot.event]
+            if let id = snapshot.id { meta["id"] = id }
+            if let chat = snapshot.chat { meta["chat"] = chat }
+            if let unchanged = snapshot.entriesUnchanged { meta["entriesUnchanged"] = unchanged }
+            if let token = snapshot.transcriptToken { meta["transcriptToken"] = token }
+            if let usage = snapshot.usage { meta["usage"] = usage }
+            if let busy = snapshot.busy { meta["busy"] = busy }
+            if let interrupting = snapshot.interrupting { meta["interrupting"] = interrupting }
+            if let status = snapshot.status { meta["status"] = status }
+            if snapshot.hasApproval { meta["approval"] = NSNull() }
+            self.line = Data()
+            self.event = meta
+            self.fields["entries"] = snapshot.entries ?? []
+            if let approval = snapshot.approval { self.fields["approval"] = approval }
+            return
+        }
         guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
         self.line = line; self.event = event
         func field<T: Decodable>(_ type: T.Type, _ key: String) -> T? {
@@ -1335,9 +1483,10 @@ final class ChatEventReader {
     private var framer = ChatLineFramer()
     func consume(_ data: Data, apply: @escaping @MainActor (ChatParsedEvent) -> Void) {
         queue.async {
-            for line in self.framer.lines(appending: data) {
-                guard let parsed = ChatParsedEvent(line: line) else { continue }
-                DispatchQueue.main.async { apply(parsed) }
+            let batch = self.framer.lines(appending: data).compactMap(ChatParsedEvent.init(line:))
+            guard !batch.isEmpty else { return }
+            DispatchQueue.main.async {
+                for parsed in batch { apply(parsed) }
             }
         }
     }

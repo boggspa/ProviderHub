@@ -12,6 +12,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+import uuid
 
 from chat_runtime import ChatService, GatewayClient
 from chat_processes import ProcessRegistry
@@ -239,6 +240,10 @@ class ChatHost:
         self._emit(event)
         if self.dispatch_event is None or self.remote is None or self.remote.listener is None or event.get("event") == "remote":
             return
+        if event.get("entriesUnchanged") and event.get("chat") in self.sessions:
+            service = self.sessions[event["chat"]]
+            event = {k: v for k, v in event.items() if k != "entriesUnchanged"}
+            event["entries"] = copy.deepcopy(service.chat["entries"])
         # A refresh runs on the serial owner and updates the bridge views before
         # sending their snapshots. Other producer threads still queue normally.
         if self._remote_refresh_thread == threading.get_ident():
@@ -528,6 +533,8 @@ class ChatHost:
                 event = {**event, "chat": identifier, **(self.state(service) if service.chat else {})}
                 if identifier != self.view_id: event = {**event, "event": "snapshot"}
             elif identifier is not None:
+                if kind in {"entry", "delta"} and service.chat:
+                    service.chat["_transcriptToken"] = uuid.uuid4().hex
                 event = {**event, "chat": identifier}
                 if identifier != self.view_id and identifier not in self.watched_chats():
                     if kind in {"delta", "agent_delta", "side_delta"}: return
@@ -786,18 +793,25 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         if handled: return result
         if action == "subscribe":
             client, identifiers = command.get("client", "desktop"), command.get("chats")
+            known = command.get("known", [])
             if (not isinstance(client, str) or not client or len(client) > 128 or
                     not isinstance(identifiers, list) or len(identifiers) > 256 or
-                    any(not isinstance(item, str) or item not in self.headers for item in identifiers)):
+                    any(not isinstance(item, str) or item not in self.headers for item in identifiers) or
+                    not isinstance(known, list) or len(known) > 256 or any(not isinstance(item, str) for item in known)):
                 raise ValueError("Invalid chat subscription.")
             watched = set(identifiers)
+            skip = set(known) & watched
             self.subscriptions[client] = watched
-            for identifier in sorted(watched):
+            for identifier in sorted(skip):
+                self.session(identifier)
+            for identifier in sorted(watched - skip):
                 service = self.session(identifier)
                 with service._mutex:
+                    token = service.chat.get("_transcriptToken") or service.chat.setdefault("_transcriptToken", uuid.uuid4().hex)
                     with self._output:
                         self.emit({"event": "snapshot", "chat": identifier, "id": identifier,
-                                   "entries": copy.deepcopy(service.chat["entries"]), "usage": service.chat.get("usage"),
+                                   "entries": copy.deepcopy(service.chat["entries"]), "transcriptToken": token,
+                                   "usage": service.chat.get("usage"),
                                    **self.state(service)})
                     # The snapshot is this chat's only transcript copy; its
                     # helper, Side Chat and Team state follow for the inspector,
@@ -909,12 +923,13 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             return
         if action == "select":
             identifier = command["id"]
+            known_transcript = command.get("knownTranscript")
             service = self.session(identifier)
-            self.workspaces.remember(service.chat["workspace"], require_available=False)
             with service._mutex:
                 with self._output: self.view_id = identifier
-                service.publish()
+                service.publish(known_transcript=known_transcript if isinstance(known_transcript, str) else None)
                 chat_schedule.publish(service)
+            self.workspaces.remember(service.chat["workspace"], require_available=False)
             self.prune()
             return
         if action == "create" or action == "configure" and not (command.get("chat") or command.get("id") or self.view_id):
