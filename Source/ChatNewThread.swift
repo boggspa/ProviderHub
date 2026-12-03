@@ -53,39 +53,20 @@ struct ChatNewThreadWelcome: View {
         let workspace = model.newThreadWorkspace
         let route = model.selectedRoute ?? model.models.first
         VStack(spacing: 10) {
-            Menu {
-                Button("Choose Folder…") { model.chooseFolder() }
-                if !model.recentFolders.isEmpty {
-                    Divider()
-                    ForEach(model.recentFolders, id: \.self) { folder in
-                        Button { model.setFolder(folder) } label: {
-                            if folder == workspace { Label(chatNewThreadShortPath(folder), systemImage: "checkmark") }
-                            else { Text(chatNewThreadShortPath(folder)) }
-                        }
+            TimelineView(.everyMinute) { context in
+                let greeting = Self.greeting(at: context.date)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        Text(greeting).font(.system(size: 20, weight: .medium)).fixedSize()
+                        workspacePicker(workspace, size: 23).fixedSize()
+                    }
+                    HStack(spacing: 2) {
+                        Text(greeting).font(.system(size: 13, weight: .medium)).lineLimit(1).fixedSize()
+                        workspacePicker(workspace, size: 17)
                     }
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(workspaceName(workspace))
-                        .font(.system(size: 26, weight: .semibold))
-                        .foregroundStyle(hovering ? Semantic.ink : Semantic.secondaryInk)
-                        .lineLimit(1).truncationMode(.middle)
-                    Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Semantic.secondaryInk.opacity(hovering ? 0.9 : 0.5))
-                }
-                .contentShape(Rectangle())
-                .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
-                    .fill(hovering ? Semantic.raisedSurface : .clear))
-                .onHover { hovering = $0 }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+                .foregroundStyle(Semantic.ink)
             }
-            // Plain, so the name keeps its weight and colour, as the header's
-            // folder menu does.
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-            .disabled(!model.connected || model.busy || model.branchBusy)
-            .accessibilityLabel("Working folder: " + workspaceName(workspace))
-            .help(chatNewThreadShortPath(workspace) + " — choose the folder tools work in")
             if let route {
                 HStack(spacing: 7) {
                     // A Team shows a mark for each member's provider; a solo
@@ -104,6 +85,51 @@ struct ChatNewThreadWelcome: View {
         }
         .padding(.horizontal, 20).padding(.bottom, 18)
         .frame(maxWidth: 560)
+    }
+
+    static func greeting(at date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
+        switch calendar.component(.hour, from: date) {
+        case 5..<12: "Good morning. Let’s work in"
+        case 12..<17: "Good afternoon. Let’s work in"
+        case 17..<22: "Good evening. Let’s work in"
+        default: "Working late? Let’s work in"
+        }
+    }
+
+    private func workspacePicker(_ workspace: String, size: CGFloat) -> some View {
+        Menu {
+            Button("Choose Folder…") { model.chooseFolder() }
+            if !model.recentFolders.isEmpty {
+                Divider()
+                ForEach(model.recentFolders, id: \.self) { folder in
+                    Button { model.setFolder(folder) } label: {
+                        if folder == workspace { Label(chatNewThreadShortPath(folder), systemImage: "checkmark") }
+                        else { Text(chatNewThreadShortPath(folder)) }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(workspaceName(workspace))
+                    .font(.system(size: size, weight: .semibold))
+                    .foregroundStyle(hovering ? Semantic.secondaryInk : Semantic.ink)
+                    .lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Semantic.secondaryInk.opacity(hovering ? 0.9 : 0.5))
+            }
+            .contentShape(Rectangle())
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                .fill(hovering ? Semantic.raisedSurface : .clear))
+            .onHover { hovering = $0 }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+        }
+        // Plain, so the name keeps its weight and colour, as the header's
+        // folder menu does.
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .disabled(!model.connected || model.busy || model.branchBusy)
+        .accessibilityLabel("Working folder: " + workspaceName(workspace))
+        .help(chatNewThreadShortPath(workspace) + " — choose the folder tools work in")
     }
 
     private func workspaceName(_ path: String) -> String {
@@ -148,6 +174,12 @@ enum ChatUsageElement: String, CaseIterable, Identifiable {
     case chartQuarter = "chartQuarter"
 
     var id: String { rawValue }
+    var periodDays: Int {
+        switch self {
+        case .heatmapYear, .chartYear: 365
+        case .heatmapQuarter, .chartQuarter: 90
+        }
+    }
     var title: String {
         switch self {
         case .heatmapYear: "365 day usage heatmap"
@@ -250,6 +282,7 @@ struct ChatUsageSeries: Equatable {
     var startsAt: Date?
     var peak: Double { values.max() ?? 0 }
     var total: Double { values.reduce(0, +) }
+    var periodReadout: String { "\(chatUsageCount(total)) \(element.periodDays)D" }
     /// The tiles or bars that carry any usage, for the figure's header.
     var activeDays: Int { values.reduce(0) { $0 + ($1 > 0 ? 1 : 0) } }
 
@@ -325,11 +358,15 @@ struct ChatUsageStrip: View {
         // reading column beneath it, with its heading and chips above.
         ViewThatFits(in: .vertical) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    title
-                    Spacer(minLength: 8)
-                    totals(series)
-                    stepButtons
+                ViewThatFits(in: .horizontal) {
+                    usageHeader(element.title, series: series)
+                    usageHeader(element.shortTitle, series: series)
+                    HStack(spacing: 6) {
+                        usageTitle(element.title)
+                        Spacer(minLength: 4)
+                        periodTotal(series)
+                        stepButtons
+                    }
                 }
                 HStack(spacing: 6) {
                     ForEach(series.providers.prefix(6)) { slice in
@@ -349,8 +386,9 @@ struct ChatUsageStrip: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    title
+                    usageTitle(element.title)
                     Spacer(minLength: 4)
+                    periodTotal(series)
                     Menu {
                         Button("All providers") { filter = .all }
                         ForEach(series.providers) { slice in
@@ -381,20 +419,36 @@ struct ChatUsageStrip: View {
         .accessibilityLabel("Model usage: " + element.title)
     }
 
-    private var title: some View {
-        Text(element.title).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink).lineLimit(1)
+    private func usageTitle(_ text: String) -> some View {
+        Text(text).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink).lineLimit(1)
     }
 
-    /// The tokens of the last day, week and month, as Limit Counter heads
-    /// its activity.
+    private func usageHeader(_ title: String, series: ChatUsageSeries) -> some View {
+        HStack(spacing: 8) {
+            usageTitle(title).fixedSize()
+            Spacer(minLength: 8)
+            totals(series).fixedSize()
+            stepButtons
+        }
+    }
+
+    /// The active figure’s total and the shorter windows, filtered together.
     private func totals(_ series: ChatUsageSeries) -> some View {
         HStack(spacing: 10) {
-            Text(chatUsageCount(series.today) + " today").foregroundStyle(Semantic.ink)
+            Text(chatUsageCount(series.today) + " today")
             Text(chatUsageCount(series.week) + " 7D")
             Text(chatUsageCount(series.month) + " 30D")
+            periodTotal(series)
         }
         .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
         .accessibilityElement(children: .combine)
+    }
+
+    private func periodTotal(_ series: ChatUsageSeries) -> some View {
+        Text(series.periodReadout)
+            .font(HubTheme.Typography.detail).foregroundStyle(Semantic.ink)
+            .lineLimit(1).fixedSize()
+            .accessibilityLabel("\(chatUsageCount(series.total)) tokens over \(series.element.periodDays) days")
     }
 
     private var stepButtons: some View {

@@ -80,8 +80,9 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
 @MainActor func snapshot(now: Date) -> HubModelUsageSnapshot {
     // One Codex request every day for the last 365 days, and a Claude request
     // only in the last hour: enough to tell the two apart in every element.
-    // Requests sit at local noon so one day's bucket can never straddle two.
-    let calendar = Calendar(identifier: .gregorian)
+    // Requests sit at UTC noon to match the chart buckets.
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
     let noon = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: now)!
     var points: [HubModelUsagePoint] = []
     for offset in 0..<365 {
@@ -103,7 +104,7 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         func settle(_ seconds: Double = 0.1) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
-        let now = Date()
+        let now = ISO8601DateFormatter().date(from: "2026-12-03T14:30:00Z")!
         let snapshot = snapshot(now: now)
 
         // A thread is fresh until something of it exists.
@@ -124,6 +125,21 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         check(!model.isNewThread, "no chat open read as a new thread")
         model.selectedID = "chat"; model.recentFolders = []
         check(model.newThreadWorkspace == NSHomeDirectory(), "without a folder the home directory was not used")
+
+        // The greeting follows the calendar's local time, including the overnight shift.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let midnight = calendar.startOfDay(for: now)
+        let greetings = [(0, "Working late?"), (5, "Good morning."), (11, "Good morning."),
+                         (12, "Good afternoon."), (17, "Good evening."), (22, "Working late?")]
+        for (hour, prefix) in greetings {
+            let date = midnight.addingTimeInterval(Double(hour) * 3600)
+            check(ChatNewThreadWelcome.greeting(at: date, calendar: calendar) == prefix + " Let’s work in",
+                  "wrong workspace greeting for hour \(hour)")
+        }
+        calendar.timeZone = TimeZone(secondsFromGMT: -8 * 3600)!
+        check(ChatNewThreadWelcome.greeting(at: midnight.addingTimeInterval(16 * 3600), calendar: calendar).hasPrefix("Good morning"),
+              "the greeting used a UTC hour in place of the local hour")
 
         // Each element draws the buckets it promises.
         let codexDay: Double = 1_500, claudeOnce: Double = 9_000
@@ -152,6 +168,11 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         check(weeks.stacks.count == weeks.values.count, "a chart without a provider split for every bar")
         let days = ChatUsageSeries.make(.chartQuarter, snapshot: snapshot, filter: .all, now: now)
         check(days.values.count == 90, "the 90 day chart drew \(days.values.count) bars, not 90")
+        check(weeks.total == yearTotal && days.total == quarterTotal, "bar totals differ from the corresponding heatmaps")
+        check(weeks.periodReadout == year.periodReadout && year.periodReadout == "\(chatUsageCount(yearTotal)) 365D",
+              "the year modes did not show the 365-day total")
+        check(days.periodReadout == quarter.periodReadout && quarter.periodReadout == "\(chatUsageCount(quarterTotal)) 90D",
+              "the quarter modes did not show the 90-day total")
 
         // A provider chip narrows every figure to that provider.
         let codex = ChatUsageSeries.make(.heatmapYear, snapshot: snapshot, filter: .provider("codex"), now: now)
@@ -160,6 +181,7 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         check(codex.stacks.allSatisfy { $0.map(\.provider) == ["codex"] }, "the filter left another provider in a bar")
         let claude = ChatUsageSeries.make(.heatmapYear, snapshot: snapshot, filter: .provider("claude"), now: now)
         check(claude.values.reduce(0, +) == claudeOnce, "the Claude filter did not hold Claude's request alone")
+        check(claude.periodReadout == "9.0K 365D", "the full-period total ignored the provider filter")
 
         // The header's windows are the last day, week and month of the same figure.
         // A window of n days holds n Codex requests at most; near a UTC day
