@@ -10,8 +10,11 @@ from collections.abc import Mapping
 import copy
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
+import threading
 
 
 BRANDING_PATH = Path(__file__).with_name("provider_branding.json")
@@ -35,6 +38,9 @@ RULE_KEYS = {
     "runtimeProvider", "id", "providerLabel", "providerClass", "needles",
     "fallbackModelLabel",
 }
+
+_CACHE_LOCK = threading.Lock()
+_BRANDING_CACHE: dict[str, tuple[tuple[int, int, int, int], dict, dict[str, tuple[dict, ...]], dict[str, str]]] = {}
 
 
 class BrandingError(ValueError):
@@ -273,27 +279,55 @@ def _validate_catalogue(value) -> dict:
     }
 
 
-def load_branding(path: Path | None = None) -> dict:
-    """Load and strictly validate the portable branding catalogue."""
+def _build_cache_indexes(catalog: dict) -> tuple[dict[str, tuple[dict, ...]], dict[str, str]]:
+    grouped: dict[str, list[dict]] = {}
+    for rule in catalog["modelBrandOverrides"]:
+        grouped.setdefault(rule["runtimeProvider"], []).append(rule)
+    rules_by_runtime = {runtime: tuple(rules) for runtime, rules in grouped.items()}
+    accents = dict(catalog["accents"])
+    for alias in catalog["accentAliases"]:
+        accents[alias] = _accent(catalog, alias)
+    return rules_by_runtime, accents
+
+
+def _load_branding_entry(path: Path | None = None) -> tuple[dict, dict[str, tuple[dict, ...]], dict[str, str]]:
+    """Load, validate, and cache a branding catalogue keyed by lstat identity."""
     source = path or BRANDING_PATH
-    if source.is_symlink():
+    try:
+        info = os.lstat(source)
+    except OSError as exc:
+        raise BrandingError(f"Cannot read {source.name}.") from exc
+    if stat.S_ISLNK(info.st_mode):
         raise BrandingError("Refusing to load a branding catalogue symlink.")
+    stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    cache_key = os.fspath(source)
+    with _CACHE_LOCK:
+        cached = _BRANDING_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1], cached[2], cached[3]
     try:
         value = json.loads(source.read_text())
     except (OSError, ValueError) as exc:
         raise BrandingError(f"Cannot read {source.name}.") from exc
-    return _validate_catalogue(value)
+    catalog = _validate_catalogue(value)
+    rules_by_runtime, accent_map = _build_cache_indexes(catalog)
+    with _CACHE_LOCK:
+        if len(_BRANDING_CACHE) >= 32:
+            _BRANDING_CACHE.clear()
+        _BRANDING_CACHE[cache_key] = (stamp, catalog, rules_by_runtime, accent_map)
+    return catalog, rules_by_runtime, accent_map
 
 
-def validate_overrides(value, catalogue: Mapping | None = None) -> dict:
-    """Validate persisted sparse overrides keyed by the real runtime provider.
+def load_branding(path: Path | None = None) -> dict:
+    """Load and strictly validate the portable branding catalogue."""
+    catalog, _, _ = _load_branding_entry(path)
+    return copy.deepcopy(catalog)
 
-    The absence of a ``runtimeProvider`` field is deliberate.  A display
-    override cannot redirect inference, credentials, quota attribution, or
-    billing to a different provider.
-    """
-    catalog = _validate_catalogue(catalogue) if catalogue is not None else load_branding()
+
+def _validate_overrides_with_catalog(value, catalog: Mapping) -> dict:
     if value is None:
+        return {}
+    if isinstance(value, Mapping) and not value:
         return {}
     overrides = _object(value, "branding_overrides")
     result = {}
@@ -327,6 +361,17 @@ def validate_overrides(value, catalogue: Mapping | None = None) -> dict:
     return result
 
 
+def validate_overrides(value, catalogue: Mapping | None = None) -> dict:
+    """Validate persisted sparse overrides keyed by the real runtime provider.
+
+    The absence of a ``runtimeProvider`` field is deliberate.  A display
+    override cannot redirect inference, credentials, quota attribution, or
+    billing to a different provider.
+    """
+    catalog = _validate_catalogue(catalogue) if catalogue is not None else _load_branding_entry()[0]
+    return _validate_overrides_with_catalog(value, catalog)
+
+
 def _accent(catalogue: Mapping, hue_key: str) -> str:
     resolved = _resolved_hue_key(catalogue, hue_key)
     if resolved is None:
@@ -346,7 +391,7 @@ def _derived_short_code(value: str) -> str:
 def _resolved_logo(logo: Mapping | None) -> dict | None:
     if not logo:
         return None
-    result = copy.deepcopy(dict(logo))
+    result = dict(logo)
     result["dark"] = result.get("dark", result["light"])
     return result
 
@@ -379,24 +424,33 @@ def resolve_presentation(
     matches it does the matcher consider the supplied label.  This prevents a
     stale label from moving a live model to a different visible brand.
     """
-    catalog = _validate_catalogue(catalogue) if catalogue is not None else load_branding()
+    if catalogue is None:
+        catalog, rules_by_runtime, accent_map = _load_branding_entry()
+    else:
+        catalog = _validate_catalogue(catalogue)
+        rules_by_runtime = None
+        accent_map = None
     runtime = _slug(runtime_provider.strip() if isinstance(runtime_provider, str) else runtime_provider,
                     "runtime_provider")
     model = _model_id(model_id, "model_id") if model_id not in (None, "") else ""
     supplied = _text(supplied_label, "supplied_label", 120) if supplied_label not in (None, "") else ""
-    normalized_overrides = validate_overrides(overrides, catalog)
+    normalized_overrides = _validate_overrides_with_catalog(overrides, catalog)
     user = normalized_overrides.get(runtime, {})
 
     provider = catalog["providers"].get(runtime, {})
     display_provider = provider.get("displayProvider", _display_from_slug(runtime))
-    base_hue = runtime if _resolved_hue_key(catalog, runtime) else catalog["fallbackHueKey"]
+    if accent_map is not None:
+        base_hue = runtime if runtime in accent_map else catalog["fallbackHueKey"]
+    else:
+        base_hue = runtime if _resolved_hue_key(catalog, runtime) else catalog["fallbackHueKey"]
     hue_key = provider.get("hueKey", base_hue)
     short_code = provider.get("shortCode", _derived_short_code(display_provider))
     logo = provider.get("logo")
 
     brand_rule = None
-    runtime_rules = [rule for rule in catalog["modelBrandOverrides"]
-                     if rule["runtimeProvider"] == runtime]
+    runtime_rules = (rules_by_runtime.get(runtime, ()) if rules_by_runtime is not None
+                     else [rule for rule in catalog["modelBrandOverrides"]
+                           if rule["runtimeProvider"] == runtime])
     for search_key in (model.lower(), supplied.lower()):
         if search_key:
             brand_rule = next((rule for rule in runtime_rules
@@ -426,7 +480,12 @@ def resolve_presentation(
     hue_key = user.get("hueKey", hue_key)
     short_code = user.get("shortCode", short_code)
     logo = user.get("logo", logo)
-    accent = user.get("accent", _accent(catalog, hue_key))
+    if "accent" in user:
+        accent = user["accent"]
+    elif accent_map is not None:
+        accent = accent_map.get(hue_key) or accent_map[catalog["fallbackHueKey"]]
+    else:
+        accent = _accent(catalog, hue_key)
 
     result = {
         "runtimeProvider": runtime,

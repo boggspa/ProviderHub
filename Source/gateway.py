@@ -136,6 +136,28 @@ def save_key_metadata(root: Path, provider_id: str, value: dict, *, credential_s
     return settings
 
 
+def _inventory_reusable(saved: dict, planned: dict, inventory: dict) -> bool:
+    """Return True when cached_catalogue(planned, root) is provably identical to inventory."""
+    if saved == planned:
+        return True
+    if (saved.get("providers") != planned.get("providers")
+            or saved.get("branding_overrides") != planned.get("branding_overrides")
+            or saved.get("mappings") != planned.get("mappings")):
+        return False
+    advertised = {entry["id"] for entry in inventory.get("models", ())}
+    for entry in inventory.get("models", ()):
+        advertised.update(entry.get("aliases") or ())
+
+    def selected(cfg: dict):
+        return (
+            tuple(route for route in claude_routes(cfg).values() if route in advertised),
+            tuple(route for route in (cfg.get("codex_model"), *(cfg.get("codex_catalogue") or ()))
+                  if route and route in advertised),
+        )
+
+    return selected(saved) == selected(planned)
+
+
 class Runtime:
     def __init__(self, root: Path, upstream_url=None, key=None, request_planner=None):
         self.root = root
@@ -143,9 +165,13 @@ class Runtime:
         cli_routes.TurnTiming.default_log = str(Path(root) / "cli-timing.jsonl")
         # Serve the selection the prepare step projected (launch-plan.json),
         # so the snapshot matches what activation handed the desktop app.
+        stamp = self._chat_stamp()
         saved = load_settings(root)
-        planned, _ = apply_plan(saved, cached_catalogue(saved, root), root)
-        self.settings, self.catalogue = attach_model_specs(planned, root)
+        inventory = cached_catalogue(saved, root)
+        planned, _ = apply_plan(saved, inventory, root)
+        self.settings, self.catalogue = attach_model_specs(
+            planned, root, inventory=inventory if _inventory_reusable(saved, planned, inventory) else None)
+        self._chat_projection = (stamp, self.settings)
         # Runtime snapshots model planning metadata at startup or refresh.
         # Activation checks this fingerprint after launch preparation so a
         # newly prepared selected route cannot be served by an older snapshot.
@@ -195,9 +221,12 @@ class Runtime:
 
     def refresh_routes(self, expected=None):
         """Install prepared routing for new requests; existing requests keep it."""
+        stamp = self._chat_stamp()
         saved = load_settings(self.root)
-        planned, _ = apply_plan(saved, cached_catalogue(saved, self.root), self.root)
-        settings, catalogue = attach_model_specs(planned, self.root)
+        inventory = cached_catalogue(saved, self.root)
+        planned, _ = apply_plan(saved, inventory, self.root)
+        settings, catalogue = attach_model_specs(
+            planned, self.root, inventory=inventory if _inventory_reusable(saved, planned, inventory) else None)
         fingerprint = catalogue_fingerprint(settings, self.root, model_specs=settings["_model_specs"])
         digest = catalogue_digest(settings, catalogue)
         vibe_digest = vibe_catalogue_digest(settings, catalogue)
@@ -218,6 +247,7 @@ class Runtime:
             self.antigravity_catalogue_digest = antigravity_digest
             self.credential_cache = {}
             self._credential_settings = self._cli_account_settings = None
+            self._chat_projection = (stamp, settings)
         return self.status()
 
     def resolve_route(self, requested, settings=None):
@@ -271,8 +301,10 @@ class Runtime:
                 return cached[1]
         try:
             saved = load_settings(self.root)
-            planned, _ = apply_plan(saved, cached_catalogue(saved, self.root), self.root)
-            fresh, _ = attach_model_specs(planned, self.root)
+            inventory = cached_catalogue(saved, self.root)
+            planned, _ = apply_plan(saved, inventory, self.root)
+            fresh, _ = attach_model_specs(
+                planned, self.root, inventory=inventory if _inventory_reusable(saved, planned, inventory) else None)
         except (BridgeError, OSError, ValueError):
             return cached[1] if cached is not None else self.settings
         with self.lock:
@@ -1106,9 +1138,13 @@ they exit or restart, so none of them can interrupt another's requests.
             # selection: accounts, display overrides, ticked routes and both
             # sources' route metadata. No desktop profile depends on Chat's
             # list, so a tick or a refresh reaches the picker's next ask.
+            projected = self.runtime.chat_settings()
             live = load_settings(self.runtime.root)
-            settings = {**live, "_model_specs": self.runtime.chat_settings()["_model_specs"],
-                        "_chat_source_specs": chat_source_specs(live, self.runtime.root)}
+            chat_specs = projected.get("_chat_source_specs")
+            if chat_specs is None:
+                chat_specs = chat_source_specs(live, self.runtime.root)
+            settings = {**live, "_model_specs": projected["_model_specs"],
+                        "_chat_source_specs": chat_specs}
             self.json_response(200, {"models": chat_choices(settings)})
         elif path == "/v1/agents/sessions":
             return self._handle_list_agent_sessions()
@@ -1881,11 +1917,14 @@ def main():
         sys.exit(antigravity_accent_bridge(args.app, planned, inventory, accent=not args.no_accent,
                                            log_path=root / "antigravity-accent.log", state_root=root))
     if args.command == "inspect":
-        result = inspect_state(root)
-        settings = load_settings(root)
-        result.update(CodexProfile(root).status())
-        result.update(AntigravityProfile(root).status())
-        result["codex_models"] = codex_choices(settings, cached_catalogue(settings, root))
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            codex_future = pool.submit(CodexProfile(root).status)
+            antigravity_future = pool.submit(AntigravityProfile(root).status)
+            result = inspect_state(root)
+            result.update(codex_future.result())
+            result.update(antigravity_future.result())
+        result["codex_models"] = codex_choices(result["settings"], {"models": result["catalog"]})
     elif args.command == "codex-status":
         settings = load_settings(root)
         result = {**CodexProfile(root).status(), "codex_models": codex_choices(settings, cached_catalogue(settings, root))}

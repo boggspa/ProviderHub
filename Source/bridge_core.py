@@ -490,8 +490,9 @@ def chat_source_specs(settings, root=None):
             for provider_id, sources in projected.items()}
 
 
-def attach_model_specs(settings, root=None):
-    inventory = cached_catalogue(settings, root)
+def attach_model_specs(settings, root=None, *, inventory=None):
+    if inventory is None:
+        inventory = cached_catalogue(settings, root)
     specs = route_specs(inventory)
     chat_specs = {provider_id: {source: route_specs({"models": projected}) for source, projected in sources.items()}
                   for provider_id, sources in inventory.get("chat_sources", {}).items()}
@@ -770,33 +771,45 @@ class ClaudeProfile:
 
 
 def inspect_state(root: Path) -> dict:
-    settings = load_settings(root)
-    result = {"settings": settings, "claude_installed": Path("/Applications/Claude.app").exists(),
-              "claude_running": claude_running(), "recovery_needed": (root / "profile-transaction.json").exists(),
-              "profile_active": ClaudeProfile(root).active()}
-    try:
-        result["vibe"] = vibe_settings(cli_account_dir(settings, "mistral"))
-    except BridgeError as exc:
-        result["vibe_error"] = str(exc)
-    states = {}
-    for provider_id in PROVIDERS:
-        try:
-            _, source = credentials(settings, provider_id)
-            states[provider_id] = {"credential_found": True, "credential_source": source}
-        except (BridgeError, subprocess.TimeoutExpired) as exc:
-            states[provider_id] = {"credential_found": False, "credential_source": "Setup needed", "credential_error": str(exc)}
-    result.update(states["mistral"])
-    result["provider_states"] = states
-    result["provider_definitions"] = provider_presentations(settings)
-    result["profile_id"] = PROFILE_ID
+    from concurrent.futures import ThreadPoolExecutor
     # Imported lazily: vibe_profile imports this module for BridgeError and the
     # atomic writers, so a top-level import would be circular.
     from vibe_profile import VibeProfile
-    result.update(VibeProfile(root).status())
-    cached = cached_catalogue(settings, root)
-    result["catalog"] = cached.get("models", [])
-    result["catalog_summary"] = {k: v for k, v in cached.items() if k not in CATALOGUE_DETAIL_KEYS}
-    result["friendly_names"] = model_labels(settings, result["catalog"], result.get("vibe", {}))
+
+    settings = load_settings(root)
+    result = {"settings": settings, "claude_installed": Path("/Applications/Claude.app").exists(),
+              "recovery_needed": (root / "profile-transaction.json").exists(),
+              "profile_active": ClaudeProfile(root).active()}
+
+    def probe_provider(provider_id: str) -> dict:
+        try:
+            _, source = credentials(settings, provider_id)
+            return {"credential_found": True, "credential_source": source}
+        except (BridgeError, subprocess.TimeoutExpired) as exc:
+            return {"credential_found": False, "credential_source": "Setup needed", "credential_error": str(exc)}
+
+    vibe_profile = VibeProfile(root)
+    # Overlap Keychain and process-status subprocesses while the main thread
+    # projects the cached model catalogue and provider presentations.
+    with ThreadPoolExecutor(max_workers=min(len(PROVIDERS) + 2, 10)) as pool:
+        claude_future = pool.submit(claude_running)
+        vibe_future = pool.submit(vibe_profile.status)
+        provider_futures = [(provider_id, pool.submit(probe_provider, provider_id)) for provider_id in PROVIDERS]
+        try:
+            result["vibe"] = vibe_settings(cli_account_dir(settings, "mistral"))
+        except BridgeError as exc:
+            result["vibe_error"] = str(exc)
+        result["provider_definitions"] = provider_presentations(settings)
+        result["profile_id"] = PROFILE_ID
+        cached = cached_catalogue(settings, root)
+        result["catalog"] = cached.get("models", [])
+        result["catalog_summary"] = {k: v for k, v in cached.items() if k not in CATALOGUE_DETAIL_KEYS}
+        result["friendly_names"] = model_labels(settings, result["catalog"], result.get("vibe", {}))
+        result["claude_running"] = claude_future.result()
+        states = {provider_id: future.result() for provider_id, future in provider_futures}
+        result.update(states["mistral"])
+        result["provider_states"] = states
+        result.update(vibe_future.result())
     return result
 
 
