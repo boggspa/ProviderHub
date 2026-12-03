@@ -18,10 +18,18 @@ actor HubModelUsageReader {
            (0..<30).contains(now.timeIntervalSince(refreshed)) { return result }
         let counter = Self.counterDirectories(home: home)
         let archive = readArchive(directories: counter)
+        let history = History.read(root: root)
         let ledger = local.ledger(root: root, now: now)
-        var points = archive?.buckets.compactMap(\.point) ?? []
-        let usesArchive = !points.isEmpty
+        let usesArchive = archive?.buckets.contains { $0.point != nil } ?? false
+        var points: [HubModelUsagePoint]
+        var correctedArchive = false
         if let archive, usesArchive {
+            points = archive.buckets.compactMap { bucket in
+                guard let point = bucket.point else { return nil }
+                guard let corrected = history?.corrections[bucket.key]?.correct(bucket, point: point) else { return point }
+                correctedArchive = true
+                return corrected.tokens.total > 0 ? corrected : nil
+            }
             // Limit Counter de-duplicates Hub requests against transcript logs when
             // it indexes the Hub folder. Skip covered requests, then match the
             // remaining Hub candidates against any independent native-log readings.
@@ -33,6 +41,8 @@ actor HubModelUsageReader {
         } else {
             points = local.fallback(root: root, home: home, ledger: ledger, now: now)
         }
+        let recovered = history?.missingDays(in: points, now: now) ?? []
+        points += recovered
 
         let importedQuotas = Self.readQuotas(directories: counter, home: home)
         let localQuotas = (usesArchive ? [] : local.quotas).filter { item in
@@ -41,8 +51,9 @@ actor HubModelUsageReader {
         let quotas = (importedQuotas + localQuotas).sorted {
             ($0.providerID, $0.account, $0.label) < ($1.providerID, $1.account, $1.label)
         }
-        let result = HubModelUsageSnapshot(points: points, quotas: quotas,
-                                           source: usesArchive || !importedQuotas.isEmpty ? "Limit Counter + Provider Hub" : "Provider Hub and local logs", now: now)
+        var source = usesArchive || !importedQuotas.isEmpty ? "Limit Counter + Provider Hub" : "Provider Hub and local logs"
+        if correctedArchive || !recovered.isEmpty { source += " + Usage reconciliation" }
+        let result = HubModelUsageSnapshot(points: points, quotas: quotas, source: source, now: now)
         cached[root] = result
         return result
     }
@@ -135,6 +146,8 @@ actor HubModelUsageReader {
         let pricedRequests: Int
         let inferred: Bool?
 
+        var key: History.BucketKey { .init(source: source, model: model, start: start, seconds: seconds) }
+
         enum CodingKeys: String, CodingKey {
             case source = "s", model = "m", start = "t", seconds = "d", tokens = "k"
             case requests = "n", cost = "c", pricedTokens = "p", pricedRequests = "q", inferred = "i"
@@ -147,6 +160,104 @@ actor HubModelUsageReader {
             return HubModelUsagePoint(at: start, providerID: provider, model: displayModel, tokens: tokens,
                                       requests: requests, resolution: seconds, inferred: inferred ?? false,
                                       estimatedUSD: pricedRequests > 0 ? cost : nil, pricedTokens: pricedTokens)
+        }
+    }
+
+    /// Audited recovery data in the Hub state directory. An archive adjustment
+    /// expires when the original bucket changes.
+    private struct History {
+        struct Day: Hashable {
+            let start: Date
+            let provider: String
+
+            init(at date: Date, provider: String) {
+                let day = HubModelUsageSnapshot.day
+                start = Date(timeIntervalSince1970: floor(date.timeIntervalSince1970 / day) * day)
+                self.provider = provider
+            }
+        }
+
+        struct BucketKey: Decodable, Hashable {
+            let source: String
+            let model: String
+            let start: Date
+            let seconds: Double
+        }
+
+        struct Correction: Decodable {
+            let bucket: BucketKey
+            let originalTokens: HubModelUsageTokens
+            let originalRequests: Int
+            let discardedTokens: HubModelUsageTokens
+            let discardedRequests: Int
+
+            func correct(_ rollup: Rollup, point: HubModelUsagePoint) -> HubModelUsagePoint? {
+                guard rollup.tokens == originalTokens, rollup.requests == originalRequests,
+                      discardedTokens.isValid, discardedTokens.total > 0, discardedRequests > 0,
+                      discardedRequests <= originalRequests else { return nil }
+                let remaining = originalTokens.subtracting(discardedTokens)
+                guard remaining.isValid else { return nil }
+                var result = point
+                result.tokens = remaining
+                result.requests -= discardedRequests
+                // The bucket cost does not identify what the discarded requests cost.
+                result.estimatedUSD = nil
+                result.pricedTokens = 0
+                return result
+            }
+        }
+
+        private struct Document: Decodable {
+            let version: Int
+            let days: [String: [String: Double]]
+            let dailyMinimums: [String: [String: Double]]?
+            let archiveCorrections: [Correction]?
+        }
+
+        let days: [Day: Double]
+        let minimums: [Day: Double]
+        let corrections: [BucketKey: Correction]
+
+        static func read(root: URL) -> Self? {
+            let url = root.appendingPathComponent("usage-history-v1.json")
+            guard let bytes = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes <= 2 * 1024 * 1024,
+                  let data = try? Data(contentsOf: url),
+                  let document = try? JSONDecoder().decode(Document.self, from: data), document.version == 1 else { return nil }
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withFullDate]
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            func totals(_ entries: [String: [String: Double]]) -> [Day: Double] {
+                var days: [Day: Double] = [:]
+                for (label, providers) in entries {
+                    guard let date = formatter.date(from: label), formatter.string(from: date) == label else { continue }
+                    for (id, tokens) in providers where tokens.isFinite && tokens > 0 && !id.isEmpty {
+                        let day = Day(at: date, provider: HubModelUsageReader.providerID(id))
+                        days[day] = max(days[day] ?? 0, tokens)
+                    }
+                }
+                return days
+            }
+            let corrections = Dictionary(grouping: document.archiveCorrections ?? [], by: \.bucket)
+                .compactMapValues { $0.count == 1 ? $0.first : nil }
+            return Self(days: totals(document.days), minimums: totals(document.dailyMinimums ?? [:]), corrections: corrections)
+        }
+
+        func missingDays(in points: [HubModelUsagePoint], now: Date) -> [HubModelUsagePoint] {
+            let today = Day(at: now, provider: "").start
+            let first = today.addingTimeInterval(-364 * HubModelUsageSnapshot.day)
+            var covered: [Day: Double] = [:]
+            for point in points where point.at >= first && point.at < today {
+                covered[Day(at: point.at, provider: point.providerID), default: 0] += point.tokens.total
+            }
+            var deficits = days.filter { covered[$0.key, default: 0] == 0 }
+            for (day, minimum) in minimums {
+                deficits[day] = max(deficits[day, default: 0], minimum - covered[day, default: 0])
+            }
+            return deficits.compactMap { day, tokens in
+                guard day.start >= first, day.start < today, tokens > 0 else { return nil }
+                return HubModelUsagePoint(at: day.start, providerID: day.provider, model: "Recovered history",
+                    tokens: HubModelUsageTokens(unsplit: tokens), requests: 0, resolution: HubModelUsageSnapshot.day, inferred: true)
+            }
         }
     }
 

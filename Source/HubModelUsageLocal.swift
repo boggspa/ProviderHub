@@ -71,7 +71,9 @@ struct HubModelUsageLocal {
         let settings = (try? Data(contentsOf: root.appendingPathComponent("settings.json")))
             .flatMap { try? JSONDecoder().decode(HubSettings.self, from: $0) }
         let sources = [
-            LogSource(provider: "codex", defaultHomes: [".codex"], subdirectories: ["sessions", "archived_sessions"]) { $0.pathExtension == "jsonl" },
+            LogSource(provider: "codex", defaultHomes: [".codex"], subdirectories: ["sessions", "archived_sessions"]) {
+                $0.pathExtension == "jsonl" || $0.lastPathComponent.hasSuffix(".jsonl.zst")
+            },
             LogSource(provider: "claude", defaultHomes: [".claude"], subdirectories: ["projects"]) { $0.pathExtension == "jsonl" },
             LogSource(provider: "gemini", defaultHomes: [".gemini"], subdirectories: ["tmp"]) {
                 ["json", "jsonl"].contains($0.pathExtension) && $0.deletingLastPathComponent().pathComponents.suffix(2).contains("chats")
@@ -173,7 +175,7 @@ struct HubModelUsageLocal {
         if let cached = files[url], cached.modified == modified, cached.bytes == bytes, cached.provider == provider {
             return (cached.records, cached.quotas)
         }
-        let result = parse(url, provider: provider, oldest: oldest)
+        guard let result = try? parse(url, provider: provider, oldest: oldest) else { return ([], []) }
         if let after = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
            after.fileSize == bytes, after.contentModificationDate == modified {
             files[url] = FileResult(modified: modified, bytes: bytes, provider: provider, records: result.records, quotas: result.quotas)
@@ -181,12 +183,13 @@ struct HubModelUsageLocal {
         return result
     }
 
-    private func parse(_ url: URL, provider: String, oldest: Date) -> (records: [Record], quotas: [HubModelUsageQuota]) {
+    private func parse(_ url: URL, provider: String, oldest: Date) throws -> (records: [Record], quotas: [HubModelUsageQuota]) {
         var records: [Record] = []
         var quotas: [String: HubModelUsageQuota] = [:]
         let fileID = url.lastPathComponent == "wire.jsonl" ? url.deletingLastPathComponent().lastPathComponent : url.path
         var model = "Unknown model"
         var session = fileID
+        var forked = false
         var previous: Object?
         var line = 0
         func append(_ id: String, _ model: String, _ date: Date, _ tokens: HubModelUsageTokens,
@@ -218,7 +221,9 @@ struct HubModelUsageLocal {
             case "codex":
                 let payload = Self.object(item["payload"])
                 switch item["type"] as? String {
-                case "session_meta": session = payload["id"] as? String ?? session
+                case "session_meta":
+                    session = payload["id"] as? String ?? session
+                    forked = (payload["forked_from_id"] as? String)?.isEmpty == false
                 case "turn_context": model = payload["model"] as? String ?? model
                 default: break
                 }
@@ -244,6 +249,10 @@ struct HubModelUsageLocal {
                     counts = Dictionary(uniqueKeysWithValues: ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens"].map {
                         ($0, max(0, Self.number(current, $0) - Self.number(previous, $0)))
                     })
+                } else if forked && previous == nil {
+                    // An inherited counter is a baseline for the next call.
+                    previous = current
+                    return
                 } else {
                     counts = current
                 }
@@ -312,8 +321,8 @@ struct HubModelUsageLocal {
             }
         }
 
-        if url.pathExtension == "jsonl" {
-            Self.readLines(url, consume: read)
+        if url.pathExtension == "jsonl" || (provider == "codex" && url.lastPathComponent.hasSuffix(".jsonl.zst")) {
+            try Self.readLines(url, codex: provider == "codex", consume: read)
         } else if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 64 * 1024 * 1024,
                   let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                   let document = (try? JSONSerialization.jsonObject(with: data)) as? Object {
@@ -326,19 +335,22 @@ struct HubModelUsageLocal {
         return (records, Array(quotas.values))
     }
 
-    private static func readLines(_ url: URL, consume: (Object) -> Void) {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+    private static func readLines(_ url: URL, codex: Bool, consume: (Object) -> Void) throws {
+        let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        let chunkSize = 256 * 1024
         let limit = 4 * 1024 * 1024
+        let codexFields = ["token_count", "session_meta", "turn_context"].map { Data("\"\($0)\"".utf8) }
         var buffer = Data()
         var skip = false
         func parseLine(_ bytes: Data) {
-            guard !bytes.isEmpty, bytes.count <= limit else { return }
+            guard !bytes.isEmpty, bytes.count <= limit,
+                  !codex || codexFields.contains(where: { bytes.range(of: $0) != nil }) else { return }
             autoreleasepool {
                 if let row = (try? JSONSerialization.jsonObject(with: bytes)) as? Object { consume(row) }
             }
         }
-        while let data = try? handle.read(upToCount: 256 * 1024), !data.isEmpty {
+        func appendChunk(_ data: Data) {
             buffer.append(data)
             var start = buffer.startIndex
             while let newline = buffer[start...].firstIndex(of: 10) {
@@ -349,8 +361,44 @@ struct HubModelUsageLocal {
             buffer.removeSubrange(buffer.startIndex..<start)
             if buffer.count > limit { buffer.removeAll(keepingCapacity: true); skip = true }
         }
+        if url.pathExtension == "zst" {
+            #if HUB_ZSTD
+            try readZstd(handle, chunkSize: chunkSize, consume: appendChunk)
+            #else
+            throw CocoaError(.fileReadUnsupportedScheme)
+            #endif
+        } else {
+            while let chunk = try autoreleasepool(invoking: { try handle.read(upToCount: chunkSize) }), !chunk.isEmpty {
+                appendChunk(chunk)
+            }
+        }
         if !skip { parseLine(buffer) }
     }
+
+    #if HUB_ZSTD
+    private static func readZstd(_ handle: FileHandle, chunkSize: Int, consume: (Data) -> Void) throws {
+        guard let decoder = ZSTD_createDCtx() else { throw CocoaError(.fileReadUnknown) }
+        defer { ZSTD_freeDCtx(decoder) }
+        var output = Data(count: chunkSize)
+        var remaining = 1
+        while let chunk = try autoreleasepool(invoking: { try handle.read(upToCount: chunkSize) }), !chunk.isEmpty {
+            try chunk.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                var input = ZSTD_inBuffer(src: bytes.baseAddress, size: bytes.count, pos: 0)
+                var written: Int
+                repeat {
+                    written = output.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                        var decoded = ZSTD_outBuffer(dst: bytes.baseAddress, size: bytes.count, pos: 0)
+                        remaining = ZSTD_decompressStream(decoder, &decoded, &input)
+                        return decoded.pos
+                    }
+                    guard ZSTD_isError(remaining) == 0 else { throw CocoaError(.fileReadCorruptFile) }
+                    if written > 0 { consume(output.prefix(written)) }
+                } while input.pos < input.size || (written == chunkSize && remaining != 0)
+            }
+        }
+        guard remaining == 0 else { throw CocoaError(.fileReadCorruptFile) }
+    }
+    #endif
 
     private func date(_ raw: Any?) -> Date? {
         if let string = raw as? String { return fractional.date(from: string) ?? plain.date(from: string) }

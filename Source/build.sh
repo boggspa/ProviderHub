@@ -4,6 +4,11 @@ SOURCE_DIR="$(cd "$(dirname "$0")" && pwd)"
 PACKAGE_DIR="$(dirname "$SOURCE_DIR")"
 APP_DIR="$PACKAGE_DIR/Provider Hub.app"
 BUILD_DIR="${MISTRAL_BRIDGE_BUILD_DIR:-$SOURCE_DIR/.build}"
+ZSTD_PREFIX="${PROVIDER_HUB_ZSTD_PREFIX:-/opt/homebrew/opt/zstd}"
+if [ ! -r "$ZSTD_PREFIX/lib/libzstd.a" ] || [ ! -r "$ZSTD_PREFIX/LICENSE" ]; then
+  printf 'Zstandard is required for the desktop build. Install with brew install zstd or set PROVIDER_HUB_ZSTD_PREFIX.\n' >&2
+  exit 1
+fi
 mkdir -p "$APP_DIR/Contents/MacOS" "$BUILD_DIR"
 # This directory contains generated app content only. Start fresh so removed
 # modules and old vendor files cannot survive into a newly signed release.
@@ -41,8 +46,9 @@ SWIFT_SOURCES=(
 )
 xcrun swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-macosx14.0 \
   -module-cache-path "$BUILD_DIR/ModuleCache" \
+  -D HUB_ZSTD -import-objc-header "$SOURCE_DIR/HubModelUsageZstd.h" -Xcc "-I$ZSTD_PREFIX/include" \
   -framework AppKit -framework SwiftUI -framework Security -framework PDFKit -framework WebKit -framework CryptoKit \
-  "${SWIFT_SOURCES[@]}" \
+  "${SWIFT_SOURCES[@]}" "$ZSTD_PREFIX/lib/libzstd.a" \
   -o "$APP_DIR/Contents/MacOS/MistralBridge"
 for module in peer_broker peer_mcp chat_peers chat_context chat_questions chat_reactions chat_remote chat_remote_controls chat_remote_actions chat_remote_files chat_capabilities chat_browser chat_plugins chat_plugin_mcp chat_git chat_git_overview chat_memory chat_blackboard chat_todos chat_schedule chat_tasks chat_history chat_team chat_team_mentions chat_execution chat_attachments chat_catalogue chat_runtime chat_sessions chat_host chat_agents chat_inspector chat_processes chat_workspaces chat_tools bridge_core protocol gateway gateway_service model_names fast_models catalogue hub_config providers provider_registry provider_discovery provider_requests devin_agent qwen_provider minimax_provider openrouter_provider gemini_provider branding devin_cli_agent devin_models cerebras_replay catalogue_lifecycle launch_selection responses_native responses_tools responses_bridge responses_compact responses_visualize codex_catalogue codex_profile codex_projects codex_token codex_runtime codex_accent codex_quick_composer codex_recent_threads codex_desktop_actions codex_quick_bridge codex_quick_window codex_quick_host claude_accent effort_map chat_tool_order rate_limit usage_ledger spawn_depth subagent_catalogue ollama_lifecycle cli_session cli_lifecycle codex_session_pool cli_routes cli_auth_probe cli_tool_call cli_host_mcp cli_host_bridge cli_live_session host_tools_mcp cli_structured_reply cli_images cli_image_history claude_cli_agent codex_cli_agent agy_cli_agent agy_accounts agy_context muse_cli_agent grok_cli_agent claude_context claude_conversation cli_conversation vibe_catalogue vibe_profile vibe_accent antigravity_catalogue antigravity_effort antigravity_accent antigravity_profile gemini_bridge; do
   cp "$SOURCE_DIR/$module.py" "$APP_DIR/Contents/Resources/worker/"
@@ -100,6 +106,7 @@ find "$APP_DIR" -type f -name .DS_Store -delete
 # Apache-2.0 4(a) and 4(d): the licence text and its notices travel with the
 # distribution, not only with the source repository.
 cp "$PACKAGE_DIR/LICENSE" "$PACKAGE_DIR/NOTICE" "$APP_DIR/Contents/Resources/"
+cp "$ZSTD_PREFIX/LICENSE" "$APP_DIR/Contents/Resources/Zstandard-LICENSE"
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -109,8 +116,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>com.mistralbridge.providerhub</string>
   <key>CFBundleExecutable</key><string>MistralBridge</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.5.78</string>
-  <key>CFBundleVersion</key><string>143</string>
+  <key>CFBundleShortVersionString</key><string>0.5.79</string>
+  <key>CFBundleVersion</key><string>144</string>
   <key>BridgeStateName</key><string>Provider Hub Preview</string>
   <key>BridgeProfileID</key><string>14c58c94-d7e8-4a15-96b8-81668956e474</string>
   <key>BridgeDefaultPort</key><integer>11438</integer>
@@ -133,7 +140,7 @@ if [ ! -x "$WORKER_PYTHON" ]; then
 fi
 python3 "$SOURCE_DIR/check_worker_imports.py" "$APP_DIR/Contents/Resources/worker" --python "$WORKER_PYTHON"
 python3 "$SOURCE_DIR/build_provenance.py" write --source-dir "$SOURCE_DIR" \
-  --app-dir "$APP_DIR" --swift-sources "${SWIFT_SOURCES[@]}" "$SOURCE_DIR/ChatBlackboardPDF.swift"
+  --app-dir "$APP_DIR" --swift-sources "${SWIFT_SOURCES[@]}" "$SOURCE_DIR/ChatBlackboardPDF.swift" "$SOURCE_DIR/HubModelUsageZstd.h"
 if [ "${MISTRAL_BRIDGE_SKIP_CODESIGN:-0}" = "1" ]; then
   rm -rf "$APP_DIR/Contents/_CodeSignature"
 else

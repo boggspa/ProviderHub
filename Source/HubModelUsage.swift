@@ -100,6 +100,7 @@ struct HubQuotaMeterVisibility {
 }
 
 struct HubModelUsageSnapshot: Sendable {
+    static let day: TimeInterval = 86_400
     var source = "Loading usage…"
     var refreshedAt: Date?
     var days: [HubModelUsageBucket] = []
@@ -118,7 +119,7 @@ struct HubModelUsageSnapshot: Sendable {
 
         // Align the chart with Limit Counter's UTC rollups. The last column is
         // today, including the empty two-hour slots later in the day.
-        let day: TimeInterval = 86_400
+        let day = Self.day
         let today = floor(now.timeIntervalSince1970 / day) * day
         let firstDay = today - 364 * day
         let firstRecentDay = today - 89 * day
@@ -137,12 +138,14 @@ struct HubModelUsageSnapshot: Sendable {
             if point.tokens.total > 0, stamp >= firstDay {
                 days[Int((stamp - firstDay) / day)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
                 weeks[Int((stamp - firstWeek) / week)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
-                if stamp >= firstRecentDay {
+                if stamp >= firstRecentDay, point.resolution < day {
                     twoHours[Int((stamp - firstRecentDay) / 7_200)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
                 }
             }
             let row = HubModelUsageRow(providerID: point.providerID, model: point.model)
             for (window, cutoff) in windows where point.at >= cutoff || point.at.addingTimeInterval(point.resolution) > cutoff {
+                // Daily recovery has no time-of-day information.
+                if point.resolution == day && (window == .hour || window == .day) { continue }
                 byModel[row.id, default: row].windows[window, default: HubModelUsageTotals()].add(point)
             }
         }
@@ -155,7 +158,7 @@ struct HubModelUsageSnapshot: Sendable {
     }
 }
 
-struct HubModelUsageTokens: Decodable, Sendable {
+struct HubModelUsageTokens: Decodable, Equatable, Sendable {
     var input: Double = 0
     var cacheRead: Double = 0
     var cacheWrite: Double = 0
@@ -164,6 +167,11 @@ struct HubModelUsageTokens: Decodable, Sendable {
     var prompt: Double { input + cacheRead + cacheWrite }
     var total: Double { prompt + output + unsplit }
     var isValid: Bool { [input, cacheRead, cacheWrite, output, unsplit, total].allSatisfy { $0.isFinite && $0 >= 0 } }
+
+    func subtracting(_ other: Self) -> Self {
+        Self(input: input - other.input, cacheRead: cacheRead - other.cacheRead, cacheWrite: cacheWrite - other.cacheWrite,
+             output: output - other.output, unsplit: unsplit - other.unsplit)
+    }
 
     init(input: Double = 0, cacheRead: Double = 0, cacheWrite: Double = 0, output: Double = 0, unsplit: Double = 0) {
         self.input = input

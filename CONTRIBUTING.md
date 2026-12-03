@@ -21,10 +21,11 @@ than relying on the hook to catch you.
 
 ## Development setup
 
-You need an Apple Silicon Mac, macOS 14 or newer, Xcode command line tools, and
-[`uv`](https://docs.astral.sh/uv/).
+You need an Apple Silicon Mac, macOS 14 or newer, Xcode command line tools,
+Zstandard, and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
+brew install zstd                # statically linked for compressed Codex logs
 uv sync                          # Python 3.13 plus cryptography
 bash scripts/hooks_install.sh    # installs the pre-commit guard
 bash Source/build.sh             # ad-hoc signed development build
@@ -33,6 +34,18 @@ bash Source/build.sh             # ad-hoc signed development build
 `Source/build.sh` writes `Provider Hub.app` beside the checkout and
 ad-hoc signs it, which is enough to run locally. Developer ID signing and
 notarization are maintainer-only steps and are not needed to contribute.
+Set `PROVIDER_HUB_ZSTD_PREFIX` to use a different Zstandard installation.
+For distribution builds, use a static Zstandard library compiled with a
+macOS deployment target of 14.0 or earlier and place its `LICENSE` in that
+prefix. A Homebrew bottle may target the OS version on which it was built.
+
+For audited historical recovery, the Hub state directory accepts an optional
+`usage-history-v1.json` with `version: 1`. Its `days` object maps UTC dates
+(`YYYY-MM-DD`) to provider token totals for gaps. Optional `dailyMinimums`
+uses the same format and adds only the shortfall under each audited minimum.
+Optional `archiveCorrections` remove verified contributions from matching
+Limit Counter buckets and are ignored if the source bucket has changed.
+Recovery data belongs in local app state.
 
 ## Running the tests
 
