@@ -348,6 +348,113 @@ def estimated_tokens(payload: dict) -> int:
     return max(1, math.ceil(len(json.dumps(subset, ensure_ascii=False).encode()) / 3) + images * 4096)
 
 
+# With json.dumps's default separators the encoding of a payload is
+# positional: ``{"k": v}`` is two braces around ``"k"`` + ``": "`` + v, list
+# items are joined by ``", "``, and nothing else depends on a value's
+# neighbours. A payload's byte length is therefore the sum of its parts'.
+_JSON_KEY_SEPARATOR = len(": ".encode())
+_JSON_ITEM_SEPARATOR = len(", ".encode())
+
+
+class _PrefixEstimator:
+    """``estimated_tokens`` over one payload's growing prefixes, cheaply.
+
+    Compaction keeps the newest conversation unit, then tries adding the one
+    before it, and so on, estimating the whole prefix every time. Encoding
+    that whole prefix again for each trial made the cost grow with the square
+    of the history, which is time the user waits between pressing send and the
+    request leaving on a long chat.
+
+    Each message is encoded once and its length reused, so a trial costs what
+    its one new message costs. The result is identical to
+    ``estimated_tokens`` for the same payload, to the byte.
+
+    Lengths are keyed by object identity, and the object is kept beside its
+    length so a recycled id can never answer for a different value. A message
+    mutated between trials keeps its id, so its cached length would be stale:
+    compaction never mutates a message it estimates, and an instance of this
+    class must not outlive the compaction that made it.
+    """
+
+    def __init__(self):
+        self._parts = {}
+        self._encode = json.JSONEncoder(ensure_ascii=False).encode
+
+    def _part(self, value):
+        """The value's encoded byte length and the images it holds."""
+        cached = self._parts.get(id(value))
+        if cached is not None and cached[0] is value:
+            return cached[1], cached[2]
+        images = 0
+        def text_only(item):
+            nonlocal images
+            if isinstance(item, dict):
+                if item.get("type") == "image":
+                    images += 1
+                    return {"type": "image"}
+                return {key: text_only(nested) for key, nested in item.items()}
+            if isinstance(item, list):
+                return [text_only(nested) for nested in item]
+            return item
+        length = len(self._encode(text_only(value)).encode())
+        self._parts[id(value)] = (value, length, images)
+        return length, images
+
+    def __call__(self, payload: dict) -> int:
+        total = 0
+        images = 0
+        fields = 0
+        for name in ("system", "messages", "tools"):
+            if name not in payload:
+                continue
+            value = payload[name]
+            # Messages are the field whose items are reused across trials, so
+            # that one is summed item by item, with the list's own brackets
+            # and separators added back. Every other field is encoded whole,
+            # as estimated_tokens encodes it.
+            if name == "messages" and isinstance(value, list):
+                parts = [self._part(item) for item in value]
+                total += sum(length for length, _ in parts) + 2 + _JSON_ITEM_SEPARATOR * max(0, len(value) - 1)
+                images += sum(found for _, found in parts)
+            else:
+                length, found = self._part(value)
+                total += length
+                images += found
+            total += len(self._encode(name).encode()) + _JSON_KEY_SEPARATOR
+            fields += 1
+        # Braces around the subset and ", " between its fields.
+        total += 2 + _JSON_ITEM_SEPARATOR * max(0, fields - 1)
+        return max(1, math.ceil(total / 3) + images * 4096)
+
+    def unit(self, messages):
+        """One conversation unit's encoded bytes and images, each message
+        measured once however many trials include it."""
+        length = 0
+        images = 0
+        for message in messages:
+            found, counted = self._part(message)
+            length += found
+            images += counted
+        return length, images
+
+    def trial(self, bytes_, images, messages, system):
+        """The estimate for one compaction trial from its parts: the bytes of
+        its messages, the images among them, how many messages there are,
+        and the value of its ``system`` field.
+
+        A trial always carries ``messages`` and ``system``, in that order,
+        whether or not the payload it came from had a system prompt, so the
+        system field is laid out here even when its value is None. With those
+        parts this is ``estimated_tokens`` of the trial, to the byte.
+        """
+        length = bytes_ + 2 + _JSON_ITEM_SEPARATOR * max(0, messages - 1)
+        length += len(self._encode("messages").encode()) + _JSON_KEY_SEPARATOR
+        length += self._part(system)[0] + len(self._encode("system").encode()) + _JSON_KEY_SEPARATOR
+        # Between the two fields, and the braces around them.
+        length += _JSON_ITEM_SEPARATOR + 2
+        return max(1, math.ceil(length / 3)) + images * 4096
+
+
 # Claude Desktop / managed Claude Code injects standalone
 # <total_tokens> / <ctx_window> reminder lines. Default padded-countdown
 # mode is a 15,000,000-token task budget that re-anchors on every user
@@ -1420,6 +1527,13 @@ def compact_conversation(payload: dict, max_tokens: int, estimate=None) -> dict:
     import copy
     estimator = estimate or estimated_tokens
     result = copy.deepcopy(payload)
+    # Every trial below re-estimates a prefix of the same messages. With the
+    # default estimator each message is encoded once and reused, so a long
+    # history costs what it weighs rather than its square. A caller's own
+    # estimator is used as given, for every decision, unchanged.
+    fast = estimator is estimated_tokens
+    if fast:
+        estimator = _PrefixEstimator()
 
     messages = result.get("messages", [])
     if not messages:
@@ -1445,11 +1559,30 @@ def compact_conversation(payload: dict, max_tokens: int, estimate=None) -> dict:
         head = None
     candidates = units[1:] if head is not None else units
     kept_units = []
+    # With the default estimator the trial is decided from running totals:
+    # the fixed messages are measured once and each unit as it joins, so a
+    # trial costs one unit and a long history costs what it weighs. A
+    # caller's own estimator is given the whole trial, as before.
+    fixed = system_prefix + (head or [])
+    fixed_bytes, fixed_images = estimator.unit(fixed) if fast else (0, 0)
+    kept_bytes, kept_images, kept_messages = fixed_bytes, fixed_images, len(fixed)
     for unit in reversed(candidates):
-        trial = {"messages": system_prefix + (head or []) + unit + [m for u in kept_units for m in u],
-                 "system": result.get("system")}
-        if kept_units and estimator(trial) > max_tokens:
+        if fast:
+            unit_bytes, unit_images = estimator.unit(unit)
+            # Message bytes only. The ", " between messages depends on how
+            # many the trial holds in all, so trial() adds them, once.
+            over = kept_units and estimator.trial(kept_bytes + unit_bytes, kept_images + unit_images,
+                                                  kept_messages + len(unit), result.get("system")) > max_tokens
+        else:
+            trial = {"messages": fixed + unit + [m for u in kept_units for m in u],
+                     "system": result.get("system")}
+            over = kept_units and estimator(trial) > max_tokens
+        if over:
             break
+        if fast:
+            kept_bytes += unit_bytes
+            kept_images += unit_images
+        kept_messages += len(unit)
         kept_units.insert(0, unit)
     dropped = sum(len(unit) for unit in candidates[:len(candidates) - len(kept_units)])
     kept = [message for unit in kept_units for message in unit]
