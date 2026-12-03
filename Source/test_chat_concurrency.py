@@ -874,4 +874,24 @@ class ConcurrentChatTests(unittest.TestCase):
         self.assertTrue(any(e.get("text") == "Second beta reply" for e in refreshed_select["entries"]))
 
 
+    def test_next_thread_opens_while_the_sent_one_runs_with_its_setup_and_team(self):
+        first = self.create("a")
+        run, started, release = self.blocked("Working")
+        self.send(first, [run])
+        self.assertTrue(started.wait(2))
+        members = [{"choice": self.host.models[0]["id"], "name": "Reviewer", "effort": "", "responsibility": "Check"}]
+        self.host.handle({"command": "create", "choice": self.host.models[0]["id"], "workspace": str(self.root / "a"),
+                          "approvalMode": "yolo", "team": {"enabled": True, "members": members}})
+        second = self.host.view_id
+        self.assertNotEqual(second, first)
+        self.assertTrue(self.host.session(first).busy)
+        self.assertFalse(self.host.session(second).busy)
+        chat = self.host.session(second).chat
+        self.assertEqual(chat["approvalMode"], "yolo")
+        self.assertTrue(chat["team"]["enabled"])
+        self.assertEqual([member["name"] for member in chat["team"]["members"]], ["Reviewer"])
+        release.set()
+        self.wait(lambda: not self.host.session(first).busy)
+
+
 if __name__ == "__main__": unittest.main()

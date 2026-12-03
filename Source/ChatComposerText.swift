@@ -10,6 +10,8 @@ struct ComposerTextView: NSViewRepresentable {
     var placeholder: String
     var enabled: Bool
     var onSend: () -> Void
+    /// ⌘Return. Nil means ⌘Return sends like Return.
+    var onSendFresh: (() -> Void)? = nil
     /// Files or an image on the pasteboard; return true to consume the paste.
     var onPasteFiles: (([URL]) -> Bool)? = nil
     /// Team members `@` can address. Their tags are tinted exactly as the
@@ -25,6 +27,7 @@ struct ComposerTextView: NSViewRepresentable {
 
     final class SendTextView: NSTextView {
         var onSend: (() -> Void)?
+        var onSendFresh: (() -> Void)?
         var onPasteFiles: (([URL]) -> Bool)?
         var onFocus: ((Bool) -> Void)?
         /// An input method's composition changed. AppKit posts no text change
@@ -35,7 +38,10 @@ struct ComposerTextView: NSViewRepresentable {
 
         override func keyDown(with event: NSEvent) {
             let command = event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command)
-            if event.keyCode == 36, command, isEditable { onSend?(); return }
+            if event.keyCode == 36, command, isEditable {
+                if let onSendFresh { onSendFresh() } else { onSend?() }
+                return
+            }
             super.keyDown(with: event)
         }
 
@@ -268,6 +274,7 @@ struct ComposerTextView: NSViewRepresentable {
         coordinator.parent = self
         guard let view = scroll.documentView as? SendTextView else { return }
         view.onSend = onSend
+        view.onSendFresh = onSendFresh
         view.onPasteFiles = onPasteFiles
         view.onFocus = onFocus
         view.placeholder = placeholder

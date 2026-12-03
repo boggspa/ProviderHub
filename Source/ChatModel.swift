@@ -820,7 +820,9 @@ final class ChatModel: ObservableObject {
             select(result.chat)
         }
     }
-    func send() {
+    /// `thenStartFresh` (⌘Return) keeps the sent thread running and moves the
+    /// pane to a new thread with the same model, settings, folder and Team.
+    func send(thenStartFresh: Bool = false) {
         guard canSend || canInterrupt, let selectedID else { return }
         let command = busy ? "steer" : "send"
         let text = draft; draft = ""; notice = ""
@@ -833,7 +835,30 @@ final class ChatModel: ObservableObject {
         // refuses chips drawn from a roster it no longer has.
         let mentions = ChatMentions.resolve(text, members: mentionTargets).map(\.wire)
         if !write(["command": command, "id": selectedID, "chat": selectedID, "request": request, "text": text,
-                   "attachments": files.map(\.request), "mentions": mentions]) { restorePendingSend(); setBusy(false); interrupting = false }
+                   "attachments": files.map(\.request), "mentions": mentions]) {
+            restorePendingSend(); setBusy(false); interrupting = false
+        } else if thenStartFresh, command == "send" {
+            startNextThread()
+        }
+    }
+
+    /// The next thread, set up as the sent one was. The sent thread's session
+    /// keeps its turn; the runtime creates the new one as the view.
+    private func startNextThread() {
+        guard let summary = selected, let route = selectedRoute else { return }
+        var command: [String: Any] = ["command": "create", "choice": route.id, "workspace": summary.workspace,
+                                      "effort": summary.effort, "approvalMode": summary.approvalMode ?? "manual"]
+        if let speed = summary.speed, !speed.isEmpty { command["speed"] = speed }
+        if let team, team.enabled {
+            command["team"] = ["enabled": true, "members": team.members.map { member -> [String: Any] in
+                var spec: [String: Any] = ["choice": member.choice, "name": member.name,
+                                           "effort": member.effort, "responsibility": member.responsibility]
+                if let speed = member.speed, !speed.isEmpty { spec["speed"] = speed }
+                return spec
+            }]
+        }
+        pendingSelection = nil; pendingSelectionRequest = nil
+        write(command)
     }
     func stop() {
         guard busy, let stateChatID else { return }

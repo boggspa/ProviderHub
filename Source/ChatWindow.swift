@@ -768,7 +768,8 @@ private struct ChatComposer: View {
                         .padding(.horizontal, 4)
                 }
                 ComposerTextView(text: $model.draft, height: $height, placeholder: placeholder, enabled: editable,
-                                 onSend: { model.send() }, onPasteFiles: { urls in
+                                 onSend: { model.send() }, onSendFresh: { model.send(thenStartFresh: true) },
+                                 onPasteFiles: { urls in
                     guard editable else { return false }
                     model.addAttachments(urls); return true
                 }, mentions: model.mentionTargets, mentionMenu: mentionMenu,

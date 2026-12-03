@@ -937,7 +937,20 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             self._creating = service
             try:
                 workspace = command.get("workspace") or self.headers.get(self.view_id, {}).get("workspace") or self.workspaces.folders[0]
-                service.create(command.get("choice") or self.models[0]["id"], workspace)
+                # Cmd+Return starts the next thread with the sent thread's setup:
+                # model, reasoning, speed, approval mode and, when on, its Team.
+                service.create(command.get("choice") or self.models[0]["id"], workspace,
+                               effort=command.get("effort", ""), approval_mode=command.get("approvalMode", "manual"),
+                               speed=command.get("speed", ""))
+                team = command.get("team")
+                if isinstance(team, dict) and team.get("enabled") is True and isinstance(team.get("members"), list):
+                    try:
+                        from chat_team import configure as configure_team
+                        configure_team(service, {"command": "configure_team", "enabled": True, "members": [
+                            {key: member[key] for key in ("choice", "name", "effort", "speed", "responsibility") if key in member}
+                            for member in team["members"]], **({"execution": team["execution"]} if "execution" in team else {})})
+                    except ValueError as error:
+                        self.emit({"event": "notice", "message": "The new chat started without its Team: " + str(error)})
                 self.sessions[service.chat["id"]] = service
                 self.publish_summaries()
             finally: self._creating = None
