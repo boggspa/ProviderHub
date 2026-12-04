@@ -821,8 +821,8 @@ _WATCHER = r"""
     // inherited colour. Give that label the model's accent below Ultra. At
     // Ultra, hand the trigger the model's Ultra hue under the app's own
     // token name and mark the Ultra span for the sweep; anything else the
-    // app already colours purple is left alone. The older two-part pill
-    // (model span + effort span) is handled the same way as a fallback.
+    // app already colours purple is left alone. Compact pills render a single
+    // effort span alongside the model label and share the same colouring.
     //
     // The app keeps the pages it has left mounted for some minutes (ChatGPT
     // 26.928 retains visited threads and destinations), hidden by a React
@@ -854,9 +854,18 @@ _WATCHER = r"""
           if (label && !labels.includes(label)) { labels.push(label); }
         }
         if (!labels.length) {
-          const content = trigger.querySelector("[data-tooltip-overflow-target]") || trigger;
-          const wrapper = content.firstElementChild;
-          if (wrapper && wrapper.children.length >= 2) { labels.push(wrapper.lastElementChild); }
+          // The compact Desktop picker can wrap the model and effort in a
+          // responsive span or a tooltip. Use the marked model's sibling so
+          // the trigger's icon and accessible label are outside the search.
+          const modelAnchor = trigger.querySelector("[data-model-selection-label]");
+          if (modelAnchor) {
+            const label = modelAnchor.nextElementSibling;
+            if (modelAnchor.matches(":first-child") && label?.matches("span:last-child")) { labels.push(label); }
+          } else {
+            const content = trigger.querySelector("[data-tooltip-overflow-target]") || trigger;
+            const wrapper = content.firstElementChild;
+            if (wrapper && wrapper.children.length >= 2) { labels.push(wrapper.lastElementChild); }
+          }
         }
         const model = findModel(trigger, labels[0] || null);
         if (!model) { continue; }
@@ -1270,7 +1279,12 @@ _WATCHER = r"""
     }
     // Observe the document node: at document start there is no root element yet.
     const observer = new MutationObserver(schedule);
-    observer.observe(document, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-explicit-model", "data-accent", "data-maximum", "data-selected-reasoning-effort", "data-tab-id", "data-app-shell-tab-panel-controller", "data-app-shell-active-page", SIDEBAR_ROW, SIDEBAR_ID, SIDEBAR_HOST, SIDEBAR_KIND, "role", "inert", "hidden"] });
+    observer.observe(document, {
+      childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ["data-explicit-model", "data-accent", "data-maximum", "data-selected-reasoning-effort",
+        "data-model-selection-label", "data-tab-id", "data-app-shell-tab-panel-controller", "data-app-shell-active-page",
+        SIDEBAR_ROW, SIDEBAR_ID, SIDEBAR_HOST, SIDEBAR_KIND, "role", "inert", "hidden"]
+    });
     if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", schedule, { once: true }); }
     window.__providerHubAccent = {
       version: 21,

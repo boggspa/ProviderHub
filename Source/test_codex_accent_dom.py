@@ -652,6 +652,46 @@ const cases = {
       } finally { await fresh.close(); }
     }
   },
+  async chatgpt_26_1123_compact_pill_paints_the_effort_sibling(page) {
+    const compact = `<button id="compact-trigger" data-composer-navigation-target="reasoning" data-selected-reasoning-effort="high">
+      <span class="inline-flex"><svg id="compact-icon" class="text-tertiary"></svg><span class="sr-only">Select model</span></span>
+      <span class="hidden @[1px]/composer-control:inline-flex"><span id="compact-label" class="flex max-w-40 min-w-0 items-center gap-1.5">
+        <span id="compact-model" data-model-selection-label="mistral/mistral-large-4"><span id="compact-model-text">Mistral Large 4.0 A</span></span>
+        <span id="compact-effort" class="min-w-0 [--footer-collapsed-display:none] shrink-0 text-tertiary">High</span>
+      </span></span></button>`;
+    await mount(page, `<style>.hidden { display: inline-flex; } .text-tertiary { color: #999; }</style><main>${glyph('compact-tool')}${compact}</main>`);
+    assert.equal(await colour(page, 'compact-tool'), colours.mistral);
+    assert.equal(await colour(page, 'compact-effort'), colours.mistral);
+    assert.equal(await colour(page, 'compact-model-text'), 'rgb(221, 221, 221)');
+    assert.equal(await colour(page, 'compact-icon'), colours.grey);
+
+    // A model switch can reuse both label nodes without changing the text.
+    await page.locator('#compact-model').evaluate(el => el.setAttribute('data-model-selection-label', 'ollama/qwen3:cloud'));
+    await flush(page);
+    assert.equal(await colour(page, 'compact-effort'), colours.qwen);
+
+    // The other compact layout wraps the same label in an overflow target.
+    await page.locator('#compact-label').evaluate(el => {
+      const overflow = document.createElement('span');
+      overflow.setAttribute('data-tooltip-overflow-target', 'true');
+      el.before(overflow);
+      overflow.append(el);
+    });
+    await page.locator('#compact-trigger').evaluate(el => el.setAttribute('data-selected-reasoning-effort', 'ultra'));
+    await page.locator('#compact-effort').evaluate(el => { el.textContent = 'Ultra'; });
+    await flush(page);
+    assert.equal(await page.locator('#compact-effort').getAttribute('data-provider-hub-ultra'), '1');
+    assert.notEqual(await custom(page, 'compact-effort', '--provider-hub-ultra'), '');
+
+    await page.locator('#compact-model').evaluate(el => {
+      el.setAttribute('data-model-selection-label', 'unlisted/model');
+      el.textContent = 'Unlisted model';
+    });
+    await flush(page);
+    assert.equal(await colour(page, 'compact-effort'), colours.grey);
+    assert.equal(await page.locator('#compact-effort').getAttribute('data-provider-hub-ultra'), null);
+    assert.equal(await custom(page, 'compact-effort', '--provider-hub-ultra'), '');
+  },
   async chatgpt_26_1120_group_header_and_grey_icons_in_the_wrapper(page) {
     // 26.1120 group header: label span > summary span > icon row > wrapper.
     // Icons may keep their own grey class inside the wrapper.
@@ -698,12 +738,14 @@ class PaneAccentBrowserTests(unittest.TestCase):
             self.skipTest("Node is not installed")
         accents = {
             "GPT-6 Astra": "#705AFF", "Kimi for Coding": "#0073E6",
+            "Mistral Large 4.0 A": "#D44404",
             "Custom label · Hosted": "#0073E6", "Qwen 3": "#8C52EF", "Plain": "#808080",
         }
         options = dict(native_labels=["GPT-6-Astra", "gpt-6-astra"], route_accents={
             "mistral/mistral-vibe-cli-latest": "#D44404", "ollama/qwen3:cloud": "#8C52EF",
             "claude/fable": "#D97757",
-        }, route_labels={"ollama/qwen3:cloud": "Qwen 3", "kimi/kimi-for-coding": "Kimi for Coding"})
+        }, route_labels={"ollama/qwen3:cloud": "Qwen 3", "kimi/kimi-for-coding": "Kimi for Coding",
+                         "mistral/mistral-large-4": "Mistral Large 4.0 A"})
         script = watcher_script(accents, **options)
         unlock = watcher_script(accents, unlock_composer=True, **options)
         banner = watcher_script(accents, hide_usage_banner=True, **options)
