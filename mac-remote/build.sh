@@ -45,6 +45,10 @@ for arch in x86_64 arm64; do
 done
 BINARY="$APP/Contents/MacOS/$EXECUTABLE"
 lipo -create "${slices[@]}" -output "$BINARY"
+# Keep the dSYMs in the per-architecture build directories. SwiftPM also
+# puts debug-map entries naming local source directories into the executable.
+# Remove those entries before the Developer ID signature seals the bundle.
+xcrun strip -S "$BINARY"
 
 # macOS 11 has no Swift concurrency runtime. Nothing here uses it, but should
 # the compiler ever link it, the toolchain's back-deployed copy goes in the
@@ -110,7 +114,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleShortVersionString</key><string>0.1.5</string>
-  <key>CFBundleVersion</key><string>6</string>
+  <key>CFBundleVersion</key><string>7</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>

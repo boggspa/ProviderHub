@@ -1,6 +1,6 @@
 # Chat design across Provider Hub, Mac Remote and iOS
 
-The companion apps display the selected chat from a paired Provider Hub host. These decisions cover the desktop changes through Provider Hub 0.5.82 (147), Mac Remote 0.1.5 (6) and iOS 0.1.14 (21).
+The companion apps display the selected chat from a paired Provider Hub host. These decisions cover the desktop changes through Provider Hub 0.5.82 (147), Mac Remote 0.1.5 (7) and iOS 0.1.14 (21).
 
 | Surface | Shared behaviour | Platform differences |
 | --- | --- | --- |
