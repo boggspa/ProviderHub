@@ -36,6 +36,11 @@ import Combine
 @main struct Cases {
     @MainActor static func main() throws {
         func check(_ condition: Bool, _ message: String) { if !condition { fatalError(message) } }
+        let boundary = String(repeating: "x", count: 2047) + "👩🏽‍💻"
+        check(chatPromptPreview(boundary) == nil, "An exact-fit prompt was shortened")
+        check(chatPromptPreview(boundary + "more") == boundary, "Preview split a character or missed the size cap")
+        let lines = Array(repeating: "line", count: 24).joined(separator: "\r\n")
+        check(chatPromptPreview(lines) == nil && chatPromptPreview(lines + "\r\nmore") == lines, "Preview line cap lost CRLF text")
         func tables(_ blocks: [ChatTextBlock]) -> [ChatMarkdownTable] {
             blocks.compactMap { if case .table(let table) = $0.content { return table }; return nil }
         }
@@ -854,6 +859,17 @@ import Foundation
         check(rows([reaction], nil).first?.entryID == nil)
         var failed = reaction; failed.isError = true
         check(rows([work, failed], ChatTeamSnapshot()).first?.entryID == "reaction")
+        var largeTeam = ChatTeamSnapshot()
+        largeTeam.members = (0..<12).map { index in
+            var member = ChatTeamSnapshot.Member(); member.id = "m\(index)"
+            member.contributionID = index == 11 ? nil : "run"; return member
+        }
+        let current = largeTeam.members.map { member in
+            ChatEntry(id: "row-" + member.id, kind: "assistant", memberID: member.id, contributionID: member.contributionID)
+        }
+        var stale = current[0]; stale.id = "old"; stale.contributionID = "previous"
+        check(rows(Array(current.reversed()) + [stale], largeTeam).map(\.entryID) == current.map(\.id))
+        check(rows([stale], largeTeam).allSatisfy { $0.entryID == nil })
         let outline = ChatTranscriptSegment<ChatEntry>.outline([work, reaction]) { _ in false }
         check(outline.contains { $0.id == "work" })
         print("Activity reaction jump checks passed")

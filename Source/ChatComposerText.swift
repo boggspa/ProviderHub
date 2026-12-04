@@ -405,8 +405,6 @@ struct ComposerTextView: NSViewRepresentable {
     /// SwiftUI frame follows and the scroll view takes over past the ceiling.
     func measure(_ view: NSTextView) {
         guard let container = view.textContainer, let layout = view.layoutManager else { return }
-        layout.ensureLayout(for: container)
-        let used = layout.usedRect(for: container).height + view.textContainerInset.height * 2
         // The ceiling is a whole number of lines plus one inset, so the view
         // ends on a line boundary at the top of a long draft and at its end,
         // and no sliver of the next line shows: ten lines, and fewer past
@@ -414,6 +412,11 @@ struct ComposerTextView: NSViewRepresentable {
         // transcript no room.
         let lines = min(Self.maxLines, (Self.maxLines * 2 / max(CGFloat(textStyle.zoom), 1)).rounded(.down))
         let ceiling = (layout.defaultLineHeight(for: view.font ?? textStyle.editorFont) * lines).rounded(.up) + view.textContainerInset.height
+        // Text below the height cap cannot change this frame. The editor still
+        // owns the full document and lays out the rest as the reader scrolls.
+        let visible = CGRect(x: 0, y: 0, width: container.size.width, height: ceiling)
+        layout.ensureLayout(forBoundingRect: visible, in: container)
+        let used = layout.usedRect(for: container).height + view.textContainerInset.height * 2
         let next = min(max(used.rounded(.up), Self.minHeight), ceiling)
         guard abs(next - height) > 0.5 else { return }
         DispatchQueue.main.async { height = next }

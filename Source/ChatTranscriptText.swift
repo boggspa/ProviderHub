@@ -1,6 +1,21 @@
 import AppKit
 import SwiftUI
 
+/// The initial user bubble bounds TextKit layout during send. Return a
+/// whole-character prefix only when there is more to reveal.
+func chatPromptPreview(_ text: String) -> String? {
+    var end = text.startIndex, lines = 1
+    for _ in 0..<2048 {
+        guard end != text.endIndex else { return nil }
+        if text[end].isNewline {
+            if lines == 24 { break }
+            lines += 1
+        }
+        text.formIndex(after: &end)
+    }
+    return end == text.endIndex ? nil : String(text[..<end])
+}
+
 // A deliberately small block layer over the transcript's existing inline
 // Markdown. No HTML, WebView, external renderer, or changes to saved text.
 enum ChatTableAlignment: Equatable {

@@ -97,19 +97,28 @@ struct ChatSharedShimmerText: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         if active, !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1 / 30)) { context in
-                let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) / 1.6
-                Text(text).foregroundStyle(base)
-                    .overlay {
-                        GeometryReader { geometry in
-                            let width = geometry.size.width
-                            LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: accent, location: 0.5), .init(color: .clear, location: 1)],
-                                           startPoint: .leading, endPoint: .trailing)
-                                .frame(width: width * 0.7).offset(x: -width * 0.7 + width * 1.7 * phase)
-                        }
-                    }.mask(Text(text)).accessibilityLabel(text)
-            }
+            Text(text).foregroundStyle(base)
+                .overlay { Sweep(accent: accent) }.mask(Text(text)).accessibilityLabel(text)
         } else { Text(text).foregroundStyle(active ? accent : base) }
+    }
+
+    /// Animate only the gradient's translation. Each live member can keep a
+    /// sweep in flight without a timeline calling its label body every frame.
+    private struct Sweep: View {
+        var accent: Color
+        @State private var running = false
+
+        var body: some View {
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                LinearGradient(colors: [.clear, accent, .clear], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: width * 0.7)
+                    .offset(x: running ? width : -width * 0.7)
+                    .animation(.linear(duration: 1.6).repeatForever(autoreverses: false), value: running)
+            }
+            .onAppear { running = true }
+            .onDisappear { running = false }
+        }
     }
 }
 

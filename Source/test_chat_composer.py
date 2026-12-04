@@ -24,6 +24,7 @@ final class Draft: ObservableObject {
     @Published var enabled = true
     /// Bumped to make SwiftUI update the composer, as a streamed reply does.
     @Published var unrelated = 0
+    var measuredHeight: CGFloat = 0
     var sent: [String] = []
     var text: String {
         get { drafts[chat ?? ""] ?? "" }
@@ -43,6 +44,7 @@ struct Composer: View {
                              onSend: { draft.sent.append(draft.text); draft.text = "" },
                              mentions: members, mentionMenu: menu)
                 .frame(width: 360, height: 60)
+                .onChange(of: height, initial: true) { _, height in draft.measuredHeight = height }
         }
     }
 }
@@ -96,6 +98,15 @@ struct Composer: View {
             text.setMarkedText(marked, selectedRange: NSRange(location: (marked as NSString).length, length: 0), replacementRange: none)
         }
         func tinted(_ location: Int) -> Bool { text.textStorage?.attribute(.chatCodeChip, at: location, effectiveRange: nil) != nil }
+
+        let initialHeight = draft.measuredHeight
+        draft.text = String(repeating: "A line of a long prompt.\n", count: 40); settle()
+        let cappedHeight = draft.measuredHeight
+        draft.text = String(repeating: "A line of a long prompt.\n", count: 4096); settle()
+        check(cappedHeight > initialHeight && draft.measuredHeight == cappedHeight && text.string == draft.text,
+              "A large draft lost text or grew beyond the editor ceiling")
+        draft.text = "short"; settle()
+        check(draft.measuredHeight < cappedHeight, "The editor stayed tall after a large draft was replaced")
 
         // Finder supplies both a file URL and text. Over the editor that
         // must deliver the original file only once, even over selected text.

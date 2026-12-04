@@ -20,14 +20,17 @@ final class ChatTranscriptFollow: ObservableObject {
     weak var probe: ChatTranscriptScrollObserver.Probe?
 
     func request(_ action: @escaping () -> Void) {
-        guard followsLatest, !interacting, pending == nil else { return }
+        guard followsLatest, !interacting else { return }
+        if let probe { probe.needsLayout = true; return }
+        guard pending == nil else { return }
         let token = generation
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.generation == token else { return }
             self.pending = nil
             guard self.followsLatest, !self.interacting else { return }
-            // Outside SwiftUI's update/layout transaction, once per frame at
-            // most. Never nest scrollTo inside a streaming layout update.
+            if let probe = self.probe { probe.needsLayout = true; return }
+            // Before AppKit attaches, use SwiftUI's end target outside the
+            // update transaction. After attachment, layout owns the anchor.
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction, action)
@@ -38,7 +41,7 @@ final class ChatTranscriptFollow: ObservableObject {
 
     func pause() {
         cancel()
-        if followsLatest { followsLatest = false }
+        if followsLatest { followsLatest = false; probe?.note() }
     }
     func beginInteraction() { interacting = true; pause() }
     func endInteraction(atBottom: Bool) {
@@ -48,6 +51,7 @@ final class ChatTranscriptFollow: ObservableObject {
     func resume() {
         cancel(); interacting = false
         if !followsLatest { followsLatest = true }
+        probe?.needsLayout = true
     }
     func cancel() {
         generation &+= 1
@@ -94,8 +98,9 @@ struct ChatTranscriptScrollObserver: NSViewRepresentable {
         /// The row the viewport's top edge was in, where that row's top was
         /// in the document and where the viewport was, when the layout or the
         /// reader last moved; and the document's height then.
-        private var spot: (row: NSView, y: CGFloat, clip: CGFloat)?
+        private var spots: [(row: ChatTranscriptRowMark.Mark, y: CGFloat, clip: CGFloat)] = []
         private var notedHeight: CGFloat = 0
+        private var viewportSize: CGSize = .zero
         /// Screens of rows kept laid out beyond the viewport at either end of
         /// the window: ahead while the reader is still, and the least while
         /// they scroll (docs/transcript-scroll-profiling.md).
@@ -137,6 +142,7 @@ struct ChatTranscriptScrollObserver: NSViewRepresentable {
             // follow. Reparenting an existing viewport cancels its old target.
             detach(cancelFollow: scroll != nil); scroll = enclosing
             follow.probe = self
+            needsLayout = true
             let center = NotificationCenter.default
             notifications.append(center.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: enclosing, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.liveScroll = true; self?.follow.beginInteraction() }
@@ -198,8 +204,15 @@ struct ChatTranscriptScrollObserver: NSViewRepresentable {
         /// kept the viewport inside a document that shrank before the rows
         /// moved. hold() answers that once they have.
         private func scrolled() {
-            if let document = scroll?.documentView, abs(document.bounds.height - notedHeight) > 0.5 {
-                notedHeight = document.bounds.height
+            guard let scroll else { return }
+            if follow.followsLatest {
+                if scroll.contentView.bounds.size != viewportSize { needsLayout = true }
+                return
+            }
+            if let document = scroll.documentView, abs(document.bounds.height - notedHeight) > 0.5 {
+                // Several bounds notifications can precede one row layout.
+                // Keep the previous anchor until hold() has seen the new rows.
+                needsLayout = true
             } else { note() }
             reach()
         }
@@ -213,10 +226,28 @@ struct ChatTranscriptScrollObserver: NSViewRepresentable {
         /// take no part, and from where it is in the document, so the reader's
         /// own scrolling never counts. Following, the end is what is held.
         private func hold() {
-            defer { note() }
-            guard !follow.followsLatest, let scroll, let spot, spot.row.window != nil,
-                  spot.row.isDescendant(of: scroll.contentView) else { return }
+            guard let scroll else { return }
             let clip = scroll.contentView
+            viewportSize = clip.bounds.size
+            if follow.followsLatest {
+                // A row can change height independently of transcriptVersion,
+                // and activity controls can resize just the viewport. Pin the
+                // actual bottom in the pass that placed both, before display.
+                spots.removeAll(keepingCapacity: true)
+                guard let document = scroll.documentView else { return }
+                let bounds = clip.convert(document.bounds, from: document)
+                guard bounds.height > clip.bounds.height else { return }
+                var target = clip.bounds
+                target.origin.y = clip.isFlipped ? bounds.maxY - target.height : bounds.minY
+                let constrained = clip.constrainBoundsRect(target)
+                if abs(constrained.minY - clip.bounds.minY) > 0.5 {
+                    clip.scroll(to: constrained.origin)
+                    scroll.reflectScrolledClipView(clip)
+                }
+                return
+            }
+            defer { note() }
+            guard let spot = spots.first(where: { $0.row.holds && $0.row.window != nil && $0.row.isDescendant(of: clip) }) else { return }
             let moved = spot.row.convert(spot.row.bounds, to: clip).minY - spot.y
             let target = spot.clip + moved
             guard abs(target - clip.bounds.minY) > 0.5 else { return }
@@ -230,15 +261,19 @@ struct ChatTranscriptScrollObserver: NSViewRepresentable {
         /// above where it belongs is passed over: what the window gains can
         /// land between it and the row being read.
         func note() {
-            guard let scroll else { spot = nil; return }
+            spots.removeAll(keepingCapacity: true)
+            guard let scroll else { return }
             let clip = scroll.contentView
-            var above: (row: NSView, y: CGFloat)?, below: (row: NSView, y: CGFloat)?
+            var above: (row: ChatTranscriptRowMark.Mark, y: CGFloat)?, below: (row: ChatTranscriptRowMark.Mark, y: CGFloat)?
             for mark in follow.rowMarks.allObjects where mark.holds && mark.window != nil && mark.isDescendant(of: clip) {
                 let y = mark.convert(mark.bounds, to: clip).minY
                 if y <= clip.bounds.minY + 0.5 { if y > above?.y ?? -.infinity { above = (mark, y) } }
                 else if y < below?.y ?? .infinity { below = (mark, y) }
             }
-            spot = (above ?? below).map { ($0.row, $0.y, clip.bounds.minY) }
+            if let above { spots.append((above.row, above.y, clip.bounds.minY)) }
+            // A tool fold can replace the top row. Keep its visible neighbour
+            // at the same screen position if the original mark disappears.
+            if let below, above == nil || below.y < clip.bounds.maxY { spots.append((below.row, below.y, clip.bounds.minY)) }
             notedHeight = scroll.documentView?.bounds.height ?? 0
         }
 
@@ -258,14 +293,19 @@ struct ChatTranscriptScrollObserver: NSViewRepresentable {
             guard let grow = (above < reach ? earlier : nil) ?? (below < reach ? later : nil) else { return }
             growing = true
             // Never inside the update or layout pass this may be called from.
-            DispatchQueue.main.async { [weak self] in self?.growing = false; grow() }
+            DispatchQueue.main.async { [weak self, weak scroll] in
+                guard let self else { return }
+                self.growing = false
+                guard let scroll, self.scroll === scroll, !self.follow.followsLatest else { return }
+                grow()
+            }
         }
 
         func detach(cancelFollow: Bool = true) {
             wheelEnd?.cancel(); wheelEnd = nil
             if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil
             for token in notifications { NotificationCenter.default.removeObserver(token) }
-            notifications.removeAll(); scroll = nil; liveScroll = false; spot = nil
+            notifications.removeAll(); scroll = nil; liveScroll = false; spots.removeAll()
             if follow.probe === self { follow.probe = nil }
             if cancelFollow { follow.cancel() }
         }

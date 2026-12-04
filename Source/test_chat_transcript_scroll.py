@@ -58,15 +58,16 @@ struct Content: View {
         settle(); host.layoutSubtreeIfNeeded(); settle()
         // A hosting view's first layout can outlast a short settle on a busy machine.
         let attached = Date().addingTimeInterval(5)
-        while actions < 4, Date() < attached { settle() }
-        check(actions == 4, "first viewport attachment cancelled initial follow")
+        while follow.probe == nil, Date() < attached { settle() }
+        check(follow.probe != nil, "native viewport did not attach")
         func find(_ view: NSView) -> NSScrollView? {
             if let scroll = view as? NSScrollView { return scroll }
             return view.subviews.lazy.compactMap(find).first
         }
         guard let scroll = find(host), let document = scroll.documentView else { fatalError("native viewport missing") }
         let clip = scroll.contentView
-        clip.scroll(to: NSPoint(x:0,y:document.bounds.maxY-clip.bounds.height)); scroll.reflectScrolledClipView(clip)
+        check(abs(document.bounds.maxY - scroll.documentVisibleRect.maxY) <= 1, "first viewport did not follow the latest row")
+        let fallbackActions = actions
         let other = NSScrollView()
         NotificationCenter.default.post(name:NSScrollView.willStartLiveScrollNotification,object:other)
         check(follow.followsLatest, "another pane disabled this pane's follow")
@@ -76,7 +77,7 @@ struct Content: View {
         clip.scroll(to: NSPoint(x:0,y:document.bounds.maxY-clip.bounds.height-50)); scroll.reflectScrolledClipView(clip)
         NotificationCenter.default.post(name:NSScrollView.didEndLiveScrollNotification,object:scroll)
         settle()
-        check(actions == 4 && !follow.followsLatest, "near-bottom reading was mistaken for follow mode")
+        check(actions == fallbackActions && !follow.followsLatest, "near-bottom reading was mistaken for follow mode")
         NotificationCenter.default.post(name:NSScrollView.willStartLiveScrollNotification,object:scroll)
         clip.scroll(to: NSPoint(x:0,y:document.bounds.maxY-clip.bounds.height)); scroll.reflectScrolledClipView(clip)
         NotificationCenter.default.post(name:NSScrollView.didEndLiveScrollNotification,object:scroll)
@@ -84,7 +85,7 @@ struct Content: View {
         follow.request { actions += 1 }
         window.contentView = NSView()
         settle()
-        check(actions == 4, "detached viewport retained an automatic scroll")
+        check(actions == fallbackActions, "detached viewport retained an automatic scroll")
         window.orderOut(nil)
         print("TRANSCRIPT_SCROLL_PRIORITY_OK")
     }
@@ -107,6 +108,7 @@ import SwiftUI
     @Published var borrowed: Int?
     @Published var canGrow = false
     @Published var below = false
+    @Published var viewport: CGFloat?
     var grew = 0
 }
 
@@ -125,6 +127,7 @@ struct Window: View {
                 earlier: rows.canGrow ? { rows.grew += 1; rows.ids = Array(rows.ids[0] - 10 ..< rows.ids[0]) + rows.ids } : nil,
                 later: rows.below ? {} : nil))
         }
+        .frame(height: rows.viewport)
     }
 }
 
@@ -165,12 +168,34 @@ struct Window: View {
             change()
             waitFor { abs(document.bounds.height - height) > 0.5 }
         }
+        // A member's local disclosure and the activity strip can both resize
+        // between transcript events. The bottom must be correct as soon as
+        // the new geometry has laid out, including on repeated grow/shrink.
+        func bottomGap() -> CGFloat { document.bounds.maxY - scroll.documentVisibleRect.maxY }
+        scrollTo(document.bounds.height - clip.bounds.height)
+        var worstGap: CGFloat = 0
+        for member in 0..<12 {
+            rows.viewport = member.isMultiple(of: 2) ? 320 : 360
+            rows.tall = member.isMultiple(of: 2) ? 100 + member : nil
+            host.layoutSubtreeIfNeeded()
+            settle(0.02)
+            worstGap = max(worstGap, abs(bottomGap()))
+        }
+        check(worstGap <= 1, "Following drifted \(worstGap) pt during concurrent row and viewport changes")
+        rows.tall = nil; rows.viewport = nil; settle()
         follow.pause()
 
         // Row 110 at the viewport's top; twenty rows (800 pt) arrive above it.
         scrollTo(400); settle()
         applied { rows.ids = Array(80..<100) + rows.ids }
         check(at(1200), "rows gained above moved the reading position (\(clip.bounds.minY))")
+
+        // A team section refolds and removes the row at the top. The next
+        // visible row retains its screen position while its neighbour leaves.
+        applied { rows.ids.removeAll { $0 == 110 } }
+        check(at(1160), "removing the anchor shifted the next visible row (\(clip.bounds.minY))")
+        applied { rows.ids.insert(110, at: rows.ids.firstIndex(of: 111)!) }
+        scrollTo(1200); settle()
 
         // Ten more above (400 pt) while the last row grows by 100 pt below.
         applied { rows.tall = rows.ids.last; rows.ids = Array(70..<80) + rows.ids }

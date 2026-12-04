@@ -61,8 +61,7 @@ struct ChatActivity: Identifiable, Equatable {
         guard busy else { return [] }
         // Match the outline's presentation-only filter so every enabled jump
         // still names a visible row, including while a reaction is running.
-        let rows = speakers(entries: entries.filter { !$0.isHiddenReaction }, team: team,
-                            liveEntryIDs: liveEntryIDs, label: label)
+        let rows = speakers(entries: entries, team: team, liveEntryIDs: liveEntryIDs, label: label)
         guard let transition, !transition.isEmpty else { return rows }
         return rows.map { row in
             var row = row
@@ -74,8 +73,22 @@ struct ChatActivity: Identifiable, Equatable {
     private static func speakers(entries: [ChatEntry], team: ChatTeamSnapshot?, liveEntryIDs: Set<String>,
                                  label: (String) -> String) -> [ChatActivity] {
         if let team, team.enabled {
-            return team.members.compactMap { member in
-                let latest = entries.last { $0.memberID == member.id && $0.contributionID == member.contributionID }
+            let active = team.members.filter { ["working", "continuing", "waiting"].contains($0.status) }
+            // Most history belongs to older runs. Index by contribution so a
+            // member with no new row costs one shared scan at startup. Older
+            // records can omit the run ID, so also match the member itself.
+            let byRun = Dictionary(grouping: active.indices, by: { active[$0].contributionID })
+            var latest = Array<ChatEntry?>(repeating: nil, count: active.count)
+            var remaining = active.count
+            for entry in entries.reversed() {
+                if remaining == 0 { break }
+                guard let members = byRun[entry.contributionID], let id = entry.memberID, !entry.isHiddenReaction else { continue }
+                for index in members where latest[index] == nil && active[index].id == id {
+                    latest[index] = entry
+                    remaining -= 1
+                }
+            }
+            return zip(active, latest).compactMap { member, latest in
                 switch member.status {
                 case "working":
                     if member.memberStoppedByUser == true {
@@ -94,7 +107,7 @@ struct ChatActivity: Identifiable, Equatable {
                 }
             }
         }
-        let last = entries.last
+        let last = entries.last { !$0.isHiddenReaction }
         let route = last?.route ?? ""
         return [ChatActivity(id: "solo-" + route, name: label(route), route: route, entry: last,
                              streaming: last.map { liveEntryIDs.contains($0.id) } ?? false)]
@@ -111,7 +124,11 @@ struct ChatActivityStrip: View {
         let rows = ChatActivity.current(entries: model.entries, team: model.team, busy: model.busy,
                                         liveEntryIDs: model.streamingEntryIDs(),
                                         transition: transition, label: { model.label(for: $0) })
-        if !rows.isEmpty {
+        // Reserve the summary button's height for the entire multi-member
+        // turn. Switching between zero, one and several active members then
+        // updates the line without moving the transcript above it.
+        let teamTurn = model.busy && model.team?.enabled == true && (model.team?.members.count ?? 0) > 1
+        if teamTurn || !rows.isEmpty {
             VStack(alignment: .leading, spacing: textStyle.scaled(3)) {
                 if rows.count > 1 { summary(rows) }
                 if rows.count == 1 || expanded {
@@ -123,10 +140,12 @@ struct ChatActivityStrip: View {
             // No panel or rule of its own: the lines float on the reading
             // column, which the window sets, between the transcript and what
             // is docked under it.
+            .frame(minHeight: teamTurn ? textStyle.scaled(28) : nil)
             .padding(.top, textStyle.scaled(4)).padding(.bottom, textStyle.scaled(10))
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Live activity")
+            .accessibilityHidden(rows.isEmpty)
         }
     }
 

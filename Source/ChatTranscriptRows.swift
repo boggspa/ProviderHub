@@ -218,17 +218,17 @@ struct UserRow: View {
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.chatHues) private var hues
     @Environment(\.chatLabelsUser) private var labelsUser
+    @State private var expanded = false
 
     /// The bubble's text: the message with its mention tags, after the
     /// speaker label in bold where the transcript asks for one. A labelled
     /// message with only attachments still carries the label.
-    static func labelled(_ entry: ChatEntry, title: String, accent: ((String) -> Color)?, labels: Bool) -> AttributedString {
-        let message = accent.map { ChatMentions.marked(entry.text, mentions: entry.mentions ?? [], accent: $0) }
-            ?? AttributedString(entry.text)
+    static func labelled(_ text: String, mentions: [ChatMention], title: String, accent: ((String) -> Color)?, labels: Bool) -> AttributedString {
+        let message = accent.map { ChatMentions.marked(text, mentions: mentions, accent: $0) } ?? AttributedString(text)
         guard labels else { return message }
         var label = AttributedString(title == "You" ? "User:" : title + ":")
         label.inlinePresentationIntent = .stronglyEmphasized
-        return entry.text.isEmpty ? label : label + AttributedString(" ") + message
+        return text.isEmpty ? label : label + AttributedString(" ") + message
     }
 
     var body: some View {
@@ -243,8 +243,14 @@ struct UserRow: View {
                     VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
                         if let attachments = entry.attachments, !attachments.isEmpty { ChatAttachmentStrip(attachments: attachments) }
                         if labelsUser || !entry.text.isEmpty {
-                            ChatSelectableText(text: Self.labelled(entry, title: title, accent: accent, labels: labelsUser),
+                            let preview = chatPromptPreview(entry.text)
+                            let text = expanded ? entry.text : preview ?? entry.text
+                            ChatSelectableText(text: Self.labelled(text, mentions: entry.mentions ?? [], title: title, accent: accent, labels: labelsUser),
                                                font: textStyle.nsFont, color: hues.textColor ?? Semantic.nsInk, message: entry.text.isEmpty ? nil : entry.text)
+                            if preview != nil {
+                                Button(expanded ? "Show less" : "Show full message") { expanded.toggle() }
+                                    .buttonStyle(.link).font(textStyle.system(11.5))
+                            }
                         }
                     }
                     .padding(.horizontal, textStyle.scaled(13)).padding(.vertical, textStyle.scaled(9))
