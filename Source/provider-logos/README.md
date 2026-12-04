@@ -1,6 +1,11 @@
 The original PNG assets are copied verbatim from TaskWraith's
 `src/renderer/src/assets/provider-logos`.
 
+The Pi and Cursor light and dark PNGs are copied verbatim from the renderer
+assets in TaskWraith 1.9.8. They identify historical usage in Provider Hub.
+The usage colours come from that release's provider palette (Pi `#68768C`,
+Cursor `#8C7508`), and Cursor's glyph uses its accent as a template.
+
 The following PNGs are copied verbatim from Limit Counter's
 `LLMUsageCounter/Assets.xcassets`:
 

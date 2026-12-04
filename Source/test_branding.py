@@ -64,6 +64,8 @@ class BrandingTests(unittest.TestCase):
             "cerebras": ("Cerebras", "#BB584A"),
             "grok": ("Grok", "#757575"),
             "muse": ("Muse", "#1671EA"),
+            "cursor": ("Cursor", "#8C7508"),
+            "pi": ("Pi", "#68768C"),
             "gemini": ("Gemini", "#346EEC"),
             "antigravity": ("AntiGravity", "#308713"),
         }
@@ -96,10 +98,11 @@ class BrandingTests(unittest.TestCase):
         """
         for key, colour in self.catalogue["accents"].items():
             with self.subTest(accent=key):
-                self.assertGreaterEqual(round(contrast(colour, "#FFFFFF"), 2), 4.5)
+                self.assertGreaterEqual(contrast(colour, "#FFFFFF"), 4.5)
                 self.assertGreaterEqual(round(contrast(colour, HUB_DARK), 2), 3.0)
                 self.assertTrue(
-                    0.170 <= relative_luminance(colour) <= 0.183,
+                    # Use the exact upper limit for 4.5:1 against white.
+                    0.170 <= relative_luminance(colour) <= 1.05 / 4.5 - 0.05,
                     f"{key} {colour} leaves the palette's shared luminance band",
                 )
 

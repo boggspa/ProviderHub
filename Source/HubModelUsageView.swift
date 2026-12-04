@@ -225,7 +225,7 @@ struct HubModelUsageBranding {
         if let def = definitions[key] { return def.presentation }
         if let route = routePresentations[key] { return route }
         if key == "openai", let def = definitions["codex"] { return def.presentation }
-        return nil
+        return ChatUsageAccents.bundledPresentations[key]
     }
 
     func displayName(for providerID: String) -> String {

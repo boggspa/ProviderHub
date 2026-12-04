@@ -11,6 +11,8 @@
   "accents": {
     "ensemble": "#986781",
     "devin": "#4878AE",
+    "pi": "#68768C",
+    "cursor": "#8C7508",
     "mistral": "#D44404",
     "kimi": "#0073E6",
     "xiaomi": "#008844",
@@ -263,6 +265,26 @@
       "logo": {
         "light": "provider-logos/provider-logo-devin.png",
         "template": true
+      }
+    },
+    "pi": {
+      "displayProvider": "Pi",
+      "hueKey": "pi",
+      "shortCode": "PI",
+      "logo": {
+        "light": "provider-logos/provider-logo-pi-on-light.png",
+        "dark": "provider-logos/provider-logo-pi-on-dark.png"
+      }
+    },
+    "cursor": {
+      "displayProvider": "Cursor",
+      "hueKey": "cursor",
+      "shortCode": "CU",
+      "logo": {
+        "light": "provider-logos/provider-logo-cursor-on-light.png",
+        "dark": "provider-logos/provider-logo-cursor-on-dark.png",
+        "template": true,
+        "tint": "accent"
       }
     },
     "devin-cli": {

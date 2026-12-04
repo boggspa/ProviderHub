@@ -134,15 +134,18 @@ struct HubModelUsageSnapshot: Sendable {
         let windows = HubModelUsageWindow.allCases.map { ($0, now.addingTimeInterval(-$0.seconds)) }
         var byModel: [String: HubModelUsageRow] = [:]
         for point in points where point.at <= now {
+            // Requests keep their own routing and pricing identity until the
+            // archive and live ledgers are reconciled. Combine only for display.
+            let provider = point.providerID == "devin-cli" ? "devin" : point.providerID
             let stamp = point.at.timeIntervalSince1970
             if point.tokens.total > 0, stamp >= firstDay {
-                days[Int((stamp - firstDay) / day)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
-                weeks[Int((stamp - firstWeek) / week)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
+                days[Int((stamp - firstDay) / day)].tokensByProvider[provider, default: 0] += point.tokens.total
+                weeks[Int((stamp - firstWeek) / week)].tokensByProvider[provider, default: 0] += point.tokens.total
                 if stamp >= firstRecentDay, point.resolution < day {
-                    twoHours[Int((stamp - firstRecentDay) / 7_200)].tokensByProvider[point.providerID, default: 0] += point.tokens.total
+                    twoHours[Int((stamp - firstRecentDay) / 7_200)].tokensByProvider[provider, default: 0] += point.tokens.total
                 }
             }
-            let row = HubModelUsageRow(providerID: point.providerID, model: point.model)
+            let row = HubModelUsageRow(providerID: provider, model: point.model)
             for (window, cutoff) in windows where point.at >= cutoff || point.at.addingTimeInterval(point.resolution) > cutoff {
                 // Daily recovery has no time-of-day information.
                 if point.resolution == day && (window == .hour || window == .day) { continue }

@@ -88,6 +88,7 @@ struct ProviderPresentation: Decodable {
     var shortCode: String = ""
     var color: Color { .blue }
 }
+enum ChatUsageAccents { static let bundledPresentations: [String: ProviderPresentation] = [:] }
 struct ProviderDefinition: Identifiable {
     var id: String
     var presentation: ProviderPresentation
