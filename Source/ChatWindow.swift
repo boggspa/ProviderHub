@@ -320,6 +320,7 @@ struct ChatPane: View {
     var toggleRail: () -> Void
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.hubWindow) private var hubWindow
     /// What the transcript last reported through `chatScrollerInset`.
     @State private var scrollerInset: CGFloat = 0
     /// The usage element and provider the New Thread room last showed, kept
@@ -398,13 +399,34 @@ struct ChatPane: View {
     private var composerColumnWidth: CGFloat { textStyle.scaled(760) }
 
     /// The usage elements, on the reading column with the composer.
-    private var usageStrip: some View {
-        ChatUsageStrip(store: usage, routes: model.models,
-                       element: Binding(get: { ChatUsageElement(rawValue: usageElement) ?? .heatmapYear },
-                                        set: { usageElement = $0.rawValue }),
-                       filter: Binding(get: { usageProvider.isEmpty ? .all : .provider(usageProvider) },
-                                       set: { usageProvider = $0.providerID ?? "" }))
-            .frame(maxWidth: composerColumnWidth).frame(maxWidth: .infinity)
+    @ViewBuilder private var usageStrip: some View {
+        let element = Binding<ChatUsageElement>(get: { ChatUsageElement(rawValue: usageElement) ?? .heatmapYear },
+                                                set: { usageElement = $0.rawValue })
+        let filter = Binding<ChatUsageFilter>(get: { usageProvider.isEmpty ? .all : .provider(usageProvider) },
+                                              set: { usageProvider = $0.providerID ?? "" })
+        if let hub = hubWindow?.hub {
+            ChatHubUsageStrip(hub: hub, store: usage, routes: model.models, element: element, filter: filter)
+                .frame(maxWidth: composerColumnWidth).frame(maxWidth: .infinity)
+        } else {
+            ChatUsageStrip(store: usage, routes: model.models, element: element, filter: filter)
+                .frame(maxWidth: composerColumnWidth).frame(maxWidth: .infinity)
+        }
+    }
+}
+
+/// Observes the Hub's provider definitions for `ChatUsageStrip` so provider
+/// filter icons pick up live branding overrides even for disabled providers.
+private struct ChatHubUsageStrip: View {
+    @ObservedObject var hub: BridgeModel
+    @ObservedObject var store: HubModelUsageStore
+    var routes: [ChatRoute]
+    @Binding var element: ChatUsageElement
+    @Binding var filter: ChatUsageFilter
+
+    var body: some View {
+        ChatUsageStrip(store: store, routes: routes,
+                       presentations: hub.providerDefinitions.map(\.presentation),
+                       element: $element, filter: $filter)
     }
 }
 

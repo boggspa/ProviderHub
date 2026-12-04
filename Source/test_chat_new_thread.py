@@ -30,13 +30,53 @@ enum HubTheme {
     enum Radius { static let row: CGFloat = 8; static let panel: CGFloat = 14 }
     enum Typography { static let rowTitle = Font.system(size: 12, weight: .medium); static let detail = Font.system(size: 11) }
 }
-struct ProviderPresentation { var color: Color }
+struct BrandLogo: Codable, Equatable {
+    var light: String
+    var dark: String? = nil
+    var scale: Double? = nil
+    var leadingMarkAspectRatio: Double? = nil
+    var trailingMarkAspectRatio: Double? = nil
+    var template: Bool? = nil
+    var tint: String? = nil
+}
+extension Color {
+    init(hex: String) {
+        let value = UInt64(hex.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) ?? 0x986781
+        self.init(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
+    }
+}
+struct ProviderPresentation {
+    var runtimeProvider: String = ""
+    var displayProvider: String = ""
+    var hueKey: String = ""
+    var accent: String = "#986781"
+    var shortCode: String = ""
+    var modelLabel: String? = nil
+    var logo: BrandLogo? = nil
+    var overrideColor: Color? = nil
+    var color: Color { overrideColor ?? Color(hex: accent) }
+
+    init(color: Color) {
+        overrideColor = color
+    }
+
+    init(runtimeProvider: String, displayProvider: String, hueKey: String, accent: String, shortCode: String, modelLabel: String?, logo: BrandLogo?) {
+        self.runtimeProvider = runtimeProvider
+        self.displayProvider = displayProvider
+        self.hueKey = hueKey
+        self.accent = accent
+        self.shortCode = shortCode
+        self.modelLabel = modelLabel
+        self.logo = logo
+    }
+}
 struct ChatRoute: Identifiable {
     var id: String; var route: String; var label: String; var account: String
     var presentation: ProviderPresentation?
+    var connectionPresentation: ProviderPresentation? = nil
     var accent: Color { presentation?.color ?? .secondary }
-    var connectionID: String { String(route.split(separator: "/").first ?? "") }
-    var connectionAccent: Color { accent }
+    var connectionID: String { connectionPresentation?.runtimeProvider ?? String(route.split(separator: "/").first ?? "") }
+    var connectionAccent: Color { connectionPresentation?.color ?? accent }
 }
 struct ChatProviderIcon: View {
     var presentation: ProviderPresentation?
@@ -68,7 +108,9 @@ struct SelectedChat { var workspace: String }
 /// state of a fresh install, so the reader needs only to return that.
 actor HubModelUsageReader {
     static let shared = HubModelUsageReader()
-    func snapshot(root: URL, now: Date = Date()) -> HubModelUsageSnapshot { HubModelUsageSnapshot() }
+    private var next = HubModelUsageSnapshot()
+    func setNext(_ snapshot: HubModelUsageSnapshot) { next = snapshot }
+    func snapshot(root: URL, now: Date = Date()) -> HubModelUsageSnapshot { next }
 }
 '''
 
@@ -192,11 +234,19 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         // A provider chip narrows every figure to that provider.
         let codex = ChatUsageSeries.make(.heatmapYear, snapshot: snapshot, filter: .provider("codex"), now: now)
         check(codex.providers.map(\.provider) == ["codex"], "a filter kept another provider's chip")
+        check(codex.availableProviders.map(\.provider) == ["codex", "claude"],
+              "filtering hid the other clickable providers instead of keeping them available")
         check(codex.values.reduce(0, +) == 365 * codexDay, "the filter counted another provider's tokens")
         check(codex.stacks.allSatisfy { $0.map(\.provider) == ["codex"] }, "the filter left another provider in a bar")
         let claude = ChatUsageSeries.make(.heatmapYear, snapshot: snapshot, filter: .provider("claude"), now: now)
         check(claude.values.reduce(0, +) == claudeOnce, "the Claude filter did not hold Claude's request alone")
         check(claude.periodReadout == "9.0K 365D", "the full-period total ignored the provider filter")
+        // Even when the active filter has no usage in the current element,
+        // it stays in availableProviders so the user can clear it.
+        let absent = ChatUsageSeries.make(.heatmapQuarter, snapshot: snapshot, filter: .provider("kimi"), now: now)
+        check(absent.providers.isEmpty, "an absent provider reported non-zero filtered usage")
+        check(absent.availableProviders.map(\.provider) == ["codex", "claude", "kimi"],
+              "an active filter absent from the window disappeared from availableProviders")
 
         // The header's windows are the last day, week and month of the same figure.
         // A window of n days holds n Codex requests at most; near a UTC day
@@ -230,6 +280,69 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         let a = accents.color(for: "minimax"), b = accents.color(for: "mistral")
         check(a == ChatUsageAccents(routes: []).color(for: "minimax"), "an unknown provider's accent is not stable")
         check(a != b, "two unknown providers share an accent")
+
+        // Real provider_branding.json covers historical providers without active routes,
+        // maps connection presentations without letting model brand overrides hijack them,
+        // and resolves aliases (openai, qwen, etc.) to their logos.
+        let brandingPath = ProcessInfo.processInfo.environment["PROVIDER_HUB_BRANDING_JSON"] ?? ""
+        check(!brandingPath.isEmpty, "missing PROVIDER_HUB_BRANDING_JSON")
+        let bundled = ChatUsageAccents.loadBundledPresentations(from: URL(fileURLWithPath: brandingPath))
+        let mistralConn = ProviderPresentation(runtimeProvider: "mistral", displayProvider: "Mistral", hueKey: "mistral", accent: "#D44404", shortCode: "MST", modelLabel: nil, logo: BrandLogo(light: "provider-logos/provider-logo-mistral.png"))
+        let zaiBrand = ProviderPresentation(runtimeProvider: "zai", displayProvider: "Z.ai", hueKey: "zai", accent: "#177DAA", shortCode: "ZAI", modelLabel: nil, logo: nil)
+        let brandedAccents = ChatUsageAccents(
+            routes: [ChatRoute(id: "m", route: "mistral/zai-glm-5-3", label: "GLM", account: "", presentation: zaiBrand, connectionPresentation: mistralConn)],
+            bundled: bundled
+        )
+        check(brandedAccents.presentation(for: "mistral")?.logo?.light == "provider-logos/provider-logo-mistral.png",
+              "connectionPresentation did not protect mistral from model brand override")
+        for id in ["codex", "claude", "mistral", "grok", "kimi", "antigravity", "minimax", "ollama", "deepseek", "cerebras", "mimo", "muse", "openrouter", "qwen-token-plan", "qwen", "gemini", "devin", "devin-cli", "openai"] {
+            check(brandedAccents.presentation(for: id)?.logo != nil, "provider \(id) resolved without a logo")
+        }
+        check(brandedAccents.displayName(for: "openai") == "OpenAI", "openai lost its display name")
+        check(brandedAccents.monogram(for: "zai") == "ZAI", "zai did not use its shortCode monogram")
+        check(brandedAccents.monogram(for: "taskwraith") == "TW", "unknown camelCase provider monogram failed")
+
+        // Fourteen providers all appear as clickable icons without +N truncation,
+        // fit on one row at composer width, and wrap cleanly in a narrow pane.
+        let liveNow = Date()
+        let manyIDs = ["codex", "claude", "mistral", "grok", "kimi", "antigravity", "minimax", "ollama", "deepseek", "cerebras", "mimo", "muse", "openrouter", "qwen-token-plan"]
+        let manyPoints = manyIDs.enumerated().map { index, id -> HubModelUsagePoint in
+            var tok = HubModelUsageTokens(); tok.output = Double(100_000 - index * 1_000)
+            return HubModelUsagePoint(at: liveNow, providerID: id, model: "m", tokens: tok)
+        }
+        let manySnap = HubModelUsageSnapshot(points: manyPoints, quotas: [], source: "test", now: liveNow)
+        let manySeries = ChatUsageSeries.make(.heatmapYear, snapshot: manySnap, filter: .all, now: liveNow)
+        check(manySeries.availableProviders.count == 14, "all 14 providers were not kept available")
+        let manyStore = HubModelUsageStore()
+        let loadMany = Task {
+            await HubModelUsageReader.shared.setNext(manySnap)
+            await manyStore.observe(root: URL(fileURLWithPath: "/tmp"))
+        }
+        settle(0.15)
+        loadMany.cancel()
+        check(manyStore.snapshot.days.last?.tokensByProvider.count == 14, "test store did not load all 14 providers")
+        struct StripWidthHost: View {
+            @ObservedObject var store: HubModelUsageStore
+            var width: CGFloat
+            var presentations: [ProviderPresentation]
+            @State var element: ChatUsageElement = .chartQuarter
+            @State var filter: ChatUsageFilter
+            var body: some View {
+                ChatUsageStrip(store: store, routes: [], presentations: presentations, element: $element, filter: $filter)
+                    .frame(width: width)
+            }
+        }
+        let wideStripHeight = NSHostingView(rootView: StripWidthHost(store: manyStore, width: 760, presentations: Array(bundled.values), filter: .all)).fittingSize.height
+        let narrowStripHeight = NSHostingView(rootView: StripWidthHost(store: manyStore, width: 240, presentations: Array(bundled.values), filter: .all)).fittingSize.height
+        let filteredNarrowHeight = NSHostingView(rootView: StripWidthHost(store: manyStore, width: 240, presentations: Array(bundled.values), filter: .provider("codex"))).fittingSize.height
+        check(narrowStripHeight > wideStripHeight + 16,
+              "14 provider icons did not wrap cleanly in a narrow pane (wide=\(wideStripHeight), narrow=\(narrowStripHeight))")
+        check(abs(filteredNarrowHeight - narrowStripHeight) < 1,
+              "filtering collapsed the other clickable provider icons (all=\(narrowStripHeight), filtered=\(filteredNarrowHeight))")
+        // Reset stub snapshot to empty for the fresh-install strip check below.
+        let resetEmpty = Task { await HubModelUsageReader.shared.setNext(HubModelUsageSnapshot()) }
+        settle(0.05)
+        resetEmpty.cancel()
 
         // The strip itself, on a real hosting view with the real store. An
         // empty history is the state a fresh install shows, so the element
@@ -274,6 +387,15 @@ class NewThreadTests(unittest.TestCase):
                 "-framework", "AppKit", "-framework", "SwiftUI", "-o", str(executable)],
                 capture_output=True, text=True, timeout=240)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
-            ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=60)
+            import os
+            env = {**os.environ, "PROVIDER_HUB_BRANDING_JSON": str(here / "provider_branding.json")}
+            ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=60, env=env)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
             self.assertIn("NEW_THREAD_OK", ran.stdout)
+
+    def test_usage_strip_has_no_outer_capsules_or_provider_truncation(self):
+        source = (Path(__file__).resolve().parent / "ChatNewThread.swift").read_text(encoding="utf-8")
+        strip = source[source.index("struct ChatUsageStrip"):]
+        self.assertNotIn("Capsule(", strip)
+        self.assertNotIn(".prefix(6)", strip)
+        self.assertNotIn("providerChip(", strip)

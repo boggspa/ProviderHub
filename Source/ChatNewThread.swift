@@ -8,7 +8,7 @@ import SwiftUI
 //
 // Nothing here keeps a provider colour table. A provider the Chat knows by
 // route gives its accent; one it does not takes a stable hue of its own, so a
-// chip in the usage strip matches the same provider's mark wherever both draw.
+// mark in the usage strip matches the same provider's mark wherever both draw.
 
 private typealias Semantic = HubTheme.Semantic
 
@@ -261,24 +261,190 @@ func chatUsageSlices(_ bucket: HubModelUsageBucket) -> [ChatUsageSlice] {
         .sorted { $0.tokens == $1.tokens ? $0.provider < $1.provider : $0.tokens > $1.tokens }
 }
 
-/// The provider accents the usage elements share with the rest of the Hub:
-/// the accent of a provider the Chat knows by route, otherwise a hue that is
-/// stable for the provider's id.
+/// The provider accents and presentations the usage elements share with the
+/// rest of the Hub: active Chat routes first, then the Hub's provider
+/// definitions and bundled branding catalogue so historical providers without
+/// an active route still show their own icons, and a stable hue otherwise.
 struct ChatUsageAccents {
     var byProvider: [String: Color] = [:]
+    var presentationsByProvider: [String: ProviderPresentation] = [:]
 
-    init(routes: [ChatRoute]) {
-        for route in routes {
-            byProvider[route.connectionID] = route.connectionAccent
+    private static let aliases: [String: String] = [
+        "openai": "codex",
+        "qwen": "qwen-token-plan",
+        "alibaba": "qwen-token-plan",
+        "anthropic": "claude",
+        "google": "gemini",
+        "vibe": "mistral",
+        "xai": "grok",
+        "moonshot": "kimi",
+        "kimi-code": "kimi",
+        "xiaomi": "mimo",
+    ]
+
+    private struct BundledBranding: Decodable {
+        struct Entry: Decodable {
+            var displayProvider: String
+            var hueKey: String
+            var shortCode: String
+            var logo: BrandLogo?
+        }
+        var fallbackHueKey: String?
+        var accents: [String: String]
+        var accentAliases: [String: String]?
+        var providers: [String: Entry]
+
+        func resolveAccent(_ hueKey: String) -> String {
+            var current = hueKey
+            var seen: Set<String> = []
+            while let next = accentAliases?[current], seen.insert(current).inserted {
+                current = next
+            }
+            if let hex = accents[current] { return hex }
+            if let fallback = fallbackHueKey, let hex = accents[fallback] { return hex }
+            return "#986781"
+        }
+
+        func presentations() -> [String: ProviderPresentation] {
+            var result: [String: ProviderPresentation] = [:]
+            for (id, entry) in providers {
+                let key = id.lowercased()
+                result[key] = ProviderPresentation(
+                    runtimeProvider: key,
+                    displayProvider: entry.displayProvider,
+                    hueKey: entry.hueKey,
+                    accent: resolveAccent(entry.hueKey),
+                    shortCode: entry.shortCode,
+                    modelLabel: nil,
+                    logo: entry.logo
+                )
+            }
+            return result
         }
     }
 
+    /// Bundled defaults read once per launch so providers that are currently
+    /// disabled in Chat still render with their own logo and accent.
+    static let bundledPresentations: [String: ProviderPresentation] = {
+        guard let url = Bundle.main.resourceURL?
+            .appendingPathComponent("worker")
+            .appendingPathComponent("provider_branding.json") else { return [:] }
+        return loadBundledPresentations(from: url)
+    }()
+
+    static func loadBundledPresentations(from url: URL) -> [String: ProviderPresentation] {
+        guard let data = try? Data(contentsOf: url),
+              let catalogue = try? JSONDecoder().decode(BundledBranding.self, from: data) else { return [:] }
+        return catalogue.presentations()
+    }
+
+    init(routes: [ChatRoute], presentations: [ProviderPresentation] = [], bundled: [String: ProviderPresentation] = Self.bundledPresentations) {
+        var resolved = bundled
+        var colours: [String: Color] = [:]
+        for (key, presentation) in bundled {
+            colours[key] = presentation.color
+        }
+        for presentation in presentations {
+            let key = presentation.runtimeProvider.lowercased()
+            guard !key.isEmpty else { continue }
+            resolved[key] = presentation
+            colours[key] = presentation.color
+        }
+        for route in routes {
+            let key = route.connectionID.lowercased()
+            guard !key.isEmpty else { continue }
+            colours[key] = route.connectionAccent
+            if let connection = route.connectionPresentation {
+                resolved[key] = connection
+            } else if let presentation = route.presentation,
+                      presentation.runtimeProvider.isEmpty || presentation.runtimeProvider.lowercased() == key || resolved[key] == nil {
+                resolved[key] = presentation
+            }
+            if let presentation = route.presentation {
+                let brandKey = presentation.runtimeProvider.lowercased()
+                if !brandKey.isEmpty {
+                    if resolved[brandKey] == nil { resolved[brandKey] = presentation }
+                    if colours[brandKey] == nil { colours[brandKey] = presentation.color }
+                }
+            }
+        }
+        byProvider = colours
+        presentationsByProvider = resolved
+    }
+
+    func presentation(for provider: String) -> ProviderPresentation? {
+        let key = provider.lowercased()
+        if let direct = presentationsByProvider[key] {
+            if direct.logo != nil { return direct }
+            if let alias = Self.aliases[key], let aliased = presentationsByProvider[alias], aliased.logo != nil {
+                var merged = direct
+                merged.logo = aliased.logo
+                return merged
+            }
+            return direct
+        }
+        if let alias = Self.aliases[key], let aliased = presentationsByProvider[alias] {
+            return aliased
+        }
+        return nil
+    }
+
+    func displayName(for provider: String) -> String {
+        let key = provider.lowercased()
+        if let direct = presentationsByProvider[key]?.displayProvider, !direct.isEmpty {
+            return direct
+        }
+        switch key {
+        case "openai": return "OpenAI"
+        case "codex": return "Codex"
+        case "claude", "anthropic": return "Claude"
+        case "antigravity": return "AntiGravity"
+        case "gemini", "google": return "Gemini"
+        case "mistral", "vibe": return "Mistral"
+        case "kimi", "moonshot", "kimi-code": return "Kimi"
+        case "grok", "xai": return "Grok"
+        case "ollama": return "Ollama"
+        case "minimax": return "MiniMax"
+        case "deepseek": return "DeepSeek"
+        case "cerebras": return "Cerebras"
+        case "openrouter": return "OpenRouter"
+        case "qwen", "qwen-token-plan": return "Qwen"
+        case "mimo", "xiaomi": return "MiMo"
+        case "muse": return "Muse"
+        case "devin": return "Devin"
+        case "devin-cli": return "Devin CLI"
+        case "cursor": return "Cursor"
+        case "taskwraith": return "TaskWraith"
+        default: return provider.prefix(1).uppercased() + provider.dropFirst()
+        }
+    }
+
+    func monogram(for provider: String) -> String {
+        let key = provider.lowercased()
+        if let short = presentation(for: key)?.shortCode, !short.isEmpty { return short }
+        let name = displayName(for: provider)
+        let parts = name.split { !$0.isLetter && !$0.isNumber }
+        if parts.count >= 2 {
+            return parts.prefix(2).compactMap(\.first).map { String($0).uppercased() }.joined()
+        }
+        let uppers = name.filter(\.isUppercase)
+        if uppers.count >= 2 { return String(uppers.prefix(2)) }
+        let letters = name.filter { $0.isLetter || $0.isNumber }
+        return String(letters.prefix(2)).uppercased()
+    }
+
     func color(for provider: String) -> Color {
-        if let known = byProvider[provider] { return known }
+        let key = provider.lowercased()
+        if let known = byProvider[key] { return known }
+        if let presentation = presentationsByProvider[key] { return presentation.color }
+        if let alias = Self.aliases[key] {
+            if let known = byProvider[alias] { return known }
+            if let presentation = presentationsByProvider[alias] { return presentation.color }
+        }
         // A stable hue from the id's characters, so a provider keeps its
         // colour from one launch to the next.
         var hash: UInt64 = 5_381
-        for byte in provider.utf8 { hash = (hash ^ UInt64(byte)) &* 33 }
+        for byte in key.utf8 { hash = (hash ^ UInt64(byte)) &* 33 }
         let hue = Double(hash % 360)
         return Color(hue: hue / 360, saturation: 0.62, brightness: 0.92)
     }
@@ -308,8 +474,11 @@ struct ChatUsageSeries: Equatable {
     /// One value per bar, split by provider, so a stacked bar keeps each
     /// provider's colour. Empty for a heatmap, whose tiles take one shade.
     var stacks: [[ChatUsageSlice]] = []
-    /// Every provider in the figure, largest share first, for the chips.
+    /// Every provider contributing to the filtered figure, largest share first.
     var providers: [ChatUsageSlice]
+    /// Every provider available to filter in this figure, largest share first.
+    /// Keeps an active filtered provider visible even if this window has none.
+    var availableProviders: [ChatUsageSlice]
     var today: Double
     var week: Double
     var month: Double
@@ -338,15 +507,20 @@ struct ChatUsageSeries: Equatable {
         // tile takes its dominant provider's colour and a bar stacks them.
         let stacks = buckets.map { chatUsageSlices($0).filter { filter.providerID == nil || $0.provider == filter.providerID } }
         let values = buckets.map { filter.tokens(in: $0) }
-        var providers: [String: Double] = [:]
+        var totalsByProvider: [String: Double] = [:]
         for bucket in buckets {
-            for (provider, tokens) in bucket.tokensByProvider where tokens > 0 && (filter.providerID == nil || provider == filter.providerID) {
-                providers[provider, default: 0] += tokens
+            for (provider, tokens) in bucket.tokensByProvider where tokens > 0 {
+                totalsByProvider[provider, default: 0] += tokens
             }
         }
-        var chips: [ChatUsageSlice] = []
-        for (provider, tokens) in providers { chips.append(ChatUsageSlice(provider: provider, tokens: tokens)) }
-        chips.sort { $0.tokens == $1.tokens ? $0.provider < $1.provider : $0.tokens > $1.tokens }
+        var available = totalsByProvider.map { ChatUsageSlice(provider: $0.key, tokens: $0.value) }
+        available.sort { $0.tokens == $1.tokens ? $0.provider < $1.provider : $0.tokens > $1.tokens }
+        if let active = filter.providerID, !active.isEmpty, !available.contains(where: { $0.provider == active }) {
+            available.append(ChatUsageSlice(provider: active, tokens: 0))
+        }
+        let filteredProviders = filter.providerID.map { id in
+            available.filter { $0.provider == id && $0.tokens > 0 }
+        } ?? available
         let todayStart = floor(now.timeIntervalSince1970 / day) * day
         // Today and the six days before it make the week; today and the
         // twenty-nine before it, the month. Both end on today's bucket.
@@ -355,7 +529,8 @@ struct ChatUsageSeries: Equatable {
         func tokens(since start: TimeInterval) -> Double {
             snapshot.days.filter { $0.start.timeIntervalSince1970 >= start }.reduce(0) { $0 + filter.tokens(in: $1) }
         }
-        return ChatUsageSeries(element: element, values: values, stacks: stacks, providers: chips,
+        return ChatUsageSeries(element: element, values: values, stacks: stacks,
+                               providers: filteredProviders, availableProviders: available,
                                today: snapshot.days.last.map { filter.tokens(in: $0) } ?? 0,
                                week: tokens(since: weekStart), month: tokens(since: monthStart),
                                startsAt: buckets.first?.start)
@@ -366,11 +541,14 @@ struct ChatUsageSeries: Equatable {
 
 /// The usage elements at the foot of the New Thread room, on TaskWraith's
 /// pattern: one figure at a time that steps through the four on its own and
-/// by hand, a header of window totals, and the providers as chips in their
-/// own accents that narrow every figure to one provider.
+/// by hand, a header of window totals, and standalone clickable provider
+/// icons that narrow every figure to one provider.
 struct ChatUsageStrip: View {
     @ObservedObject var store: HubModelUsageStore
     var routes: [ChatRoute]
+    /// Provider presentations from the Hub's provider definitions, so providers
+    /// with usage history but no active Chat route still show their own icons.
+    var presentations: [ProviderPresentation] = []
     /// The element showing and the provider filter. The room keeps them, so
     /// a new thread reopens where the last one left off.
     @Binding var element: ChatUsageElement
@@ -395,9 +573,9 @@ struct ChatUsageStrip: View {
 
     var body: some View {
         let series = ChatUsageSeries.make(element, snapshot: store.snapshot, filter: filter, now: now)
-        let accents = ChatUsageAccents(routes: routes)
-        // No container: the figure is a satellite of the composer, on the
-        // reading column beneath it, with its heading and chips above.
+        let accents = ChatUsageAccents(routes: routes, presentations: presentations)
+        // No container or capsule chips: the figure and its controls sit
+        // standalone on the reading column beneath the composer.
         ViewThatFits(in: .vertical) {
             VStack(alignment: .leading, spacing: 8) {
                 ViewThatFits(in: .horizontal) {
@@ -410,19 +588,28 @@ struct ChatUsageStrip: View {
                         stepButtons
                     }
                 }
-                HStack(spacing: 6) {
-                    ForEach(series.providers.prefix(6)) { slice in
-                        providerChip(slice, accent: accents.color(for: slice.provider))
+                HStack(alignment: .top, spacing: 8) {
+                    if !series.availableProviders.isEmpty {
+                        ChatUsageProviderLayout(spacing: 4, lineSpacing: 4) {
+                            ForEach(series.availableProviders) { slice in
+                                ChatUsageProviderButton(
+                                    slice: slice,
+                                    accents: accents,
+                                    selected: filter.providerID == slice.provider,
+                                    dimmed: filter.providerID != nil && filter.providerID != slice.provider
+                                ) {
+                                    // Clicking the chosen icon again returns to every provider.
+                                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                                        filter = filter.providerID == slice.provider ? .all : .provider(slice.provider)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Spacer(minLength: 0)
                     }
-                    if series.providers.count > 6 {
-                        Text("+\(series.providers.count - 6)").font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
-                    }
-                    Spacer(minLength: 8)
-                    Text("\(series.activeDays) active \(element.unit)")
-                        .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
-                        .padding(.horizontal, 8).frame(height: 20)
-                        .background(Capsule().fill(Semantic.selection))
-                        .lineLimit(1)
+                    activeCount(series)
                 }
                 sweepingFigure(series, accents: accents)
             }
@@ -432,12 +619,23 @@ struct ChatUsageStrip: View {
                     Spacer(minLength: 4)
                     periodTotal(series)
                     Menu {
-                        Button("All providers") { filter = .all }
-                        ForEach(series.providers) { slice in
-                            Button(slice.provider) { filter = .provider(slice.provider) }
+                        Button { filter = .all } label: {
+                            if filter == .all { Label("All providers", systemImage: "checkmark") }
+                            else { Text("All providers") }
+                        }
+                        ForEach(series.availableProviders) { slice in
+                            let name = accents.displayName(for: slice.provider)
+                            Button { filter = .provider(slice.provider) } label: {
+                                if filter.providerID == slice.provider { Label(name, systemImage: "checkmark") }
+                                else { Text(name) }
+                            }
                         }
                     } label: {
-                        Image(systemName: "line.3.horizontal.decrease.circle")
+                        if let active = filter.providerID {
+                            ChatUsageProviderMark(providerID: active, accents: accents, size: 13)
+                        } else {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                        }
                     }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden)
                     .fixedSize().accessibilityLabel("Usage provider filter")
@@ -493,6 +691,15 @@ struct ChatUsageStrip: View {
             .accessibilityLabel("\(chatUsageCount(series.total)) tokens over \(series.element.periodDays) days")
     }
 
+    private func activeCount(_ series: ChatUsageSeries) -> some View {
+        Text("\(series.activeDays) active \(element.unit)")
+            .font(HubTheme.Typography.detail)
+            .foregroundStyle(Semantic.secondaryInk)
+            .lineLimit(1)
+            .fixedSize()
+            .frame(height: 22, alignment: .center)
+    }
+
     private var stepButtons: some View {
         HStack(spacing: 0) {
             stepButton("chevron.left", "Previous usage element", -1)
@@ -544,29 +751,122 @@ struct ChatUsageStrip: View {
                            removal: .move(edge: leaving).combined(with: .opacity))
     }
 
-    private func providerChip(_ slice: ChatUsageSlice, accent: Color) -> some View {
-        let selected = filter.providerID == slice.provider
-        return Button {
-            // The chosen chip again returns to every provider.
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                filter = selected ? .all : .provider(slice.provider)
+}
+
+/// A standalone provider mark for the usage filter row: the provider's logo
+/// when known, or a crisp accent monogram when no logo asset is registered.
+private struct ChatUsageProviderMark: View {
+    var providerID: String
+    var accents: ChatUsageAccents
+    var size: CGFloat = 16
+
+    var body: some View {
+        if let presentation = accents.presentation(for: providerID), presentation.logo != nil {
+            ChatProviderIcon(presentation: presentation, size: size)
+        } else {
+            let monogram = accents.monogram(for: providerID)
+            Text(monogram)
+                .font(.system(size: monogram.count <= 2 ? size * 0.62 : size * 0.5, weight: .bold, design: .rounded))
+                .foregroundStyle(accents.color(for: providerID))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(minWidth: size)
+                .frame(height: size)
+        }
+    }
+}
+
+/// One clickable, containerless provider icon in the usage filter row.
+private struct ChatUsageProviderButton: View {
+    var slice: ChatUsageSlice
+    var accents: ChatUsageAccents
+    var selected: Bool
+    var dimmed: Bool
+    var action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+
+    private var accent: Color { accents.color(for: slice.provider) }
+    private var displayName: String { accents.displayName(for: slice.provider) }
+
+    private var iconOpacity: Double {
+        if selected { return 1 }
+        if dimmed { return hovering ? 0.85 : 0.34 }
+        return hovering ? 1 : 0.9
+    }
+
+    private var iconSaturation: Double {
+        if selected || !dimmed { return 1 }
+        return hovering ? 0.9 : 0.25
+    }
+
+    private var tooltip: String {
+        let count = slice.tokens > 0 ? " · \(chatUsageCount(slice.tokens))" : ""
+        let suffix = selected ? " — click to show all providers" : " — filter usage"
+        return displayName + count + suffix
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                ChatUsageProviderMark(providerID: slice.provider, accents: accents, size: 16)
+                    .opacity(iconOpacity)
+                    .saturation(iconSaturation)
+                    .scaleEffect(hovering && !reduceMotion ? 1.12 : 1)
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    .fill(accent)
+                    .frame(width: 10, height: 2)
+                    .opacity(selected ? 1 : 0)
             }
-        } label: {
-            HStack(spacing: 5) {
-                Circle().fill(accent).frame(width: 6, height: 6)
-                Text(slice.provider).font(HubTheme.Typography.detail)
-                    .foregroundStyle(selected ? accent : Semantic.secondaryInk).lineLimit(1)
-            }
-            .padding(.horizontal, 8).frame(height: 20)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? accent.opacity(0.16) : Semantic.selection))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(selected ? accent.opacity(0.55) : Color.clear, lineWidth: 1))
+            .frame(minWidth: 22, minHeight: 22)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Usage for " + slice.provider)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovering)
+        .help(tooltip)
+        .accessibilityLabel("Usage for " + displayName)
+        .accessibilityValue(slice.tokens > 0 ? chatUsageCount(slice.tokens) + " tokens" : "No usage")
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// Wrap standalone provider filter icons onto extra rows when a narrow pane
+/// cannot fit every provider on one line, so no provider is ever truncated.
+private struct ChatUsageProviderLayout: Layout {
+    var spacing: CGFloat = 4
+    var lineSpacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? max(0, $0) : nil }
+        let items = frames(for: subviews, width: width)
+        let maxWidth = items.map(\.maxX).max() ?? 0
+        let maxHeight = items.map(\.maxY).max() ?? 0
+        return CGSize(width: width ?? maxWidth, height: maxHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let items = frames(for: subviews, width: bounds.width)
+        for (view, frame) in zip(subviews, items) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func frames(for subviews: Subviews, width: CGFloat?) -> [CGRect] {
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+        return subviews.map { view in
+            let size = view.sizeThatFits(.unspecified)
+            if let width, x > 0, x + size.width > width + 0.5 {
+                x = 0
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            let frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+            return frame
+        }
     }
 }
 
