@@ -910,7 +910,7 @@ private struct ChatComposer: View {
         let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.composer, style: .continuous)
         return shape.fill(hues.composerFill ?? Semantic.composerFill)
             .chatElevation()
-            .overlay(shape.strokeBorder(targeted ? model.activeAccent : rim, lineWidth: targeted ? 2 : 1))
+            .overlay(shape.strokeBorder(targeted ? model.activeAccent : rim, lineWidth: targeted ? 2 : 0.5))
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: focused)
     }
 
