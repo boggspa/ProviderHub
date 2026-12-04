@@ -234,13 +234,31 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_configure_publishes_immediately_and_restart_preserves(self):
         self.service.create(model()["id"], str(self.root))
+        identifier = self.service.chat["id"]
         self.events.clear()
         self.service.handle({"command": "configure", "workspace": str(self.folder)})
+        self.assertEqual(self.service.chat["id"], identifier)
         catalogues = [event for event in self.events if event["event"] == "catalogue"]
         self.assertEqual(catalogues[-1]["folders"][0], str(self.folder.resolve()))
         restarted = ChatService(ChatStore(self.root, lock=False), self.transport, self.events.append)
         self.assertEqual(restarted.workspaces.folders[0], str(self.folder.resolve()))
         self.assertEqual(len(restarted.store.headers()), 1)
+
+    def test_initial_team_and_workspace_changes_keep_the_same_chat(self):
+        self.service.models = self.transport.rows
+        self.service.create(model()["id"], str(self.root))
+        identifier = self.service.chat["id"]
+        self.events.clear()
+        members = [{"choice": route["id"], "name": name}
+                   for route, name in zip(self.service.models, ("Lead", "Reviewer"))]
+        self.service.handle({"command": "configure_team", "id": identifier, "enabled": True, "members": members})
+        self.service.handle({"command": "configure", "workspace": str(self.folder)})
+        saved = self.store.load(identifier)
+        self.assertEqual(saved["workspace"], str(self.folder.resolve()))
+        self.assertTrue(saved["team"]["enabled"])
+        self.assertEqual([member["name"] for member in saved["team"]["members"]], ["Lead", "Reviewer"])
+        self.assertEqual({member["workspace"] for member in saved["team"]["members"]}, {saved["workspace"]})
+        self.assertEqual([event["id"] for event in self.events if event["event"] == "selected"], [identifier, identifier])
 
     def test_delete_last_chat_keeps_folder_and_clears_selection(self):
         self.service.create(model()["id"], str(self.folder))

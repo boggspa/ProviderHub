@@ -566,6 +566,7 @@ import Combine
         check(model.team == nil && model.teamRequest == teamRequest, "cross-chat or stale Team ack accepted")
         try send(["event":"team", "chat":"A", "request":teamRequest, "team":roster("ready")])
         check(model.team?.members.count == 1 && model.teamRequest == nil && model.canSend, "Team ack not applied")
+        check(model.draft == "Team task", "Turning Team on cleared the solo draft")
         // The send carries the chip it drew; a refusal keeps the draft.
         model.draft = "Ship it, @builder."
         model.send()
@@ -1335,11 +1336,33 @@ import Combine
         check(paneA.teamTasks.first?.setBy?.name == "Sol" && paneA.teamTasks.first?.pinList.first?.ref == "e1"
               && paneA.teamTasks.first?.handovers.first?.entry == "e0", "Team task pins and hand-overs did not decode")
         paneA.draft = "From A"; paneB.draft = "From B"
+        paneA.attachments = [ChatAttachment(id: "note", name: "Note", path: "/tmp/note.txt", kind: "text", size: 10)]
+        var alternateRoute = route
+        alternateRoute["id"] = "ollama/other|"; alternateRoute["route"] = "ollama/other"
+        try paneEvent(["event":"catalogue", "models":[route, alternateRoute], "folders":["/tmp"]])
+        paneA.setSelection("ollama/other|", effort: "high")
+        check(paneCommands.last?["choice"] as? String == "ollama/other|" && paneCommands.last?["chat"] as? String == "A",
+              "Initial model switch did not target the draft owner")
+        var reconfiguredA = summary("A")
+        reconfiguredA["route"] = "ollama/other"
+        try paneEvent(["event":"snapshot", "chat":"A", "entries":[], "busy":false])
+        try paneEvent(["event":"chats", "chats":[reconfiguredA, summary("B")]])
+        check(paneA.selectedRoute?.id == "ollama/other|" && paneA.draft == "From A", "Solo model switch cleared the draft")
+        paneA.setFolder("/tmp/project")
+        check(paneCommands.last?["workspace"] as? String == "/tmp/project" && paneCommands.last?["chat"] as? String == "A",
+              "Initial workspace switch did not target the draft owner")
+        reconfiguredA["workspace"] = "/tmp/project"
+        try paneEvent(["event":"snapshot", "chat":"A", "entries":[], "busy":false])
+        try paneEvent(["event":"chats", "chats":[reconfiguredA, summary("B")]])
+        check(paneA.selected?.workspace == "/tmp/project" && paneA.draft == "From A" && paneA.attachments.first?.id == "note",
+              "Workspace switch did not retain the draft and attachment")
         paneA.send()
         check(paneCommands.last?["chat"] as? String == "A" && paneA.busy && !paneB.busy, "Pane send crossed ownership")
         check(paneB.draft == "From B" && shared.selectedID == "B", "Pane A send stole focus or B draft")
         let paneRequest = paneCommands.last?["request"] as! String
         try paneEvent(["event":"entry", "chat":"A", "entry":["id":"pane-user", "kind":"user", "text":"From A", "route":"ollama/test", "isError":false, "changedFiles":[], "clientRequest":paneRequest]])
+        check(paneA.draft.isEmpty && paneA.attachments.isEmpty && paneB.draft == "From B",
+              "Accepted send did not clear only the sending pane's draft")
         try paneEvent(["event":"entry", "chat":"A", "entry":["id":"pane-reply", "kind":"assistant", "text":"One", "route":"ollama/test", "isError":false, "changedFiles":[]]])
         try paneEvent(["event":"delta", "chat":"A", "id":"pane-reply", "text":" two", "offset":3])
         check(paneA.entries.last?.text == "One two" && paneB.entries.isEmpty, "Subscribed stream escaped pane")

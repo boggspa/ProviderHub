@@ -1382,12 +1382,30 @@ class ChatService:
                 raise ValueError("Choose Manual, Accept Edits, or YOLO.")
             settings_only = (("effort" in command or "approvalMode" in command or "speed" in command)
                              and "choice" not in command and "workspace" not in command)
-            # An unused chat is replaced by a fresh one, unless it holds
-            # scheduled messages: they and their copied files belong to it.
-            if (self.chat and not self.chat["entries"] and not self.chat.get("team") and not self.side
+            team = self.chat.get("team") if self.chat else None
+            # Initial settings belong to the same composer. Its unsent draft
+            # and attachments are keyed by chat ID in each client.
+            if (self.chat and not self.chat["entries"] and not self.side and not (team and team.get("runID"))
                     and not settings_only and not self.chat.get("scheduled")):
-                old_id = self.chat["id"]
-                self.create(choice["id"], folder, effort, mode, speed); self.store.delete(old_id); self.publish()
+                if effort and effort not in choice["efforts"]:
+                    raise ValueError("Choose one of this model's supported reasoning levels.")
+                folder = self.workspaces.remember(folder)
+                previous = self.chat
+                self.chat = previous.copy()
+                self.chat.update(workspace=folder, route=choice["route"], account=choice["account"], scope=choice["scope"],
+                                 effort=effort, approvalMode=mode, status="ready")
+                if team and folder != previous["workspace"]:
+                    self.chat["team"] = {**team, "members": [{**member, "workspace": folder} for member in team["members"]]}
+                if speed:
+                    self.chat["speed"] = speed
+                else:
+                    self.chat.pop("speed", None)
+                try: self.save()
+                except Exception:
+                    self.chat = previous
+                    raise
+                self.publish_workspaces()
+                self.publish()
             elif self.chat and settings_only:
                 if effort and effort not in choice["efforts"]:
                     raise ValueError("Choose a supported reasoning level.")
