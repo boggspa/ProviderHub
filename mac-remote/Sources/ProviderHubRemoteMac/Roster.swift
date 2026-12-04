@@ -250,7 +250,9 @@ final class RosterChip: NSButton {
 
     private func drawMark(_ brand: Presentation, at x: CGFloat, status: ChatRosterMark, reserveDot: Bool) {
         let top = bounds.midY - (Self.plate + (reserveDot || status != .idle ? 5 : 0)) / 2
-        ProviderMark.draw(brand, in: NSRect(x: x, y: top, width: Self.plate, height: Self.plate))
+        let slot = NSRect(x: x, y: top, width: Self.plate, height: Self.plate)
+        let inset = Self.plate * (1 - ChatRosterMark.composerArtworkScale(logo: brand.logo["light"].text)) / 2
+        ProviderMark.draw(brand, in: slot.insetBy(dx: inset, dy: inset))
         let dot = NSBezierPath(ovalIn: NSRect(x: x + Self.plate / 2 - 2, y: top + Self.plate + 1, width: 4, height: 4))
         switch status {
         case .working: brand.accent.setFill(); dot.fill()

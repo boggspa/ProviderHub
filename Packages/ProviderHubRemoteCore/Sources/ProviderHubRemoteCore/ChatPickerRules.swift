@@ -94,6 +94,11 @@ public enum ChatRosterMark: String {
     public static func accentSilhouette(_ runtimeProvider: String) -> Bool {
         ["antigravity", "gemini", "devin", "devin-cli"].contains(runtimeProvider)
     }
+
+    public static func composerArtworkScale(logo: String?) -> CGFloat {
+        // The full-bleed spark's catalogue scale draws beyond a composer slot.
+        logo == "provider-logos/provider-logo-claude-spark.png" ? 0.8 : 1
+    }
 }
 
 /// A seat as the picker drafts it.

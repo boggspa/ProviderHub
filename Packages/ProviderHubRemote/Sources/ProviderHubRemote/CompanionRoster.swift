@@ -51,6 +51,11 @@ struct CompanionRosterChip: View {
         return brand
     }
 
+    private func mark(_ brand: CompanionPresentation) -> some View {
+        CompanionProviderMark(presentation: brand, size: 20)
+            .scaleEffect(ChatRosterMark.composerArtworkScale(logo: brand.logo["light"].text))
+    }
+
     var body: some View {
         let context = model.composerContext
         let seats = context?.isTeam == true ? context?.seats ?? [] : []
@@ -70,9 +75,9 @@ struct CompanionRosterChip: View {
             if seats.isEmpty {
                 if let solo, solo.status != .idle {
                     ChatRosterStatusIcon(status: solo.status, accent: brand.accent, size: 20) {
-                        CompanionProviderMark(presentation: brand, size: 20)
+                        mark(brand)
                     }
-                } else { CompanionProviderMark(presentation: brand, size: 20) }
+                } else { mark(brand) }
                 if detail != .mark { Text(name).font(.footnote.weight(.medium)).lineLimit(1) }
                 if detail == .full, !details.isEmpty {
                     Text(details.joined(separator: " · ")).font(.footnote).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
@@ -83,7 +88,7 @@ struct CompanionRosterChip: View {
                     let seat = seats[index]
                     let brand = composerBrand(route: seat.route, label: seat.model)
                     ChatRosterStatusIcon(status: seat.status, accent: brand.accent, size: 20) {
-                        CompanionProviderMark(presentation: brand, size: 20)
+                        mark(brand)
                     }
                 }
             }

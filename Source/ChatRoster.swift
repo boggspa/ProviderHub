@@ -145,6 +145,7 @@ struct ChatRosterChip: View {
         if let presentation {
             ProviderMark(presentation: presentation, size: markSize,
                          accentSilhouette: ChatRosterMark.accentSilhouette(presentation.runtimeProvider))
+                .scaleEffect(ChatRosterMark.composerArtworkScale(logo: presentation.logo?.light))
         } else {
             ChatProviderIcon(size: markSize)
         }
