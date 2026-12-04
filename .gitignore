@@ -31,3 +31,7 @@ SESSION-IN-PROGRESS-*.md
 # everything else inside is ignored.
 .local-only/*
 !.local-only/README.md
+
+# Per-user Claude state and rotating backups can contain private account data.
+/.claude/.claude.json
+/.claude/backups/.claude.json.backup.*
