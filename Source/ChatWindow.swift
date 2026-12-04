@@ -910,7 +910,10 @@ private struct ChatComposer: View {
         let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.composer, style: .continuous)
         return shape.fill(hues.composerFill ?? Semantic.composerFill)
             .chatElevation()
-            .overlay(shape.strokeBorder(targeted ? model.activeAccent : rim, lineWidth: targeted ? 2 : 0.5))
+            .overlay {
+                ChatComposerOutline(surface: shape, width: targeted ? 2 : 0.5)
+                    .fill(targeted ? model.activeAccent : rim, style: FillStyle(eoFill: true))
+            }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: focused)
     }
 
@@ -1027,6 +1030,19 @@ private struct ChatComposer: View {
             yoloWorkspace = workspace; yoloChatID = model.selectedID; return
         }
         model.setApprovalMode(mode)
+    }
+}
+
+/// Fill the band between two contours of the surface. At half a point,
+/// SwiftUI's rounded-rectangle stroke can drop straight segments on screen.
+private struct ChatComposerOutline: Shape {
+    let surface: RoundedRectangle
+    let width: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var outline = surface.path(in: rect)
+        outline.addPath(surface.inset(by: width).path(in: rect))
+        return outline
     }
 }
 
