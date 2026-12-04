@@ -257,7 +257,7 @@ struct ChatGitIndicator: View {
             if git.ahead > 0 || (git.behind ?? 0) > 0 { separator }
             if git.ahead > 0 { Text("↑\(git.ahead)").foregroundStyle(aheadGold) }
             if let behind = git.behind, behind > 0 { Text("↓\(behind)").foregroundStyle(Color(nsColor: .systemBlue)) }
-        }.font(.system(size: 11.5, weight: .medium, design: .monospaced)).fixedSize()
+        }.font(.system(size: 11)).fixedSize()
             .help(explanation(git)).accessibilityElement(children: .combine)
     }
     private var aheadGold: Color {

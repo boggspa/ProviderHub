@@ -14,7 +14,7 @@ struct ChatBranchChip: View {
             }.foregroundStyle(.secondary).frame(maxWidth: 150, alignment: .leading)
         }.buttonStyle(.plain).disabled(!model.connected || model.selectedID == nil)
             .accessibilityLabel("Branch and worktree").help("Choose or create a branch or worktree")
-            .popover(isPresented: $showing, arrowEdge: .bottom) { ChatBranchesPicker(model: model) { showing = false } }
+            .popover(isPresented: $showing, arrowEdge: .top) { ChatBranchesPicker(model: model) { showing = false } }
             .task(id: model.selected?.workspace) { model.refreshBranches() }
     }
 }

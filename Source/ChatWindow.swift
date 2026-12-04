@@ -382,6 +382,10 @@ struct ChatPane: View {
                     // Messages banked for later stay in view, against the composer.
                     if !model.scheduled.isEmpty { ChatScheduledLine(model: model) }
                     ChatComposer(model: model)
+                    if model.selectedID != nil {
+                        ChatWorkspaceFooter(model: model)
+                            .padding(.horizontal, 4).padding(.top, 5)
+                    }
                 }
                 .frame(maxWidth: composerColumnWidth).frame(maxWidth: .infinity)
                 .padding(.horizontal, 20)
@@ -432,12 +436,75 @@ private struct ChatHubUsageStrip: View {
     }
 }
 
+/// Workspace controls and the live Git summary share the composer's reading column.
+private struct ChatWorkspaceFooter: View {
+    @ObservedObject var model: ChatModel
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 9) {
+                workspaceMenus
+                Spacer(minLength: 4)
+                gitSummary
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                workspaceMenus
+                gitSummary
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var workspaceMenus: some View {
+        HStack(spacing: 9) {
+            folderMenu
+            ChatBranchChip(model: model)
+        }
+    }
+
+    private var gitSummary: some View {
+        Button { model.showInspector(.changes) } label: {
+            ChatGitIndicator(model: model).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Inspect file changes")
+    }
+
+    private var folderMenu: some View {
+        let path = model.selected?.workspace ?? ""
+        return Menu {
+            Button("Choose Folder…") { model.chooseFolder() }
+            if !model.recentFolders.isEmpty {
+                Divider()
+                ForEach(model.recentFolders, id: \.self) { folder in
+                    Button { model.setFolder(folder) } label: {
+                        if folder == path { Label(shortPath(folder), systemImage: "checkmark") } else { Text(shortPath(folder)) }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "folder").font(.system(size: 11))
+                Text(path.isEmpty ? "Choose folder" : folderName(path)).font(HubTheme.Typography.detail)
+                    .lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 8))
+            }
+            .foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
+        }
+        // Plain, so the label stays the quiet secondary the branch beside it
+        // is (a borderless menu draws it in full ink), and as wide as its
+        // name up to a point: a fixed slot left a gap before the branch.
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .frame(maxWidth: 170, alignment: .leading).fixedSize()
+        .disabled(model.busy || model.branchBusy)
+        .accessibilityLabel("Working folder")
+        .help(path.isEmpty ? "Choose the folder tools work in" : shortPath(path) + " — drop a folder here to change it")
+    }
+}
+
 // MARK: - Header
 
-/// The chat's name, then where it works (folder and branch) as quiet menus,
-/// with what it has used on the right. The model belongs to the composer.
-/// A narrow pane, or a Team with its row of member rings, moves the folder,
-/// branch and Git summary to a second row.
+/// The chat's title, usage and window controls.
 private struct ChatHeader: View {
     @ObservedObject var model: ChatModel
     var railVisible: Bool
@@ -447,32 +514,17 @@ private struct ChatHeader: View {
     @State private var showingChats = false
     @Environment(\.chatSearchRequest) private var searchRequest
     @Environment(\.chatPaneTitled) private var paneTitled
-    private var workspaceOnSecondRow: Bool { compact || model.team?.enabled == true }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: HubTheme.Spacing.sm) {
-                railButton
-                // The rail has its own New chat row; without the rail this is the way in.
-                if !railVisible { newChatButton }
-                if model.selectedID != nil {
-                    if !paneTitled { title }
-                    if !workspaceOnSecondRow { workspaceMenus.padding(.leading, 4) }
-                }
-                Spacer(minLength: 4)
-                if model.selectedID != nil, !workspaceOnSecondRow { gitSummary }
-                usage
-                connection
-                ChatZoomControl()
-                inspectorButton
-            }
-            if workspaceOnSecondRow, model.selectedID != nil {
-                HStack(spacing: 9) {
-                    workspaceMenus
-                    Spacer(minLength: 0)
-                    gitSummary
-                }.padding(.leading, 4)
-            }
+        HStack(spacing: HubTheme.Spacing.sm) {
+            railButton
+            if !railVisible { newChatButton }
+            if model.selectedID != nil, !paneTitled { title }
+            Spacer(minLength: 4)
+            usage
+            connection
+            ChatZoomControl()
+            inspectorButton
         }
         .padding(.horizontal, HubTheme.Spacing.md).padding(.vertical, 7)
         // ⌘N stays with the header whether or not its button shows.
@@ -489,21 +541,6 @@ private struct ChatHeader: View {
             .font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
             .lineLimit(1).truncationMode(.tail)
             .help(title).accessibilityAddTraits(.isHeader)
-    }
-
-    private var workspaceMenus: some View {
-        HStack(spacing: 9) {
-            folderMenu
-            ChatBranchChip(model: model)
-        }
-        .layoutPriority(1)
-    }
-
-    private var gitSummary: some View {
-        ChatGitIndicator(model: model).contentShape(Rectangle())
-            .layoutPriority(1)
-            .onTapGesture { model.showInspector(.changes) }
-            .accessibilityAction(named: Text("Inspect file changes")) { model.showInspector(.changes) }
     }
 
     private var inspectorButton: some View {
@@ -543,37 +580,6 @@ private struct ChatHeader: View {
         }
         .buttonStyle(.plain).disabled(!model.connected)
         .accessibilityLabel("New chat").help("New chat (⌘N)")
-    }
-
-    private var folderMenu: some View {
-        let path = model.selected?.workspace ?? ""
-        return Menu {
-            Button("Choose Folder…") { model.chooseFolder() }
-            if !model.recentFolders.isEmpty {
-                Divider()
-                ForEach(model.recentFolders, id: \.self) { folder in
-                    Button { model.setFolder(folder) } label: {
-                        if folder == path { Label(shortPath(folder), systemImage: "checkmark") } else { Text(shortPath(folder)) }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "folder").font(.system(size: 11))
-                Text(path.isEmpty ? "Choose folder" : folderName(path)).font(HubTheme.Typography.detail)
-                    .lineLimit(1).truncationMode(.middle)
-                Image(systemName: "chevron.down").font(.system(size: 8))
-            }
-            .foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
-        }
-        // Plain, so the label stays the quiet secondary the branch beside it
-        // is (a borderless menu draws it in full ink), and as wide as its
-        // name up to a point: a fixed slot left a gap before the branch.
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .frame(maxWidth: 170, alignment: .leading).fixedSize()
-        .disabled(model.busy || model.branchBusy)
-        .accessibilityLabel("Working folder")
-        .help(path.isEmpty ? "Choose the folder tools work in" : shortPath(path) + " — drop a folder here to change it")
     }
 
     @ViewBuilder private var usage: some View {
