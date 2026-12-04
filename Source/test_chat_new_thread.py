@@ -298,6 +298,21 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         for id in ["codex", "claude", "mistral", "grok", "kimi", "antigravity", "minimax", "ollama", "deepseek", "cerebras", "mimo", "muse", "openrouter", "qwen-token-plan", "qwen", "gemini", "devin", "devin-cli", "openai"] {
             check(brandedAccents.presentation(for: id)?.logo != nil, "provider \(id) resolved without a logo")
         }
+        for id in ["pi", "cursor"] {
+            let brand = brandedAccents.presentation(for: id)
+            check(brand?.logo?.light == "provider-logos/provider-logo-\(id)-on-light.png", "missing \(id) usage glyph")
+            check(brand?.accent == (id == "pi" ? "#68768C" : "#8C7508"), "wrong \(id) hue")
+        }
+        let devin = HubModelUsageSnapshot(points: [
+            .init(at: now, providerID: "devin", model: "shared", tokens: .init(input: 100), estimatedUSD: 0.2),
+            .init(at: now, providerID: "devin-cli", model: "shared", tokens: .init(output: 150), estimatedUSD: 0.3)
+        ], quotas: [], source: "test", now: now)
+        check(devin.rows.count == 1 && devin.rows[0].windows[.day]?.estimatedUSD == 0.5, "Devin model rows or costs split")
+        for figure in ChatUsageElement.allCases {
+            let series = ChatUsageSeries.make(figure, snapshot: devin, filter: .provider("devin"), now: now)
+            check(series.availableProviders.map(\.provider) == ["devin"] && series.total == 250 && series.today == 250,
+                  "Devin surfaces split or lost usage in \(figure)")
+        }
         check(brandedAccents.displayName(for: "openai") == "OpenAI", "openai lost its display name")
         check(brandedAccents.monogram(for: "zai") == "ZAI", "zai did not use its shortCode monogram")
         check(brandedAccents.monogram(for: "taskwraith") == "TW", "unknown camelCase provider monogram failed")
@@ -333,6 +348,13 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
             }
         }
         let wideStripHeight = NSHostingView(rootView: StripWidthHost(store: manyStore, width: 760, presentations: Array(bundled.values), filter: .all)).fittingSize.height
+        for width: CGFloat in [240, 760, 980] {
+            let heights = ChatUsageElement.allCases.map { kind in
+                NSHostingView(rootView: StripWidthHost(store: manyStore, width: width,
+                    presentations: Array(bundled.values), element: kind, filter: .all)).fittingSize.height
+            }
+            check(heights.max()! - heights.min()! < 1, "rotating the figure moved the composer at \(width): \(heights)")
+        }
         let narrowStripHeight = NSHostingView(rootView: StripWidthHost(store: manyStore, width: 240, presentations: Array(bundled.values), filter: .all)).fittingSize.height
         let filteredNarrowHeight = NSHostingView(rootView: StripWidthHost(store: manyStore, width: 240, presentations: Array(bundled.values), filter: .provider("codex"))).fittingSize.height
         check(narrowStripHeight > wideStripHeight + 16,

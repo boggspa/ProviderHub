@@ -731,7 +731,7 @@ struct ChatUsageStrip: View {
     /// step sweeps the old figure out past the edge, where it is removed and
     /// stops drawing, while the next sweeps in from the other side.
     private func sweepingFigure(_ series: ChatUsageSeries, accents: ChatUsageAccents, compact: Bool = false) -> some View {
-        ChatUsageFigureLayout(element: series.element, compact: compact) {
+        ChatUsageFigureLayout(compact: compact) {
             ZStack {
                 ChatUsageFigure(series: series, accents: accents)
                     .id(series.element)
@@ -918,6 +918,12 @@ private struct ChatUsageHeatmapGrid {
         header + CGFloat(rows - 1) * spacing(at: width) + CGFloat(rows) * cellWidth(at: width)
     }
 
+    /// Keep the tiles square where possible and distribute the remaining
+    /// vertical space between rows so both maps reach the chart baseline.
+    func rowSpacing(in size: CGSize) -> CGFloat {
+        max(0, (size.height - header - CGFloat(rows) * cellSize(in: size).height) / CGFloat(rows - 1))
+    }
+
     func cellSize(in size: CGSize) -> CGSize {
         let width = cellWidth(at: size.width)
         let height = (size.height - header - CGFloat(rows - 1) * spacing(at: size.width)) / CGFloat(rows)
@@ -925,26 +931,15 @@ private struct ChatUsageHeatmapGrid {
     }
 }
 
-/// Give a heatmap enough height to keep its cells square at the column width.
-/// The compact strip can compress the cells vertically to fit a short pane.
+/// Every rotation occupies the same plot. Size it for the taller heatmap so
+/// the composer and the baseline stay put as a chart sweeps into view.
 private struct ChatUsageFigureLayout: Layout {
-    var element: ChatUsageElement
     var compact: Bool
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? 0
-        let fittingWidth = width.isFinite ? width : 0
-        let height: CGFloat
-        if compact {
-            height = 38
-        } else {
-            switch element {
-            case .heatmapYear: height = max(112, ChatUsageHeatmapGrid.year.height(at: fittingWidth))
-            case .heatmapQuarter: height = max(104, ChatUsageHeatmapGrid.quarter.height(at: fittingWidth))
-            case .chartYear, .chartQuarter: height = 60
-            }
-        }
-        return CGSize(width: fittingWidth, height: height)
+        let width = proposal.width.flatMap { $0.isFinite ? max(0, $0) : nil } ?? 0
+        let height = compact ? 38 : max(112, ChatUsageHeatmapGrid.year.height(at: width), ChatUsageHeatmapGrid.quarter.height(at: width))
+        return CGSize(width: width, height: height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -1001,7 +996,7 @@ struct ChatUsageFigure: View {
             }
             HStack(alignment: .top, spacing: gap) {
                 ForEach(0..<grid.columns, id: \.self) { week in
-                    VStack(spacing: gap) {
+                    VStack(spacing: grid.rowSpacing(in: size)) {
                         ForEach(0..<grid.rows, id: \.self) { day in
                             cell(week * grid.rows + day - lead, size: cellSize)
                         }
@@ -1022,7 +1017,7 @@ struct ChatUsageFigure: View {
         let start = series.values.count - grid.columns * grid.rows
         return HStack(alignment: .top, spacing: gap) {
             ForEach(0..<grid.columns, id: \.self) { column in
-                VStack(spacing: gap) {
+                VStack(spacing: grid.rowSpacing(in: size)) {
                     ForEach(0..<grid.rows, id: \.self) { row in
                         cell(start + column * grid.rows + row, size: cellSize)
                     }
@@ -1111,7 +1106,7 @@ struct ChatUsageFigure: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(series.element.title + ", peak " + chatUsageCount(peak) + " tokens")
     }
