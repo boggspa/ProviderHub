@@ -144,8 +144,13 @@ class HostProcessTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
-        self.root, self.workspace = base / "state", base / "work"
-        self.root.mkdir(mode=0o700); self.workspace.mkdir()
+        self.root, self.workspace, self.host_home = base / "state", base / "work", base / "home"
+        self.root.mkdir(mode=0o700); self.workspace.mkdir(); self.host_home.mkdir()
+        # These process tests run file tools or enrol peers in this exact
+        # workspace. Register it as a user would, independently of HOME.
+        from chat_workspaces import ChatWorkspaces
+        store = chat_host.ChatStore(self.root, lock=False)
+        ChatWorkspaces(store.root).remember(str(self.workspace))
         self.log = open(base / "host.log", "wb")
         self.addCleanup(self.log.close)
         self.hosts, self.sessions, self.clients = [], [], []
@@ -174,7 +179,7 @@ class HostProcessTests(unittest.TestCase):
         if getattr(self, "gateway", None): self.gateway.close()
 
     def start(self, *extra, ensure_gateway=False, expect_ready=True):
-        environment = {"HOME": str(self.workspace)}
+        environment = {"HOME": str(self.host_home)}
         announcement, process = chat_host.launch(self.root, ensure_gateway=ensure_gateway, stderr=self.log,
                                                  extra=extra, env=environment)
         self.hosts.append(process)
@@ -223,12 +228,10 @@ class HostProcessTests(unittest.TestCase):
         self.assertEqual(client.stdout.readline().strip(), b"sent")
         return client
 
-    def heartbeat(self, path):
-        def grew():
-            before = path.stat().st_size if path.exists() else 0
-            time.sleep(.4)
-            return path.exists() and path.stat().st_size > before
-        return grew
+    def await_heartbeat(self, path):
+        before = path.stat().st_size if path.exists() else 0
+        wait_for(lambda: path.exists() and path.stat().st_size > before, timeout=5,
+                 message="the detached background process to write its next heartbeat")
 
     def test_ui_crash_keeps_run_and_background_process_until_explicit_shutdown(self):
         self.gateway = ScriptedGateway(self.root)
@@ -252,7 +255,7 @@ class HostProcessTests(unittest.TestCase):
         status = self.detached()
         self.assertEqual(status["activeChats"], [chat])
         self.assertEqual(status["processes"], 1)
-        self.assertTrue(self.heartbeat(beat)(), "the background process stopped with the window")
+        self.await_heartbeat(beat)
         self.assertIsNone(host.poll())
 
         gate.set()
@@ -266,13 +269,13 @@ class HostProcessTests(unittest.TestCase):
         session.send({"command": "processes", "chat": chat})
         rows = session.until(lambda event: event.get("event") == "processes" and event.get("chat") == chat)["processes"]
         self.assertEqual([row["status"] for row in rows], ["running"])
-        self.assertTrue(self.heartbeat(beat)())
+        self.await_heartbeat(beat)
 
         # Detach is not a stop; only an explicit shutdown ends the work.
         session.send({"command": "detach"})
         self.assertEqual(session.until(lambda event: event.get("event") == "host_detached")["reason"], "detached")
         self.assertIsNone(host.poll())
-        self.assertTrue(self.heartbeat(beat)())
+        self.await_heartbeat(beat)
         self.assertEqual(self.control("shutdown")["reason"], "shutdown")
         self.assertEqual(host.wait(20), 0)
         size = beat.stat().st_size
@@ -454,7 +457,7 @@ class HostProcessTests(unittest.TestCase):
     def test_stdio_worker_still_serves_its_parent(self):
         self.gateway = ScriptedGateway(self.root)
         self.gateway.reply("Hello over stdio.")
-        environment = {**os.environ, "MISTRAL_BRIDGE_STATE_DIR": str(self.root), "HOME": str(self.workspace)}
+        environment = {**os.environ, "MISTRAL_BRIDGE_STATE_DIR": str(self.root), "HOME": str(self.host_home)}
         worker = subprocess.Popen([sys.executable, str(SOURCE / "chat_runtime.py")], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=self.log, env=environment)
         self.clients.append(worker)

@@ -52,7 +52,9 @@ class PreviewTests(unittest.TestCase):
         # shipped gateway with ModuleNotFoundError, so the bundle list must
         # cover the import closure of everything it ships.
         source = Path(__file__).with_name("build.sh").read_text()
-        match = re.search(r"^for module in ([^;]+); do", source, re.MULTILINE)
+        # Select the loop that copies Python modules into the worker bundle.
+        # The host build also iterates over its statically linked Swift modules.
+        match = re.search(r'^for module in ([^;\n]+); do\s*\n\s*cp "\$SOURCE_DIR/\$module\.py"', source, re.MULTILINE)
         self.assertIsNotNone(match, "build.sh worker module list not found")
         listed = set(match.group(1).split())
         self.assertIn("gateway", listed)
