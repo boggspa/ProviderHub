@@ -13,7 +13,9 @@ import unittest
 from unittest.mock import patch
 
 import cli_routes
+from cerebras_replay import CerebrasStreamAdapter, validate_messages
 from chat_runtime import ChatService, ChatStore, GatewayClient, MAX_REASONING_SUMMARY
+from protocol import StreamTranslator
 from provider_requests import prepare_request
 from test_chat_runtime import model
 
@@ -198,8 +200,68 @@ class ReasoningSummaryTests(unittest.TestCase):
         self.assertTrue(all(member["messages"][-1]["content"][1]["thinking"] == "private trace"
                             for member in saved["team"]["members"]))
 
+    def test_chat_completion_reasoning_streams_and_reloads_separately_from_the_answer(self):
+        cases = [
+            ("mistral/large", {"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "First"}]}]}),
+            ("grok/grok", {"reasoning_content": "First"}),
+            ("openrouter/model", {"reasoning": "First", "reasoning_details": [
+                {"type": "reasoning.summary", "summary": "First", "signature": "opaque signature"},
+                {"type": "reasoning.encrypted", "data": "opaque data"},
+            ]}),
+        ]
+        for route, first in cases:
+            with self.subTest(route=route):
+                translator = StreamTranslator(route, {}, display_reasoning=True)
+                events = translator.start() + translator.feed({"choices": [{"delta": first}]})
+                self.assertEqual(translator.feed({"choices": [{"delta": {"reasoning_details": [
+                    {"type": "reasoning.encrypted", "data": "opaque data"}
+                ]}}]}), [])
+                events += translator.feed({"choices": [{"delta": {"reasoning_details": [
+                    {"type": "reasoning.text", "text": " step"}
+                ], "content": "Answer"}, "finish_reason": "stop"}]})
+                events += translator.end()
+                service = self.service(client(self.root, [events]), route, source="keychain")
+                self.send(service)
+                self.finish(service)
+                saved = self.store.load(service.chat["id"])
+                self.assertEqual(saved["entries"][-1]["reasoningSummary"], "First step")
+                self.assertEqual(saved["entries"][-1]["text"], "Answer")
+                self.assertEqual(saved["messages"][-1]["content"], [{"type": "text", "text": "Answer"}])
+                self.assertNotIn("opaque", json.dumps(events))
+                plain = StreamTranslator(route, {})
+                self.assertEqual(plain.feed({"choices": [{"delta": first}]}), [])
+
+    def test_native_non_claude_thinking_is_displayable_with_the_local_flag(self):
+        route = "deepseek/deepseek-reasoner"
+        thinking = block(0, {"type": "thinking", "thinking": "Inspect the project"},
+                         {"type": "signature_delta", "signature": "private signature"}, published=True)
+        service = self.service(client(self.root, [wire_message(thinking, wire_answer(1))]), route, source="keychain")
+        self.send(service)
+        self.finish(service)
+        saved = self.store.load(service.chat["id"])
+        self.assertEqual(saved["entries"][-1]["reasoningSummary"], "Inspect the project")
+        self.assertEqual(saved["messages"][-1]["content"][0]["signature"], "private signature")
+        self.assertNotIn("private signature", json.dumps(self.events))
+
+    def test_cerebras_publishes_before_buffered_answer_and_keeps_signed_replay(self):
+        route = "cerebras/gpt-oss-120b"
+        key = "test-token"
+        translator = CerebrasStreamAdapter(route, {}, "gpt-oss-120b", "scope", key, display_reasoning=True)
+        events = translator.start()
+        streamed = translator.feed({"choices": [{"delta": {"reasoning": "Inspect first"}}]})
+        self.assertEqual(streamed, [{"type": "provider_hub_reasoning_delta", "text": "Inspect first"}])
+        events += streamed + translator.feed({"choices": [{"delta": {"content": "Answer"}, "finish_reason": "stop"}]})
+        events += translator.end()
+        service = self.service(client(self.root, [events]), route, source="keychain")
+        self.send(service)
+        self.finish(service)
+        saved = self.store.load(service.chat["id"])
+        self.assertEqual(saved["entries"][-1]["reasoningSummary"], "Inspect first")
+        self.assertEqual(saved["entries"][-1]["text"], "Answer")
+        self.assertEqual(validate_messages([saved["messages"][-1]], "gpt-oss-120b", "scope", key), {0: "Inspect first"})
+
     def test_unsupported_provider_stays_plain_and_corrected_attempt_clears_summary(self):
-        thought = wire_thinking(0, "replay trace", published=True)
+        thought = wire_thinking(0, "replay trace")
         gateway = client(self.root, [wire_message(thought, wire_answer(1))])
         service = self.service(gateway, "deepseek/deepseek-reasoner", source="keychain")
         self.send(service)
@@ -208,6 +270,7 @@ class ReasoningSummaryTests(unittest.TestCase):
         self.assertNotIn("reasoningSummary", saved["entries"][-1])
         self.assertEqual(saved["messages"][-1]["content"][0]["thinking"], "replay trace")
 
+        thought = wire_thinking(0, "Published but no answer", published=True)
         gateway = client(self.root, [wire_message(thought), wire_message(wire_answer(0))])
         service = self.service(gateway, "codex/gpt-6", source="cli")
         self.send(service)

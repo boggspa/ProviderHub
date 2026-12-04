@@ -986,6 +986,38 @@ def visible_text(content) -> str:
     raise BridgeError("The provider returned an unsupported content format.")
 
 
+def _completion_reasoning(delta) -> str:
+    """Return provider-published text from a Chat Completions delta."""
+    details = delta.get("reasoning_details")
+    if isinstance(details, list):
+        fields = {"reasoning.summary": "summary", "reasoning.text": "text"}
+        parts = [part.get(fields[part["type"]]) for part in details
+                 if isinstance(part, dict) and isinstance(part.get("type"), str) and part["type"] in fields]
+        text = "".join(part for part in parts if isinstance(part, str))
+        if text:
+            return text  # Some endpoints send the same text in a flat field as well.
+    for key in ("reasoning_content", "reasoning", "thinking", "think"):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    content = delta.get("content")
+    if not isinstance(content, list):
+        return ""
+    # Mistral sends ThinkChunk objects in between the answer's text chunks.
+    result = []
+    for part in content:
+        if not isinstance(part, dict) or part.get("type") != "thinking":
+            continue
+        thinking = part.get("thinking")
+        if isinstance(thinking, str):
+            result.append(thinking)
+        elif isinstance(thinking, list):
+            result.extend(chunk["text"] for chunk in thinking
+                          if isinstance(chunk, dict) and chunk.get("type") == "text"
+                          and isinstance(chunk.get("text"), str))
+    return "".join(result)
+
+
 def usage_counts(usage):
     result = {"input_tokens": max(0, usage.get("prompt_tokens", 0)),
               "output_tokens": max(0, usage.get("completion_tokens", 0))}
@@ -1151,9 +1183,10 @@ def translate_response(response, requested, names):
 
 
 class StreamTranslator:
-    def __init__(self, requested, names):
+    def __init__(self, requested, names, *, display_reasoning=False):
         self.requested = requested
         self.names = names
+        self.display_reasoning = display_reasoning
         self.identifier = "msg_" + secrets.token_hex(12)
         self.next_index = 0
         self.text_index = None
@@ -1182,6 +1215,8 @@ class StreamTranslator:
             if choice.get("finish_reason"):
                 self.finish = choice["finish_reason"]
             delta = choice.get("delta") or {}
+            if self.display_reasoning and (thinking := _completion_reasoning(delta)):
+                events.append({"type": "provider_hub_reasoning_delta", "text": thinking})
             text = visible_text(delta.get("content"))
             if text:
                 self.buffer += text

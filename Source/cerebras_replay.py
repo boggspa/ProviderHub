@@ -279,6 +279,7 @@ class CerebrasStreamAdapter:
         gateway_token,
         *,
         require_tool_reasoning: bool = True,
+        display_reasoning: bool = False,
         translator_factory=None,
     ):
         if translator_factory is None:
@@ -292,6 +293,7 @@ class CerebrasStreamAdapter:
         self.gateway_token = gateway_token
         _token_bytes(gateway_token)
         self.require_tool_reasoning = bool(require_tool_reasoning)
+        self.display_reasoning = display_reasoning
         self.reasoning_parts = []
         self.buffered_events = []
         self.blocks = {}
@@ -353,6 +355,7 @@ class CerebrasStreamAdapter:
         choices = chunk.get("choices", [])
         if not isinstance(choices, list):
             raise CerebrasReplayError("Cerebras stream choices must be an array.")
+        published = []
         for choice in choices:
             if not isinstance(choice, dict) or choice.get("index", 0) != 0:
                 continue
@@ -362,12 +365,14 @@ class CerebrasStreamAdapter:
             reasoning = delta.get("reasoning")
             if reasoning is not None:
                 self.reasoning_parts.append(_text(reasoning, "Cerebras reasoning delta"))
+                if self.display_reasoning and reasoning:
+                    published.append({"type": "provider_hub_reasoning_delta", "text": reasoning})
         events = self.delegate.feed(chunk)
         if not isinstance(events, list):
             raise CerebrasReplayError("Chat stream translator returned invalid events.")
         self._capture(events)
         self.buffered_events.extend(copy.deepcopy(events))
-        return []
+        return published
 
     def _assistant_content(self) -> list[dict]:
         result = []

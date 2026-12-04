@@ -1474,14 +1474,17 @@ they exit or restart, so none of them can interrupt another's requests.
                 usage = result.get("usage", {})
                 self.json_response(200, result)
             else:
+                display_reasoning = plan.get("surface") == "chat"
                 if plan["provider_id"] == "gemini":
                     translator = GeminiStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"],
                                                      self.runtime.replay_key, model_spec=plan["model_spec"])
                 elif plan["provider_id"] == "cerebras":
                     translator = CerebrasStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"], self.runtime.replay_key,
-                                                       require_tool_reasoning=plan["replay_required"])
+                                                       require_tool_reasoning=plan["replay_required"], display_reasoning=display_reasoning)
                 else:
-                    translator = StreamTranslator(payload["model"], names) if plan["protocol"] == "chat_completions" else None
+                    translator = (StreamTranslator(payload["model"], names, display_reasoning=display_reasoning)
+                                  if plan["protocol"] == "chat_completions" else None)
+                native_reasoning = display_reasoning and plan["provider_id"] != "claude"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -1548,6 +1551,11 @@ they exit or restart, so none of them can interrupt another's requests.
                                     usage.update(chunk.get("message", {}).get("usage", {}))
                                 elif kind == "message_delta":
                                     usage.update(chunk.get("usage", {}))
+                                elif kind == "content_block_start":
+                                    # Only the gateway assigns the local visibility marker.
+                                    chunk.pop("provider_hub_reasoning_summary", None)
+                                    if native_reasoning and (chunk.get("content_block") or {}).get("type") == "thinking":
+                                        chunk["provider_hub_reasoning_summary"] = True
                                 emit(chunk)
                                 if kind == "message_stop":
                                     done = True

@@ -281,6 +281,12 @@ class MockProvider(BaseHTTPRequestHandler):
             ], "tool_use"))
 
     def handle_cerebras(self, body):
+        if self.mode == "completion_reasoning":
+            self.send_sse([
+                {"choices": [{"delta": {"reasoning_content": "Inspect the request."}}]},
+                {"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]},
+            ], chat=True)
+            return
         second = has_chat_tool_result(body)
         if body.get("stream"):
             if second:
@@ -679,6 +685,7 @@ class GatewayHubHTTPTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "text/event-stream")
         first_events = parse_sse(raw)
         self.assertEqual(first_events[0]["message"]["model"], "deepseek/deepseek-flash")
+        self.assertFalse(any(event.get("provider_hub_reasoning_summary") for event in first_events))
         first_content = reconstruct_content(first_events)
         self.assertEqual(first_content[0]["type"], "thinking")
         self.assertEqual(first_content[0]["signature"], "native-provider-signature")
@@ -702,6 +709,28 @@ class GatewayHubHTTPTests(unittest.TestCase):
         self.assertEqual(final_events[-1]["type"], "message_stop")
         self.assertEqual(MockProvider.requests[1]["messages"][1]["content"], first_content)
         self.assert_upstream_secret_boundary("deepseek")
+
+        status, raw, _ = self.request({**payload, "_provider_hub_surface": "chat"})
+        self.assertEqual(status, 200, raw)
+        chat_events = parse_sse(raw)
+        starts = [event for event in chat_events if event["type"] == "content_block_start"]
+        self.assertEqual([event["content_block"]["type"] for event in starts
+                          if event.get("provider_hub_reasoning_summary")], ["thinking"])
+        self.assertEqual(reconstruct_content(chat_events), first_content)
+
+    def test_chat_completion_display_frames_are_scoped_to_hub_chat(self):
+        route = self.start_gateway("grok", "grok-4.7", {})
+        MockProvider.mode = "completion_reasoning"
+        payload = {"model": route, "max_tokens": 256, "stream": True,
+                   "messages": [{"role": "user", "content": "Inspect the request"}]}
+        for surface, expected in (("chat", ["Inspect the request."]), ("messages", [])):
+            with self.subTest(surface=surface):
+                status, raw, _ = self.request({**payload, "_provider_hub_surface": surface})
+                self.assertEqual(status, 200, raw)
+                events = parse_sse(raw)
+                self.assertEqual([event["text"] for event in events
+                                  if event["type"] == "provider_hub_reasoning_delta"], expected)
+                self.assertEqual(reconstruct_content(events), [{"type": "text", "text": "Done."}])
 
     def test_upstream_http_rate_and_error_statuses_are_private_and_attributed(self):
         self.start_gateway("deepseek", "deepseek-flash", {"reasoning_history": "native"})

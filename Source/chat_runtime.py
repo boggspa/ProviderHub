@@ -797,6 +797,9 @@ class GatewayClient:
                     raise ModelRequestError(error.get("message", "Model request failed."), code=error.get("code") or error.get("type"))
                 if kind == "message_start":
                     usage.update((event.get("message") or {}).get("usage") or {})
+                elif kind == "provider_hub_reasoning_delta" and chat:
+                    # Display-only frames have no replay block and use a separate slot.
+                    summarize(-1, event.get("text"))
                 elif kind == "content_block_start":
                     index = event["index"]
                     if index in blocks:
@@ -806,8 +809,8 @@ class GatewayClient:
                     open_blocks.add(index)
                     if blocks[index].get("type") == "text" and blocks[index].get("text"):
                         delta(blocks[index]["text"])
-                    elif blocks[index].get("type") == "thinking" and (summarized_claude or (
-                            chat and provider in {"codex", "claude"} and event.get("provider_hub_reasoning_summary") is True)):
+                    elif blocks[index].get("type") == "thinking" and chat and (
+                            summarized_claude or event.get("provider_hub_reasoning_summary") is True):
                         # This local wire flag lives outside the replay block.
                         published.add(index)
                         summarize(index, blocks[index].get("thinking"))
