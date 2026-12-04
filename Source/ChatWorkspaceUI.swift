@@ -179,17 +179,13 @@ struct ChatWorkspaceContent: View {
             if workspace.layout.panes.count > 1 || workspace.focusedOnly { paneHeader(id, assignment, area: area) }
             switch assignment {
             case .chat(let chat):
-                GeometryReader { size in
-                    ChatPane(model: model.paneModel(for: chat), usage: usage,
-                             railVisible: railVisible, railAvailable: railAvailable,
-                             compactHeader: size.size.width < 860, toggleRail: toggleRail)
-                }
+                ChatPane(model: model.paneModel(for: chat), usage: usage,
+                         railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail)
             case .browser(let chat): ChatBrowserPane(chatID: chat, store: browser)
             case nil:
                 if model.chats.isEmpty && workspace.layout.panes.count == 1 {
                     ChatPane(model: model, usage: usage,
-                             railVisible: railVisible, railAvailable: railAvailable,
-                             compactHeader: true, toggleRail: toggleRail)
+                             railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail)
                 } else { picker(id) }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)

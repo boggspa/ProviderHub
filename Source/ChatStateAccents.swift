@@ -39,12 +39,13 @@ enum ChatYoloAcknowledgement {
 /// Context used, as a 12pt ring with a 2pt stroke beside the token readout.
 /// It wears the provider accent until pressure builds, then amber from 80%
 /// and red from 95%, the thresholds TaskWraith's context wheel uses. Callers
-/// hide it when the limit is unknown; a ring with no ceiling is decoration.
+/// can keep a neutral track for missing readings or a fixed tint for totals.
 struct ChatContextRing: View {
     var used: Int
     var limit: Int
     var accent: Color
     var size: CGFloat = 12
+    var showsPressure = true
 
     static func fraction(used: Int, limit: Int) -> Double {
         guard limit > 0 else { return 0 }
@@ -56,7 +57,7 @@ struct ChatContextRing: View {
 
     var body: some View {
         let fraction = Self.fraction(used: used, limit: limit)
-        let tint = Self.tint(fraction: fraction, accent: accent)
+        let tint = showsPressure ? Self.tint(fraction: fraction, accent: accent) : accent
         ZStack {
             Circle().stroke(tint.opacity(0.22), lineWidth: 2)
             Circle().trim(from: 0, to: fraction)
@@ -65,6 +66,133 @@ struct ChatContextRing: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+    }
+}
+
+/// Reported tokens and the effective window available to this seat.
+struct ChatContextUsage {
+    var used: Int?
+    var limit: Int?
+
+    static func total(_ seats: [Self]) -> Self {
+        let reported = seats.compactMap(\.used)
+        let limits = seats.compactMap(\.limit)
+        return Self(used: reported.isEmpty ? nil : reported.reduce(0, +),
+                    limit: limits.count == seats.count && !limits.isEmpty ? limits.reduce(0, +) : nil)
+    }
+
+    var readout: String {
+        let usedText = used.map(Self.count) ?? "—"
+        if let limit { return usedText + " / " + Self.count(limit) }
+        return used.map { Self.count($0) + " used" } ?? "Awaiting usage"
+    }
+
+    private static func count(_ value: Int) -> String {
+        value.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)))
+    }
+}
+
+private struct ChatContextSeat: Identifiable {
+    var id: String
+    var name: String
+    var modelName: String
+    var route: ChatRoute?
+    var working: Bool
+    var usage: ChatContextUsage
+}
+
+struct ChatComposerContext: View {
+    @ObservedObject var model: ChatModel
+    @State private var showing = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var seats: [ChatContextSeat] {
+        if let team = model.team, team.enabled {
+            return team.members.map { member in
+                let route = model.models.first { $0.id == member.choice }
+                // The runtime reports the effective cap, including smaller model windows.
+                let usage = ChatContextUsage(used: member.usage, limit: member.context)
+                return ChatContextSeat(id: member.id, name: member.name, modelName: member.label, route: route,
+                                       working: member.status == "working" || member.id == team.activeMemberID, usage: usage)
+            }
+        }
+        guard let chat = model.selected else { return [] }
+        let route = model.selectedRoute
+        let usage = ChatContextUsage(used: model.tokenUsage, limit: model.contextLimit ?? route?.context)
+        return [ChatContextSeat(id: chat.id, name: route?.label ?? chat.route, modelName: "", route: route,
+                                working: model.busy, usage: usage)]
+    }
+
+    var body: some View {
+        let seats = seats
+        if !seats.isEmpty {
+            let total = ChatContextUsage.total(seats.map(\.usage))
+            let title = model.team?.enabled == true ? "Team context" : "Model context"
+            Button { showing.toggle() } label: {
+                ChatContextRing(used: total.used ?? 0, limit: total.limit ?? 0, accent: .white, size: 14, showsPressure: false)
+                    .shadow(color: scheme == .light ? .black.opacity(0.65) : .clear, radius: 0.8)
+                    .frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).modifier(ChatHoverFill())
+            .accessibilityLabel(title).accessibilityValue(total.readout)
+            .accessibilityHint("Show context usage by model")
+            .help(title + " · " + total.readout)
+            .popover(isPresented: $showing, arrowEdge: .top) {
+                let panel = VStack(alignment: .leading, spacing: 9) {
+                    HStack {
+                        Text(title).font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        if model.team?.enabled == true {
+                            Text(total.readout).font(.system(size: 12, weight: .medium))
+                                .accessibilityLabel("Total reported usage " + total.readout)
+                        }
+                    }
+                    Divider()
+                    ViewThatFits(in: .vertical) {
+                        memberRows(seats)
+                        ScrollView { memberRows(seats) }.frame(height: 300)
+                    }
+                    .frame(maxHeight: 300)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(14).frame(width: 330)
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    panel.glassEffect(.regular, in: .rect(cornerRadius: 16))
+                        .presentationBackground(.clear)
+                } else {
+                    panel.presentationBackground(.regularMaterial)
+                }
+                #else
+                panel.presentationBackground(.regularMaterial)
+                #endif
+            }
+            .onChange(of: model.selectedID) { _, _ in showing = false }
+        }
+    }
+
+    private func memberRows(_ seats: [ChatContextSeat]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(seats) { seat in
+                HStack(spacing: 9) {
+                    ChatProviderIcon(presentation: seat.route?.presentation, size: 18)
+                    ChatContextRing(used: seat.usage.used ?? 0, limit: seat.usage.limit ?? 0, accent: seat.route?.accent ?? .secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(seat.name).font(.system(size: 12, weight: seat.working ? .semibold : .regular))
+                        if !seat.modelName.isEmpty, seat.modelName != seat.name {
+                            Text(seat.modelName).font(HubTheme.Typography.detail).foregroundStyle(.secondary)
+                        }
+                    }.lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text(seat.usage.readout).font(HubTheme.Typography.detail).fixedSize()
+                }
+                .padding(.vertical, 5)
+                .accessibilityElement(children: .combine)
+                .accessibilityValue(seat.working ? "Working" : "")
+                .help(seat.name + (seat.modelName == seat.name || seat.modelName.isEmpty ? "" : " · " + seat.modelName)
+                      + " · " + seat.usage.readout)
+            }
+        }
     }
 }
 

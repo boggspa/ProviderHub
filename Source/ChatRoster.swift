@@ -66,7 +66,7 @@ extension ChatRosterRun {
 
 /// The roster chip. A solo chat shows its model: mark, name and effort (and
 /// the account where its provider has several) while the labelled toolbar
-/// fits, then speed and a chevron. A Team shows its seats as one row of marks.
+/// fits, then speed and a chevron. A Team shows a compact roster selector.
 /// A click opens the roster picker. A solo chat mid-turn keeps the model it is
 /// using, so its chip is a plain label until the turn ends; a working Team's
 /// chip still opens, and its edits land at each member's next safe point.
@@ -104,7 +104,9 @@ struct ChatRosterChip: View {
                         .accessibilityLabel(speed == "ultrafast" ? "Ultrafast" : "Fast")
                 }
             } else {
-                teamMarks(members)
+                Image(systemName: "person.2").font(.system(size: 12))
+                    .foregroundStyle(Semantic.secondaryInk)
+                if labels { Text("Team").font(HubTheme.Typography.detail) }
             }
             if !locked {
                 Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
@@ -123,16 +125,6 @@ struct ChatRosterChip: View {
                 .accessibilityLabel(members.isEmpty ? "Model" : "Team")
                 .accessibilityValue(members.isEmpty ? modelValue : teamValue)
                 .help(members.isEmpty ? identity : "Team: " + names)
-        }
-    }
-
-    private func teamMarks(_ members: [ChatTeamMember]) -> some View {
-        ChatSharedRosterStack(count: members.count, size: markSize, limit: nil, secondary: Semantic.secondaryInk,
-                              working: { index in
-            let member = members[index]
-            return member.status == "working" ? model.accent(for: member.route) : nil
-        }) { index in
-            mark(model.models.first { $0.id == members[index].choice }?.presentation)
         }
     }
 

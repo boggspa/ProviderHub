@@ -239,12 +239,6 @@ private func folderName(_ path: String) -> String {
     let name = (path as NSString).lastPathComponent
     return name.isEmpty ? shortPath(path) : name
 }
-private func tokenCount(_ value: Int) -> String {
-    if value >= 1_000_000 { return String(format: "%.1fM", Double(value) / 1_000_000) }
-    if value >= 1_000 { return String(format: "%.1fK", Double(value) / 1_000) }
-    return String(value)
-}
-
 /// A composer toolbar pill's content at one height, so words and glyph-only
 /// pills line up and the hover wash has room around them.
 func chatToolbarPill<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
@@ -318,7 +312,6 @@ struct ChatPane: View {
     @ObservedObject var usage: HubModelUsageStore
     var railVisible: Bool
     var railAvailable: Bool
-    var compactHeader: Bool
     var toggleRail: () -> Void
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -330,18 +323,17 @@ struct ChatPane: View {
     @AppStorage("chatUsageElement") private var usageElement = ChatUsageElement.heatmapYear.rawValue
     @AppStorage("chatUsageProvider") private var usageProvider = ""
 
-    init(model: ChatModel, usage: HubModelUsageStore, railVisible: Bool, railAvailable: Bool, compactHeader: Bool, toggleRail: @escaping () -> Void) {
+    init(model: ChatModel, usage: HubModelUsageStore, railVisible: Bool, railAvailable: Bool, toggleRail: @escaping () -> Void) {
         self.model = model
         self.usage = usage
         self.railVisible = railVisible
         self.railAvailable = railAvailable
-        self.compactHeader = compactHeader
         self.toggleRail = toggleRail
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            ChatHeader(model: model, railVisible: railVisible, railAvailable: railAvailable, compact: compactHeader, toggleRail: toggleRail)
+            ChatHeader(model: model, railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail)
             Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
             // One sheet of paper from the header rule to the window's bottom
             // edge: the live strip and the composer sit on the transcript
@@ -504,12 +496,11 @@ private struct ChatWorkspaceFooter: View {
 
 // MARK: - Header
 
-/// The chat's title, usage and window controls.
+/// The chat's title and window controls.
 private struct ChatHeader: View {
     @ObservedObject var model: ChatModel
     var railVisible: Bool
     var railAvailable: Bool
-    var compact: Bool
     var toggleRail: () -> Void
     @State private var showingChats = false
     @Environment(\.chatSearchRequest) private var searchRequest
@@ -521,7 +512,6 @@ private struct ChatHeader: View {
             if !railVisible { newChatButton }
             if model.selectedID != nil, !paneTitled { title }
             Spacer(minLength: 4)
-            usage
             connection
             ChatZoomControl()
             inspectorButton
@@ -580,56 +570,6 @@ private struct ChatHeader: View {
         }
         .buttonStyle(.plain).disabled(!model.connected)
         .accessibilityLabel("New chat").help("New chat (⌘N)")
-    }
-
-    @ViewBuilder private var usage: some View {
-        if let team = model.team, team.enabled, model.busy || team.status == "working" {
-            // Every member's own window while the Team works; they are never
-            // added together. The parent's returns once the Team stops.
-            ViewThatFits(in: .horizontal) {
-                teamContext(team, named: true)
-                teamContext(team, named: false)
-            }
-        } else if let used = model.tokenUsage {
-            let readout = model.contextLimit.map { tokenCount(used) + " / " + tokenCount($0) } ?? tokenCount(used) + " tokens"
-            HStack(spacing: 6) {
-                if let limit = model.contextLimit, limit > 0 {
-                    ChatContextRing(used: used, limit: limit, accent: model.activeAccent)
-                }
-                Text(readout).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Semantic.secondaryInk)
-            }
-            .help(model.contextLimit.map { "\(Int((ChatContextRing.fraction(used: used, limit: $0) * 100).rounded()))% of context used in this chat" }
-                  ?? "Context used in this chat")
-            .accessibilityElement(children: .combine).accessibilityLabel("Context used: " + readout)
-        }
-    }
-
-    private func teamContext(_ team: ChatTeamSnapshot, named: Bool) -> some View {
-        HStack(spacing: 10) {
-            ForEach(team.members) { member in
-                memberContext(member, active: member.status == "working" || member.id == team.activeMemberID,
-                              named: named, counted: named && (!compact || team.members.count < 4),
-                              capped: compact && team.members.count > 3)
-            }
-        }
-    }
-
-    /// A ring and name per member; the token count drops out on a narrow
-    /// header with a larger Team. On a compact header with four or five
-    /// members the names also yield and truncate to keep every ring visible;
-    /// both remain in the tooltip and accessibility label.
-    private func memberContext(_ member: ChatTeamMember, active: Bool, named: Bool, counted: Bool, capped: Bool) -> some View {
-        let accent = model.accent(for: member.route)
-        let readout = member.usage.map { tokenCount($0) + (member.context.map { " / " + tokenCount($0) } ?? "") } ?? "not started"
-        return ChatSharedMemberChip(name: member.name, model: member.label, used: member.usage, limit: member.context,
-            active: active, named: named, counted: counted, capped: capped,
-            accent: accent, ink: Semantic.ink, secondary: Semantic.secondaryInk) {
-                ChatProviderIcon(presentation: model.models.first(where: { $0.id == member.choice })?.presentation, size: 13)
-        }
-        .lineLimit(1)
-        .help(member.name + " · " + readout + (active ? " · working" : "") + ". Each member has its own context window.")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(member.name + " context " + readout + (active ? ", working" : ""))
     }
 
     @ViewBuilder private var connection: some View {
@@ -890,7 +830,7 @@ private struct ChatApprovalCard: View {
 /// One card on the reading column: any attachments, the text, then a toolbar
 /// that holds what used to sit around the composer. On the left, attach and
 /// the approval mode; on the right, the roster chip (the model with its
-/// reasoning effort, or a Team's marks), context used, the running turn's
+/// reasoning effort, or the Team selector), context used, the running turn's
 /// clock, the clock that sends later, and send or stop. In a narrow pane the
 /// pills keep their glyphs and drop their words.
 private struct ChatComposer: View {
@@ -1010,8 +950,10 @@ private struct ChatComposer: View {
             approvalModeMenu(labels)
             Spacer(minLength: 8)
             HStack(spacing: 6) {
-                if model.selectedID != nil { ChatRosterChip(model: model, labels: labels) }
-                contextRing
+                if model.selectedID != nil {
+                    ChatRosterChip(model: model, labels: labels)
+                    ChatComposerContext(model: model)
+                }
                 ChatTurnTime(model: model)
                 if model.selectedID != nil { ChatScheduleButton(model: model) }
                 if model.busy {
@@ -1019,20 +961,6 @@ private struct ChatComposer: View {
                     stopButton
                 } else { sendButton }
             }
-        }
-    }
-
-    /// The parent chat's context as a ring, wherever the header shows the
-    /// same figure in numbers. While a Team works each member has a ring of
-    /// its own up there, and this one would speak for none of them.
-    @ViewBuilder private var contextRing: some View {
-        let teamWorking = model.team.map { $0.enabled && (model.busy || $0.status == "working") } ?? false
-        if !teamWorking, let used = model.tokenUsage, let limit = model.contextLimit, limit > 0 {
-            let percent = Int((ChatContextRing.fraction(used: used, limit: limit) * 100).rounded())
-            ChatContextRing(used: used, limit: limit, accent: model.activeAccent, size: 14)
-                .frame(width: 18, height: 26).contentShape(Rectangle())
-                .help("\(percent)% of context used · \(tokenCount(used)) / \(tokenCount(limit))")
-                .accessibilityElement(children: .ignore).accessibilityLabel("Context used: \(percent)%")
         }
     }
 
