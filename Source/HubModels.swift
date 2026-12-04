@@ -232,12 +232,13 @@ struct ProviderMark: View {
     @Environment(\.colorScheme) private var colorScheme
     var presentation: ProviderPresentation
     var size: CGFloat = 28
+    var accentSilhouette = false
     var body: some View {
         Group {
             if let logo = presentation.logo,
                let url = Bundle.main.resourceURL?.appendingPathComponent("worker").appendingPathComponent(logoFileName(logo)),
                let image = NSImage(contentsOf: url) {
-                if logo.tint == "accent" {
+                if accentSilhouette || logo.tint == "accent" {
                     artwork(image, logo: logo).foregroundStyle(presentation.color).scaleEffect(logo.scale ?? 1)
                 } else {
                     artwork(image, logo: logo).foregroundStyle(.primary).scaleEffect(logo.scale ?? 1)
@@ -259,7 +260,7 @@ struct ProviderMark: View {
     @ViewBuilder
     private func artwork(_ image: NSImage, logo: BrandLogo) -> some View {
         let artwork = Image(nsImage: image).resizable()
-            .renderingMode(logo.template == true ? .template : .original)
+            .renderingMode(accentSilhouette || logo.template == true ? .template : .original)
         if let markRatio = logo.leadingMarkAspectRatio ?? logo.trailingMarkAspectRatio {
             // Keep the source wordmark intact and show its complete leading
             // (or trailing, for MiMo's ring) glyph, fitting wide marks such

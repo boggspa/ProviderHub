@@ -266,30 +266,35 @@ struct ChatRosterRunSettings: View {
     }
 }
 
-/// A Team on the composer's chip: one round plate per seat in roster order,
-/// overlapping, the first on top. Each plate holds the seat's provider mark on
-/// the composer's fill inside a hairline ring, so overlaps stay legible; the
-/// ring takes the seat's accent while it works. Five plates at most (fewer
-/// where a narrow composer asks), then "+N".
+/// A Team's provider marks in roster order, with optional overlapping plates.
+/// A working seat gets an accent rim on its plate or a dot below its mark.
+/// Show up to the specified limit, then "+N".
 struct ChatSharedRosterStack<Mark: View>: View {
     var count: Int
     var size: CGFloat
     var limit = 5
-    var fill: Color
-    var rim: Color
+    var fill: Color? = nil
+    var rim: Color = .clear
     var secondary: Color
     /// The accent of the seat at this position while it works, otherwise nil.
     var working: (Int) -> Color?
     @ViewBuilder var mark: (Int) -> Mark
     var body: some View {
         HStack(spacing: size * 0.2) {
-            HStack(spacing: -size * 0.3) {
+            HStack(spacing: size * (fill == nil ? 0.1 : -0.3)) {
                 ForEach(0..<min(count, limit), id: \.self) { index in
-                    let ring = working(index)
-                    mark(index).frame(width: size, height: size)
-                        .background(Circle().fill(fill))
-                        .overlay(Circle().strokeBorder(ring ?? rim, lineWidth: ring == nil ? 1 : 1.5))
-                        .zIndex(Double(count - index))
+                    let icon = mark(index).frame(width: size, height: size)
+                    let accent = working(index)
+                    if let fill {
+                        icon.background(Circle().fill(fill))
+                            .overlay(Circle().strokeBorder(accent ?? rim, lineWidth: accent == nil ? 1 : 1.5))
+                            .zIndex(Double(count - index))
+                    } else {
+                        VStack(spacing: 1) {
+                            icon
+                            Circle().fill(accent ?? .clear).frame(width: size * 0.2, height: size * 0.2)
+                        }
+                    }
                 }
             }
             if count > limit {

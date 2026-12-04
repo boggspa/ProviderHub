@@ -1842,8 +1842,7 @@ private struct ChatTasksConsequence {
     var tone: Color? { team.state == .failed ? Semantic.approvalYolo : nil }
 }
 
-/// A Team's marks as the composer's roster chip draws them: one plate per
-/// seat in roster order, a seat's ring in its accent while it works.
+/// One plate per Team seat in roster order, with an accent rim while it works.
 struct ChatTasksStack: View {
     var team: ChatTasksTeam
     var routes: [ChatRoute]

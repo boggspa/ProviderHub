@@ -74,7 +74,7 @@ struct ChatRosterChip: View {
     @ObservedObject var model: ChatModel
     var labels: Bool
     @State private var showing = false
-    @Environment(\.chatHues) private var hues
+    private let markSize: CGFloat = 20
 
     var body: some View {
         let members = model.team?.enabled == true ? model.team?.members ?? [] : []
@@ -86,9 +86,13 @@ struct ChatRosterChip: View {
         let identity = route.map { ($0.presentation?.displayProvider ?? $0.provider) + " · " + $0.accountLabel } ?? "Choose a model"
         let locked = members.isEmpty && (model.busy || model.branchBusy)
         let names = members.map(\.name).joined(separator: ", ")
+        let workingNames = members.filter { $0.status == "working" }.map(\.name)
+        let workingStatus = workingNames.isEmpty ? "" : ". Working: " + workingNames.joined(separator: ", ")
+        let modelValue = ([name] + details).joined(separator: ", ")
+        let teamValue = "\(members.count) members: " + names + workingStatus
         let face = chatToolbarPill {
             if members.isEmpty {
-                ChatProviderIcon(presentation: route?.presentation)
+                mark(route?.presentation)
                 if labels {
                     Text(name).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink)
                     if !details.isEmpty {
@@ -100,11 +104,7 @@ struct ChatRosterChip: View {
                         .accessibilityLabel(speed == "ultrafast" ? "Ultrafast" : "Fast")
                 }
             } else {
-                ChatSharedRosterStack(count: members.count, size: 20, fill: hues.composerFill ?? Semantic.composerFill,
-                                      rim: Semantic.composerRim, secondary: Semantic.secondaryInk,
-                                      working: { members[$0].status == "working" ? model.accent(for: members[$0].route) : nil }) { index in
-                    ChatProviderIcon(presentation: model.models.first { $0.id == members[index].choice }?.presentation, size: 13)
-                }
+                teamMarks(members)
             }
             if !locked {
                 Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
@@ -112,7 +112,7 @@ struct ChatRosterChip: View {
         }
         if locked {
             face.accessibilityElement(children: .ignore)
-                .accessibilityLabel("Model: " + ([name] + details).joined(separator: ", "))
+                .accessibilityLabel("Model: " + modelValue)
                 .help(identity + ". The model can change once the chat is idle.")
         } else {
             Button { showing = true; model.refresh() } label: { face }
@@ -120,8 +120,27 @@ struct ChatRosterChip: View {
                 .popover(isPresented: $showing, arrowEdge: .top) { ChatRosterPicker(model: model) { showing = false } }
                 .onChange(of: model.selectedID) { _, _ in showing = false }
                 .accessibilityLabel(members.isEmpty ? "Model" : "Team")
-                .accessibilityValue(members.isEmpty ? ([name] + details).joined(separator: ", ") : "\(members.count) members: " + names)
+                .accessibilityValue(members.isEmpty ? modelValue : teamValue)
                 .help(members.isEmpty ? identity : "Team: " + names)
+        }
+    }
+
+    private func teamMarks(_ members: [ChatTeamMember]) -> some View {
+        ChatSharedRosterStack(count: members.count, size: markSize, secondary: Semantic.secondaryInk,
+                              working: { index in
+            let member = members[index]
+            return member.status == "working" ? model.accent(for: member.route) : nil
+        }) { index in
+            mark(model.models.first { $0.id == members[index].choice }?.presentation)
+        }
+    }
+
+    @ViewBuilder private func mark(_ presentation: ProviderPresentation?) -> some View {
+        if let presentation {
+            ProviderMark(presentation: presentation, size: markSize,
+                         accentSilhouette: ["antigravity", "gemini", "devin", "devin-cli"].contains(presentation.runtimeProvider))
+        } else {
+            ChatProviderIcon(size: markSize)
         }
     }
 }
