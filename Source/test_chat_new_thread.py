@@ -43,7 +43,9 @@ struct ChatProviderIcon: View {
     var size: CGFloat = 14
     var body: some View { Circle().fill(presentation?.color ?? .secondary).frame(width: size, height: size) }
 }
-struct ChatTeamMember { var route: String; var account: String }
+struct ChatTeamMember: Identifiable {
+    var id: String; var label: String; var choice: String; var route: String; var account: String
+}
 struct ChatTeamSnapshot { var enabled: Bool; var members: [ChatTeamMember] }
 struct SelectedChat { var workspace: String }
 @MainActor final class ChatModel: ObservableObject {
@@ -140,6 +142,19 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         calendar.timeZone = TimeZone(secondsFromGMT: -8 * 3600)!
         check(ChatNewThreadWelcome.greeting(at: midnight.addingTimeInterval(16 * 3600), calendar: calendar).hasPrefix("Good morning"),
               "the greeting used a UTC hour in place of the local hour")
+
+        // Five model names wrap with their marks in a narrow pane. At six,
+        // the compact icons fit on a single line, even for unavailable routes.
+        func welcomeHeight(memberCount: Int) -> CGFloat {
+            let teamModel = ChatModel()
+            teamModel.team = ChatTeamSnapshot(enabled: true, members: (1...memberCount).map { index in
+                ChatTeamMember(id: "member-\(index)", label: "Large Model Edition \(index)",
+                               choice: "missing-\(index)", route: "codex/missing", account: "")
+            })
+            return NSHostingView(rootView: ChatNewThreadWelcome(model: teamModel).frame(width: 300)).fittingSize.height
+        }
+        check(welcomeHeight(memberCount: 5) > welcomeHeight(memberCount: 6) + 10,
+              "the welcome did not show and wrap the five model names before switching to icons")
 
         // Each element draws the buckets it promises.
         let codexDay: Double = 1_500, claudeOnce: Double = 9_000

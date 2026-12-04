@@ -51,7 +51,6 @@ struct ChatNewThreadWelcome: View {
 
     var body: some View {
         let workspace = model.newThreadWorkspace
-        let route = model.selectedRoute ?? model.models.first
         VStack(spacing: 10) {
             TimelineView(.everyMinute) { context in
                 let greeting = Self.greeting(at: context.date)
@@ -67,21 +66,17 @@ struct ChatNewThreadWelcome: View {
                 }
                 .foregroundStyle(Semantic.ink)
             }
-            if let route {
-                HStack(spacing: 7) {
-                    // A Team shows a mark for each member's provider; a solo
-                    // chat keeps the one provider icon it always had.
-                    if let team = model.team, team.enabled, !team.members.isEmpty {
-                        ChatNewThreadProviderRow(routes: team.members.compactMap { member in
-                            model.models.first { $0.route == member.route && $0.account == member.account }
-                        })
-                    } else {
+            Group {
+                if let team = model.team, team.enabled, !team.members.isEmpty {
+                    ChatNewThreadProviderRow(members: team.members, routes: model.models)
+                } else if let route = model.selectedRoute ?? model.models.first {
+                    HStack(spacing: 7) {
                         ChatProviderIcon(presentation: route.presentation, size: 13)
+                        Text(route.label).lineLimit(1)
                     }
-                    Text(route.label)
                 }
-                .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
             }
+            .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
         }
         .padding(.horizontal, 20).padding(.bottom, 18)
         .frame(maxWidth: 560)
@@ -138,26 +133,67 @@ struct ChatNewThreadWelcome: View {
     }
 }
 
-/// The provider icons of a Team's members, overlapped in a row, as other
-/// agent desks stack avatars. Each keeps its own provider's mark.
-struct ChatNewThreadProviderRow: View {
-    var routes: [ChatRoute]
-    var size: CGFloat = 18
-    /// How far each mark stands out from under the one before it.
-    var step: CGFloat = 7
+/// The welcome lists each Team model by name through five members.
+private struct ChatNewThreadProviderRow: View {
+    let members: [ChatTeamMember]
+    let routes: [ChatRoute]
 
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Array(routes.enumerated()), id: \.offset) { index, route in
-                ChatProviderIcon(presentation: route.presentation, size: size)
-                    .background(Circle().fill(Semantic.composerFill))
-                    .overlay(Circle().strokeBorder(Semantic.composerFill, lineWidth: 1.5))
-                    .zIndex(Double(routes.count - index))
-                    .padding(.leading, index == 0 ? 0 : step)
+        ChatNewThreadProviderLayout() {
+            ForEach(members) { member in
+                let route = routes.first { $0.id == member.choice }
+                    ?? routes.first { $0.route == member.route && $0.account == member.account }
+                HStack(spacing: 5) {
+                    ChatProviderIcon(presentation: route?.presentation, size: 16)
+                    if members.count <= 5 {
+                        Text(member.label).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .help(member.label)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(member.label)
             }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Team: " + routes.map(\.label).joined(separator: ", "))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Team")
+    }
+}
+
+/// Keep each provider mark beside its model name when the roster wraps.
+private struct ChatNewThreadProviderLayout: Layout {
+    private let spacing: CGFloat = 12
+    private let lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil }
+        let items = frames(for: subviews, width: width)
+        return CGSize(width: width ?? items.map(\.maxX).max() ?? 0, height: items.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let items = frames(for: subviews, width: bounds.width)
+        let rowWidths = Dictionary(grouping: items, by: \.minY).mapValues { $0.map(\.maxX).max() ?? 0 }
+        for (view, frame) in zip(subviews, items) {
+            let offset = (bounds.width - (rowWidths[frame.minY] ?? 0)) / 2
+            view.place(at: CGPoint(x: bounds.minX + offset + frame.minX, y: bounds.minY + frame.minY),
+                       anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func frames(for subviews: Subviews, width: CGFloat?) -> [CGRect] {
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0
+        return subviews.map { view in
+            let size = view.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if let width, x > 0, x + size.width > width {
+                x = 0
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            let frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+            return frame
+        }
     }
 }
 
