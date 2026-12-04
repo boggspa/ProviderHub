@@ -380,8 +380,9 @@ struct ChatPane: View {
                     if !model.scheduled.isEmpty { ChatScheduledLine(model: model) }
                     ChatComposer(model: model)
                 }
-                .frame(maxWidth: textStyle.scaled(760)).frame(maxWidth: .infinity)
-                .padding(.horizontal, 20).padding(.trailing, model.selectedID == nil ? 0 : scrollerInset)
+                .frame(maxWidth: composerColumnWidth).frame(maxWidth: .infinity)
+                .padding(.horizontal, 20)
+                .padding(.trailing, model.selectedID != nil && !model.isNewThread ? scrollerInset : 0)
                 .padding(.bottom, 12)
                 if model.isNewThread {
                     usageStrip
@@ -394,6 +395,8 @@ struct ChatPane: View {
         }
     }
 
+    private var composerColumnWidth: CGFloat { textStyle.scaled(760) }
+
     /// The usage elements, on the reading column with the composer.
     private var usageStrip: some View {
         ChatUsageStrip(store: usage, routes: model.models,
@@ -401,7 +404,7 @@ struct ChatPane: View {
                                         set: { usageElement = $0.rawValue }),
                        filter: Binding(get: { usageProvider.isEmpty ? .all : .provider(usageProvider) },
                                        set: { usageProvider = $0.providerID ?? "" }))
-            .frame(maxWidth: min(textStyle.scaled(760), 748)).frame(maxWidth: .infinity)
+            .frame(maxWidth: composerColumnWidth).frame(maxWidth: .infinity)
     }
 }
 

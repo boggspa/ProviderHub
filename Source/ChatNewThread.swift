@@ -424,7 +424,7 @@ struct ChatUsageStrip: View {
                         .background(Capsule().fill(Semantic.selection))
                         .lineLimit(1)
                 }
-                sweepingFigure(series, accents: accents, height: element.figureHeight)
+                sweepingFigure(series, accents: accents)
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -443,7 +443,7 @@ struct ChatUsageStrip: View {
                     .fixedSize().accessibilityLabel("Usage provider filter")
                     stepButtons
                 }
-                sweepingFigure(series, accents: accents, height: 38)
+                sweepingFigure(series, accents: accents, compact: true)
             }
         }
         .frame(maxWidth: .infinity)
@@ -523,14 +523,14 @@ struct ChatUsageStrip: View {
     /// The figure inside a clipped frame of its own, keyed by element, so a
     /// step sweeps the old figure out past the edge, where it is removed and
     /// stops drawing, while the next sweeps in from the other side.
-    private func sweepingFigure(_ series: ChatUsageSeries, accents: ChatUsageAccents, height: CGFloat) -> some View {
-        ZStack {
-            ChatUsageFigure(series: series, accents: accents)
-                .id(series.element)
-                .transition(sweepTransition)
+    private func sweepingFigure(_ series: ChatUsageSeries, accents: ChatUsageAccents, compact: Bool = false) -> some View {
+        ChatUsageFigureLayout(element: series.element, compact: compact) {
+            ZStack {
+                ChatUsageFigure(series: series, accents: accents)
+                    .id(series.element)
+                    .transition(sweepTransition)
+            }
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: height)
         .clipped()
     }
 
@@ -584,15 +584,6 @@ extension ChatUsageElement {
 // MARK: - Figure
 
 extension ChatUsageElement {
-    /// The height the figure takes beneath its header and provider chips.
-    var figureHeight: CGFloat {
-        switch self {
-        case .heatmapYear: 112
-        case .heatmapQuarter: 104
-        case .chartYear, .chartQuarter: 60
-        }
-    }
-
     /// What one tile or bar counts, for the header's active count.
     var unit: String {
         switch self {
@@ -601,6 +592,63 @@ extension ChatUsageElement {
         case .chartYear: "weeks"
         case .chartQuarter: "days"
         }
+    }
+}
+
+private struct ChatUsageHeatmapGrid {
+    static let yearMonthHeight: CGFloat = 11
+    static let yearMonthGap: CGFloat = 4
+    static let year = Self(columns: 53, rows: 7, gap: 2, header: yearMonthHeight + yearMonthGap)
+    static let quarter = Self(columns: 90, rows: 12, gap: 1.5, header: 0)
+
+    var columns: Int
+    var rows: Int
+    var gap: CGFloat
+    var header: CGFloat
+
+    func spacing(at width: CGFloat) -> CGFloat {
+        min(gap, width / (2 * CGFloat(columns)))
+    }
+
+    func cellWidth(at width: CGFloat) -> CGFloat {
+        (width - CGFloat(columns - 1) * spacing(at: width)) / CGFloat(columns)
+    }
+
+    func height(at width: CGFloat) -> CGFloat {
+        header + CGFloat(rows - 1) * spacing(at: width) + CGFloat(rows) * cellWidth(at: width)
+    }
+
+    func cellSize(in size: CGSize) -> CGSize {
+        let width = cellWidth(at: size.width)
+        let height = (size.height - header - CGFloat(rows - 1) * spacing(at: size.width)) / CGFloat(rows)
+        return CGSize(width: width, height: max(0, min(width, height)))
+    }
+}
+
+/// Give a heatmap enough height to keep its cells square at the column width.
+/// The compact strip can compress the cells vertically to fit a short pane.
+private struct ChatUsageFigureLayout: Layout {
+    var element: ChatUsageElement
+    var compact: Bool
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 0
+        let fittingWidth = width.isFinite ? width : 0
+        let height: CGFloat
+        if compact {
+            height = 38
+        } else {
+            switch element {
+            case .heatmapYear: height = max(112, ChatUsageHeatmapGrid.year.height(at: fittingWidth))
+            case .heatmapQuarter: height = max(104, ChatUsageHeatmapGrid.quarter.height(at: fittingWidth))
+            case .chartYear, .chartQuarter: height = 60
+            }
+        }
+        return CGSize(width: fittingWidth, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
     }
 }
 
@@ -636,30 +684,26 @@ struct ChatUsageFigure: View {
     /// top. The first column is padded so the oldest day lands on its
     /// weekday, and the month names sit above the weeks they start.
     private func yearHeatmap(size: CGSize) -> some View {
-        let gap: CGFloat = 2
-        let columns = 53
-        let monthRow: CGFloat = 11
-        let spacing: CGFloat = 4
+        let grid = ChatUsageHeatmapGrid.year
+        let gap = grid.spacing(at: size.width)
+        let cellSize = grid.cellSize(in: size)
         let lead = series.startsAt.map { Self.utc.component(.weekday, from: $0) - 1 } ?? 0
-        let weeks = min(columns, Int(ceil(Double(lead + series.values.count) / 7)))
-        let side = max(1, min((size.width - CGFloat(columns - 1) * gap) / CGFloat(columns),
-                              (size.height - monthRow - spacing - 6 * gap) / 7))
-        let labels = monthLabels(weeks: weeks, lead: lead)
-        return VStack(alignment: .leading, spacing: spacing) {
+        let labels = monthLabels(weeks: grid.columns, lead: lead)
+        return VStack(alignment: .leading, spacing: ChatUsageHeatmapGrid.yearMonthGap) {
             HStack(alignment: .top, spacing: gap) {
-                ForEach(0..<weeks, id: \.self) { week in
+                ForEach(0..<grid.columns, id: \.self) { week in
                     Text(labels[week])
                         .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(Semantic.secondaryInk)
                         .lineLimit(1).fixedSize()
-                        .frame(width: side, height: monthRow, alignment: .leading)
+                        .frame(width: cellSize.width, height: ChatUsageHeatmapGrid.yearMonthHeight, alignment: .leading)
                 }
             }
             HStack(alignment: .top, spacing: gap) {
-                ForEach(0..<weeks, id: \.self) { week in
+                ForEach(0..<grid.columns, id: \.self) { week in
                     VStack(spacing: gap) {
-                        ForEach(0..<7, id: \.self) { day in
-                            cell(week * 7 + day - lead, side: side)
+                        ForEach(0..<grid.rows, id: \.self) { day in
+                            cell(week * grid.rows + day - lead, size: cellSize)
                         }
                     }
                 }
@@ -671,19 +715,16 @@ struct ChatUsageFigure: View {
     /// The last 90 days by two hours: a column a day, a row a two-hour slot,
     /// the oldest day on the left and the earliest slot on top.
     private func quarterHeatmap(size: CGSize) -> some View {
-        let gap: CGFloat = 1.5
-        let columns = 90
-        let rows = 12
-        let slots = columns * rows
+        let grid = ChatUsageHeatmapGrid.quarter
+        let gap = grid.spacing(at: size.width)
+        let cellSize = grid.cellSize(in: size)
         // The newest slot is the last value; a short history starts late.
-        let start = series.values.count - slots
-        let side = max(1, min((size.width - CGFloat(columns - 1) * gap) / CGFloat(columns),
-                              (size.height - CGFloat(rows - 1) * gap) / CGFloat(rows)))
+        let start = series.values.count - grid.columns * grid.rows
         return HStack(alignment: .top, spacing: gap) {
-            ForEach(0..<columns, id: \.self) { column in
+            ForEach(0..<grid.columns, id: \.self) { column in
                 VStack(spacing: gap) {
-                    ForEach(0..<rows, id: \.self) { row in
-                        cell(start + column * rows + row, side: side)
+                    ForEach(0..<grid.rows, id: \.self) { row in
+                        cell(start + column * grid.rows + row, size: cellSize)
                     }
                 }
             }
@@ -715,18 +756,18 @@ struct ChatUsageFigure: View {
     /// A grid cell for the bucket at `index`, or an empty space past either
     /// end of the history.
     @ViewBuilder
-    private func cell(_ index: Int, side: CGFloat) -> some View {
+    private func cell(_ index: Int, size: CGSize) -> some View {
         if series.values.indices.contains(index) {
-            tile(index, side: side)
+            tile(index, size: size)
         } else {
-            Color.clear.frame(width: side, height: side)
+            Color.clear.frame(width: size.width, height: size.height)
         }
     }
 
     /// A square in the busiest provider's accent, shaded by its share of the
     /// busiest bucket. An empty day is an outlined square, so the calendar
     /// keeps its shape.
-    private func tile(_ index: Int, side: CGFloat) -> some View {
+    private func tile(_ index: Int, size: CGSize) -> some View {
         let value = series.values[index]
         let shade = series.peak > 0 ? min(0.28 + 0.72 * value / series.peak, 1) : 0
         let colour = dominantColour(index)
@@ -734,7 +775,7 @@ struct ChatUsageFigure: View {
         return shape
             .fill(value > 0 ? colour.opacity(shade) : Semantic.raisedSurface)
             .overlay(shape.strokeBorder(value > 0 ? Color.clear : Semantic.hairline, lineWidth: 0.5))
-            .frame(width: side, height: side)
+            .frame(width: size.width, height: size.height)
     }
 
     /// The accent of the provider with the most tokens in the bucket.
@@ -748,9 +789,9 @@ struct ChatUsageFigure: View {
     /// A bar a week or a day, stacked by provider; an empty day is a hairline
     /// so the rhythm of the days stays visible.
     private func chart(size: CGSize) -> some View {
-        let gap: CGFloat = 1
         let count = max(series.values.count, 1)
-        let width = max((size.width - CGFloat(count - 1) * gap) / CGFloat(count), 1)
+        let gap = min(1, size.width / (2 * CGFloat(count)))
+        let width = (size.width - CGFloat(count - 1) * gap) / CGFloat(count)
         let peak = series.peak
         return HStack(alignment: .bottom, spacing: gap) {
             ForEach(Array(series.values.enumerated()), id: \.offset) { index, value in
