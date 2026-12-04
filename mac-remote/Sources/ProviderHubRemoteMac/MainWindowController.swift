@@ -149,6 +149,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     // MARK: Wiring
 
+    var computerName: String?
+    weak var localComputerWindow: NSWindow?
+    var onRemoteClose: (() -> Void)?
+    func windowWillClose(_ notification: Notification) { onRemoteClose?() }
+    @objc func chooseComputer(_ sender: Any?) { SavedComputerWindows.manage(localWindow: localComputerWindow) }
+
     private var scheduleToOpen: String?
 
     private func wire() {
@@ -167,6 +173,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         header.onToggleSidebar = { [weak self] in self?.toggleSidebar(nil) }
         header.onNewChat = { [weak self] in self?.newChat(nil) }
         header.onToggleInspector = { [weak self] in self?.toggleInspector(nil) }
+        center.workspaceFooter.onComputer = { [weak self] in self?.chooseComputer(nil) }
+        center.workspaceFooter.onWorkspace = { [weak self] in self?.chooseHostWorkspace() }
         center.workspaceFooter.onShowChanges = { [weak self] in self?.show(.changes) }
         header.onActualSize = { [weak self] in self?.actualSize(nil) }
 
@@ -428,6 +436,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         teamSheet?.update()
         teamTask.update()
         center.update(centerState(chat), header: headerState(chat))
+        let host = model.store.controls["options"]?["host"]["name"].text ?? ""
+        let name = computerName ?? (host.isEmpty ? model.address ?? "Paired Mac" : host)
+        center.workspaceFooter.showHost(name, canPick: model.configurable && model.store.controls["options"]?["workspaceSelection"].flag == true)
+        if let computerName { window.title = computerName + " · " + (chat?.title ?? "Remote computer") }
         followGit()
         inspector.update(model)
         roster.update()
@@ -486,6 +498,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             state.notice = notice; state.noticeClosable = true
         }
         return state
+    }
+
+    /// Only folders advertised by this host can be selected over the paired channel.
+    private func chooseHostWorkspace() {
+        guard model.configurable, model.store.controls["options"]?["workspaceSelection"].flag == true,
+              let owner = model.selectedChatID else { return }
+        let alert = NSAlert()
+        alert.messageText = "Choose a workspace"
+        let browser = HostFolderChooser(rows: model.workspaces, selected: model.configuration["workspace"].text)
+        alert.accessoryView = browser
+        alert.addButton(withTitle: "Choose"); alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = browser.search
+        let expected = model.configuration["workspace"].text
+        guard alert.runModal() == .alertFirstButtonReturn, let path = browser.selectedPath,
+              path != expected, model.selectedChatID == owner else { return }
+        model.performControl("remote_workspace", ["workspace": .string(path), "expectedWorkspace": .string(expected)], chat: owner) { [weak self] result in
+            guard let self, self.model.selectedChatID == owner else { return }
+            switch result {
+            case .success(let value): if !value["chat"].text.isEmpty { self.model.select(value["chat"].text) }
+            case .failure(let error): self.localNotice = error.message; self.localNoticeChat = owner; self.refresher.signal()
+            }
+        }
     }
 
     private func headerState(_ chat: RemoteChat?) -> HeaderState {

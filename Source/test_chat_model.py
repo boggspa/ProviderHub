@@ -46,6 +46,7 @@ class ChatModelStateTests(unittest.TestCase):
         stubs = r'''
 import AppKit
 import SwiftUI
+final class ChatTranscriptDisclosures {}
 struct ProviderPresentation: Decodable { var accent: String; var runtimeProvider: String; var displayProvider: String; var color: Color { .blue } }
 enum HubTheme {
     enum Semantic {

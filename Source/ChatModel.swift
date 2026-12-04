@@ -65,6 +65,7 @@ struct ChatEntry: Decodable, Identifiable {
     var text: String
     /// Provider-published text displayed separately from the assistant reply.
     var reasoningSummary: String?
+    var reasoningSeconds: Double?
     var route: String
     var tool: String?
     var summary: String?
@@ -284,6 +285,7 @@ struct ChatAttention: Equatable {
 
 @MainActor
 final class ChatModel: ObservableObject {
+    let transcriptDisclosures = ChatTranscriptDisclosures()
     @Published var chats: [ChatSummary] = []
     @Published var selectedID: String? {
         didSet {
@@ -323,6 +325,7 @@ final class ChatModel: ObservableObject {
     /// Board edits sent from Code, by request: a refusal lands as the chat's notice.
     private var boardRequests: [String: String] = [:]
     @Published var recentFolders: [String] = []
+    @Published var workspaceEnvironments: [[String: String]] = []
     // Workspaces with attached secondary folders: primary path -> secondary paths.
     @Published var workspaceProjects: [String: [String]] = [:]
     @Published private var inspectorPreferred = false
@@ -594,6 +597,7 @@ final class ChatModel: ObservableObject {
             pane.chats = chats
             pane.models = models; pane.connected = connected
             pane.recentFolders = recentFolders; pane.workspaceProjects = workspaceProjects
+            pane.workspaceEnvironments = workspaceEnvironments
             pane.webSearchEnabled = webSearchEnabled
             pane.browserUseEnabled = browserUseEnabled; pane.pluginStatus = pluginStatus
             pane.pluginNotice = pluginNotice; pane.pluginStarting = pluginStarting
@@ -779,7 +783,7 @@ final class ChatModel: ObservableObject {
         if connected, let stateChatID { write(["command": "git_status", "id": stateChatID, "chat": stateChatID]) }
     }
     func newChat() {
-        newChat(in: selected?.workspace ?? recentFolders.first ?? NSHomeDirectory())
+        newChat(in: selected?.workspace ?? recentFolders.first ?? "providerhub:no-folder")
     }
     func newChat(in workspace: String) {
         if let paneOwner { paneOwner.newChat(in: workspace); return }
@@ -1006,7 +1010,26 @@ final class ChatModel: ObservableObject {
             }
         }
     }
-    func setFolder(_ path: String) { guard !busy, !branchBusy else { return }; configure(["workspace": path]) }
+    func setFolder(_ path: String) { guard !busy, !branchBusy, selected?.workspace != path else { return }; configure(["workspace": path]) }
+    func environment(for folder: String) -> [String: String]? {
+        workspaceEnvironments.filter { row in
+            guard let root = row["root"] else { return false }
+            return folder == root || folder.hasPrefix(root + "/")
+        }.max { ($0["root"] ?? "").count < ($1["root"] ?? "").count }
+    }
+    var pickerFolders: [String] {
+        let root = selected.flatMap { environment(for: $0.workspace) }?["root"]
+        return recentFolders.filter { environment(for: $0)?["root"] == root }
+    }
+
+    func registerEnvironment(kind: String, name: String, root: String, owner: String?) {
+        var command: [String: Any] = ["command": "register_environment", "kind": kind, "name": name, "root": root,
+                                      "select": owner == selectedID && !models.isEmpty && !busy && !branchBusy]
+        if let owner { command["chat"] = owner }
+        write(command)
+    }
+    func forgetEnvironment(root: String) { write(["command": "forget_environment", "root": root]) }
+
     func attachFolder(to workspace: String) {
         guard connected, !branchBusy else { return }
         let picker = NSOpenPanel(); picker.canChooseDirectories = true; picker.canChooseFiles = false
@@ -1023,7 +1046,7 @@ final class ChatModel: ObservableObject {
         let owner = selectedID
         let picker = NSOpenPanel(); picker.canChooseDirectories = true; picker.canChooseFiles = false
         picker.allowsMultipleSelection = false; picker.prompt = "Use folder"
-        if let path = selected?.workspace { picker.directoryURL = URL(fileURLWithPath: path) }
+        if let path = selected?.workspace, path.hasPrefix("/") { picker.directoryURL = URL(fileURLWithPath: path) }
         if picker.runModal() == .OK, let url = picker.url {
             if let owner { withChat(owner) { setFolder(url.path) } }
             else if selectedID == nil { setFolder(url.path) }
@@ -1260,6 +1283,7 @@ final class ChatModel: ObservableObject {
                 nativeCancelHandler?(id, chat)
             case "catalogue":
                 models = (try? payload([ChatRoute].self, "models")) ?? []; recentFolders = event["folders"] as? [String] ?? []
+                workspaceEnvironments = event["environments"] as? [[String: String]] ?? []
                 workspaceProjects = (event["projects"] as? [String: [String]]) ?? [:]
                 contextLimit = selectedRoute?.context; notice = ""
             case "chats":

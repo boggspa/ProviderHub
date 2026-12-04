@@ -204,6 +204,10 @@ public final class CompanionModel: ObservableObject {
         catch { status = error.localizedDescription; return }
         resumeEnabled = true
         preferences.set(pairingText, forKey: "remote-bootstrap")
+        if preferences === UserDefaults.standard, let saved = try? RemoteBootstrap.decodePairingText(pairingText),
+           !SavedComputers.shared.computers.contains(where: { $0.pairing.macIdentityPubKey == saved.macIdentityPubKey }) {
+            _ = try? SavedComputers.shared.add(name: saved.host, pairingText: pairingText)
+        }
         connection.connect(text: pairingText)
     }
     public func connect(scannedCode: String) {
@@ -292,6 +296,7 @@ public struct CompanionView: View {
     @State private var scanning = false
     @State private var settings = false
     @State private var scanAfterSettings = false
+    @State private var computersAfterSettings = false
     @State private var chatList = false
     @State private var inspector = false
     @State private var inspectorTab: RemoteInspectorTab = .agents
@@ -315,7 +320,16 @@ public struct CompanionView: View {
     @AppStorage("companionSurface") private var surfaceStyle = "solid"
     @AppStorage("companionRailVisible") private var railVisible = true
 
-    public init(model: CompanionModel) { self.model = model }
+    var computerName: String?
+    var openComputers: (() -> Void)?
+    @State private var choosingWorkspace = false
+    public init(model: CompanionModel, computerName: String? = nil, openComputers: (() -> Void)? = nil) {
+        self.model = model; self.computerName = computerName; self.openComputers = openComputers
+    }
+    private var hostName: String {
+        let name = model.store.controls["options"]?["host"]["name"].text ?? ""
+        return computerName ?? (name.isEmpty ? "Paired Mac" : name)
+    }
 
     public var body: some View {
         GeometryReader { geometry in
@@ -429,6 +443,7 @@ public struct CompanionView: View {
         }
         .sheet(isPresented: $settings, onDismiss: {
             if scanAfterSettings { scanAfterSettings = false; scanning = true }
+            else if computersAfterSettings { computersAfterSettings = false; openComputers?() }
         }) { settingsSheet }
         .sheet(isPresented: Binding(get: { inspector && horizontalInspectorIsSheet }, set: { inspector = $0 }), onDismiss: {
             if tasksChat != nil { tasksOpen = true }
@@ -695,7 +710,9 @@ public struct CompanionView: View {
                     rim: dropTargeted ? chat.providerAccent : CompanionTheme.composerRim, lineWidth: dropTargeted ? 2 : 0.5))
                 .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted) { model.acceptAttachmentDrop($0, chat: chat.id) }
             if model.selectionBound {
-                CompanionWorkspaceFooter(workspace: model.configuration["workspace"].text,
+                CompanionWorkspaceFooter(hostName: hostName, computers: openComputers,
+                                         chooseWorkspace: model.canPickWorkspace ? { choosingWorkspace = true } : nil,
+                                         workspace: model.configuration["workspace"].text,
                                          git: CompanionGitSummary(model.store.controls["git"] ?? .null)) {
                     inspectorTab = .changes
                     inspector = true
@@ -704,6 +721,18 @@ public struct CompanionView: View {
         }.modifier(CompanionColumn()).padding(.top, 8).padding(.bottom, 10)
         .task(id: scenePhase == .active ? model.gitRefreshKey : nil) {
             if scenePhase == .active, model.gitRefreshKey != nil { model.control("git_status") }
+        }
+        .sheet(isPresented: $choosingWorkspace) {
+            CompanionWorkspacePicker(rows: model.remoteWorkspaces, selected: model.configuration["workspace"].text) { path in
+                let owner = chat.id, expected = model.configuration["workspace"].text
+                guard path != expected, model.selectedChatID == owner else { return }
+                Task { @MainActor in
+                    do {
+                        let result = try await model.performControl("remote_workspace", ["workspace": .string(path), "expectedWorkspace": .string(expected)], chat: owner)
+                        if model.selectedChatID == owner, !result["chat"].text.isEmpty { model.select(result["chat"].text) }
+                    } catch { if model.selectedChatID == owner { model.composeNotice = error.localizedDescription } }
+                }
+            }
         }
         .sheet(isPresented: $rosterOpen) { CompanionRosterSheet(model: model) }
         .sheet(isPresented: $scheduleOpen) { CompanionScheduleSheet(model: model, accent: chat.providerAccent) }
@@ -814,6 +843,7 @@ public struct CompanionView: View {
         NavigationStack {
             Form {
                 Section("Your Mac") {
+                    if openComputers != nil { Button("Manage computers…") { computersAfterSettings = true; settings = false } }
                     LabeledContent("Connection", value: model.isConnected ? "Connected" : model.connectionPhase ?? "Not paired")
                     // The address in use, or every one being tried while none is.
                     if let address = model.addressSummary { LabeledContent("Address", value: address) }

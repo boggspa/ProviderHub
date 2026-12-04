@@ -219,6 +219,35 @@ extension CompanionModel {
     }
 }
 
+struct CompanionWorkspacePicker: View {
+    let rows: [RemoteValue]
+    let selected: String
+    let choose: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    var body: some View {
+        NavigationStack {
+            List(rows.filter { RemoteWorkspaceChoice.matches($0, query: search) }, id: \.self) { folder in
+                Button {
+                    choose(folder["path"].text); dismiss()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(RemoteWorkspaceChoice.label(folder))
+                            if folder["path"].text != RemoteWorkspaceChoice.noFolder {
+                                Text(folder["path"].text).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                        Spacer()
+                        if folder["path"].text == selected { Image(systemName: "checkmark") }
+                    }
+                }
+            }.searchable(text: $search, prompt: "Search folders").navigationTitle("Choose folder")
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+    }
+}
+
 struct CompanionNewChat: View {
     @ObservedObject var model: CompanionModel
     @Environment(\.dismiss) private var dismiss
@@ -228,6 +257,7 @@ struct CompanionNewChat: View {
     @State private var notice = ""
     @State private var effort = ""
     @State private var pickingModel = false
+    @State private var pickingFolder = false
     var body: some View {
         NavigationStack {
             Form {
@@ -242,11 +272,12 @@ struct CompanionNewChat: View {
                         }
                 }
                 Section("Workspace on your Mac") {
-                    Picker("Folder", selection: $workspace) {
-                        Text("Choose a workspace").tag("")
-                        ForEach(model.remoteWorkspaces, id: \.self) { folder in Text(folder["name"].text).tag(folder["path"].text) }
+                    Button { pickingFolder = true } label: {
+                        Label(workspace.isEmpty ? "Choose folder" : RemoteWorkspaceChoice.name(workspace), systemImage: "folder")
+                    }.sheet(isPresented: $pickingFolder) {
+                        CompanionWorkspacePicker(rows: model.remoteWorkspaces, selected: workspace) { workspace = $0 }
                     }
-                    if !workspace.isEmpty { Text(workspace).font(.caption).textSelection(.enabled) }
+                    if !workspace.isEmpty, workspace != RemoteWorkspaceChoice.noFolder { Text(workspace).font(.caption).textSelection(.enabled) }
                     Text("The new chat starts with Manual approvals. Execution and files stay on your Mac.").font(.caption)
                 }
                 if !model.extendedControlsAvailable { Text("Update the Mac host to enable creating chats remotely.") }

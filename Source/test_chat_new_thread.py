@@ -97,6 +97,7 @@ struct SelectedChat { var workspace: String }
     @Published var connected = true
     @Published var models: [ChatRoute] = []
     @Published var recentFolders: [String] = []
+    var pickerFolders: [String] { recentFolders }
     var team: ChatTeamSnapshot?
     var selected: SelectedChat? = nil
     var selectedRoute: ChatRoute? { models.first }
@@ -168,7 +169,7 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         model.busy = false; model.selectedID = nil
         check(!model.isNewThread, "no chat open read as a new thread")
         model.selectedID = "chat"; model.recentFolders = []
-        check(model.newThreadWorkspace == NSHomeDirectory(), "without a folder the home directory was not used")
+        check(model.newThreadWorkspace == "providerhub:no-folder", "a fresh chat without a workspace should start from scratch")
 
         // The greeting follows the calendar's local time, including the overnight shift.
         var calendar = Calendar(identifier: .gregorian)
@@ -405,7 +406,7 @@ class NewThreadTests(unittest.TestCase):
             here = Path(__file__).resolve().parent
             built = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
                 "-target", platform.machine() + "-apple-macosx14.0",
-                str(here / "ChatNewThread.swift"), str(here / "HubModelUsage.swift"), str(stubs), str(cases),
+                str(here / "ChatNewThread.swift"), str(here / "ChatFolderPicker.swift"), str(here / "HubModelUsage.swift"), str(stubs), str(cases),
                 "-framework", "AppKit", "-framework", "SwiftUI", "-o", str(executable)],
                 capture_output=True, text=True, timeout=240)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)

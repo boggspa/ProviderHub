@@ -236,6 +236,7 @@ extension ChatModel {
 
 private func shortPath(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
 private func folderName(_ path: String) -> String {
+    if path == "providerhub:no-folder" { return "No Folder" }
     let name = (path as NSString).lastPathComponent
     return name.isEmpty ? shortPath(path) : name
 }
@@ -449,8 +450,9 @@ private struct ChatWorkspaceFooter: View {
 
     private var workspaceMenus: some View {
         HStack(spacing: 9) {
+            ChatEnvironmentPicker(model: model)
             folderMenu
-            ChatBranchChip(model: model)
+            if model.selected?.workspace != "providerhub:no-folder" { ChatBranchChip(model: model) }
         }
     }
 
@@ -464,17 +466,7 @@ private struct ChatWorkspaceFooter: View {
 
     private var folderMenu: some View {
         let path = model.selected?.workspace ?? ""
-        return Menu {
-            Button("Choose Folder…") { model.chooseFolder() }
-            if !model.recentFolders.isEmpty {
-                Divider()
-                ForEach(model.recentFolders, id: \.self) { folder in
-                    Button { model.setFolder(folder) } label: {
-                        if folder == path { Label(shortPath(folder), systemImage: "checkmark") } else { Text(shortPath(folder)) }
-                    }
-                }
-            }
-        } label: {
+        return ChatFolderList(current: path, folders: model.pickerFolders, choose: model.chooseFolder, select: model.setFolder) {
             HStack(spacing: 4) {
                 Image(systemName: "folder").font(.system(size: 11))
                 Text(path.isEmpty ? "Choose folder" : folderName(path)).font(HubTheme.Typography.detail)
@@ -483,14 +475,10 @@ private struct ChatWorkspaceFooter: View {
             }
             .foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
         }
-        // Plain, so the label stays the quiet secondary the branch beside it
-        // is (a borderless menu draws it in full ink), and as wide as its
-        // name up to a point: a fixed slot left a gap before the branch.
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
         .frame(maxWidth: 170, alignment: .leading).fixedSize()
         .disabled(model.busy || model.branchBusy)
         .accessibilityLabel("Working folder")
-        .help(path.isEmpty ? "Choose the folder tools work in" : shortPath(path) + " — drop a folder here to change it")
+        .help(path == "providerhub:no-folder" ? "No Folder · private scratch space" : shortPath(path) + " — choose a workspace")
     }
 }
 
@@ -671,14 +659,15 @@ struct ChatWelcome: View {
                 if let openBrowser { Button("Browser", action: openBrowser).buttonStyle(ChatButtonStyle()) }
             }
             .padding(.top, 18)
+            ChatEnvironmentPicker(model: model).padding(.top, 10)
             // What New chat would use, as ChatModel.newChat chooses it.
             if let route = model.selectedRoute ?? model.models.first {
                 HStack(spacing: 12) {
                     HStack(spacing: 5) { ChatProviderIcon(presentation: route.presentation, size: 13); Text(route.label) }
-                    Label(folderName(model.selected?.workspace ?? model.recentFolders.first ?? NSHomeDirectory()), systemImage: "folder")
+                    Label(folderName(model.newThreadWorkspace), systemImage: "folder")
                     // With no chat selected this sets the folder the next one starts in.
                     if model.selectedID == nil {
-                        Button("Choose Folder…") { model.chooseFolder() }.buttonStyle(.plain).underline()
+                        ChatFolderList(current: model.newThreadWorkspace, folders: model.pickerFolders, choose: model.chooseFolder, select: model.setFolder) { Text("Choose Folder…").underline() }
                             .disabled(model.busy || model.branchBusy || !model.connected)
                     }
                 }

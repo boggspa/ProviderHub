@@ -28,6 +28,7 @@ SWIFT_SOURCES=(
   "$SOURCE_DIR/HubModelUsageView.swift" "$SOURCE_DIR/HubSettingsView.swift" "$SOURCE_DIR/ChatNewThread.swift"
   "$SOURCE_DIR/ChatTasksModel.swift" "$SOURCE_DIR/ChatTasksBoard.swift" "$SOURCE_DIR/ChatTasksSheets.swift" "$SOURCE_DIR/ChatTasksFixtures.swift"
   "$SOURCE_DIR/ChatWorkspaceLayout.swift" "$SOURCE_DIR/ChatSplitWorkspace.swift" "$SOURCE_DIR/ChatWorkspaceUI.swift"
+  "$SOURCE_DIR/ChatFolderPicker.swift" "$SOURCE_DIR/ChatEnvironmentPicker.swift" "$SOURCE_DIR/ChatProviderActivity.swift"
   "$SOURCE_DIR/ChatCapabilities.swift" "$SOURCE_DIR/ChatBrowser.swift"
   "$SOURCE_DIR/ChatDevices.swift"
   "$SOURCE_DIR/ChatPairingCode.swift"
@@ -44,13 +45,28 @@ SWIFT_SOURCES=(
   "$SOURCE_DIR/ChatCodeHighlight.swift"
   "$SOURCE_DIR/ChatNotifications.swift"
 )
-xcrun swiftc -swift-version 5 -parse-as-library -O -target arm64-apple-macosx14.0 \
+# The host opens authenticated remote chats with the same AppKit client as
+# Mac Remote. Link it statically so pairing is available on a clean install.
+MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path)"
+REMOTE_MODULES="$BUILD_DIR/RemoteModules"
+mkdir -p "$REMOTE_MODULES"
+REMOTE_CORE=("$PACKAGE_DIR"/Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/*.swift)
+REMOTE_MAC=("$PACKAGE_DIR"/mac-remote/Sources/ProviderHubRemoteMac/*.swift)
+remote_swift=(xcrun swiftc -sdk "$MACOS_SDK" -swift-version 5 -parse-as-library -O -whole-module-optimization
+  -target arm64-apple-macosx14.0 -module-cache-path "$BUILD_DIR/ModuleCache" -emit-library -static -emit-module)
+for module in ProviderHubRemoteCore ProviderHubRemoteMac; do
+  if [ "$module" = ProviderHubRemoteCore ]; then inputs=("${REMOTE_CORE[@]}"); else inputs=("${REMOTE_MAC[@]}"); fi
+  "${remote_swift[@]}" -module-name "$module" -emit-module-path "$REMOTE_MODULES/$module.swiftmodule" -I "$REMOTE_MODULES" \
+    "${inputs[@]}" -o "$REMOTE_MODULES/lib$module.a"
+done
+xcrun swiftc -sdk "$MACOS_SDK" -swift-version 5 -parse-as-library -O -target arm64-apple-macosx14.0 \
+  -I "$REMOTE_MODULES" -L "$REMOTE_MODULES" -lProviderHubRemoteMac -lProviderHubRemoteCore \
   -module-cache-path "$BUILD_DIR/ModuleCache" \
   -D HUB_ZSTD -import-objc-header "$SOURCE_DIR/HubModelUsageZstd.h" -Xcc "-I$ZSTD_PREFIX/include" \
   -framework AppKit -framework SwiftUI -framework Security -framework PDFKit -framework WebKit -framework CryptoKit \
   "${SWIFT_SOURCES[@]}" "$ZSTD_PREFIX/lib/libzstd.a" \
   -o "$APP_DIR/Contents/MacOS/MistralBridge"
-for module in peer_broker peer_mcp chat_peers chat_context chat_questions chat_reactions chat_remote chat_remote_controls chat_remote_actions chat_remote_files chat_capabilities chat_browser chat_plugins chat_plugin_mcp chat_git chat_git_overview chat_memory chat_blackboard chat_todos chat_schedule chat_tasks chat_history chat_team chat_team_mentions chat_execution chat_attachments chat_catalogue chat_runtime chat_sessions chat_host chat_agents chat_inspector chat_processes chat_workspaces chat_tools bridge_core protocol gateway gateway_service model_names fast_models catalogue hub_config providers provider_registry provider_discovery provider_requests devin_agent qwen_provider minimax_provider openrouter_provider gemini_provider branding devin_cli_agent devin_models cerebras_replay catalogue_lifecycle launch_selection responses_native responses_tools responses_bridge responses_compact responses_visualize codex_catalogue codex_profile codex_projects codex_token codex_runtime codex_accent codex_quick_composer codex_recent_threads codex_desktop_actions codex_quick_bridge codex_quick_window codex_quick_host claude_accent effort_map chat_tool_order rate_limit usage_ledger spawn_depth subagent_catalogue ollama_lifecycle cli_session cli_lifecycle codex_session_pool cli_routes cli_auth_probe cli_tool_call cli_host_mcp cli_host_bridge cli_live_session host_tools_mcp cli_structured_reply cli_images cli_image_history claude_cli_agent codex_cli_agent agy_cli_agent agy_accounts agy_context muse_cli_agent grok_cli_agent claude_context claude_conversation cli_conversation vibe_catalogue vibe_profile vibe_accent antigravity_catalogue antigravity_effort antigravity_accent antigravity_profile gemini_bridge; do
+for module in chat_provider_activity peer_broker peer_mcp chat_peers chat_context chat_questions chat_reactions chat_remote chat_remote_controls chat_remote_actions chat_remote_files chat_capabilities chat_browser chat_plugins chat_plugin_mcp chat_git chat_git_overview chat_memory chat_blackboard chat_todos chat_schedule chat_tasks chat_history chat_team chat_team_mentions chat_execution chat_attachments chat_catalogue chat_runtime chat_sessions chat_host chat_agents chat_inspector chat_processes chat_workspaces chat_tools bridge_core protocol gateway gateway_service model_names fast_models catalogue hub_config providers provider_registry provider_discovery provider_requests devin_agent qwen_provider minimax_provider openrouter_provider gemini_provider branding devin_cli_agent devin_models cerebras_replay catalogue_lifecycle launch_selection responses_native responses_tools responses_bridge responses_compact responses_visualize codex_catalogue codex_profile codex_projects codex_token codex_runtime codex_accent codex_quick_composer codex_recent_threads codex_desktop_actions codex_quick_bridge codex_quick_window codex_quick_host claude_accent effort_map chat_tool_order rate_limit usage_ledger spawn_depth subagent_catalogue ollama_lifecycle cli_session cli_lifecycle codex_session_pool cli_routes cli_auth_probe cli_tool_call cli_host_mcp cli_host_bridge cli_live_session host_tools_mcp cli_structured_reply cli_images cli_image_history claude_cli_agent codex_cli_agent agy_cli_agent agy_accounts agy_context muse_cli_agent grok_cli_agent claude_context claude_conversation cli_conversation vibe_catalogue vibe_profile vibe_accent antigravity_catalogue antigravity_effort antigravity_accent antigravity_profile gemini_bridge; do
   cp "$SOURCE_DIR/$module.py" "$APP_DIR/Contents/Resources/worker/"
 done
 # Optional capabilities use the same worker; their external executables are
@@ -140,7 +156,7 @@ if [ ! -x "$WORKER_PYTHON" ]; then
 fi
 python3 "$SOURCE_DIR/check_worker_imports.py" "$APP_DIR/Contents/Resources/worker" --python "$WORKER_PYTHON"
 python3 "$SOURCE_DIR/build_provenance.py" write --source-dir "$SOURCE_DIR" \
-  --app-dir "$APP_DIR" --swift-sources "${SWIFT_SOURCES[@]}" "$SOURCE_DIR/ChatBlackboardPDF.swift" "$SOURCE_DIR/HubModelUsageZstd.h"
+  --app-dir "$APP_DIR" --swift-sources "${SWIFT_SOURCES[@]}" "${REMOTE_CORE[@]}" "${REMOTE_MAC[@]}" "$SOURCE_DIR/ChatBlackboardPDF.swift" "$SOURCE_DIR/HubModelUsageZstd.h"
 if [ "${MISTRAL_BRIDGE_SKIP_CODESIGN:-0}" = "1" ]; then
   rm -rf "$APP_DIR/Contents/_CodeSignature"
 else

@@ -1,9 +1,11 @@
 """Mac-owned execution for remote compose/history/Blackboard affordances."""
 import copy
 import json
+import socket
 from pathlib import Path
 
 from chat_remote_files import RemoteFiles
+from chat_workspaces import NO_FOLDER
 from chat_team import MAX_MEMBERS
 
 GLOBAL = {"remote_options", "remote_models", "remote_create"}
@@ -11,7 +13,7 @@ GLOBAL = {"remote_options", "remote_models", "remote_create"}
 # staged uploads in their own scope, never a chat's.
 TASKS = {"remote_task_upload_begin", "remote_task_upload_chunk", "remote_task_upload_finish", "remote_task_upload_drop",
          "remote_task_create", "remote_task_update", "remote_team_create", "remote_tasks_archive"}
-ACTIONS = GLOBAL | TASKS | {"remote_history", "remote_upload_begin", "remote_upload_chunk", "remote_upload_finish",
+ACTIONS = GLOBAL | TASKS | {"remote_workspace", "remote_history", "remote_upload_begin", "remote_upload_chunk", "remote_upload_finish",
                             "remote_upload_drop", "remote_send", "remote_schedule", "remote_board_attach", "remote_attachment_read",
                             "remote_attachment_thumbnail", "remote_team_task_user"}
 # RemoteFiles' scope for task uploads. Never a chat ID (32 hex), so a chat's
@@ -108,8 +110,14 @@ def publish_turn_changes(host, service, *, through=None):
 
 def workspaces(host):
     with host.workspaces._lock:
-        folders = list(host.workspaces.folders)
-    return [{"path": path, "name": Path(path).name or path} for path in folders[:64]]
+        rows = []
+        for path in host.workspaces.folders[:64]:
+            row = {"path": path, "name": Path(path).name or path}
+            environment = host.workspaces.environment(path)
+            if environment:
+                row.update(environment=environment["name"], kind=environment["kind"])
+            rows.append(row)
+        return rows
 
 
 def known_folders(host):
@@ -215,7 +223,9 @@ def handle(host, command):
         host.publish_workspaces()
         try: application = json.loads((Path(__file__).parent.parent / "build-manifest.json").read_text())["application"]
         except (OSError, ValueError, KeyError): application = {"version": "development", "build": "source"}
-        host.emit({"event": "remote_options", "workspaces": workspaces(host), "host": application})
+        application["name"] = socket.gethostname().split(".")[0][:100]
+        host.emit({"event": "remote_options", "workspaces": [*workspaces(host), {"path": NO_FOLDER, "name": "No Folder"}],
+                   "workspaceSelection": True, "host": application})
         from chat_remote_controls import VERSION
         return True, {"version": VERSION}
     if action == "remote_models":
@@ -233,7 +243,7 @@ def handle(host, command):
     if action == "remote_create":
         # Remote creation must not invoke the desktop's select/create cursor.
         workspace = command.get("workspace")
-        if workspace not in {row["path"] for row in workspaces(host)}: raise ValueError("Choose a registered Mac workspace")
+        if workspace != NO_FOLDER and workspace not in {row["path"] for row in workspaces(host)}: raise ValueError("Choose a registered Mac workspace")
         if not any(row["id"] == command.get("choice") for row in host.models): raise ValueError("Choose an enabled model/account")
         host.prune()
         if len(host.sessions) >= 16 and all(host.active(s) for s in host.sessions.values()): raise ValueError("Stop an active chat before creating another")
@@ -246,6 +256,24 @@ def handle(host, command):
     chat = command.get("chat")
     if chat not in host.headers: raise ValueError("Choose an existing chat")
     service = host.session(chat)
+    if action == "remote_workspace":
+        workspace = command.get("workspace")
+        if workspace != NO_FOLDER and workspace not in {row["path"] for row in workspaces(host)}:
+            raise ValueError("Choose a registered host workspace.")
+        current = host.workspaces.display_path(service.chat["workspace"])
+        if command.get("expectedWorkspace") != current:
+            raise ValueError("The workspace changed. Open the picker again.")
+        if current == workspace:
+            return True, {"chat": chat}
+        if host.active(service):
+            raise ValueError("Finish or stop this turn before changing workspace.")
+        if (service.chat["entries"] or service.side or (service.chat.get("team") or {}).get("runID")
+                or service.chat.get("scheduled")):
+            return handle(host, {"command": "remote_create", "workspace": workspace,
+                                 "choice": service.choice()["id"], "effort": service.chat.get("effort", "")})
+        host.handle({"command": "configure", "chat": chat, "workspace": workspace, "expectedWorkspace": current})
+        host.publish_remote_configuration(service)
+        return True, {"chat": chat}
     if action in {"remote_attachment_read", "remote_attachment_thumbnail"}:
         from chat_remote_files import read_attachment
         return True, read_attachment(service.chat, host.store.root, command.get("attachment"), command.get("offset", 0),

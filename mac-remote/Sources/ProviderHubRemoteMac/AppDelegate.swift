@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let app = menu(name, [
             item("About " + name, #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+            item("Computers…", #selector(MainWindowController.chooseComputer(_:))),
             .separator(), servicesItem, .separator(),
             item("Hide " + name, #selector(NSApplication.hide(_:)), "h"),
             item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),

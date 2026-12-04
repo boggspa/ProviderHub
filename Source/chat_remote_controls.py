@@ -386,7 +386,8 @@ def project(event, entry_projector):
             if "presentation" in row: row["presentation"] = presentation(row["presentation"])
             if "connectionPresentation" in row: row["connectionPresentation"] = presentation(row["connectionPresentation"])
     elif kind == "remote_options":
-        return {"event": "control", "chat": None, "panel": "options", "value": {"version": VERSION, "workspaces": event.get("workspaces", []), "host": event.get("host", {})}, "notice": ""}
+        return {"event": "control", "chat": None, "panel": "options", "value": {"version": VERSION, "workspaces": event.get("workspaces", []), "host": event.get("host", {}),
+                       **({"workspaceSelection": True} if event.get("workspaceSelection") is True else {})}, "notice": ""}
     elif kind == "blackboard":
         board = event.get("blackboard") or {}
         panel = "blackboard"
@@ -550,6 +551,7 @@ def answered(event):
 
 
 COMMANDS = {
+    "remote_workspace": ("workspace", "expectedWorkspace"),
     "remote_options": (), "remote_models": ("offset",), "remote_create": ("choice", "workspace", "effort"),
     "remote_history": ("before",), "remote_upload_begin": ("upload", "name", "size", "sha256"),
     "remote_attachment_read": ("attachment", "offset", "revision"),
@@ -680,6 +682,8 @@ def command(params, request_id):
     if not isinstance(args, dict) or set(args) - set(COMMANDS[action]): raise ValueError("Unexpected control fields")
     byte_limit = 180000 if action in {"configure_team", "remote_send", "remote_schedule", "schedule_edit"} else 32000
     if len(json.dumps(args, ensure_ascii=False).encode()) > byte_limit: raise ValueError("Control request too large")
+    if action == "remote_workspace" and not all(isinstance(args.get(k), str) and 0 < len(args[k]) <= 4096 for k in ("workspace", "expectedWorkspace")):
+        raise ValueError("Choose a workspace for the selected chat.")
     if action == "remote_create" and (not isinstance(args.get("choice"), str) or not isinstance(args.get("workspace"), str)): raise ValueError("Choose a model and Mac workspace")
     if action == "remote_history" and (not isinstance(args.get("before"), str) or len(args["before"]) > 128): raise ValueError("History cursor required")
     if action in {"schedule_edit", "schedule_cancel", "schedule_send"} and (not isinstance(args.get("scheduled"), str) or not re.fullmatch(r"[0-9a-f]{32}", args["scheduled"])): raise ValueError("Exact scheduled message required")

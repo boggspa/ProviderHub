@@ -1,6 +1,43 @@
 import AppKit
 import ProviderHubRemoteCore
 
+final class HostFolderChooser: NSStackView, NSSearchFieldDelegate {
+    let search = NSSearchField()
+    let list = NSPopUpButton(frame: .zero, pullsDown: false)
+    var onSelection: (() -> Void)?
+    private var rows: [RemoteValue] = []
+    var selectedPath: String? { list.selectedItem?.representedObject as? String }
+
+    init(rows: [RemoteValue] = [], selected: String = "") {
+        super.init(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        orientation = .vertical; alignment = .leading; spacing = 5
+        search.placeholderString = "Search folders"; search.delegate = self
+        search.setAccessibilityLabel("Search folders")
+        list.setAccessibilityLabel("Workspace"); list.target = self; list.action = #selector(chosen)
+        for field in [search as NSView, list as NSView] {
+            addArrangedSubview(field); field.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+        }
+        update(rows, selected: selected)
+    }
+    required init?(coder: NSCoder) { nil }
+    func update(_ rows: [RemoteValue], selected: String?) {
+        self.rows = rows
+        let desired = selected ?? selectedPath
+        list.removeAllItems()
+        for row in rows where RemoteWorkspaceChoice.matches(row, query: search.stringValue) {
+            let item = NSMenuItem(title: RemoteWorkspaceChoice.label(row), action: nil, keyEquivalent: "")
+            item.representedObject = row["path"].text
+            item.toolTip = row["path"].text == RemoteWorkspaceChoice.noFolder ? "Start from scratch" : row["path"].text
+            list.menu?.addItem(item)
+        }
+        if let desired, let item = list.itemArray.first(where: { $0.representedObject as? String == desired }) { list.select(item) }
+        else if list.numberOfItems > 0 { list.selectItem(at: 0) }
+        onSelection?()
+    }
+    func controlTextDidChange(_ obj: Notification) { update(rows, selected: selectedPath) }
+    @objc private func chosen() { onSelection?() }
+}
+
 /// Starts a chat on the Mac: a model and its reasoning effort from the same
 /// browser as the composer's chip, and one of the Mac's workspaces. The Mac
 /// creates the chat; this sheet only asks.
@@ -8,7 +45,8 @@ final class NewChatSheet: NSObject {
     let window: NSWindow
     let browser = ModelBrowser()
     private let model: RemoteModel
-    private let workspaces = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let chooser = HostFolderChooser()
+    private var workspaces: NSPopUpButton { chooser.list }
     private let path = Make.label("", Theme.mono(11), Theme.secondaryInk, selectable: true)
     private let problem = Make.label("", Theme.font(11.5), Theme.failure, lines: 3, selectable: true)
     private lazy var cancel = PillButton("Cancel", target: self, action: #selector(cancelSheet(_:)))
@@ -42,8 +80,7 @@ final class NewChatSheet: NSObject {
         browser.onCommit = { [weak self] in self?.createChat(nil) }
         browser.onEscape = { [weak self] in self?.cancelSheet(nil) }
         browser.translatesAutoresizingMaskIntoConstraints = false
-        workspaces.target = self
-        workspaces.action = #selector(workspaceChanged(_:))
+        chooser.onSelection = { [weak self] in self?.workspaceChanged(nil); self?.validate() }
         workspaces.translatesAutoresizingMaskIntoConstraints = false
         workspaces.setAccessibilityLabel("Workspace")
         path.lineBreakMode = .byTruncatingMiddle
@@ -55,7 +92,7 @@ final class NewChatSheet: NSObject {
         label.widthAnchor.constraint(equalToConstant: 84).isActive = true
         workspaces.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let footer = Column(spacing: 10, insets: NSEdgeInsets(top: 14, left: 22, bottom: 18, right: 22))
-        footer.add(Make.stack(.horizontal, spacing: 8, [label, workspaces]))
+        footer.add(Make.stack(.horizontal, spacing: 8, [label, chooser]))
         footer.add(path)
         footer.add(Make.label("The new chat starts with Manual approvals. Tools and files stay on your Mac.", Theme.font(11.5), Theme.secondaryInk, lines: 0))
         footer.add(problem)
@@ -103,13 +140,7 @@ final class NewChatSheet: NSObject {
         if model.workspaces != folders {
             let chosen = workspaces.selectedItem?.representedObject as? String
             folders = model.workspaces
-            workspaces.removeAllItems()
-            for folder in folders {
-                workspaces.addItem(withTitle: folder["name"].text)
-                workspaces.lastItem?.representedObject = folder["path"].text
-                workspaces.lastItem?.toolTip = folder["path"].text
-            }
-            if let chosen, let index = folders.firstIndex(where: { $0["path"].text == chosen }) { workspaces.selectItem(at: index) }
+            chooser.update(folders, selected: chosen)
             workspaceChanged(nil)
         }
         if folders.isEmpty { show("Your Mac has not listed a workspace yet. Open one in Provider Hub first.") }
@@ -130,7 +161,8 @@ final class NewChatSheet: NSObject {
     }
 
     @objc private func workspaceChanged(_ sender: Any?) {
-        path.stringValue = workspaces.selectedItem?.representedObject as? String ?? ""
+        let selected = chooser.selectedPath ?? ""
+        path.stringValue = selected == RemoteWorkspaceChoice.noFolder ? "Private scratch space on the host" : selected
         path.isHidden = path.stringValue.isEmpty
     }
 

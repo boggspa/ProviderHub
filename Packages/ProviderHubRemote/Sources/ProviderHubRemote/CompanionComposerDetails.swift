@@ -2,6 +2,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension CompanionModel {
+    var canPickWorkspace: Bool { configurable && store.controls["options"]?["workspaceSelection"].flag == true }
+
     var composerContext: CompanionContext? {
         guard selectionBound, let chat = selectedChat else { return nil }
         return CompanionContext(chat: chat, configuration: configuration, team: team, models: models, running: runIsOpen)
@@ -76,6 +78,9 @@ struct CompanionContextButton: View {
 }
 
 struct CompanionWorkspaceFooter: View {
+    var hostName = "Paired Mac"
+    var computers: (() -> Void)? = nil
+    var chooseWorkspace: (() -> Void)? = nil
     let workspace: String
     let git: CompanionGitSummary?
     let showChanges: () -> Void
@@ -92,9 +97,15 @@ struct CompanionWorkspaceFooter: View {
 
     private var place: some View {
         HStack(spacing: 8) {
+            if let computers {
+                Button(action: computers) { Label(hostName, systemImage: "desktopcomputer") }
+                    .buttonStyle(.plain).accessibilityLabel("Execution computer: " + hostName)
+            }
             if !workspace.isEmpty {
-                Label((workspace as NSString).lastPathComponent, systemImage: "folder")
-                    .accessibilityLabel("Working folder " + workspace)
+                let label = Label(RemoteWorkspaceChoice.name(workspace), systemImage: "folder")
+                if let chooseWorkspace {
+                    Button(action: chooseWorkspace) { label }.buttonStyle(.plain).accessibilityHint("Choose a host workspace")
+                } else { label }
             }
             if let git { Label(git.branch, systemImage: "arrow.triangle.branch") }
         }.lineLimit(1).truncationMode(.middle)

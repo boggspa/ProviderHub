@@ -3,7 +3,10 @@ import ProviderHubRemoteCore
 
 final class WorkspaceFooter: NSStackView {
     var onShowChanges: (() -> Void)?
-    private let place = Make.label("", Theme.font(11), Theme.secondaryInk)
+    var onComputer: (() -> Void)?
+    var onWorkspace: (() -> Void)?
+    private let computer = NSButton()
+    private let place = NSButton()
     private let changes = NSButton()
     private(set) var folder = ""
     private(set) var git: CompanionGitSummary?
@@ -18,10 +21,18 @@ final class WorkspaceFooter: NSStackView {
         changes.target = self
         changes.action = #selector(openChanges)
         changes.setContentCompressionResistancePriority(.required, for: .horizontal)
-        place.lineBreakMode = .byTruncatingMiddle
+        for button in [computer, place] {
+            button.isBordered = false; button.font = Theme.font(11)
+            button.contentTintColor = Theme.secondaryInk; button.lineBreakMode = .byTruncatingMiddle
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            button.target = self
+        }
+        computer.image = Symbols.image("laptopcomputer", size: 11); computer.imagePosition = .imageLeading
+        computer.action = #selector(chooseComputer)
+        place.action = #selector(chooseWorkspace)
         let icon = NSImageView(image: Symbols.image("folder", size: 11))
         icon.contentTintColor = Theme.secondaryInk
-        [icon, place, Make.spacer(), changes].forEach(addArrangedSubview)
+        [computer, icon, place, Make.spacer(), changes].forEach(addArrangedSubview)
         isHidden = true
     }
     required init?(coder: NSCoder) { nil }
@@ -31,9 +42,9 @@ final class WorkspaceFooter: NSStackView {
         self.folder = folder
         self.git = git
         isHidden = folder.isEmpty && git == nil
-        place.stringValue = [folder.isEmpty ? "" : (folder as NSString).lastPathComponent, git?.branch ?? ""]
+        place.title = [folder.isEmpty ? "" : RemoteWorkspaceChoice.name(folder), git?.branch ?? ""]
             .filter { !$0.isEmpty }.joined(separator: "  ·  ")
-        place.toolTip = folder
+        place.toolTip = folder == RemoteWorkspaceChoice.noFolder ? "No Folder" : folder
         changes.isHidden = git == nil
         if let git {
             let title = NSMutableAttributedString()
@@ -51,6 +62,14 @@ final class WorkspaceFooter: NSStackView {
         }
     }
 
+    func showHost(_ name: String, canPick: Bool) {
+        computer.title = " " + name
+        computer.toolTip = "Commands run on " + name + ". Choose a computer."
+        computer.setAccessibilityLabel(computer.toolTip!)
+        place.isEnabled = canPick
+    }
+    @objc private func chooseComputer() { onComputer?() }
+    @objc private func chooseWorkspace() { onWorkspace?() }
     @objc private func openChanges() { onShowChanges?() }
 }
 

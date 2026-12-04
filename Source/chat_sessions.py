@@ -21,7 +21,7 @@ import chat_schedule
 import chat_tasks
 from chat_team import live_editable as live_team_edit
 from chat_tools import ChatToolRunner
-from chat_workspaces import ChatWorkspaces
+from chat_workspaces import NO_FOLDER, ChatWorkspaces
 
 MAX_ACTIVE_CHATS = 16
 MAX_ACTIVE_REQUESTS = 16
@@ -152,8 +152,11 @@ class WorkspaceRunner:
     def refresh_roots(self):
         # Refresh at tool boundaries, including after waiting for approval.
         # A detached folder must not remain authorized in a turn's cached runner.
+        self.host.workspaces.ensure_mounted(self.workspace)
         if isinstance(self.runner, ChatToolRunner):
             roots = self.current_roots(self.host.workspaces.secondaries(self.workspace))
+            for root in roots:
+                if Path(root).is_dir(): self.host.workspaces.ensure_mounted(root)
             self.runner.extra_roots = tuple(Path(root).resolve() for root in roots if Path(root).is_dir())
             self.runner.roots = (self.runner.workspace, *self.runner.extra_roots)
 
@@ -408,7 +411,7 @@ class ChatHost:
     def publish_workspaces(self):
         with self.workspaces._lock:
             event = {"event": "catalogue", "models": self.models, "folders": self.workspaces.folders[:],
-                     "projects": copy.deepcopy(self.workspaces.projects)}
+                     "projects": copy.deepcopy(self.workspaces.projects), "environments": copy.deepcopy(list(self.workspaces.environments.values()))}
         with self._output: self.emit(event)
 
     def workspace_keys(self, workspace, folders=()):
@@ -447,6 +450,7 @@ class ChatHost:
     def publish_summaries(self):
         summaries = self.session_store.headers()
         for row in summaries:
+            row["workspace"] = self.workspaces.display_path(row["workspace"])
             service = self.sessions.get(row["id"])
             row["busy"] = bool(service and service.busy)
             row["active"] = bool(service and self.active(service))
@@ -490,7 +494,7 @@ class ChatHost:
                        "choice": chat["route"] + "|" + chat.get("account", ""),
                        "effort": chat.get("effort", ""), "speed": chat.get("speed", ""),
                        "approvalMode": chat.get("approvalMode", "manual"),
-                       "workspace": chat["workspace"], "busy": self.active(service),
+                       "workspace": self.workspaces.display_path(chat["workspace"]), "busy": self.active(service),
                        "runBusy": service.busy, "interrupting": self.state(service)["interrupting"],
                        "status": self.state(service)["status"], "usage": chat.get("usage")})
 
@@ -916,6 +920,16 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             self.scheduler.wake()
             self.board.wake(kind="catalogue")
             return
+        if action in {"register_environment", "forget_environment"}:
+            with self.workspaces._lock:
+                if action == "register_environment":
+                    self.workspaces.register_environment(command.get("kind"), command.get("name"), command.get("root"))
+                else:
+                    self.workspaces.forget_environment(command.get("root"))
+            self.publish_workspaces()
+            if action == "register_environment" and command.get("select") is True:
+                self.handle({"command": "configure", "workspace": command["root"], "chat": command.get("chat")})
+            return
         if action in {"attach_workspace", "detach_workspace"}:
             identifier = command.get("chat") or command.get("id") or self.view_id
             workspace = command.get("workspace")
@@ -941,7 +955,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             service = self.new_session()
             self._creating = service
             try:
-                workspace = command.get("workspace") or self.headers.get(self.view_id, {}).get("workspace") or self.workspaces.folders[0]
+                workspace = command.get("workspace") or self.headers.get(self.view_id, {}).get("workspace") or (self.workspaces.folders[0] if self.workspaces.folders else NO_FOLDER)
                 # Cmd+Return starts the next thread with the sent thread's setup:
                 # model, reasoning, speed, approval mode and, when on, its Team.
                 service.create(command.get("choice") or self.models[0]["id"], workspace,

@@ -25,6 +25,7 @@ extension RemoteChat {
 
 /// A folder as the rail names it: its last component, or "/" for the root.
 func folderLabel(_ path: String) -> String {
+    if path == RemoteWorkspaceChoice.noFolder { return "No Folder" }
     let name = (path as NSString).lastPathComponent
     return name.isEmpty || name == "/" ? "/" : name
 }

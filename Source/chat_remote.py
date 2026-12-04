@@ -907,7 +907,7 @@ class MacBridge:
                 return self._board_approve(peer, control, request_id)
             result = self._execute(control) or {}
             if params.get("action") == "remote_tasks": result = {"version": 1}
-            if action == "remote_create":
+            if action == "remote_create" or (action == "remote_workspace" and result.get("chat") != self.selected_chat):
                 created = result.get("chat")
                 if not isinstance(created, str) or not CHAT_ID.fullmatch(created): raise RemoteError("Chat creation did not return a chat")
                 self.selected_chat = created

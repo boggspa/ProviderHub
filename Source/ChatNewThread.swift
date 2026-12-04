@@ -38,7 +38,7 @@ extension ChatModel {
     var isNewThread: Bool { selectedID != nil && newThreadStage == .fresh }
 
     /// The repository the next prompt works in, as the welcome names it.
-    var newThreadWorkspace: String { selected?.workspace ?? recentFolders.first ?? NSHomeDirectory() }
+    var newThreadWorkspace: String { selected?.workspace ?? recentFolders.first ?? "providerhub:no-folder" }
 }
 
 /// The welcome above a fresh composer: the working repository's name, which
@@ -53,7 +53,8 @@ struct ChatNewThreadWelcome: View {
         let workspace = model.newThreadWorkspace
         VStack(spacing: 10) {
             TimelineView(.everyMinute) { context in
-                let greeting = Self.greeting(at: context.date)
+                let initial = Self.greeting(at: context.date)
+                let greeting = workspace == "providerhub:no-folder" ? initial.replacingOccurrences(of: " Let’s work in", with: "") : initial
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 4) {
                         Text(greeting).font(.system(size: 20, weight: .medium)).fixedSize()
@@ -92,20 +93,9 @@ struct ChatNewThreadWelcome: View {
     }
 
     private func workspacePicker(_ workspace: String, size: CGFloat) -> some View {
-        Menu {
-            Button("Choose Folder…") { model.chooseFolder() }
-            if !model.recentFolders.isEmpty {
-                Divider()
-                ForEach(model.recentFolders, id: \.self) { folder in
-                    Button { model.setFolder(folder) } label: {
-                        if folder == workspace { Label(chatNewThreadShortPath(folder), systemImage: "checkmark") }
-                        else { Text(chatNewThreadShortPath(folder)) }
-                    }
-                }
-            }
-        } label: {
+        ChatFolderList(current: workspace, folders: model.pickerFolders, choose: model.chooseFolder, select: model.setFolder) {
             HStack(spacing: 6) {
-                Text(workspaceName(workspace))
+                Text(workspace == "providerhub:no-folder" ? "Start from scratch" : workspaceName(workspace))
                     .font(.system(size: size, weight: .semibold))
                     .foregroundStyle(hovering ? Semantic.secondaryInk : Semantic.ink)
                     .lineLimit(1).truncationMode(.middle)
@@ -121,13 +111,13 @@ struct ChatNewThreadWelcome: View {
         }
         // Plain, so the name keeps its weight and colour, as the header's
         // folder menu does.
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
         .disabled(!model.connected || model.busy || model.branchBusy)
         .accessibilityLabel("Working folder: " + workspaceName(workspace))
         .help(chatNewThreadShortPath(workspace) + " — choose the folder tools work in")
     }
 
     private func workspaceName(_ path: String) -> String {
+        if path == "providerhub:no-folder" { return "No Folder" }
         let name = (path as NSString).lastPathComponent
         return name.isEmpty ? chatNewThreadShortPath(path) : name
     }

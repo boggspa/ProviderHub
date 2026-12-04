@@ -123,7 +123,7 @@ public extension RemoteChat {
     }
 
     func invitation(workspace: String, team: Bool, at date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> String {
-        let folder = (workspace as NSString).lastPathComponent
+        let folder = workspace == RemoteWorkspaceChoice.noFolder ? "" : (workspace as NSString).lastPathComponent
         guard !folder.isEmpty else { return "Message " + (team ? "the Team" : modelLabel ?? "your model") + "." }
         let greeting: String
         switch calendar.component(.hour, from: date) {

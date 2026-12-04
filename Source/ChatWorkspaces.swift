@@ -18,7 +18,8 @@ struct ChatWorkspaceGroup: Identifiable {
     }
 
     static func identity(_ path: String) -> String {
-        URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        if path == "providerhub:no-folder" { return path }
+        return URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
             .standardizedFileURL.resolvingSymlinksInPath().path
     }
 
@@ -310,7 +311,7 @@ struct ChatWorkspaceRail: View {
     }
 
     private func workspaceHeader(_ group: ChatWorkspaceGroup, duplicate: Bool) -> some View {
-        let name = (group.id as NSString).lastPathComponent
+        let name = group.id == "providerhub:no-folder" ? "No Folder" : (group.id as NSString).lastPathComponent
         let label = group.id == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
         let open = expansion.isOpen(group.id)
         return HStack(spacing: 2) {
@@ -367,7 +368,7 @@ struct ChatWorkspaceRail: View {
     }
 
     private func showMoreRow(_ group: ChatWorkspaceGroup, place: String) -> some View {
-        let name = (group.id as NSString).lastPathComponent
+        let name = group.id == "providerhub:no-folder" ? "No Folder" : (group.id as NSString).lastPathComponent
         let label = group.id == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
         return Button {
             expansion.showMore(group.id)
@@ -531,7 +532,7 @@ private struct ChatRailRow: View {
         let label = route?.label ?? chat.route
         guard showWorkspace else { return label }
         let resolved = ChatWorkspaceGroup.identity(chat.workspace)
-        let name = (resolved as NSString).lastPathComponent
+        let name = resolved == "providerhub:no-folder" ? "No Folder" : (resolved as NSString).lastPathComponent
         return (resolved == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name) + " · " + label
     }
 }

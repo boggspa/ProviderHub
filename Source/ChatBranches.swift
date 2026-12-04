@@ -14,13 +14,19 @@ struct ChatBranchChip: View {
             }.foregroundStyle(.secondary).frame(maxWidth: 150, alignment: .leading)
         }.buttonStyle(.plain).disabled(!model.connected || model.selectedID == nil)
             .accessibilityLabel("Branch and worktree").help("Choose or create a branch or worktree")
-            .popover(isPresented: $showing, arrowEdge: .top) { ChatBranchesPicker(model: model) { showing = false } }
+            .background {
+                ChatBranchPopover(open: $showing, fresh: model.isNewThread, idealHeight: 370) { available in
+                    ChatBranchesPicker(model: model, availableHeight: available) { showing = false }
+                }
+            }
+            .onChange(of: model.selectedID) { _, _ in showing = false }
             .task(id: model.selected?.workspace) { model.refreshBranches() }
     }
 }
 
 private struct ChatBranchesPicker: View {
     @ObservedObject var model: ChatModel
+    var availableHeight: CGFloat
     var dismiss: () -> Void
     @State private var creating: String?
     @State private var branchName = "codex/"
@@ -72,7 +78,8 @@ private struct ChatBranchesPicker: View {
                                 .help(tree.selectable == false ? "This path cannot be represented by macOS. Use Git to relocate the worktree." : tree.path)
                         }
                     }.font(.system(size: 12))
-                }.frame(maxHeight: 250)
+                }.frame(height: max(34, min(250, availableHeight - (creating == nil ? 138 : 222),
+                                               CGFloat(snapshot.branches.count * 27 + snapshot.worktrees.count * 40 + 54))))
                 Divider()
                 if let creating {
                     TextField("New branch name", text: $branchName).textFieldStyle(.roundedBorder)
@@ -106,7 +113,8 @@ private struct ChatBranchesPicker: View {
                 if model.busy || model.sideChat?.busy == true { Text("Available when active turns finish.").font(.system(size: 10.5)).foregroundStyle(.secondary) }
             } else if model.branchNotice.isEmpty { Text("Reading repository…").font(.system(size: 12)).foregroundStyle(.secondary) }
             if !model.branchNotice.isEmpty { Text(model.branchNotice).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled) }
-        }.padding(16).frame(width: 350)
+        }.padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 23).frame(width: 350)
+            .fixedSize(horizontal: false, vertical: true)
             .onChange(of: model.branchBusy) { _, busy in
                 if !busy, model.branchNotice.isEmpty, let action = pendingAction {
                     if action == "worktree" { creating = nil } else { dismiss() }

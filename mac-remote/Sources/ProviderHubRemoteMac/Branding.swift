@@ -7,9 +7,10 @@ import ProviderHubRemoteCore
 enum Resources {
     /// The app bundle's Resources, when this is running from the built app.
     static let bundled: URL? = {
-        guard let url = Bundle.main.resourceURL,
-              FileManager.default.fileExists(atPath: url.appendingPathComponent("provider_branding.json").path) else { return nil }
-        return url
+        guard let url = Bundle.main.resourceURL else { return nil }
+        return [url, url.appendingPathComponent("worker")].first {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("provider_branding.json").path)
+        }
     }()
 
     /// The repository's Source folder, for a binary run straight from
@@ -157,7 +158,7 @@ enum ProviderMark {
     static func artwork(_ file: String) -> NSImage? {
         guard Branding.logoFiles.contains(file), let name = assetName(file) else { return nil }
         if let known = images[file] { return known }
-        guard let image = NSImage(named: name) ?? Resources.source.flatMap({ NSImage(contentsOf: $0.appendingPathComponent(file)) }) else { return nil }
+        guard let image = NSImage(named: name) ?? (Resources.bundled ?? Resources.source).flatMap({ NSImage(contentsOf: $0.appendingPathComponent(file)) }) else { return nil }
         images[file] = image
         return image
     }

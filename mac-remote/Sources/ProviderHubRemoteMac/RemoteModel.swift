@@ -238,6 +238,10 @@ public final class RemoteModel {
         }
         pairingText = text
         preferences.set(text, forKey: Self.pairingKey)
+        if preferences === UserDefaults.standard, let pairing = try? RemoteBootstrap.decodePairingText(text),
+           !SavedComputers.shared.computers.contains(where: { $0.pairing.macIdentityPubKey == pairing.macIdentityPubKey }) {
+            _ = try? SavedComputers.shared.add(name: pairing.host, pairingText: text)
+        }
         begin()
         return nil
     }

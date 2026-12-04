@@ -47,7 +47,8 @@ import chat_todos
 import chat_questions
 from chat_git import git_status
 from chat_git_overview import handle as handle_git_overview
-from chat_workspaces import ChatWorkspaces, available_workspace
+from chat_provider_activity import LatestProviderActivity, uses_provider_activity
+from chat_workspaces import NO_FOLDER, ChatWorkspaces, available_workspace
 from protocol import compact_conversation, estimated_tokens
 
 MAX_ROUNDS = 24
@@ -751,6 +752,7 @@ class GatewayClient:
         reason = None
         provider = payload.get("model", "").partition("/")[0]
         chat = payload.get("_provider_hub_surface") == "chat"
+        activity = LatestProviderActivity(MAX_REASONING_SUMMARY) if chat and uses_provider_activity(payload.get("model")) else None
         summarized_claude = (chat and provider == "claude"
                              and (payload.get("thinking") or {}).get("display") == "summarized")
         published = set()
@@ -761,6 +763,12 @@ class GatewayClient:
         def summarize(index, text):
             nonlocal remaining_summary, shown_summary
             if not isinstance(text, str) or not text:
+                return
+            if activity is not None:
+                summary = activity.append(index, text)
+                if summary != shown_summary:
+                    shown_summary = summary
+                    delta("", reasoning_summary=summary)
                 return
             if index not in summary_parts:
                 text = text.lstrip()
@@ -814,7 +822,9 @@ class GatewayClient:
                     raise ModelRequestError(error.get("message", "Model request failed."), code=error.get("code") or error.get("type"))
                 if kind == "message_start":
                     usage.update((event.get("message") or {}).get("usage") or {})
-                elif kind == "provider_hub_reasoning_delta" and chat:
+                elif kind == "provider_hub_activity_delta" and activity is not None:
+                    summarize(("completion", event.get("source_id"), event.get("index", 0)), event.get("text"))
+                elif kind == "provider_hub_reasoning_delta" and chat and activity is None:
                     # Display-only frames have no replay block and use a separate slot.
                     summarize(-1, event.get("text"))
                 elif kind == "provider_hub_image_generation" and chat and event.get("phase") == "completed":
@@ -833,6 +843,10 @@ class GatewayClient:
                     if index in blocks:
                         raise ModelRequestError("The model stream repeated a content block.", code="invalid_stream", retryable=True)
                     blocks[index] = copy.deepcopy(event["content_block"])
+                    if blocks[index].get("type") in {"tool_use", "image", "text"}:
+                        ended = getattr(delta, "reasoning_finished", None)
+                        if ended is not None:
+                            ended()
                     if blocks[index].get("type") == "image":
                         collect_image(blocks[index])
                         # Keep the index for stream validation; count pixels against the image budget.
@@ -1015,7 +1029,7 @@ class ChatService:
 
     def summaries(self):
         keys = ("id", "title", "updated", "route", "account", "workspace", "effort", "approvalMode", "scope")
-        return [{**{key: chat[key] for key in keys}, **({"speed": chat["speed"]} if chat.get("speed") else {})}
+        return [{**{key: chat[key] for key in keys}, "workspace": self.workspaces.display_path(chat["workspace"]), **({"speed": chat["speed"]} if chat.get("speed") else {})}
                 for chat in self.store.headers()]
 
     def publish(self, *, known_transcript=None):
@@ -1056,12 +1070,13 @@ class ChatService:
 
     def publish_workspaces(self):
         self.emit({"event": "catalogue", "models": self.models, "folders": self.workspaces.folders[:],
-                   "projects": {primary: attached[:] for primary, attached in self.workspaces.projects.items()}})
+                   "projects": {primary: attached[:] for primary, attached in self.workspaces.projects.items()},
+                   "environments": list(self.workspaces.environments.values())})
 
     def current_workspace(self):
         if self.chat:
             return self.chat["workspace"]
-        return self.workspaces.folders[0] if self.workspaces.folders else str(Path.home())
+        return self.workspaces.folders[0] if self.workspaces.folders else NO_FOLDER
 
     def recover_chat(self, chat):
         """Settle a saved chat when opened, before any new work can run."""
@@ -1131,15 +1146,16 @@ class ChatService:
 
     def create(self, identifier, workspace, effort="", approval_mode="manual", speed=""):
         choice = self.choice(identifier)
-        folder = available_workspace(workspace)
+        chat_id = uuid.uuid4().hex
         if effort and effort not in choice["efforts"]:
             raise ValueError("Choose one of this model's supported reasoning levels.")
         speed = self.check_speed(choice, speed)
         if approval_mode not in APPROVAL_MODES:
             raise ValueError("Choose Manual, Accept Edits, or YOLO.")
-        self.workspaces.remember(folder)
+        folder = (self.workspaces.scratch(chat_id) if workspace == NO_FOLDER or self.workspaces.is_scratch(workspace)
+                  else self.workspaces.remember(workspace))
         self.publish_workspaces()
-        self.chat = {"id": uuid.uuid4().hex, "title": "New chat", "updated": now(),
+        self.chat = {"id": chat_id, "title": "New chat", "updated": now(),
                      "route": choice["route"], "account": choice["account"], "scope": choice["scope"],
                      "workspace": str(folder), "effort": effort, "approvalMode": approval_mode,
                      "entries": [], "messages": [], "status": "ready"}
@@ -1288,6 +1304,8 @@ class ChatService:
 
     def handle(self, command):
         action = command.get("command")
+        if self.chat and action in {"branch_action", "branches", "team_resume", "team_member_start", "open_side"}:
+            self.workspaces.ensure_mounted(self.chat["workspace"])
         if self.closing and action != "stop":
             raise ValueError("Chat is closing.")
         if action == "background_delegate":
@@ -1364,13 +1382,16 @@ class ChatService:
             self.chat = selected
             self.publish_workspaces(); self.publish()
         elif action == "configure":
-            if self.chat and command.get("expectedWorkspace", self.chat["workspace"]) != self.chat["workspace"]:
+            if self.chat and command.get("expectedWorkspace", self.chat["workspace"]) not in (self.chat["workspace"], self.workspaces.display_path(self.chat["workspace"])):
                 raise ValueError("This chat's workspace changed. Choose its approval mode again.")
             if chat_team.enabled(self.chat) and ("choice" in command or "effort" in command or "speed" in command):
                 raise ValueError("Choose each member's model and effort in Team.")
             choice = self.choice(command.get("choice") or (self.models[0]["id"] if not self.chat and self.models else None))
             folder = command.get("workspace", self.current_workspace())
-            if "workspace" in command:
+            if folder == NO_FOLDER and self.chat and self.workspaces.is_scratch(self.chat["workspace"]):
+                folder = self.chat["workspace"]
+            if "workspace" in command and folder != NO_FOLDER:
+                self.workspaces.ensure_mounted(folder)
                 folder = available_workspace(folder)
             effort = command.get("effort", self.chat["effort"] if self.chat and choice["route"] == self.chat["route"] else "")
             # Speed carries over only to the same model, and only while offered.
@@ -1389,7 +1410,7 @@ class ChatService:
                     and not settings_only and not self.chat.get("scheduled")):
                 if effort and effort not in choice["efforts"]:
                     raise ValueError("Choose one of this model's supported reasoning levels.")
-                folder = self.workspaces.remember(folder)
+                folder = self.workspaces.scratch(self.chat["id"]) if folder == NO_FOLDER else self.workspaces.remember(folder)
                 previous = self.chat
                 self.chat = previous.copy()
                 self.chat.update(workspace=folder, route=choice["route"], account=choice["account"], scope=choice["scope"],
@@ -1447,6 +1468,7 @@ class ChatService:
         elif action in {"send", "retry"}:
             if not self.chat or command.get("id") != self.chat["id"]:
                 raise ValueError("Select a chat before sending.")
+            self.workspaces.ensure_mounted(self.chat["workspace"])
             choice = self.choice()
             if chat_team.enabled(self.chat): chat_team.validate_roster(self)
             if action == "send":
@@ -1712,6 +1734,7 @@ class ChatService:
     def request_round(self, payload, current, delta):
         """Retry only a provider round; no history or host action is replayed."""
         attempts = []
+        activity_only = uses_provider_activity(current.get("route") or payload.get("model"))
         limit = len(REQUEST_BACKOFF) + 1 if self.role == "team" else 1
         corrections = 0
         index = -1
@@ -1719,9 +1742,36 @@ class ChatService:
             index += 1
             if self.cancel.is_set(): raise InterruptedError("Stopped")
             started, stamp = time.monotonic(), now()
+            summary_start = None
+
+            def finish_summary():
+                nonlocal summary_start
+                if summary_start is not None:
+                    with self._mutex:
+                        current["reasoningSeconds"] = max(0.0, time.monotonic() - summary_start)
+                        summary_start = None
+                        self.emit({"event": "entry", "chat": self.chat["id"], "entry": current})
+
+            def timed_delta(text, *, reasoning_summary=None):
+                nonlocal summary_start
+                if reasoning_summary is not None:
+                    if not reasoning_summary:
+                        summary_start = None
+                        current.pop("reasoningSeconds", None)
+                    elif not activity_only and summary_start is None and "reasoningSeconds" not in current:
+                        summary_start = time.monotonic()
+                    return delta(text, reasoning_summary=reasoning_summary)
+                if text:
+                    finish_summary()
+                return delta(text)
+
+            timed_delta.reasoning_finished = finish_summary
             try:
                 chat_execution.guard(self)
-                message = self.transport.stream(payload, self.cancel, delta)
+                try:
+                    message = self.transport.stream(payload, self.cancel, timed_delta)
+                finally:
+                    finish_summary()
                 if not any(block.get("type") in {"tool_use", "image"} or block.get("type") == "text" and block.get("text", "").strip()
                            for block in message["content"]):
                     raise empty_response_error(message.get("stop_reason"))
@@ -1748,6 +1798,7 @@ class ChatService:
                 with self._mutex:
                     current.update(text="", recorded=False)
                     current.pop("reasoningSummary", None)
+                    current.pop("reasoningSeconds", None)
                     self.emit({"event": "entry", "chat": self.chat["id"], "entry": current})
                 self.emit({"event": "state", "busy": True, "status": "Retrying with a correction…" if attempts[-1].get("correction")
                            else f"Retrying ({index - corrections + 2}/{limit})…"})
