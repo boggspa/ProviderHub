@@ -268,37 +268,53 @@ struct ChatRosterRunSettings: View {
 
 /// A Team's provider marks in roster order, with optional overlapping plates.
 /// A working seat gets an accent rim on its plate or a dot below its mark.
-/// Show up to the specified limit, then "+N".
+/// A nil limit fits as many marks as the composer can show, then "+N".
 struct ChatSharedRosterStack<Mark: View>: View {
     var count: Int
     var size: CGFloat
-    var limit = 5
+    var limit: Int? = 5
     var fill: Color? = nil
     var rim: Color = .clear
     var secondary: Color
     /// The accent of the seat at this position while it works, otherwise nil.
     var working: (Int) -> Color?
     @ViewBuilder var mark: (Int) -> Mark
+
     var body: some View {
-        HStack(spacing: size * 0.2) {
-            HStack(spacing: size * (fill == nil ? 0.1 : -0.3)) {
-                ForEach(0..<min(count, limit), id: \.self) { index in
-                    let icon = mark(index).frame(width: size, height: size)
-                    let accent = working(index)
-                    if let fill {
-                        icon.background(Circle().fill(fill))
-                            .overlay(Circle().strokeBorder(accent ?? rim, lineWidth: accent == nil ? 1 : 1.5))
-                            .zIndex(Double(count - index))
-                    } else {
-                        VStack(spacing: 1) {
-                            icon
-                            Circle().fill(accent ?? .clear).frame(width: size * 0.2, height: size * 0.2)
+        if let limit {
+            row(visibleCount: min(count, limit))
+        } else {
+            ViewThatFits(in: .horizontal) {
+                ForEach((0...count).reversed(), id: \.self) { visibleCount in
+                    row(visibleCount: visibleCount).fixedSize()
+                }
+            }
+        }
+    }
+
+    private func row(visibleCount: Int) -> some View {
+        let spacing = size * (fill == nil ? 0.1 : -0.3) - (limit == nil ? 1 : 0)
+        return HStack(spacing: size * 0.2) {
+            if visibleCount > 0 {
+                HStack(spacing: spacing) {
+                    ForEach(0..<visibleCount, id: \.self) { index in
+                        let icon = mark(index).frame(width: size, height: size)
+                        let accent = working(index)
+                        if let fill {
+                            icon.background(Circle().fill(fill))
+                                .overlay(Circle().strokeBorder(accent ?? rim, lineWidth: accent == nil ? 1 : 1.5))
+                                .zIndex(Double(count - index))
+                        } else {
+                            VStack(spacing: 1) {
+                                icon
+                                Circle().fill(accent ?? .clear).frame(width: size * 0.2, height: size * 0.2)
+                            }
                         }
                     }
                 }
             }
-            if count > limit {
-                Text("+\(count - limit)").font(.system(size: size * 0.55, weight: .medium)).monospacedDigit().foregroundStyle(secondary).fixedSize()
+            if count > visibleCount {
+                Text("+\(count - visibleCount)").font(.system(size: size * 0.55, weight: .medium)).monospacedDigit().foregroundStyle(secondary).fixedSize()
             }
         }
     }

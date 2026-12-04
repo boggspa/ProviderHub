@@ -40,8 +40,7 @@ extension CompanionModel {
 /// safe point.
 struct CompanionRosterChip: View {
     @ObservedObject var model: CompanionModel
-    /// How much of the model the composer's row has room for: a solo chat's
-    /// name and effort, or a Team's plates (three when tight).
+    /// How much of a solo model's name and effort the composer's row can show.
     enum Detail { case full, name, mark }
     var detail: Detail
     var open: () -> Void
@@ -68,7 +67,7 @@ struct CompanionRosterChip: View {
                 }
                 if !speed.isEmpty { ChatSpeedGlyph(speed: speed).foregroundStyle(brand.accent) }
             } else {
-                ChatSharedRosterStack(count: members.count, size: 22, limit: detail == .mark ? 3 : 5, fill: CompanionTheme.composerFill,
+                ChatSharedRosterStack(count: members.count, size: 22, limit: nil, fill: CompanionTheme.composerFill,
                                       rim: CompanionTheme.composerRim, secondary: CompanionTheme.secondary,
                                       working: { members[$0]["status"].text == "working" ? model.brand(of: members[$0]).accent : nil }) { index in
                     CompanionProviderMark(presentation: model.brand(of: members[index]), size: 14)

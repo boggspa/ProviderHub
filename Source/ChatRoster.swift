@@ -117,6 +117,7 @@ struct ChatRosterChip: View {
         } else {
             Button { showing = true; model.refresh() } label: { face }
                 .buttonStyle(.plain).modifier(ChatHoverFill())
+                .layoutPriority(members.isEmpty ? 0 : 1)
                 .popover(isPresented: $showing, arrowEdge: .top) { ChatRosterPicker(model: model) { showing = false } }
                 .onChange(of: model.selectedID) { _, _ in showing = false }
                 .accessibilityLabel(members.isEmpty ? "Model" : "Team")
@@ -126,7 +127,7 @@ struct ChatRosterChip: View {
     }
 
     private func teamMarks(_ members: [ChatTeamMember]) -> some View {
-        ChatSharedRosterStack(count: members.count, size: markSize, secondary: Semantic.secondaryInk,
+        ChatSharedRosterStack(count: members.count, size: markSize, limit: nil, secondary: Semantic.secondaryInk,
                               working: { index in
             let member = members[index]
             return member.status == "working" ? model.accent(for: member.route) : nil

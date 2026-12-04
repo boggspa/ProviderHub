@@ -705,9 +705,9 @@ public struct CompanionView: View {
                     mentions: model.mentionTargets, menu: mentionMenu)
                     .accessibilityLabel("Message to \(chat.title)")
                     .padding(.horizontal, 14).padding(.top, 5)
-                // What gives way on a narrow phone, in order: the model's effort,
-                // its name (a Team's plates past three), the turn time (Stop still
-                // says a turn runs), then the approval mode's name, leaving its dot.
+                // On a narrow phone the solo model's effort and name give way first,
+                // then the turn time and approval name. The Team stack fits its
+                // marks to the remaining width in the compact row.
                 ViewThatFits(in: .horizontal) {
                     toolRow(chat, chip: .full, turnTime: true)
                     toolRow(chat, chip: .name, turnTime: true)
