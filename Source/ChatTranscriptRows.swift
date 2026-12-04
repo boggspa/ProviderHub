@@ -362,17 +362,55 @@ struct AssistantRow: View {
             if showsReasoning {
                 ChatCappedHeight(ceiling: textStyle.scaled(180)) {
                     ScrollView(.vertical) {
-                        Text(verbatim: summary)
-                            .font(textStyle.system(12).italic())
-                            .foregroundStyle(Semantic.ink)
-                            .textSelection(.enabled)
+                        ChatReasoningSummaryText(summary: summary, accent: accent)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(textStyle.scaled(8))
                     }
                 }
-                .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: textStyle.scaled(6)))
+                .background(Semantic.raisedSurface, in: RoundedRectangle(cornerRadius: textStyle.scaled(HubTheme.Radius.row), style: .continuous))
             }
         }
+    }
+}
+
+private struct ChatReasoningSummaryText: View {
+    var summary: String
+    var accent: Color
+    @Environment(\.chatTextStyle) private var textStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.self) private var environment
+
+    var body: some View {
+        let text = Text(verbatim: summary).font(textStyle.system(12).italic())
+        let tint = highlight
+        text.foregroundStyle(reduceMotion ? tint : Semantic.ink)
+            .textSelection(.enabled)
+            .overlay(alignment: .topLeading) {
+                if !reduceMotion {
+                    // The selectable text stays underneath a decorative sweep.
+                    TimelineView(.animation(minimumInterval: 1 / 30)) { context in
+                        let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) / 1.6
+                        let position = -0.35 + 1.7 * phase
+                        LinearGradient(colors: [.clear, tint, .clear],
+                                       startPoint: UnitPoint(x: position - 0.35, y: 0.5),
+                                       endPoint: UnitPoint(x: position + 0.35, y: 0.5))
+                            .mask(alignment: .topLeading) { text.textSelection(.disabled) }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+    }
+
+    private var highlight: Color {
+        let ink = Semantic.ink.resolve(in: environment)
+        let tint = accent.resolve(in: environment)
+        // Blend toward primary ink so even pale or dark provider accents stay legible.
+        let amount: Float = environment.colorSchemeContrast == .increased ? 0.22 : 0.35
+        func mix(_ base: Float, _ accent: Float) -> Double {
+            Double(base + (accent - base) * amount)
+        }
+        return Color(red: mix(ink.red, tint.red), green: mix(ink.green, tint.green), blue: mix(ink.blue, tint.blue))
     }
 }
 
