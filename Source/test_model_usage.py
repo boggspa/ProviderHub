@@ -42,6 +42,7 @@ class ModelUsageTests(unittest.TestCase):
                 ledger("two", now - timedelta(minutes=2), "codex", "gpt-6-sol", {"input_tokens": 200}),
                 ledger("three", now - timedelta(minutes=1), "minimax", "unpriced", {"input_tokens": 30}, estimated=True),
                 ledger("four", now + timedelta(hours=1), "codex", "gpt-6-sol", {"input_tokens": 1000}),
+                ledger("five", before, "minimax", "MiniMax-M4", measured),
             ])
             counts = dict(input_tokens=150, output_tokens=20, cached_input_tokens=50, total_tokens=170)
             token_count = {"type": "event_msg", "timestamp": before.isoformat(), "payload": {
@@ -147,8 +148,10 @@ import Foundation
             precondition(totals.tokens == 370 && totals.input == 350 && totals.output == 20 && totals.requests == 2)
             precondition(abs(totals.estimatedUSD! - 0.00081) < 0.00000001 && totals.unpricedTokens == 0)
             precondition(snapshot.days.last!.tokensByProvider["codex"] == 370)
-            let unpriced = snapshot.rows.first { $0.providerID == "minimax" }!.windows[.hour]!
+            let unpriced = snapshot.rows.first { $0.providerID == "minimax" && $0.model == "unpriced" }!.windows[.hour]!
             precondition(unpriced.inferredTokens == 30 && unpriced.unpricedTokens == 30 && unpriced.estimatedUSD == nil)
+            let m4 = snapshot.rows.first { $0.providerID == "minimax" && $0.model.lowercased() == "minimax-m4" }!.windows[.hour]!
+            precondition(abs(m4.estimatedUSD! - 0.0001445) < 0.00000001 && m4.unpricedTokens == 0)
             let quota = snapshot.quotas.first { $0.usedPercent != nil }!
             precondition(quota.account == "Work")
             if source == "imported" {

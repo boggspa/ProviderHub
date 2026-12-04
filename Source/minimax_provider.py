@@ -1,4 +1,4 @@
-"""MiniMax's native Messages route and current Token Plan model catalogue."""
+"""MiniMax's native Messages route and documented model catalogue."""
 from __future__ import annotations
 
 from effort_map import nearest_effort
@@ -24,6 +24,7 @@ OFFICIAL_PATHS = {"", "/anthropic", "/anthropic/v1/messages"}
 #: reads this documented list, not the account, so a new model appears only
 #: once it is added here.
 MODEL_ROWS = (
+    ("MiniMax-M4", "MiniMax M4", 1000000, 262144, True, "2026-12-04", MESSAGES_DOCS),
     ("MiniMax-M3", "MiniMax M3", 1000000, 128000, True),
     # Token Plan (Subscription Key) only while in preview. max_output clamps
     # max_tokens, so it carries the documented 512K ceiling, not the 128K
@@ -36,7 +37,10 @@ MODEL_ROWS = (
 #: Models that always think and take their depth as output_config.effort;
 #: MiniMax refuses a disabled thinking switch on them with HTTP 400, and uses
 #: max when effort is omitted, so that is their default here too.
-EFFORT_LADDERS = {"MiniMax-M3.1-Flash-Preview": ("low", "medium", "high", "xhigh", "max")}
+EFFORT_LADDERS = {
+    "MiniMax-M4": ("low", "medium", "high", "xhigh", "max"),
+    "MiniMax-M3.1-Flash-Preview": ("low", "medium", "high", "xhigh", "max"),
+}
 
 
 class MiniMaxError(ValueError):
@@ -64,7 +68,8 @@ def catalogue():
     models = [_model(*row) for row in MODEL_ROWS]
     return models, [
         "Current MiniMax models; account access has not been inference-tested.",
-        "Use a Subscription Key (sk-cp) for Token Plan usage or an API key for pay-as-you-go billing.",
+        "Use a MiniMax plan API key for subscription usage or a standard API key for pay-as-you-go billing.",
+        "M4 is available on M Plan and Token Plan. On M Plan, M4 uses the weekly quota.",
         "M3.1 Flash Preview is Token Plan only for now; it always thinks, and effort sets how deeply.",
         "M2.7 Highspeed is a separate model ID; M2.x thinking is always on.",
     ], API_DOCS
@@ -98,8 +103,8 @@ def normalize_controls(body, model_id, spec):
         (requested == "none") != (kind == "disabled")
     ):
         raise MiniMaxError("MiniMax received conflicting thinking and effort controls.")
-    # M3 publishes a switch, not token budgets or an effort ladder; M3.1
-    # Flash always thinks and takes its depth from a five-rung ladder.
+    # M3 has a thinking switch. M4 and M3.1 Flash always think and take
+    # their depth from the effort ladder.
     level = None
     if model_id.startswith("MiniMax-M2"):
         body.pop("thinking", None)

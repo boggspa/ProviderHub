@@ -12,6 +12,7 @@ from minimax_provider import BASE_URL
 from providers import PROVIDERS, ProviderError, discover, prepare_request, validate_connection
 
 
+M4 = "MiniMax-M4"
 FLASH = "MiniMax-M3.1-Flash-Preview"
 
 
@@ -41,7 +42,7 @@ class MiniMaxProviderTests(unittest.TestCase):
 
     def test_current_roster_and_brand_match_taskwraith(self):
         self.assertEqual([m["id"] for m in discover("minimax", {}, None)["models"]],
-                         ["MiniMax-M3", "MiniMax-M3.1-Flash-Preview", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"])
+                         [M4, "MiniMax-M3", FLASH, "MiniMax-M2.7", "MiniMax-M2.7-highspeed"])
         self.assertEqual(spec()["context"], 1000000)
         self.assertTrue(spec()["vision"])
         self.assertEqual(spec()["effort_modes"], ["none", "high"])
@@ -51,7 +52,7 @@ class MiniMaxProviderTests(unittest.TestCase):
         self.assertEqual(flash["effort_modes"], ["low", "medium", "high", "xhigh", "max"])
         self.assertEqual((flash["default_effort"], spec()["default_effort"]), ("max", "high"))
         self.assertEqual(flash["metadata_checked_at"], "2026-10-13")
-        for model in ("", "MiniMax-M3", FLASH, "MiniMax-M2.7", "MiniMax-M2.7-highspeed"):
+        for model in ("", M4, "MiniMax-M3", FLASH, "MiniMax-M2.7", "MiniMax-M2.7-highspeed"):
             brand = resolve_presentation("minimax", model)
             self.assertEqual(brand["runtimeProvider"], "minimax")
             self.assertEqual(brand["displayProvider"], "MiniMax")
@@ -72,6 +73,24 @@ class MiniMaxProviderTests(unittest.TestCase):
         self.assertEqual(disabled["body"]["thinking"], {"type": "disabled"})
         priority = prepare_request("minimax", {}, "key", payload(service_tier="priority"), "MiniMax-M3", spec())
         self.assertEqual(priority["body"]["service_tier"], "priority")
+
+    def test_m4_plan_route_enforces_output_cap_and_adaptive_thinking(self):
+        model = spec(M4)
+        self.assertEqual((model["context"], model["max_output"], model["vision"]), (1000000, 262144, True))
+        self.assertEqual(model["effort_modes"], ["low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(model["default_effort"], "max")
+        plan = prepare_request("minimax", {}, "sk-cp-fixture", payload(
+            max_tokens=300000, output_config={"effort": "xhigh"}), M4, model)
+        self.assertEqual(plan["url"], BASE_URL + "/v1/messages")
+        self.assertEqual(plan["headers"]["x-api-key"], "sk-cp-fixture")
+        self.assertEqual(plan["body"]["model"], M4)
+        self.assertEqual(plan["body"]["max_tokens"], 262144)
+        self.assertEqual(plan["body"]["output_config"], {"effort": "xhigh"})
+        off = prepare_request("minimax", {}, "sk-cp-fixture", payload(
+            thinking={"type": "disabled"}, output_config={"effort": "none"}), M4, model)
+        self.assertEqual(off["body"]["thinking"], {"type": "adaptive"})
+        self.assertNotIn("output_config", off["body"])
+        self.assertEqual(off["compatibility"]["reasoning_effort"], "fixed_thinking_always_on")
 
     def test_m3_1_flash_always_thinks_and_takes_effort_as_depth(self):
         source = payload()
