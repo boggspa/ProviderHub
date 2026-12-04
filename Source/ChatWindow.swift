@@ -872,7 +872,7 @@ private struct ChatComposer: View {
                     toolbar(labels: false)
                 }
             }
-            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 8)
+            .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, 10)
             .background(composerSurface)
             .contentShape(Rectangle())
             .dropDestination(for: ComposerFileDrop.self) { files, _ in
@@ -914,17 +914,10 @@ private struct ChatComposer: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: focused)
     }
 
-    /// YOLO is the one mode worth marking on the composer itself: the outline
-    /// takes a faint red, the way TaskWraith tints full access. Otherwise the
-    /// rim is neutral, a step brighter while the text has the keyboard.
-    private var rim: Color {
-        if yolo { return Semantic.approvalYolo.opacity(focused ? 0.55 : 0.38) }
-        return focused ? Semantic.composerRimFocused : Semantic.composerRim
-    }
+    private var rim: Color { focused ? Semantic.composerRimFocused : Semantic.composerRim }
 
     private var targeted: Bool { editable && (cardDropTargeted || editorDropTargeted) }
     private var editable: Bool { model.connected && model.selectedID != nil }
-    private var yolo: Bool { model.selectedID != nil && model.approvalMode == "yolo" }
     private var hasDraft: Bool {
         !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty
     }
