@@ -239,7 +239,8 @@ class RenamedReaderTests(unittest.TestCase):
         events = adapter._translate({"event": "step_update", "step_update": {
             "step_type": "tool", "state": "DONE", "tool_info": {"name": "read_file", "parameters": {"Path": image}}}},
             state)
-        self.assertEqual(events, [{"type": "thinking_delta", "text": "Inspected attached image 1.\n"}])
+        self.assertEqual(events, [{"type": "thinking_delta", "text": "Inspected attached image 1.\n",
+                                   "thinking_kind": "activity"}])
         self.assertEqual(adapter._translate(unknown("view_file", 4), state), [])
         self.assertIsNone(state.failure)
 
