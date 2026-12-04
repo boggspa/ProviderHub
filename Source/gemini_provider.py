@@ -441,6 +441,38 @@ def _visible_blocks(content) -> list[dict]:
     return copy.deepcopy(content)
 
 
+def _display_summary(block) -> bool:
+    """An unsigned Thinking block: Gemini's display-only thought summary.
+
+    Google returns summaries for people to read, never for replay; the thought
+    signature in the redacted envelope is the only reasoning context Gemini
+    accepts back.  Summaries are therefore dropped from history before replay.
+    """
+    return isinstance(block, dict) and block.get("type") == "thinking" and not block.get("signature")
+
+
+def _without_display_summaries(payload: dict) -> dict:
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return payload
+    changed = False
+    cleaned = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if (isinstance(message, dict) and message.get("role") == "assistant" and isinstance(content, list)
+                and any(_display_summary(block) for block in content)):
+            message = {**message, "content": [block for block in content if not _display_summary(block)]}
+            changed = True
+        cleaned.append(message)
+    return {**payload, "messages": cleaned} if changed else payload
+
+
+def _wants_thought_summaries(payload: dict, model_spec: dict, effort: str | None) -> bool:
+    thinking = payload.get("thinking") or {}
+    return (model_spec.get("reasoning") is True and effort != "none"
+            and not (isinstance(thinking, dict) and thinking.get("type") == "disabled"))
+
+
 def _tool_count(blocks: list[dict]) -> int:
     return sum(block.get("type") == "tool_use" for block in blocks)
 
@@ -521,7 +553,8 @@ def validate_messages(messages, upstream_model: str, scope: str, replay_key) -> 
             raise GeminiError("Every message must be an object.")
         if message.get("role") != "assistant":
             continue
-        blocks = _visible_blocks(message.get("content", ""))
+        blocks = [block for block in _visible_blocks(message.get("content", ""))
+                  if not _display_summary(block)]
         reasoning = [block for block in blocks if block.get("type") in {"thinking", "redacted_thinking"}]
         visible = [block for block in blocks if block.get("type") not in {"thinking", "redacted_thinking"}]
         has_tools = _tool_count(visible) > 0
@@ -680,6 +713,7 @@ def prepare_request(
     upstream_model = _valid_model(upstream_model)
     if not isinstance(anthropic_payload, dict):
         raise GeminiError("Anthropic request payload must be an object.")
+    anthropic_payload = _without_display_summaries(anthropic_payload)
     source_messages = anthropic_payload.get("messages")
     replays = validate_messages(source_messages, upstream_model, scope, replay_key)
     spec = copy.deepcopy(model_spec) if isinstance(model_spec, dict) else {}
@@ -721,6 +755,12 @@ def prepare_request(
         raise GeminiError("Gemini API adapter does not expose the requested service tier.")
     if body.get("stream"):
         body["stream_options"] = {"include_usage": True}
+    if _wants_thought_summaries(anthropic_payload, spec, effort):
+        # OpenAI compatibility returns Gemini's thought summaries only on
+        # request; they arrive as leading <thought> text in the content.
+        google = body.setdefault("extra_body", {}).setdefault("google", {})
+        google.setdefault("thinking_config", {})["include_thoughts"] = True
+        controls = {**controls, "reasoning_summaries": "include_thoughts"}
     return {
         "url": normalized["base_url"] + "/chat/completions",
         "headers": _inference_headers(key),
@@ -749,6 +789,53 @@ def _visible_text(content) -> str:
             output.append(part["text"])
         return "".join(output)
     raise GeminiError("Gemini returned an unsupported content format.")
+
+
+_THOUGHT_OPEN = "<thought>"
+_THOUGHT_CLOSE = "</thought>"
+
+
+def _split_thoughts(text: str) -> tuple[str, str]:
+    """Separate Gemini's leading <thought> summaries from the visible answer.
+
+    Only summaries at the very start are taken, so an answer that merely
+    mentions the tag keeps it.  An unclosed summary was cut off mid-thought.
+    """
+    thoughts = []
+    rest = text
+    while True:
+        stripped = rest.lstrip()
+        if not stripped.startswith(_THOUGHT_OPEN):
+            break
+        inner = stripped[len(_THOUGHT_OPEN):]
+        end = inner.find(_THOUGHT_CLOSE)
+        if end < 0:
+            thoughts.append(inner)
+            rest = ""
+            break
+        thoughts.append(inner[:end])
+        rest = inner[end + len(_THOUGHT_CLOSE):]
+    if not thoughts:
+        return "", text
+    return "\n\n".join(part.strip() for part in thoughts if part.strip()), rest.lstrip()
+
+
+def _reasoning_field(container) -> str:
+    if not isinstance(container, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning"):
+        value = container.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _joined_summary(*parts: str) -> str:
+    return "\n\n".join(part.strip() for part in parts if part and part.strip())
+
+
+def _summary_blocks(summary: str) -> list[dict]:
+    return [{"type": "thinking", "thinking": summary}] if summary else []
 
 
 def usage_counts(usage) -> dict:
@@ -821,7 +908,8 @@ def translate_response(
     except (KeyError, TypeError) as exc:
         raise GeminiError("Gemini returned a malformed response.") from exc
     visible = []
-    text = _visible_text(message.get("content"))
+    summary, text = _split_thoughts(_visible_text(message.get("content")))
+    summary = _joined_summary(_reasoning_field(message), summary)
     if text:
         visible.append({"type": "text", "text": text})
     calls = message.get("tool_calls") or []
@@ -843,7 +931,7 @@ def translate_response(
         message_signature, tool_signatures, visible, upstream_model, scope, replay_key,
         force=bool(calls),
     )
-    content = ([envelope] if envelope is not None else []) + visible
+    content = ([envelope] if envelope is not None else []) + _summary_blocks(summary) + visible
     if not content:
         raise GeminiError("Gemini returned no assistant content.")
     return {
@@ -882,6 +970,7 @@ class GeminiStreamAdapter:
         self.model_spec = copy.deepcopy(model_spec) if isinstance(model_spec, dict) else {}
         self.identifier = "msg_" + secrets.token_hex(12)
         self.text_parts = []
+        self.reasoning_parts = []
         self.message_signature = None
         self.tools = {}
         self._usage = {"input_tokens": 0, "output_tokens": 0}
@@ -946,6 +1035,9 @@ class GeminiStreamAdapter:
             text = _visible_text(delta.get("content"))
             if text:
                 self.text_parts.append(text)
+            reasoning = _reasoning_field(delta)
+            if reasoning:
+                self.reasoning_parts.append(reasoning)
             candidate = _google_signature(delta.get("extra_content"), "Gemini assistant message")
             self.message_signature = self._merge_signature(
                 self.message_signature, candidate, "Gemini message thought signature",
@@ -990,9 +1082,8 @@ class GeminiStreamAdapter:
                 )
         return []
 
-    def _assembled(self) -> tuple[list[dict], list[str | None]]:
+    def _assembled(self, text: str) -> tuple[list[dict], list[str | None]]:
         visible = []
-        text = "".join(self.text_parts)
         if text:
             visible.append({"type": "text", "text": text})
         signatures = []
@@ -1026,26 +1117,37 @@ class GeminiStreamAdapter:
         self.ended = True
         if self.finish is None:
             raise GeminiError("Gemini stream ended before a completion signal.")
-        visible, signatures = self._assembled()
+        summary, text = _split_thoughts("".join(self.text_parts))
+        summary = _joined_summary("".join(self.reasoning_parts), summary)
+        visible, signatures = self._assembled(text)
         if signatures and _strict_tool_signature(self.upstream_model, self.model_spec) and not signatures[0]:
             raise GeminiError("Gemini streamed tool calls without the required thought signature.")
         envelope = seal_replay(
             self.message_signature, signatures, visible, self.upstream_model, self.scope,
             self.replay_key, force=bool(signatures),
         )
-        blocks = ([envelope] if envelope is not None else []) + visible
+        blocks = ([envelope] if envelope is not None else []) + _summary_blocks(summary) + visible
         if not blocks:
             raise GeminiError("Gemini stream returned no assistant content.")
         events = []
         for index, block in enumerate(blocks):
-            events.append({"type": "content_block_start", "index": index, "content_block": {
+            start = {"type": "content_block_start", "index": index, "content_block": {
                 **copy.deepcopy(block),
                 **({"text": ""} if block["type"] == "text" else {}),
+                **({"thinking": ""} if block["type"] == "thinking" else {}),
                 **({"input": {}} if block["type"] == "tool_use" else {}),
-            }})
+            }}
+            if block["type"] == "thinking":
+                # Google's own published summary: local wire flag for the
+                # desktop Thinking disclosure, outside the replayed block.
+                start["provider_hub_reasoning_summary"] = True
+            events.append(start)
             if block["type"] == "text":
                 events.append({"type": "content_block_delta", "index": index,
                                "delta": {"type": "text_delta", "text": block["text"]}})
+            elif block["type"] == "thinking":
+                events.append({"type": "content_block_delta", "index": index,
+                               "delta": {"type": "thinking_delta", "thinking": block["thinking"]}})
             elif block["type"] == "tool_use":
                 events.append({"type": "content_block_delta", "index": index,
                                "delta": {"type": "input_json_delta", "partial_json": json.dumps(

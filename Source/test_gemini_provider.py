@@ -85,6 +85,8 @@ def reconstruct(events):
             delta = event["delta"]
             if delta["type"] == "text_delta":
                 block["text"] += delta["text"]
+            elif delta["type"] == "thinking_delta":
+                block["thinking"] += delta["thinking"]
             elif delta["type"] == "input_json_delta":
                 block["partial_json"] += delta["partial_json"]
         elif kind == "content_block_stop":
@@ -852,6 +854,76 @@ class StreamingTests(unittest.TestCase):
                 "index": 0,
                 "extra_content": {"google": {"thought_signature": "second"}},
             }]}}]})
+
+
+class ThoughtSummaryTests(unittest.TestCase):
+    def test_reasoning_models_request_summaries_and_disabled_thinking_does_not(self):
+        plan = prepare_request({}, KEY, request_payload(), MODEL, model_spec(), SCOPE, REPLAY_KEY)
+        self.assertEqual(plan["body"]["extra_body"],
+                         {"google": {"thinking_config": {"include_thoughts": True}}})
+        self.assertEqual(plan["compatibility"]["reasoning_summaries"], "include_thoughts")
+        off = prepare_request({}, KEY, request_payload(thinking={"type": "disabled"}), "gemini-2.5-flash",
+                              model_spec("gemini-2.5-flash"), SCOPE, REPLAY_KEY)
+        self.assertNotIn("extra_body", off["body"])
+        plain = prepare_request({}, KEY, request_payload(), MODEL,
+                                model_spec(reasoning=False, effort_modes=[]), SCOPE, REPLAY_KEY)
+        self.assertNotIn("extra_body", plain["body"])
+
+    def test_complete_response_separates_leading_summary_and_still_replays(self):
+        response = {"choices": [{"message": {
+            "content": "<thought>Plan the check.</thought>\n\nThe file is fine.",
+            "extra_content": {"google": {"thought_signature": "text-sig"}},
+        }, "finish_reason": "stop"}]}
+        reply = translate_response(response, REQUESTED, {}, MODEL, SCOPE, REPLAY_KEY, model_spec=model_spec())
+        self.assertEqual([block["type"] for block in reply["content"]], ["redacted_thinking", "thinking", "text"])
+        self.assertEqual(reply["content"][1]["thinking"], "Plan the check.")
+        self.assertEqual(reply["content"][2]["text"], "The file is fine.")
+        payload = request_payload(messages=[
+            {"role": "user", "content": "Check a file."},
+            {"role": "assistant", "content": reply["content"]},
+            {"role": "user", "content": "Thanks."},
+        ])
+        plan = prepare_request({}, KEY, payload, MODEL, model_spec(), SCOPE, REPLAY_KEY)
+        assistant = next(message for message in plan["body"]["messages"] if message["role"] == "assistant")
+        self.assertEqual(assistant["extra_content"]["google"]["thought_signature"], "text-sig")
+        self.assertNotIn("Plan the check", json.dumps(plan["body"]))
+
+    def test_tag_mentioned_mid_answer_stays_visible(self):
+        response = {"choices": [{"message": {"content": "Wrap it in a <thought> tag."},
+                                  "finish_reason": "stop"}]}
+        reply = translate_response(response, REQUESTED, {}, MODEL, SCOPE, REPLAY_KEY, model_spec=model_spec())
+        self.assertEqual(reply["content"], [{"type": "text", "text": "Wrap it in a <thought> tag."}])
+
+    def test_stream_publishes_summary_split_across_chunks(self):
+        adapter = GeminiStreamAdapter(REQUESTED, {}, MODEL, SCOPE, REPLAY_KEY, model_spec=model_spec())
+        adapter.start()
+        for content in ("<thou", "ght>Weigh the options.</th", "ought>Answer."):
+            adapter.feed({"choices": [{"index": 0, "delta": {"content": content}}]})
+        adapter.feed({"choices": [{"index": 0, "delta": {
+            "content": "", "extra_content": {"google": {"thought_signature": "sig"}},
+        }, "finish_reason": "stop"}]})
+        events = adapter.end()
+        starts = [event for event in events if event["type"] == "content_block_start"]
+        flagged = [event["content_block"]["type"] for event in starts
+                   if event.get("provider_hub_reasoning_summary") is True]
+        self.assertEqual(flagged, ["thinking"])
+        blocks, stop, _usage = reconstruct(events)
+        self.assertEqual([block["type"] for block in blocks], ["redacted_thinking", "thinking", "text"])
+        self.assertEqual(blocks[1]["thinking"], "Weigh the options.")
+        self.assertEqual(blocks[2]["text"], "Answer.")
+        self.assertEqual(stop, "end_turn")
+        replay = validate_messages([{"role": "assistant", "content": blocks}], MODEL, SCOPE, REPLAY_KEY)
+        self.assertEqual(replay[0]["message"], "sig")
+
+    def test_stream_reasoning_field_and_truncated_summary(self):
+        adapter = GeminiStreamAdapter(REQUESTED, {}, MODEL, SCOPE, REPLAY_KEY, model_spec=model_spec())
+        adapter.start()
+        adapter.feed({"choices": [{"index": 0, "delta": {"reasoning_content": "Field summary."}}]})
+        adapter.feed({"choices": [{"index": 0, "delta": {"content": "<thought>Still going"},
+                                   "finish_reason": "length"}]})
+        blocks, stop, _usage = reconstruct(adapter.end())
+        self.assertEqual(blocks, [{"type": "thinking", "thinking": "Field summary.\n\nStill going"}])
+        self.assertEqual(stop, "max_tokens")
 
 
 if __name__ == "__main__":
