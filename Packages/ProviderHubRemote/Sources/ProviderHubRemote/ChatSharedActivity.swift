@@ -90,16 +90,16 @@ enum ChatActivityBuckets {
 /// Shared with the Mac's shimmer: it updates just its own label, respects
 /// Reduce Motion, and does not make the transcript redraw on every frame.
 struct ChatSharedShimmerText: View {
-    var text: String
+    var label: Text
     var active: Bool
     var accent: Color
     var base: Color = .secondary
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         if active, !reduceMotion {
-            Text(text).foregroundStyle(base)
-                .overlay { Sweep(accent: accent) }.mask(Text(text)).accessibilityLabel(text)
-        } else { Text(text).foregroundStyle(active ? accent : base) }
+            label.foregroundStyle(base)
+                .overlay { Sweep(accent: accent) }.mask(label).accessibilityLabel(label)
+        } else { label.foregroundStyle(active ? accent : base) }
     }
 
     /// Animate only the gradient's translation. Each live member can keep a
@@ -122,6 +122,12 @@ struct ChatSharedShimmerText: View {
     }
 }
 
+extension ChatSharedShimmerText {
+    init(text: String, active: Bool, accent: Color, base: Color = .secondary) {
+        self.init(label: Text(text), active: active, accent: accent, base: base)
+    }
+}
+
 struct ChatSharedActivityLabel<Mark: View>: View {
     var name: String
     var verb: String
@@ -133,13 +139,15 @@ struct ChatSharedActivityLabel<Mark: View>: View {
     var secondary: Color
     var scale: CGFloat = 1
     var truncatesVerb = false
+    var formattedVerb: AttributedString? = nil
     @ViewBuilder var mark: () -> Mark
     var body: some View {
         HStack(spacing: 6 * scale) {
             mark()
             Text(name).font(.system(size: 11.5 * scale, weight: .semibold)).foregroundStyle(ink).lineLimit(1).fixedSize()
-            ChatSharedShimmerText(text: verb, active: live, accent: accent, base: secondary)
-                .font(.system(size: 11.5 * scale, weight: .medium))
+            ChatSharedShimmerText(label: formattedVerb.map { Text($0) } ?? Text(verb), active: live, accent: accent, base: secondary)
+                // A fixed SwiftUI font weight overrides Markdown emphasis.
+                .font(.system(size: 11.5 * scale, weight: formattedVerb == nil ? .medium : nil))
                 .lineLimit(truncatesVerb ? 1 : nil)
                 .fixedSize(horizontal: !truncatesVerb, vertical: true)
             if !subject.isEmpty {

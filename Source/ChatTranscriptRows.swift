@@ -327,14 +327,16 @@ struct AssistantRow: View {
             let active = streaming && blank && !entry.hasAttachments && entry.recorded != true
             if entry.usesProviderActivity {
                 if let line = entry.providerActivityLine {
+                    let activity = ChatMarkdownBlocks.inline(line)
+                    let plain = String(activity.characters)
                     HStack(spacing: textStyle.scaled(6)) {
                         ChatToolGlyph(name: "team_status", size: textStyle.scaled(15)).foregroundStyle(accent)
-                        ChatShimmerText(text: line, active: active, accent: accent)
-                            .font(active ? textStyle.font : textStyle.system(11.5, weight: .medium))
+                        ChatSharedShimmerText(label: Text(activity), active: active, accent: accent, base: Semantic.secondaryInk)
+                            .font(active ? textStyle.font : .system(size: textStyle.scaled(11.5)))
                             .lineLimit(1).truncationMode(.tail)
                     }
-                    .accessibilityLabel(line)
-                    .help(line)
+                    .accessibilityLabel(plain)
+                    .help(plain)
                 } else if active {
                     ChatShimmerText(text: "Working…", active: true, accent: accent).font(textStyle.font)
                 }
@@ -646,8 +648,11 @@ struct ChatFoldHeader: View {
     @Environment(\.chatTextStyle) private var textStyle
 
     var body: some View {
+        let latestActivity = live && !open ? entries.last?.providerActivityLine : nil
+        let latestLabel = latestActivity.map { Text(ChatMarkdownBlocks.inline($0)) }
         ChatSharedFoldHeader(summary: .collect(entries), live: live, open: open, accent: accent,
-            ink: Semantic.ink, secondary: Semantic.secondaryInk, scale: textStyle.scaled(1), hovering: hovering)
+            ink: Semantic.ink, secondary: Semantic.secondaryInk, scale: textStyle.scaled(1), hovering: hovering,
+            latestLabel: latestLabel)
         .padding(.horizontal, 6).padding(.vertical, textStyle.scaled(4))
         .padding(.horizontal, -6)
         .contentShape(Rectangle())

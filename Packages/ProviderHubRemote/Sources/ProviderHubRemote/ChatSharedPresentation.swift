@@ -24,6 +24,7 @@ struct ChatSharedFoldHeader: View {
     var secondary: Color
     var scale: CGFloat = 1
     var hovering = false
+    var latestLabel: Text? = nil
     var body: some View {
         HStack(spacing: 7 * scale) {
             HStack(spacing: 1 * scale) {
@@ -36,7 +37,7 @@ struct ChatSharedFoldHeader: View {
             if let stats = summary.stats { ChatSharedPatchStatsLabel(stats: stats, size: 11 * scale) }
             if summary.failed { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10 * scale)).foregroundStyle(.red) }
             if !open, live, !summary.latest.isEmpty {
-                Text(summary.latest).font(.system(size: 11.5 * scale))
+                (latestLabel ?? Text(summary.latest)).font(.system(size: 11.5 * scale))
                     .foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
             }
             // With a pointer the disclosure sits beside the text it opens and

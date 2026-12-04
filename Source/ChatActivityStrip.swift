@@ -201,15 +201,17 @@ struct ChatActivityStrip: View {
     }
 
     private func jumpButton(_ row: ChatActivity) -> some View {
-        Button {
+        let activity = row.providerActivityLine.map(ChatMarkdownBlocks.inline)
+        let spokenVerb = activity.map { String($0.characters) } ?? row.verb
+        return Button {
             if let entryID = row.entryID { model.jump(to: entryID) }
         } label: {
-            activityLabel(row)
+            activityLabel(row, formattedVerb: activity)
         }
         .buttonStyle(.plain)
         .disabled(row.entryID == nil)
         .help(row.entryID == nil ? "" : "Show " + row.name + "’s current row")
-        .accessibilityLabel(row.name + " " + (row.providerActivityLine ?? row.verb) + (row.subject.isEmpty ? "" : " " + row.subject))
+        .accessibilityLabel(row.name + " " + spokenVerb + (row.subject.isEmpty ? "" : " " + row.subject))
     }
 
     /// Shelving the helper, beside the line that shows it working: the
@@ -226,11 +228,11 @@ struct ChatActivityStrip: View {
         .help("Let this helper keep working in the background; this chat carries on without it")
     }
 
-    private func activityLabel(_ row: ChatActivity) -> some View {
-        ChatSharedActivityLabel(name: row.name, verb: row.providerActivityLine ?? row.verb,
+    private func activityLabel(_ row: ChatActivity, formattedVerb: AttributedString?) -> some View {
+        ChatSharedActivityLabel(name: row.name, verb: row.verb,
             subject: row.subject, code: row.code, live: row.live,
             accent: model.accent(for: row.route), ink: Semantic.ink, secondary: Semantic.secondaryInk,
-            scale: textStyle.scaled(1), truncatesVerb: row.providerActivityLine != nil) {
+            scale: textStyle.scaled(1), truncatesVerb: formattedVerb != nil, formattedVerb: formattedVerb) {
                 ChatProviderIcon(presentation: model.route(named: row.route)?.presentation, size: textStyle.scaled(13))
             }
     }
