@@ -56,9 +56,13 @@ public enum ChatPickerList {
 
     /// The rail's connection; while searching, every row whose model,
     /// provider or account matches, whatever its connection.
-    public static func visible<Row: ChatPickerRow>(_ rows: [Row], connection: String, search: String) -> [Row] {
-        rows.filter { row in (search.isEmpty ? row.connectionID == connection : true) &&
-            (search.isEmpty || (row.label + " " + row.connectionLabel + " " + row.accountLabel).localizedCaseInsensitiveContains(search)) }
+    public static func visible<Row: ChatPickerRow>(_ rows: [Row], connection: String, search: String,
+                                                  favourites: ChatPickerFavourites? = nil) -> [Row] {
+        rows.filter { row in
+            let matchesRail = favourites?.contains(row.id) ?? (search.isEmpty ? row.connectionID == connection : true)
+            return matchesRail &&
+                (search.isEmpty || (row.label + " " + row.connectionLabel + " " + row.accountLabel).localizedCaseInsensitiveContains(search))
+        }
     }
 
     /// An effort carries over to a newly chosen model that offers it;
@@ -71,6 +75,24 @@ public enum ChatPickerList {
     public static func speed<Row: ChatPickerRow>(_ speed: String, on row: Row?) -> String {
         row?.speedOptions.contains(where: { $0.id == speed }) == true ? speed : ""
     }
+}
+
+/// Keep model/account choice IDs, including rows temporarily absent from the catalogue.
+public struct ChatPickerFavourites {
+    public static let defaultsKey = "chatPickerFavouritesV1"
+    private var ids: Set<String>
+
+    public init(data: Data?) {
+        ids = data.flatMap { try? JSONDecoder().decode(Set<String>.self, from: $0) } ?? []
+    }
+
+    public func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    public mutating func toggle(_ id: String) {
+        if ids.remove(id) == nil { ids.insert(id) }
+    }
+
+    public var data: Data { (try? JSONEncoder().encode(ids.sorted())) ?? Data() }
 }
 
 // MARK: - The roster

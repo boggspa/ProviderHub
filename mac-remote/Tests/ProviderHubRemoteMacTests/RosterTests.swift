@@ -22,6 +22,64 @@ final class RosterTests: RemoteTestCase {
 
     // MARK: The roster
 
+    func testFavouritesKeepAccountIdentityAndNeverSelectOrCommitOnToggle() throws {
+        let store = defaults()
+        func choice(_ route: String, account: String) -> CompanionPickerChoice {
+            CompanionPickerChoice(row: .object(["id": .string(route + "|" + account), "route": .string(route),
+                "label": .string("Same model"), "accountLabel": .string(account), "efforts": .array([.string("high")])]))
+        }
+        let primary = choice("codex/example", account: "Personal")
+        let work = choice("codex/example", account: "Work")
+        let other = choice("claude/example", account: "Other")
+        let choices = [primary, work, other]
+        let initial = PickerSelection(choice: primary.id, effort: "high")
+        var changes: [PickerSelection] = []
+        var commits = 0
+
+        func browser() -> ModelBrowser {
+            let browser = ModelBrowser(defaults: store)
+            browser.onChange = { changes.append($0) }
+            browser.onCommit = { commits += 1 }
+            browser.update(choices: choices, models: choices.map(\.row), selection: initial, refreshable: true)
+            return browser
+        }
+        func stars(_ browser: ModelBrowser) -> [GlyphButton] {
+            views(GlyphButton.self, in: browser).filter { $0.identifier != nil }
+        }
+        func showBank(_ browser: ModelBrowser) throws {
+            try XCTUnwrap(views(NSButton.self, in: browser).first { $0.accessibilityLabel() == "Favourites" }).performClick(nil)
+        }
+        func search(_ query: String, in browser: ModelBrowser) {
+            browser.searchField.stringValue = query
+            browser.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: browser.searchField))
+        }
+
+        let first = browser()
+        try XCTUnwrap(stars(first).first { $0.identifier?.rawValue == work.id }).performClick(nil)
+        search("Other", in: first)
+        try XCTUnwrap(stars(first).first).performClick(nil)
+        XCTAssertEqual(first.selection, initial)
+        XCTAssertTrue(changes.isEmpty)
+        XCTAssertEqual(commits, 0)
+
+        let reopened = browser()
+        try showBank(reopened)
+        XCTAssertEqual(stars(reopened).compactMap { $0.identifier?.rawValue }, [work.id, other.id])
+        XCTAssertTrue(stars(reopened).allSatisfy { $0.symbol == "star.fill" })
+        search("Personal", in: reopened)
+        XCTAssertTrue(stars(reopened).isEmpty)
+        search("work", in: reopened)
+        XCTAssertEqual(stars(reopened).compactMap { $0.identifier?.rawValue }, [work.id])
+        try XCTUnwrap(views(NSButton.self, in: reopened).first { $0.accessibilityLabel() == "Same model, Work" }).performClick(nil)
+        XCTAssertEqual(reopened.selection, PickerSelection(choice: work.id, effort: "high"))
+        XCTAssertEqual(changes, [reopened.selection])
+        try XCTUnwrap(stars(reopened).first).performClick(nil)
+        XCTAssertTrue(stars(reopened).isEmpty)
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertEqual(commits, 0)
+        XCTAssertFalse(ChatPickerFavourites(data: store.data(forKey: ChatPickerFavourites.defaultsKey)).contains(work.id))
+    }
+
     func testATeamReadsAsItsSeatsKeepingEachMembersID() {
         let (model, _) = make("team")
         let roster = model.roster

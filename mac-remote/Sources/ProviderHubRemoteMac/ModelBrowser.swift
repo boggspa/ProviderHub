@@ -1,6 +1,10 @@
 import AppKit
 import ProviderHubRemoteCore
 
+private var favouriteInk: NSColor {
+    Theme.isDark ? .systemYellow : NSColor(srgbRed: 0.61, green: 0.42, blue: 0.03, alpha: 1)
+}
+
 /// The model, effort and speed a browser has chosen.
 struct PickerSelection: Equatable {
     var choice = ""
@@ -29,6 +33,8 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private var choices: [CompanionPickerChoice] = []
     private var models: [RemoteValue] = []
     private var provider = ""
+    private var showsFavourites = false
+    private let defaults: UserDefaults
     private let field = NSTextField()
     private let magnifier = NSImageView()
     private lazy var refresh = GlyphButton("arrow.clockwise", size: 12, label: "Refresh enabled models", target: self, action: #selector(refreshModels(_:)))
@@ -40,6 +46,9 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private let options = FillView()
     private let railRule = RuleView(), optionsRule = RuleView()
     private var rows: [ModelRow] = []
+    private var stars: [GlyphButton] = []
+    private lazy var favouritesButton = RailButton(group: nil, label: "Favourites", presentation: nil,
+                                                    target: self, action: #selector(chooseProvider(_:)))
     private var railButtons: [RailButton] = []
     private var shownRows: [String] = []
     private var shownRail: [String] = []
@@ -48,7 +57,8 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
 
     static let compactWidth: CGFloat = 460
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         super.init(Theme.pane)
         magnifier.image = Symbols.image("magnifyingglass", size: 12)
         magnifier.contentTintColor = Theme.secondaryInk
@@ -68,6 +78,7 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
             scroll.borderType = .noBorder
         }
         railScroll.documentView = rail
+        rail.addSubview(favouritesButton)
         listScroll.documentView = list
         for view in [magnifier, field, refresh, searchRule, railScroll, railRule, header, listScroll, optionsRule, options] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
@@ -84,7 +95,10 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private var search: String { field.stringValue }
     private var choice: CompanionPickerChoice? { choices.first { $0.id == selection.choice } }
     private var speeds: [ChatPickerSpeed] { editsSpeed ? choice?.speedOptions ?? [] : [] }
-    private var visible: [CompanionPickerChoice] { ChatPickerList.visible(choices, connection: provider, search: search) }
+    private var favourites: ChatPickerFavourites { ChatPickerFavourites(data: defaults.data(forKey: ChatPickerFavourites.defaultsKey)) }
+    private var visible: [CompanionPickerChoice] {
+        ChatPickerList.visible(choices, connection: provider, search: search, favourites: showsFavourites ? favourites : nil)
+    }
 
     /// The rows to browse and the selection to show. The rail opens on the
     /// selection's provider and follows it when another seat is handed over.
@@ -133,17 +147,33 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     }
 
     private func rebuild() {
-        let ids = visible.map(\.id)
+        let visibleRows = visible
+        let ids = visibleRows.map(\.id)
         if ids != shownRows || rows.count != ids.count {
             rows.forEach { $0.removeFromSuperview() }
-            rows = visible.map { row in
+            stars.forEach { $0.removeFromSuperview() }
+            stars.removeAll()
+            rows = visibleRows.map { row in
                 let view = ModelRow(row, presentation: row.presentation(models: models), target: self, action: #selector(chooseRow(_:)))
                 list.addSubview(view)
+                let star = GlyphButton("star", size: 11, side: 30, label: "", target: self, action: #selector(toggleFavourite(_:)))
+                star.identifier = NSUserInterfaceItemIdentifier(row.id)
+                list.addSubview(star)
+                stars.append(star)
                 return view
             }
             shownRows = ids
         }
         for row in rows { row.show(selected: row.choice.id == selection.choice, speeds: editsSpeed) }
+        let bank = favourites
+        for (row, star) in zip(rows, stars) {
+            let starred = bank.contains(row.choice.id)
+            let action = starred ? "Remove from Favourites" : "Add to Favourites"
+            star.symbol = starred ? "star.fill" : "star"
+            star.tint = favouriteInk
+            star.toolTip = action
+            star.setAccessibilityLabel(action + ": " + row.choice.label + ", " + row.choice.accountLabel)
+        }
         let groups = ChatPickerList.connections(choices)
         if groups != shownRail {
             railButtons.forEach { $0.removeFromSuperview() }
@@ -156,9 +186,11 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
             }
             shownRail = groups
         }
-        for button in railButtons { button.selected = button.group == provider && search.isEmpty }
-        header.stringValue = search.isEmpty ? choices.first(where: { $0.connectionID == provider })?.connectionLabel ?? "Models" : "Matches"
-        empty.stringValue = search.isEmpty ? "Tick models in Provider Hub to list them here." : "No matching enabled models."
+        favouritesButton.selected = showsFavourites
+        for button in railButtons { button.selected = !showsFavourites && button.group == provider && search.isEmpty }
+        header.stringValue = showsFavourites ? "Favourites" : search.isEmpty ? choices.first(where: { $0.connectionID == provider })?.connectionLabel ?? "Models" : "Matches"
+        empty.stringValue = showsFavourites ? (search.isEmpty ? "Star a model to add it to Favourites." : "No matching favourites.")
+            : (search.isEmpty ? "Tick models in Provider Hub to list them here." : "No matching enabled models.")
         empty.isHidden = !rows.isEmpty
         needsLayout = true
     }
@@ -166,7 +198,7 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private func layoutRail() {
         let width = railScroll.frame.width
         var y: CGFloat = 10
-        for button in railButtons {
+        for button in [favouritesButton] + railButtons {
             button.frame = NSRect(x: (width - 40) / 2, y: y, width: 40, height: 36)
             y += 36 + 6
         }
@@ -176,8 +208,9 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private func layoutRows() {
         let width = listScroll.frame.width
         var y: CGFloat = 6
-        for row in rows {
+        for (row, star) in zip(rows, stars) {
             row.frame = NSRect(x: 8, y: y, width: width - 16, height: ModelRow.height)
+            star.frame = NSRect(x: row.frame.maxX - 32, y: y + (ModelRow.height - 30) / 2, width: 30, height: 30)
             y += ModelRow.height + 2
         }
         if rows.isEmpty {
@@ -303,11 +336,20 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     }
 
     @objc private func chooseProvider(_ sender: RailButton) {
-        provider = sender.group
+        showsFavourites = sender.group == nil
+        if let group = sender.group { provider = group }
         field.stringValue = ""
         rebuild()
         listScroll.contentView.scroll(to: .zero)
         listScroll.reflectScrolledClipView(listScroll.contentView)
+    }
+
+    @objc private func toggleFavourite(_ sender: GlyphButton) {
+        guard let id = sender.identifier?.rawValue else { return }
+        var bank = favourites
+        bank.toggle(id)
+        defaults.set(bank.data, forKey: ChatPickerFavourites.defaultsKey)
+        rebuild()
     }
 
     @objc private func chooseEffort(_ sender: OptionRow) { change(PickerSelection(choice: selection.choice, effort: sender.value, speed: selection.speed)) }
@@ -339,8 +381,8 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
 
 /// One connection on the provider rail: its mark, washed in its accent while chosen.
 private final class RailButton: NSButton {
-    let group: String
-    private let presentation: Presentation
+    let group: String?
+    private let presentation: Presentation?
     var selected = false {
         didSet {
             guard selected != oldValue else { return }
@@ -349,7 +391,7 @@ private final class RailButton: NSButton {
         }
     }
 
-    init(group: String, label: String, presentation: Presentation, target: AnyObject, action: Selector) {
+    init(group: String?, label: String, presentation: Presentation?, target: AnyObject, action: Selector) {
         self.group = group
         self.presentation = presentation
         super.init(frame: .zero)
@@ -365,10 +407,17 @@ private final class RailButton: NSButton {
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         if selected {
-            presentation.accent.withAlphaComponent(0.16).setFill()
+            (presentation?.accent ?? favouriteInk).withAlphaComponent(0.16).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
         }
-        ProviderMark.draw(presentation, in: NSRect(x: bounds.midX - 12, y: bounds.midY - 12, width: 24, height: 24))
+        if let presentation {
+            ProviderMark.draw(presentation, in: NSRect(x: bounds.midX - 12, y: bounds.midY - 12, width: 24, height: 24))
+        } else {
+            let star = Symbols.tinted("star.fill", size: 19, weight: .medium, color: favouriteInk)
+            star.draw(in: NSRect(x: bounds.midX - star.size.width / 2, y: bounds.midY - star.size.height / 2,
+                                 width: star.size.width, height: star.size.height),
+                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
     }
 }
 
@@ -409,7 +458,7 @@ private final class ModelRow: NSButton {
             NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
         }
         ProviderMark.draw(presentation, in: NSRect(x: 8, y: bounds.midY - 7, width: 14, height: 14))
-        var right = bounds.width - 8
+        var right = bounds.width - 36
         if selected {
             let tick = Symbols.tinted("checkmark", size: 10, weight: .semibold, color: presentation.accent)
             right -= tick.size.width

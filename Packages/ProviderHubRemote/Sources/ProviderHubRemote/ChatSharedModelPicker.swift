@@ -82,12 +82,19 @@ struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
     @ViewBuilder var mark: (Choice, Bool, CGFloat) -> Mark
     @State private var provider = ""
     @State private var search = ""
+    @State private var showsFavourites = false
+    @AppStorage(ChatPickerFavourites.defaultsKey) private var storedFavourites = Data()
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var choice: Choice? { choices.first { $0.id == choiceID } }
     private var speeds: [ChatPickerSpeed] { speed == nil ? [] : choice?.speedOptions ?? [] }
     private var groups: [String] { ChatPickerList.connections(choices) }
-    private var visible: [Choice] { ChatPickerList.visible(choices, connection: provider, search: search) }
+    private var favourites: ChatPickerFavourites { ChatPickerFavourites(data: storedFavourites) }
+    private var favouriteInk: Color { scheme == .dark ? .yellow : Color(red: 0.61, green: 0.42, blue: 0.03) }
+    private var visible: [Choice] {
+        ChatPickerList.visible(choices, connection: provider, search: search, favourites: showsFavourites ? favourites : nil)
+    }
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 460
@@ -133,14 +140,21 @@ struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
     private var providerRail: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 6) {
+                Button { showsFavourites = true; search = "" } label: {
+                    Image(systemName: "star.fill").font(.system(size: 19, weight: .medium)).foregroundStyle(favouriteInk)
+                        .frame(width: 40, height: 36)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(showsFavourites ? favouriteInk.opacity(0.16) : .clear))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).help("Favourites").accessibilityLabel("Favourites")
+                    .accessibilityAddTraits(showsFavourites ? .isSelected : [])
                 ForEach(groups, id: \.self) { group in
                     if let row = choices.first(where: { $0.connectionID == group }) {
-                        Button { provider = group; search = "" } label: {
+                        Button { showsFavourites = false; provider = group; search = "" } label: {
                             mark(row, true, 24).frame(width: 40, height: 36)
-                                .background(RoundedRectangle(cornerRadius: 7).fill(provider == group ? row.connectionAccent.opacity(0.16) : .clear))
+                                .background(RoundedRectangle(cornerRadius: 7).fill(!showsFavourites && provider == group ? row.connectionAccent.opacity(0.16) : .clear))
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain).help(row.connectionLabel).accessibilityLabel(row.connectionLabel)
-                            .accessibilityAddTraits(provider == group ? .isSelected : [])
+                            .accessibilityAddTraits(!showsFavourites && provider == group ? .isSelected : [])
                     }
                 }
             }.frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -148,36 +162,60 @@ struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
     }
     private var modelList: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(search.isEmpty ? choices.first(where: { $0.connectionID == provider })?.connectionLabel ?? "Models" : "Matches")
+            Text(showsFavourites ? "Favourites" : search.isEmpty ? choices.first(where: { $0.connectionID == provider })?.connectionLabel ?? "Models" : "Matches")
                 .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.top, 12)
             ScrollView {
                 LazyVStack(spacing: 2) {
                     ForEach(visible) { row in
-                        Button {
-                            choiceID = row.id
-                            effort = ChatPickerList.effort(effort, on: row)
-                            if let speed { speed.wrappedValue = ChatPickerList.speed(speed.wrappedValue, on: row) }
-                        } label: {
-                            HStack(spacing: 7) {
-                                mark(row, false, 14)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(row.label).font(.system(size: 12, weight: choiceID == row.id ? .medium : .regular)).foregroundStyle(.primary).lineLimit(2)
-                                    Text(row.accountLabel + (row.context.map { " · \($0 / 1000)K" } ?? "")).font(.system(size: 10)).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 2)
-                                if speed != nil, !row.speedOptions.isEmpty {
-                                    Image(systemName: "bolt.fill").font(.system(size: 8)).foregroundStyle(.secondary.opacity(0.7))
-                                        .help("Offers " + row.speedOptions.map(\.label).joined(separator: " and "))
-                                }
-                                if choiceID == row.id { Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(row.accent) }
-                            }.padding(.horizontal, 8).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(choiceID == row.id ? row.accent.opacity(0.1) : .clear)).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityLabel(row.label + ", " + row.accountLabel).accessibilityAddTraits(choiceID == row.id ? .isSelected : [])
+                        HStack(spacing: 0) {
+                            modelButton(row)
+                            favouriteButton(row)
+                        }
+                        .background(RoundedRectangle(cornerRadius: 6).fill(choiceID == row.id ? row.accent.opacity(0.1) : .clear))
                     }
-                    if visible.isEmpty { Text(search.isEmpty ? "Tick models in Provider Hub to list them here." : "No matching enabled models.").font(.system(size: 12)).foregroundStyle(.secondary).padding(12) }
+                    if visible.isEmpty {
+                        Text(showsFavourites ? (search.isEmpty ? "Star a model to add it to Favourites." : "No matching favourites.")
+                             : (search.isEmpty ? "Tick models in Provider Hub to list them here." : "No matching enabled models."))
+                            .font(.system(size: 12)).foregroundStyle(.secondary).padding(12)
+                    }
                 }.padding(.horizontal, 8).padding(.vertical, 6)
             }
         }
+    }
+    private func modelButton(_ row: Choice) -> some View {
+        Button {
+            choiceID = row.id
+            effort = ChatPickerList.effort(effort, on: row)
+            if let speed { speed.wrappedValue = ChatPickerList.speed(speed.wrappedValue, on: row) }
+        } label: {
+            HStack(spacing: 7) {
+                mark(row, false, 14)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.label).font(.system(size: 12, weight: choiceID == row.id ? .medium : .regular)).foregroundStyle(.primary).lineLimit(2)
+                    Text(row.accountLabel + (row.context.map { " · \($0 / 1000)K" } ?? "")).font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 2)
+                if speed != nil, !row.speedOptions.isEmpty {
+                    Image(systemName: "bolt.fill").font(.system(size: 8)).foregroundStyle(.secondary.opacity(0.7))
+                        .help("Offers " + row.speedOptions.map(\.label).joined(separator: " and "))
+                }
+                if choiceID == row.id { Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(row.accent) }
+            }.padding(.horizontal, 8).padding(.vertical, 7).frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(row.label + ", " + row.accountLabel).accessibilityAddTraits(choiceID == row.id ? .isSelected : [])
+    }
+    private func favouriteButton(_ row: Choice) -> some View {
+        let starred = favourites.contains(row.id)
+        let action = starred ? "Remove from Favourites" : "Add to Favourites"
+        return Button {
+            var updated = favourites
+            updated.toggle(row.id)
+            storedFavourites = updated.data
+        } label: {
+            Image(systemName: starred ? "star.fill" : "star").font(.system(size: 11, weight: .medium))
+                .foregroundStyle(favouriteInk).frame(width: 30, height: 34).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(action)
+            .accessibilityLabel(action + ": " + row.label + ", " + row.accountLabel)
     }
     private var reasoning: some View {
         VStack(alignment: .leading, spacing: 8) {
