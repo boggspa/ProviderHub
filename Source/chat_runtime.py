@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import errno
 import fcntl
 import http.client
+from itertools import chain
 import json
 import os
 import queue
@@ -50,6 +51,7 @@ from chat_git_overview import handle as handle_git_overview
 from chat_provider_activity import LatestProviderActivity, uses_provider_activity
 from chat_workspaces import NO_FOLDER, ChatWorkspaces, available_workspace
 from protocol import compact_conversation, estimated_tokens
+from responses_visualize import FENCE_OPEN
 
 MAX_ROUNDS = 24
 MAX_TEXT = 100_000
@@ -300,32 +302,102 @@ def retryable_request(exc):
         "rate limit", "http 429", "http 5", "exited with code", "produced no output", "stream ended", "empty response"))
 
 
-def search_sources(content):
-    """Public source links only; opaque provider search data stays in history."""
-    sources = {}
+def _search_candidates(content):
     for block in content:
         candidates = block.get("citations", []) if block.get("type") == "text" else (
             block.get("content", []) if block.get("type") == "web_search_tool_result" else [])
-        if not isinstance(candidates, list):
+        if isinstance(candidates, list):
+            yield from candidates
+
+
+def _public_search_url(source):
+    url = source.get("url") if isinstance(source, dict) else None
+    if not isinstance(url, str) or any(c.isspace() or c in "<>\\" or ord(c) < 32 for c in url):
+        return None, None
+    try:
+        parts = urlsplit(url)
+        if parts.scheme in {"https", "http"} and parts.hostname and parts.username is None and parts.password is None:
+            return url, parts.hostname
+    except ValueError:
+        pass
+    return None, None
+
+
+def search_sources(content, annotations=()):
+    """Public source links only; opaque provider search data stays in history."""
+    sources = {}
+    for source in chain(_search_candidates(content), annotations):
+        url, host = _public_search_url(source)
+        if url is None:
             continue
-        for source in candidates:
-            if not isinstance(source, dict):
-                continue
-            url = source.get("url")
-            if not isinstance(url, str) or any(c.isspace() or c in "<>" for c in url):
-                continue
-            try:
-                parts = urlsplit(url)
-                if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username or parts.password:
-                    continue
-            except ValueError:
-                continue
-            title = " ".join(str(source.get("title") or parts.hostname).split())[:200]
-            title = re.sub(r"([\\\[\]])", r"\\\1", title)
-            sources.setdefault(url, f"[{title}](<{url}>)")
-            if len(sources) == 20:
-                return sources
+        title = " ".join(str(source.get("title") or host).split())[:200]
+        title = re.sub(r"([\\\[\]])", r"\\\1", title)
+        sources.setdefault(url, f"[{title}](<{url}>)")
+        if len(sources) == 20:
+            break
     return sources
+
+
+_CODEX_MARKER = r"\ue200cite(?P<refs>(?:\ue202turn[0-9]+[a-zA-Z_]+[0-9]+)+)\ue201"
+_CODEX_CITATION = re.compile(_CODEX_MARKER)
+_CODEX_CITATION_OR_CODE = re.compile(r"(?<!`)(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)|" + _CODEX_MARKER, re.S)
+
+
+def _render_codex_citations(text, content, annotations):
+    if "\ue200cite\ue202" not in text:
+        return text
+    by_ref, by_marker, numbers = {}, {}, {}
+    for source in _search_candidates(content):
+        url, _ = _public_search_url(source)
+        if url and isinstance(source.get("ref_id"), str):
+            by_ref.setdefault(source["ref_id"], set()).add(url)
+    for source in annotations:
+        url, _ = _public_search_url(source)
+        marker = source.get("marker") if url else None
+        if isinstance(marker, str) and _CODEX_CITATION.fullmatch(marker):
+            by_marker.setdefault(marker, {})[url] = None
+
+    def replace(match):
+        if match["ticks"]:
+            return match[0]
+        refs = dict.fromkeys(match["refs"][1:].split("\ue202"))
+        urls, missing = {}, 0
+        for ref in refs:
+            matches = by_ref.get(ref, ())
+            if len(matches) == 1:
+                urls[next(iter(matches))] = None
+            else:
+                missing += 1
+        for url in by_marker.get(match[0], ()):
+            if url not in urls:
+                missing -= 1
+                urls[url] = None
+        links = []
+        for url in urls:
+            number = numbers.setdefault(url, len(numbers) + 1)
+            links.append(rf"[\[{number}\]](<{url}>)")
+        if missing > 0:
+            links.append("(source unavailable)")
+        return " ".join(links)
+
+    # Apply the substitution to prose regions so literal citation examples
+    # survive inside inline and fenced code, including an unclosed fence.
+    output, prose = [], []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        marker = FENCE_OPEN.match(line)
+        if fence:
+            output.append(line)
+            if marker and marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = None
+        elif marker:
+            output.extend((_CODEX_CITATION_OR_CODE.sub(replace, "".join(prose)), line))
+            prose.clear()
+            fence = marker[1]
+        else:
+            prose.append(line)
+    output.append(_CODEX_CITATION_OR_CODE.sub(replace, "".join(prose)))
+    return "".join(output)
 
 
 def needs_approval(mode, name, arguments, workspace):
@@ -733,6 +805,7 @@ class GatewayClient:
         blocks, fragments, usage = {}, {}, {}
         broken = {}
         output_images = []
+        web_citations = []
         output_bytes = 0
         generation_status = None
 
@@ -827,6 +900,10 @@ class GatewayClient:
                 elif kind == "provider_hub_reasoning_delta" and chat and activity is None:
                     # Display-only frames have no replay block and use a separate slot.
                     summarize(-1, event.get("text"))
+                elif kind == "provider_hub_web_citation" and chat and provider == "codex":
+                    citation = event.get("citation")
+                    if isinstance(citation, dict) and len(web_citations) < 128:
+                        web_citations.append(citation)
                 elif kind == "provider_hub_image_generation" and chat and event.get("phase") == "completed":
                     generation_status = event.get("status")
                     if generation_status == "completed":
@@ -922,7 +999,8 @@ class GatewayClient:
                 content.append({"type": "text", "text": "The provider could not finish generating the image."})
             if not content:
                 raise empty_response_error(reason)
-            return {"role": "assistant", "content": content, "usage": usage, "stop_reason": reason}
+            return {"role": "assistant", "content": content, "usage": usage, "stop_reason": reason,
+                    **({"web_citations": web_citations} if web_citations else {})}
         except (json.JSONDecodeError, UnicodeError) as exc:
             raise ModelRequestError("Invalid model stream: " + str(exc), code="invalid_stream", retryable=True) from exc
         finally:
@@ -1820,6 +1898,7 @@ class ChatService:
         try:
             choice = self.choice()
             grok_chat = choice.get("source") == "cli" and chat["route"].split("/", 1)[0] == "grok"
+            codex_chat = chat["route"].startswith("codex/")
             # Attached folders widen the file tools to the project's secondary
             # roots under the same approvals; the argument stays optional so
             # injected test runners keep their two-parameter signature until
@@ -1862,6 +1941,9 @@ class ChatService:
                     message = self.request_round(chat_team.round_payload(self, choice, round_index), current, delta)
                 content = message["content"]
                 current["text"] = "".join(block.get("text", "") for block in content if block.get("type") == "text")
+                annotations = message.get("web_citations", ())
+                if codex_chat:
+                    current["text"] = _render_codex_citations(current["text"], content, annotations)
                 images = [block for block in content if block.get("type") == "image"]
                 if images:
                     files, _ = prepare_tool_content(images, self.attachment_root(), image_title="Image")
@@ -1870,7 +1952,7 @@ class ChatService:
                     content = [block for block in content if block.get("type") != "image"]
                     content.append({"type": "text", "text": f"[{len(files)} image(s) saved with this reply.]"})
                 current["recorded"] = True
-                sources = [link for url, link in search_sources(content).items() if url not in current["text"]]
+                sources = [link for url, link in search_sources(content, annotations).items() if url not in current["text"]]
                 if sources:
                     current["text"] += "\n\nSources: " + ", ".join(sources)
                 self.emit({"event": "entry", "chat": chat["id"], "entry": current})

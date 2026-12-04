@@ -68,8 +68,9 @@ class ChatRuntimeTests(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.store = ChatStore(self.root, lock=False); self.events = []
 
-    def service(self, responses):
+    def service(self, responses, *, route="ollama/test"):
         transport = FakeTransport(responses)
+        transport.rows[0] = model(route)
         service = ChatService(self.store, transport, self.events.append)
         service.refresh(); service.create(transport.rows[0]["id"], str(self.root))
         return service, transport
@@ -270,6 +271,36 @@ class ChatRuntimeTests(unittest.TestCase):
         self.assertTrue(search["isError"])
         self.assertIn("unavailable", search["detail"])
         self.assertEqual(service.chat["status"], "ready")
+
+    def test_codex_web_citations_are_linked_in_the_saved_transcript(self):
+        from cli_routes import relay_cli_turn
+
+        first = "\ue200cite\ue202turn7search0\ue201"
+        group = "\ue200cite\ue202turn7search0\ue202turn7view0\ue201"
+        missing = "\ue200cite\ue202turn7search1\ue201"
+        text = (f"Combined. {group}\nAgain. {first}\nMissing. {missing}\n"
+                f"Literal `{first}`.\n```text\n{first}\n```")
+        first_url, second_url = "https://example.com/first", "https://example.com/second"
+        events = [
+            {"type": "web_search", "status": "completed", "id": "s1", "action": {"type": "search", "query": "sources"},
+             "results": [{"url": first_url, "ref_id": "turn7search0", "title": "First"},
+                         {"url": "https://user:pass@example.com/secret", "ref_id": "turn7search1"}]},
+            {"type": "text_delta", "text": text},
+            {"type": "web_citation", "citation": {"marker": group, "url": second_url, "title": "Second"}},
+            {"type": "message_stop", "stop_reason": "end_turn"}]
+        wire = []
+        relay_cli_turn(iter(events), wire.append, model="codex/test")
+        reply = MessagesStreamTests().stream(wire, payload={"model": "codex/test", "_provider_hub_surface": "chat"})
+        self.assertEqual(reply["content"][-1]["text"], text)
+        service, _ = self.service([reply], route="codex/test")
+        self.send(service); self.finish(service)
+        saved = self.store.load(service.chat["id"])
+        self.assertEqual(saved["messages"][-1]["content"][-1]["text"], text)
+        answer = next(item for item in saved["entries"] if item["kind"] == "assistant")
+        self.assertEqual(answer["text"],
+                         f"Combined. [\\[1\\]](<{first_url}>) [\\[2\\]](<{second_url}>)\n"
+                         f"Again. [\\[1\\]](<{first_url}>)\nMissing. (source unavailable)\n"
+                         f"Literal `{first}`.\n```text\n{first}\n```")
 
     def test_approved_action_is_persisted_and_not_replayed_on_retry(self):
         patch = "*** Begin Patch\n*** Add File: once.txt\n+once\n*** End Patch"

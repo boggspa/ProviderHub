@@ -515,12 +515,36 @@ def _search_event(method, item):
         value = action.get(field)
         if isinstance(value, str) or (isinstance(value, list) and all(isinstance(part, str) for part in value)):
             spelled[field] = value
-    results = [{"url": result["url"], "title": result.get("title") if isinstance(result.get("title"), str) else ""}
+    results = [{"url": result["url"], "title": result.get("title") if isinstance(result.get("title"), str) else "",
+                **({"ref_id": result["ref_id"]} if isinstance(result.get("ref_id"), str) else {})}
                for result in item.get("results") or []
                if isinstance(result, dict) and isinstance(result.get("url"), str)
                and result["url"].startswith(("https://", "http://"))][:20]
     return {"type": "web_search", "status": "completed", "id": item.get("id"),
             "action": spelled, "results": results}
+
+
+def _raw_web_citations(item):
+    """Project public URLs from assistant output, without relaying raw items."""
+    if not isinstance(item, dict) or item.get("type") != "message" or item.get("role") != "assistant":
+        return
+    for part in item.get("content") or []:
+        if not isinstance(part, dict) or part.get("type") != "output_text" or not isinstance(part.get("text"), str):
+            continue
+        text = part["text"]
+        for annotation in part.get("annotations") or []:
+            if not isinstance(annotation, dict) or annotation.get("type") != "url_citation":
+                continue
+            url, title = annotation.get("url"), annotation.get("title")
+            if not isinstance(url, str) or len(url) > 8192 or not url.startswith(("https://", "http://")):
+                continue
+            citation = {"url": url, "title": title[:200] if isinstance(title, str) else ""}
+            start, end = annotation.get("start_index"), annotation.get("end_index")
+            if type(start) is int and type(end) is int and 0 <= start < end <= len(text):
+                marker = text[start:end].strip()
+                if len(marker) <= 1024 and marker.startswith("\ue200cite\ue202") and marker.endswith("\ue201"):
+                    citation["marker"] = marker
+            yield citation
 
 
 def runtime_binary(binary=None):
@@ -1570,6 +1594,10 @@ def _thread_params(payload, workspace):
     if payload.get("web_search") is not None:
         # Thread scope only: the argv keeps search off for every other thread.
         params.setdefault("config", {}).update(payload["web_search"])
+        if payload.get("chat_web_citations"):
+            # agentMessage items carry text only. Hosted search citations are
+            # annotations on the raw Responses output_text item.
+            params["experimentalRawEvents"] = True
     if payload.get("native_image_generation"):
         # thread/start replaces the features table; it does not merge it with
         # individual -c features.* overrides. Sending only image_generation
@@ -1744,6 +1772,7 @@ def _normalise_request(request):
             "prompt": prompt, "system": instructions, "tools": tools,
             "history": request.get("history"), "images": images, "reasoning_summary": summary,
             "service_tier": tier, "web_search": _checked_search(request.get("web_search")),
+            "chat_web_citations": request.get("chat_web_citations") is True,
             "native_image_generation": native_images,
             "codex_home": _home_env(request.get("config_dir")).get("CODEX_HOME")}
 
@@ -1938,7 +1967,7 @@ def _usage_snapshot(params):
 
 
 def _stream_turn(session, *, turn_id, deadline, tools=None, thread_id=None, summary_only=False,
-                 lease=None, timing=None, search=False, native_images=False):
+                 lease=None, timing=None, search=False, web_citations=False, native_images=False):
     """Consume notifications until the turn terminates.
 
     Yields ``text_delta`` / ``thinking_delta`` as they arrive, ``web_search``
@@ -2003,6 +2032,10 @@ def _stream_turn(session, *, turn_id, deadline, tools=None, thread_id=None, summ
                 if not isinstance(params, dict):
                     params = {}
                 if thread_id and params.get("threadId", thread_id) != thread_id:
+                    continue
+                if method == "rawResponseItem/completed" and search and web_citations:
+                    for citation in _raw_web_citations(params.get("item")):
+                        yield {"type": "web_citation", "citation": citation}
                     continue
                 if method == "thread/tokenUsage/updated":
                     usage = _usage_snapshot(params)
@@ -2312,6 +2345,7 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None) -> Iterator[dict]
             key = _digest({"argv": argv, "env": minimal_env(_home_env(payload["codex_home"])), "system": payload["system"],
                            "tools": payload["tools"], "summary": payload["reasoning_summary"],
                            "tier": payload["service_tier"], "search": payload["web_search"],
+                           "chat_web_citations": payload["chat_web_citations"],
                            "native_images": payload["native_image_generation"]})
             blocks = _history_blocks(payload.get("history"))
             continuation_key = (_digest([key, blocks]) if any(
@@ -2386,6 +2420,7 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None) -> Iterator[dict]
                                                 and request.get("chat_reasoning_summaries") is not True),
                                   lease=lease, timing=timing,
                                   search=payload["web_search"] is not None,
+                                  web_citations=payload["chat_web_citations"],
                                   native_images=payload["native_image_generation"]):
             if event.get("type") == "message_stop":
                 healthy = True

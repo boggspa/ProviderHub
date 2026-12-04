@@ -834,7 +834,8 @@ class RunTurnTests(unittest.TestCase):
             item("item/started", {"type": "webSearch", "id": "ws1", "query": "", "action": None}),
             item("item/completed", {"type": "webSearch", "id": "ws1", "query": "https://example.com/a",
                                     "action": {"type": "openPage", "url": "https://example.com/a"},
-                                    "results": [{"type": "text_result", "url": "https://example.com/a", "title": "A"},
+                                    "results": [{"type": "text_result", "url": "https://example.com/a", "title": "A",
+                                                 "ref_id": "turn7view0", "snippet": "Unneeded search text"},
                                                 {"type": "text_result", "url": "file:///etc/hosts", "title": "no"}]}),
             _delta_ev("found it"), _completed_turn()]
         search = {"context_size": "low", "allowed_domains": ["example.com"], "live": True}
@@ -842,13 +843,35 @@ class RunTurnTests(unittest.TestCase):
         self.assertEqual([e["type"] for e in events], ["web_search", "web_search", "text_delta", "message_stop"])
         self.assertEqual(events[0], {"type": "web_search", "status": "in_progress", "id": "ws1"})
         self.assertEqual(events[1]["action"], {"type": "open_page", "url": "https://example.com/a"})
-        self.assertEqual(events[1]["results"], [{"url": "https://example.com/a", "title": "A"}])
+        self.assertEqual(events[1]["results"], [{"url": "https://example.com/a", "title": "A", "ref_id": "turn7view0"}])
         thread = next(params for method, params, _ in session.requests if method == "thread/start")
+        self.assertNotIn("experimentalRawEvents", thread)
         self.assertEqual(thread["config"]["web_search"], "live")
         self.assertEqual(thread["config"]["tools"],
                          {"web_search": {"context_size": "low", "allowed_domains": ["example.com"]}})
         self.assertEqual(thread["config"]["model_reasoning_effort"], "high")
         self.assertIn('web_search="disabled"', session.argv)
+
+    def test_chat_search_captures_only_public_citations_from_raw_output(self):
+        marker = "\ue200cite\ue202turn7search0\ue201"
+        prefix = "A result. "
+        text = prefix + marker
+        url = "https://example.com/result"
+        citation = {"type": "url_citation", "url": url, "title": "Test result",
+                    "start_index": len(prefix), "end_index": len(text)}
+        raw = {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": text, "annotations": [citation, {**citation, "url": "file:///private"}]}]}
+        fake = FakeCodexSession([])
+        fake.script = [
+            _delta_ev(prefix), _delta_ev(marker),
+            _ev("rawResponseItem/completed", {"turnId": "another", "item": raw}),
+            _ev("rawResponseItem/completed", {"turnId": "t1", "item": {**raw, "role": "user"}}),
+            _ev("rawResponseItem/completed", {"turnId": "t1", "item": raw}), _completed_turn()]
+        events, session, _ = self._run(self._request(web_search={"live": True}, chat_web_citations=True), fake)
+        self.assertEqual([event["type"] for event in events], ["text_delta", "text_delta", "web_citation", "message_stop"])
+        self.assertEqual(events[2]["citation"], {"url": url, "title": "Test result", "marker": marker})
+        thread = next(params for method, params, _ in session.requests if method == "thread/start")
+        self.assertIs(thread["experimentalRawEvents"], True)
 
     def test_unrequested_search_is_still_refused_as_native_tool_activity(self):
         fake = FakeCodexSession([])

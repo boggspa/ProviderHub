@@ -547,6 +547,8 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
         surface = payload.get("_provider_hub_surface")
         can_show_images = surface == "responses" or (surface == "chat" and any(tool["name"] == "attach_image" for tool in tools))
         request["native_image_generation"] = can_show_images and (payload.get("tool_choice") or {}).get("type") != "none"
+        if surface == "chat" and request["stream"] and searches:
+            request["chat_web_citations"] = True
     if structured_tools:
         request["host_tool_schema"] = cli_structured_reply.reply_schema(tools, tool_choice)
     if provider_id == "claude":
@@ -1118,7 +1120,8 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
         index += 1
         emit({"type": "content_block_start", "index": index, "content_block": {
             "type": "web_search_tool_result", "tool_use_id": searches.pop(source),
-            "content": [{"type": "web_search_result", "url": result["url"], "title": result.get("title", "")}
+            "content": [{"type": "web_search_result", "url": result["url"], "title": result.get("title", ""),
+                         **({"ref_id": result["ref_id"]} if "ref_id" in result else {})}
                         for result in event.get("results") or []]}})
         emit({"type": "content_block_stop", "index": index})
         index += 1
@@ -1194,6 +1197,11 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
                     timing.mark("first_visible_text")
             elif kind == "web_search":
                 search(event)
+            elif kind == "web_citation":
+                # A raw annotation can arrive after its text block closed.
+                if not started:
+                    start_message()
+                emit({"type": "provider_hub_web_citation", "citation": event["citation"]})
             elif kind == "image_generation":
                 if not started:
                     start_message()
