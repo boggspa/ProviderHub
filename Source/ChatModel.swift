@@ -9,6 +9,8 @@ struct ChatSummary: Decodable, Identifiable {
     var route: String
     var account: String
     var workspace: String
+    var projectID: String?
+    var workspaceSelection: String { projectID ?? workspace }
     var effort: String
     /// "fast" or "ultrafast"; absent means Standard.
     var speed: String?
@@ -328,6 +330,7 @@ final class ChatModel: ObservableObject {
     @Published var workspaceEnvironments: [[String: String]] = []
     // Workspaces with attached secondary folders: primary path -> secondary paths.
     @Published var workspaceProjects: [String: [String]] = [:]
+    @Published private(set) var namedProjects: [ChatProject] = []
     @Published private var inspectorPreferred = false
     @Published private var inspectorSelection: ChatInspectorTab = .changes
     var inspectorVisible: Bool {
@@ -443,6 +446,7 @@ final class ChatModel: ObservableObject {
     private(set) var eventLine = Data()
     private var preparedFields: [String: Any] = [:]
     private var commandSink: (([String: Any]) -> Bool)?
+    private var projectRequests: [String: (String?, String?) -> Void] = [:]
     private var starting = false
     @Published private var workerFailure = ""
     var connectionError: String { paneOwner?.connectionError ?? workerFailure }
@@ -597,6 +601,7 @@ final class ChatModel: ObservableObject {
             pane.chats = chats
             pane.models = models; pane.connected = connected
             pane.recentFolders = recentFolders; pane.workspaceProjects = workspaceProjects
+            pane.namedProjects = namedProjects
             pane.workspaceEnvironments = workspaceEnvironments
             pane.webSearchEnabled = webSearchEnabled
             pane.browserUseEnabled = browserUseEnabled; pane.pluginStatus = pluginStatus
@@ -797,7 +802,7 @@ final class ChatModel: ObservableObject {
         if connected, let stateChatID { write(["command": "git_status", "id": stateChatID, "chat": stateChatID]) }
     }
     func newChat() {
-        newChat(in: selected?.workspace ?? recentFolders.first ?? NSHomeDirectory())
+        newChat(in: selected?.workspaceSelection ?? recentFolders.first ?? NSHomeDirectory())
     }
     func newChat(in workspace: String) {
         if let paneOwner { paneOwner.newChat(in: workspace); return }
@@ -872,7 +877,7 @@ final class ChatModel: ObservableObject {
     /// keeps its turn; the runtime creates the new one as the view.
     private func startNextThread() {
         guard let summary = selected, let route = selectedRoute else { return }
-        var command: [String: Any] = ["command": "create", "choice": route.id, "workspace": summary.workspace,
+        var command: [String: Any] = ["command": "create", "choice": route.id, "workspace": summary.workspaceSelection,
                                       "effort": summary.effort, "approvalMode": summary.approvalMode ?? "manual"]
         if let speed = summary.speed, !speed.isEmpty { command["speed"] = speed }
         if let team, team.enabled {
@@ -1013,7 +1018,7 @@ final class ChatModel: ObservableObject {
     func setApprovalMode(_ mode: String, chat: String? = nil, workspace: String? = nil) {
         guard let owner = chat ?? stateChatID else { return }
         withChat(owner) {
-            guard workspace == nil || selected?.workspace == workspace else {
+            guard workspace == nil || selected?.workspaceSelection == workspace else {
                 notice = "The chat's workspace changed. Choose its approval mode again."
                 return
             }
@@ -1024,7 +1029,24 @@ final class ChatModel: ObservableObject {
             }
         }
     }
-    func setFolder(_ path: String) { guard !busy, !branchBusy, selected?.workspace != path else { return }; configure(["workspace": path]) }
+    func setFolder(_ path: String) { guard !busy, !branchBusy, selected?.workspaceSelection != path else { return }; configure(["workspace": path]) }
+    func project(_ id: String?) -> ChatProject? { namedProjects.first { $0.id == id } }
+
+    func createProject(_ name: String, _ folders: [String], finish: @escaping (String?) -> Void) {
+        let owner = selectedID
+        let selection = selected?.workspaceSelection
+        let request = UUID().uuidString
+        let root = rootModel
+        root.projectRequests[request] = { [weak self] project, notice in
+            if let project, let self, self.selectedID == owner, self.selected?.workspaceSelection == selection {
+                self.setFolder(project)
+            }
+            finish(notice)
+        }
+        if !root.write(["command": "create_project", "request": request, "name": name, "folders": folders]) {
+            root.projectRequests.removeValue(forKey: request)?(nil, "Chat is disconnected.")
+        }
+    }
     func environment(for folder: String) -> [String: String]? {
         workspaceEnvironments.filter { row in
             guard let root = row["root"] else { return false }
@@ -1186,6 +1208,9 @@ final class ChatModel: ObservableObject {
     /// in hidden chats. Accepted input has already cleared its pending record.
     func disconnected(_ message: String) {
         connected = false
+        let pendingProjects = projectRequests.values
+        projectRequests.removeAll()
+        for finish in pendingProjects { finish(nil, message) }
         workerFailure = message
         // The remote listener ran inside the worker that just went away.
         remoteStatus = [:]
@@ -1297,7 +1322,11 @@ final class ChatModel: ObservableObject {
                 models = (try? payload([ChatRoute].self, "models")) ?? []; recentFolders = event["folders"] as? [String] ?? []
                 workspaceEnvironments = event["environments"] as? [[String: String]] ?? []
                 workspaceProjects = (event["projects"] as? [String: [String]]) ?? [:]
+                namedProjects = (try? payload([ChatProject].self, "namedProjects")) ?? []
                 contextLimit = selectedRoute?.context; notice = ""
+            case "project_created":
+                guard let request = event["request"] as? String else { return }
+                projectRequests.removeValue(forKey: request)?(event["project"] as? String, event["notice"] as? String)
             case "chats":
                 let previous = Dictionary(uniqueKeysWithValues: chats.map { ($0.id, $0.workspace) })
                 chats = (try? payload([ChatSummary].self, "chats")) ?? []

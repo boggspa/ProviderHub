@@ -93,7 +93,8 @@ struct ChatNewThreadWelcome: View {
     }
 
     private func workspacePicker(_ workspace: String, size: CGFloat) -> some View {
-        ChatFolderList(current: workspace, folders: model.pickerFolders, choose: model.chooseFolder, select: model.setFolder) {
+        ChatFolderList(current: model.selected?.workspaceSelection ?? workspace, folders: model.pickerFolders,
+                       projects: model.namedProjects, createProject: model.createProject, choose: model.chooseFolder, select: model.setFolder) {
             HStack(spacing: 6) {
                 Text(workspace == "providerhub:no-folder" ? "Start from scratch" : workspaceName(workspace))
                     .font(.system(size: size, weight: .semibold))
@@ -112,11 +113,12 @@ struct ChatNewThreadWelcome: View {
         // Plain, so the name keeps its weight and colour, as the header's
         // folder menu does.
         .disabled(!model.connected || model.busy || model.branchBusy)
-        .accessibilityLabel("Working folder: " + workspaceName(workspace))
+        .accessibilityLabel("Workspace: " + workspaceName(workspace))
         .help(chatNewThreadShortPath(workspace) + " — choose the folder tools work in")
     }
 
     private func workspaceName(_ path: String) -> String {
+        if let project = model.project(model.selected?.projectID) { return project.name }
         if path == "providerhub:no-folder" { return "No Folder" }
         let name = (path as NSString).lastPathComponent
         return name.isEmpty ? chatNewThreadShortPath(path) : name

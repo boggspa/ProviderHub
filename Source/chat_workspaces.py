@@ -1,4 +1,5 @@
 """Chat-only workspace history; never writes desktop provider settings."""
+import copy
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import uuid
 
 # A wire choice, never a path to resolve against the process's current directory.
 NO_FOLDER = "providerhub:no-folder"
+PROJECT_PREFIX = "providerhub:project:"
 
 
 def network_mount(path):
@@ -53,6 +55,7 @@ class ChatWorkspaces:
         self.mount_bindings = {}
         self.folders = []
         self.projects = {}
+        self.named_projects = {}
         if self.path.exists():
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or not isinstance(data.get("folders"), list):
@@ -70,6 +73,15 @@ class ChatWorkspaces:
             raw_projects = data.get("projects", {})
             if isinstance(raw_projects, dict):
                 self.projects = self._normalized_projects(raw_projects)
+            for row in data.get("namedProjects", []):
+                if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                        or not re.fullmatch(PROJECT_PREFIX + r"[0-9a-f]{32}", row["id"])
+                        or not isinstance(row.get("name"), str) or not row["name"].strip()
+                        or not isinstance(row.get("folders"), list) or not row["folders"]
+                        or any(not isinstance(folder, str) or not Path(folder).is_absolute() or self.is_scratch(folder)
+                               for folder in row["folders"]) or row["id"] in self.named_projects):
+                    raise ValueError("Saved projects are damaged; the workspace history has been preserved.")
+                self.named_projects[row["id"]] = row
         # Migration retains saved folders even when their volume is unavailable.
         merged = list(dict.fromkeys([*self.folders, *(workspace_identity(item) for item in legacy if not self.is_scratch(item))]))
         if merged != self.folders or not self.path.exists():
@@ -81,6 +93,53 @@ class ChatWorkspaces:
 
     def display_path(self, path):
         return NO_FOLDER if self.is_scratch(path) else path
+
+    def catalogue(self):
+        return copy.deepcopy({"folders": self.folders, "projects": self.projects,
+                              "namedProjects": list(self.named_projects.values()),
+                              "environments": list(self.environments.values())})
+
+    def create_project(self, name, folders):
+        name = name.strip() if isinstance(name, str) else ""
+        if not 0 < len(name) <= 100 or len(name.splitlines()) != 1 or '\0' in name:
+            raise ValueError("Enter a project name of up to 100 characters on one line.")
+        if not isinstance(folders, list) or not 1 <= len(folders) <= 64:
+            raise ValueError("Choose between 1 and 64 source folders.")
+        roots = []
+        for folder in folders:
+            if not isinstance(folder, str) or not Path(folder).is_absolute() or '\0' in folder:
+                raise ValueError("Choose source folders using their full paths.")
+            self.ensure_mounted(folder)
+            root = available_workspace(folder)
+            self.ensure_mounted(root)
+            if self.is_scratch(root):
+                raise ValueError("Choose a folder outside Chat's private scratch space.")
+            if root not in roots:
+                roots.append(root)
+        identifier = PROJECT_PREFIX + uuid.uuid4().hex
+        self.named_projects[identifier] = {"id": identifier, "name": name, "folders": roots}
+        try:
+            self.save()
+        except Exception:
+            del self.named_projects[identifier]
+            raise
+        return identifier
+
+    def project_folders(self, identifier):
+        row = self.named_projects.get(identifier)
+        if row is None:
+            raise ValueError("This project is unavailable. Choose a saved project or another workspace.")
+        return row["folders"][:]
+
+    def resolve_workspace(self, choice):
+        if isinstance(choice, str) and choice.startswith(PROJECT_PREFIX):
+            folders = self.project_folders(choice)
+            for folder in folders:
+                self.ensure_mounted(folder)
+                if available_workspace(folder) != folder:
+                    raise ValueError(f"A source folder has moved: {folder}. Choose its current location in a new project.")
+            return folders[0], choice
+        return choice, None
 
     def scratch(self, chat):
         if not re.fullmatch(r"[0-9a-f]{32}", chat):
@@ -159,8 +218,13 @@ class ChatWorkspaces:
                 projects[primary_id] = attached
         return projects
 
-    def secondaries(self, primary):
+    def secondaries(self, primary, project=None):
         """Secondary roots attached to a workspace, primary identity resolved."""
+        if project is not None:
+            folders = self.project_folders(project)
+            if primary != folders[0]:
+                raise ValueError("The project's primary folder changed. Choose the project again.")
+            return folders[1:]
         return self.projects.get(workspace_identity(primary), [])[:]
 
     def attach(self, primary, secondary):
@@ -212,7 +276,9 @@ class ChatWorkspaces:
         try:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump({"version": 2, "folders": self.folders, "projects": self.projects, "environments": list(self.environments.values()), "mountBindings": self.mount_bindings}, stream)
+                json.dump({"version": 2, "folders": self.folders, "projects": self.projects,
+                           "namedProjects": list(self.named_projects.values()),
+                           "environments": list(self.environments.values()), "mountBindings": self.mount_bindings}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.path)

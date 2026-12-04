@@ -87,7 +87,11 @@ struct ChatTeamMember: Identifiable {
     var id: String; var label: String; var choice: String; var route: String; var account: String
 }
 struct ChatTeamSnapshot { var enabled: Bool; var members: [ChatTeamMember] }
-struct SelectedChat { var workspace: String }
+struct SelectedChat {
+    var workspace: String
+    var projectID: String? = nil
+    var workspaceSelection: String { projectID ?? workspace }
+}
 @MainActor final class ChatModel: ObservableObject {
     @Published var selectedID: String?
     @Published var entries: [Int] = []
@@ -98,11 +102,14 @@ struct SelectedChat { var workspace: String }
     @Published var models: [ChatRoute] = []
     @Published var recentFolders: [String] = []
     var pickerFolders: [String] { recentFolders }
+    var namedProjects: [ChatProject] = []
     var team: ChatTeamSnapshot?
     var selected: SelectedChat? = nil
     var selectedRoute: ChatRoute? { models.first }
     func chooseFolder() {}
     func setFolder(_ path: String) {}
+    func project(_ id: String?) -> ChatProject? { namedProjects.first { $0.id == id } }
+    func createProject(_ name: String, _ folders: [String], finish: @escaping (String?) -> Void) {}
 }
 /// The real store calls the reader, which reads Limit Counter's archive and
 /// the Hub's ledger from disk. The strip is exercised with no history, the

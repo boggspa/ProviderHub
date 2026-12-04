@@ -1,15 +1,25 @@
 import AppKit
 import SwiftUI
 
+struct ChatProject: Decodable, Identifiable {
+    var id: String
+    var name: String
+    var folders: [String]
+    var primary: String { folders.first ?? "" }
+}
+
 struct ChatFolderList<Label: View>: View {
     static var noFolder: String { "providerhub:no-folder" }
     let current: String
     let folders: [String]
+    var projects: [ChatProject] = []
+    var createProject: ((String, [String], @escaping (String?) -> Void) -> Void)?
     let choose: () -> Void
     let select: (String) -> Void
     @ViewBuilder var label: () -> Label
     @State private var open = false
     @State private var query = ""
+    @State private var creatingProject = false
     @FocusState private var searchFocus: Bool
 
     var body: some View {
@@ -25,16 +35,37 @@ struct ChatFolderList<Label: View>: View {
                         .accessibilityLabel("Search folders")
                     Divider()
                     row(Self.noFolder, name: "No Folder", detail: "Start from scratch", icon: "bubble.left")
+                    if createProject != nil {
+                        Button {
+                            open = false
+                            DispatchQueue.main.async { creatingProject = true }
+                        } label: {
+                            SwiftUI.Label("New Project", systemImage: "plus")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8).padding(.vertical, 6)
+                                .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
                     let matches = folders.filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }
-                    if !matches.isEmpty {
+                    let projectMatches = projects.filter { project in
+                        query.isEmpty || project.name.localizedCaseInsensitiveContains(query)
+                            || project.folders.contains { $0.localizedCaseInsensitiveContains(query) }
+                    }
+                    if !matches.isEmpty || !projectMatches.isEmpty {
                         Divider()
                         ScrollView {
                             VStack(alignment: .leading, spacing: 2) {
+                                ForEach(projectMatches) { project in
+                                    row(project.id, name: project.name,
+                                        detail: project.folders.count == 1 ? "Project · 1 folder" : "Project · \(project.folders.count) folders",
+                                        icon: "folder.on.folder")
+                                }
                                 ForEach(matches, id: \.self) { path in
                                     row(path, name: (path as NSString).lastPathComponent, detail: (path as NSString).abbreviatingWithTildeInPath, icon: "folder")
                                 }
                             }
-                        }.frame(height: min(280, CGFloat(matches.count) * 41))
+                        }.frame(height: min(280, CGFloat(matches.count + projectMatches.count) * 41))
                     } else if !query.isEmpty {
                         Text("No matching folders").foregroundStyle(.secondary).padding(.vertical, 6)
                     }
@@ -42,6 +73,9 @@ struct ChatFolderList<Label: View>: View {
                 .padding(12).frame(width: 320)
                 .onAppear { searchFocus = true }
                 .onExitCommand { open = false }
+            }
+            .sheet(isPresented: $creatingProject) {
+                if let createProject { ChatCreateProjectSheet(create: createProject) }
             }
     }
 
@@ -60,6 +94,133 @@ struct ChatFolderList<Label: View>: View {
                 if path == current { Image(systemName: "checkmark").accessibilityLabel("Selected") }
             }.padding(.vertical, 3).contentShape(Rectangle())
         }.buttonStyle(.plain).help(detail)
+    }
+}
+
+private struct ChatCreateProjectSheet: View {
+    let create: (String, [String], @escaping (String?) -> Void) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var nameFocused: Bool
+    @State private var name = ""
+    @State private var folders: [String] = []
+    @State private var saving = false
+    @State private var notice: String?
+
+    private var projectName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var border: Color { .primary.opacity(0.12) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            HStack {
+                Text("Create project").font(.system(size: 22, weight: .semibold))
+                Spacer()
+                Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 22, height: 22) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).disabled(saving).accessibilityLabel("Close")
+            }
+            HStack(spacing: 10) {
+                Image(systemName: "folder").frame(width: 24).accessibilityHidden(true)
+                Divider().frame(height: 24)
+                TextField("Project name", text: $name).textFieldStyle(.plain).focused($nameFocused)
+                    .accessibilityLabel("Project name")
+            }
+            .padding(.horizontal, 12).frame(height: 43)
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(border).allowsHitTesting(false) }
+            HStack {
+                Text("Source folders").fontWeight(.medium)
+                Spacer()
+                if !folders.isEmpty { SwiftUI.Label("This computer", systemImage: "laptopcomputer").foregroundStyle(.secondary) }
+            }
+            sources
+            if let notice { Text(notice).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
+            HStack(spacing: 12) {
+                Spacer()
+                if saving { ProgressView().controlSize(.small).accessibilityLabel("Creating project") }
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+                Button("Create project", action: submit).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(saving || projectName.isEmpty || projectName.count > 100 || folders.isEmpty)
+            }.padding(.top, 14)
+        }
+        .padding(24).frame(width: 540)
+        .interactiveDismissDisabled(saving)
+        .onAppear { nameFocused = true }
+    }
+
+    private var sources: some View {
+        VStack(spacing: 0) {
+            if folders.isEmpty {
+                VStack(spacing: 12) {
+                    Text("Add a folder on this computer").foregroundStyle(.secondary)
+                    Button(action: addFolders) { SwiftUI.Label("Add", systemImage: "folder.badge.plus") }
+                }.frame(maxWidth: .infinity, minHeight: 105)
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(folders, id: \.self) { folder in
+                            sourceRow(folder)
+                            Divider()
+                        }
+                    }
+                }.frame(height: min(246, CGFloat(folders.count) * 41))
+                Button(action: addFolders) {
+                    SwiftUI.Label("Add folder", systemImage: "folder.badge.plus")
+                        .frame(maxWidth: .infinity, alignment: .leading).frame(height: 40)
+                        .padding(.horizontal, 14).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(folders.count >= 64)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(border).allowsHitTesting(false) }
+        .disabled(saving)
+    }
+
+    private func sourceRow(_ folder: String) -> some View {
+        let path = folder as NSString
+        let title = path.lastPathComponent.isEmpty ? folder : path.lastPathComponent
+        return HStack(spacing: 10) {
+            Image(systemName: "folder").foregroundStyle(.secondary)
+            Text(title).lineLimit(1)
+            Spacer(minLength: 8)
+            if folder == folders.first {
+                Text("Primary").font(.callout).foregroundStyle(.secondary)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(.primary.opacity(0.07), in: Capsule())
+                    .help("Relative paths and shell commands start in this folder.")
+            }
+            Button { folders.removeAll { $0 == folder } } label: {
+                Image(systemName: "xmark").font(.system(size: 10)).frame(width: 22, height: 22)
+            }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Remove \(title)")
+        }
+        .padding(.horizontal, 14).frame(height: 40).contentShape(Rectangle()).help(folder)
+        .contextMenu {
+            if folder != folders.first {
+                Button("Make primary") {
+                    folders.removeAll { $0 == folder }
+                    folders.insert(folder, at: 0)
+                }
+            }
+        }
+    }
+
+    private func addFolders() {
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = false
+        picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = true
+        picker.prompt = "Add"
+        guard picker.runModal() == .OK else { return }
+        for url in picker.urls where folders.count < 64 {
+            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if !folders.contains(path) { folders.append(path) }
+        }
+    }
+
+    private func submit() {
+        saving = true
+        notice = nil
+        create(projectName, folders) { error in
+            saving = false
+            if let error { notice = error } else { dismiss() }
+        }
     }
 }
 

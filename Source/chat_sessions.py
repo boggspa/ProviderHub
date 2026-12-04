@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from chat_runtime import ChatService, GatewayClient
+from chat_runtime import ChatService, GatewayClient, workspace_owner
 from chat_processes import ProcessRegistry
 import chat_execution
 import chat_schedule
@@ -29,6 +29,13 @@ MAX_REMOTE_EVENTS = 256
 # Model requests share the gateway's 16-slot admission budget. Waiting for
 # user input or local work does not occupy a provider-request slot.
 HEADER_KEYS = ("id", "title", "updated", "route", "account", "workspace", "effort", "approvalMode", "scope", "status")
+
+
+def chat_header(chat):
+    result = {**{key: chat.get(key) for key in HEADER_KEYS}, **chat_schedule.header(chat)}
+    if chat.get("projectID"):
+        result["projectID"] = chat["projectID"]
+    return result
 
 
 class ResourceGate:
@@ -60,6 +67,15 @@ class SharedWorkspaces(ChatWorkspaces):
 
     def remember(self, *args, **kwargs):
         with self._lock: return super().remember(*args, **kwargs)
+
+    def catalogue(self):
+        with self._lock: return super().catalogue()
+
+    def create_project(self, *args):
+        with self._lock: return super().create_project(*args)
+
+    def project_folders(self, *args):
+        with self._lock: return super().project_folders(*args)
 
     def secondaries(self, *args):
         with self._lock: return super().secondaries(*args)
@@ -133,7 +149,10 @@ class SessionTransport:
 class WorkspaceRunner:
     def __init__(self, host, workspace, cancel_event, roots=()):
         self.host, self.cancel = host, cancel_event
-        attached = host.workspaces.secondaries(workspace)
+        owner = getattr(cancel_event, "owner", None)
+        chat = getattr(owner, "chat", None)
+        self.project = workspace_owner(owner, chat).get("projectID") if chat else None
+        attached = host.workspaces.secondaries(workspace, self.project)
         # The chat's own folders (chat_tasks.folders) arrive in `roots` ahead of
         # its project's attached ones; they do not change while it runs.
         self.folders = tuple(root for root in roots if root not in attached)
@@ -153,8 +172,10 @@ class WorkspaceRunner:
         # Refresh at tool boundaries, including after waiting for approval.
         # A detached folder must not remain authorized in a turn's cached runner.
         self.host.workspaces.ensure_mounted(self.workspace)
+        if self.project:
+            self.host.workspaces.resolve_workspace(self.project)
         if isinstance(self.runner, ChatToolRunner):
-            roots = self.current_roots(self.host.workspaces.secondaries(self.workspace))
+            roots = self.current_roots(self.host.workspaces.secondaries(self.workspace, self.project))
             for root in roots:
                 if Path(root).is_dir(): self.host.workspaces.ensure_mounted(root)
             self.runner.extra_roots = tuple(Path(root).resolve() for root in roots if Path(root).is_dir())
@@ -163,7 +184,7 @@ class WorkspaceRunner:
     def execute(self, name, args):
         self.refresh_roots()
         if name not in {"apply_patch", "run_shell"}: return self.runner.execute(name, args)
-        keys = sorted(self.host.workspace_keys(self.workspace, self.folders))
+        keys = sorted(self.host.workspace_keys(self.workspace, self.folders, project=self.project), key=str)
         with self.host._metadata:
             locks = [self.host._writers.setdefault(key, ResourceGate(1)) for key in keys]
         # Never hold the checkout while waiting for a user's approval. The
@@ -174,7 +195,7 @@ class WorkspaceRunner:
                 lock.take(self.cancel, lambda: self.host.closing)
                 acquired.append(lock)
             if self.cancel.is_set() or self.host.closing: raise InterruptedError("Stopped")
-            if self.host.workspace_busy(self.workspace, branch_only=True):
+            if self.host.workspace_busy(self.workspace, branch_only=True, project=self.project):
                 raise ValueError("Wait for this checkout's branch operation to finish.")
             chat_execution.guard(getattr(self.cancel, "owner", None))
             self.refresh_roots()
@@ -216,8 +237,7 @@ class ChatHost:
         # scheduler knows every due time without loading a transcript. The
         # Tasks board keeps its own projection of the same rows.
         rows = store.headers()
-        self.headers = {row["id"]: {**{key: row.get(key) for key in HEADER_KEYS}, **chat_schedule.header(row)}
-                        for row in rows}
+        self.headers = {row["id"]: chat_header(row) for row in rows}
         self.workspaces = SharedWorkspaces(store.root, (row["workspace"] for row in self.headers.values()))
         self.models = []
         self.preferences = {"webSearch": True}
@@ -409,15 +429,14 @@ class ChatHost:
         return WorkspaceRunner(self, workspace, cancel_event, roots)
 
     def publish_workspaces(self):
-        with self.workspaces._lock:
-            event = {"event": "catalogue", "models": self.models, "folders": self.workspaces.folders[:],
-                     "projects": copy.deepcopy(self.workspaces.projects), "environments": copy.deepcopy(list(self.workspaces.environments.values()))}
+        event = {"event": "catalogue", "models": self.models, **self.workspaces.catalogue()}
         with self._output: self.emit(event)
 
-    def workspace_keys(self, workspace, folders=()):
+    def workspace_keys(self, workspace, folders=(), *, project=None):
         with self.workspaces._lock:
-            roots = [Path(root).resolve() for root in [workspace, *folders, *self.workspaces.secondaries(workspace)]]
+            roots = [Path(root).resolve() for root in [workspace, *folders, *self.workspaces.secondaries(workspace, project)]]
             known = [*self.workspaces.folders, *(root for values in self.workspaces.projects.values() for root in values)]
+            known.extend(folder for row in self.workspaces.named_projects.values() for folder in row["folders"])
         # Nested folders overlap even outside Git. Include their registered
         # identities so a primary and an attached subfolder share writer gates.
         overlapping = [root for root in known if any(Path(root).is_relative_to(candidate) or candidate.is_relative_to(Path(root)) for candidate in roots)]
@@ -444,7 +463,7 @@ class ChatHost:
     def record(self, chat):
         # Headers contain no transcript, image payload, or provider reasoning.
         with self._metadata:
-            self.headers[chat["id"]] = {**{key: chat.get(key) for key in HEADER_KEYS}, **chat_schedule.header(chat)}
+            self.headers[chat["id"]] = chat_header(chat)
         self.board.record(chat)
 
     def publish_summaries(self):
@@ -655,23 +674,24 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                     and not chat_schedule.waiting(service.chat)):
                 self.sessions.pop(identifier, None)
 
-    def workspace_busy(self, workspace, *, excluding=None, branch_only=False):
+    def workspace_busy(self, workspace, *, excluding=None, branch_only=False, project=None):
         candidates = [service for identifier, service in list(self.sessions.items())
                       if identifier != excluding and service.chat and (service._branch_working if branch_only else self.active(service))]
         sides = [side for side in list(self.sides.values()) if side.busy] if not branch_only else []
         if not candidates and not sides:
             with self._metadata:
                 if branch_only or not any(gate.active for gate in self._writers.values()): return False
-        keys = self.workspace_keys(workspace)
+        keys = self.workspace_keys(workspace, project=project)
         # An in-flight mutation may finish after detach. Keep its checkout
         # protected until execution releases the already-acquired writer gate.
         if not branch_only:
             with self._metadata:
                 if any(self._writers.get(key) and self._writers[key].active for key in keys): return True
         for service in candidates:
-            if self.workspace_keys(service.chat["workspace"], chat_tasks.folders(service.chat)) & keys: return True
+            if self.workspace_keys(service.chat["workspace"], chat_tasks.folders(service.chat), project=service.chat.get("projectID")) & keys: return True
         for side in sides:
-            if self.workspace_keys(side.chat["workspace"]) & keys: return True
+            owner = workspace_owner(side, side.chat)
+            if self.workspace_keys(side.chat["workspace"], project=owner.get("projectID")) & keys: return True
         return False
 
     def reject(self, command, error):
@@ -689,6 +709,9 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             return
         command = command if isinstance(command, dict) else {}
         action = command.get("command")
+        if action == "create_project":
+            self.emit({"event": "project_created", "request": command.get("request"), "notice": str(error)})
+            return
         if action in chat_tasks.COMMANDS:
             # The sheet that sent it shows the refusal; nothing changed.
             request = command.get("request")
@@ -920,6 +943,11 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             self.scheduler.wake()
             self.board.wake(kind="catalogue")
             return
+        if action == "create_project":
+            project = self.workspaces.create_project(command.get("name"), command.get("folders"))
+            self.publish_workspaces()
+            self.emit({"event": "project_created", "request": command.get("request"), "project": project})
+            return
         if action in {"register_environment", "forget_environment"}:
             with self.workspaces._lock:
                 if action == "register_environment":
@@ -955,7 +983,9 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             service = self.new_session()
             self._creating = service
             try:
-                workspace = command.get("workspace") or self.headers.get(self.view_id, {}).get("workspace") or (self.workspaces.folders[0] if self.workspaces.folders else str(Path.home()))
+                current = self.headers.get(self.view_id, {})
+                workspace = (command.get("workspace") or current.get("projectID") or current.get("workspace")
+                             or (self.workspaces.folders[0] if self.workspaces.folders else str(Path.home())))
                 # Cmd+Return starts the next thread with the sent thread's setup:
                 # model, reasoning, speed, approval mode and, when on, its Team.
                 service.create(command.get("choice") or self.models[0]["id"], workspace,
@@ -1040,7 +1070,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             if sum(current.busy for current in list(self.sessions.values())) >= self.max_active:
                 raise ValueError(f"{self.max_active} chats are already running. Send this draft after a chat finishes.")
         if action in {"send", "retry", "steer", "team_resume", "team_member_start", "side_send", "open_side"}:
-            if self.workspace_busy(service.chat["workspace"], branch_only=True):
+            if self.workspace_busy(service.chat["workspace"], branch_only=True, project=service.chat.get("projectID")):
                 raise ValueError("Wait for this checkout's branch operation to finish.")
         if action == "branch_action" and self.workspace_busy(service.chat["workspace"], excluding=identifier):
             self.emit({"event": "branch_state", "chat": identifier, "request": command.get("request"), "busy": False,

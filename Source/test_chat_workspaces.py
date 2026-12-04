@@ -1,16 +1,118 @@
 """Workspace history survives chat deletion, restart, aliases and missing disks."""
 from pathlib import Path
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-from chat_runtime import ChatService, ChatStore, needs_approval
+from chat_runtime import ChatService, ChatStore, extra_roots, needs_approval
+from chat_sessions import ChatHost
 from chat_tools import ChatToolRunner
 from chat_workspaces import ChatWorkspaces
-from test_chat_runtime import FakeTransport, model
+from test_chat_runtime import FakeTransport, model, response
+
+
+class NamedProjectTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.primary = self.root / "app"
+        self.secondary = self.root / "other repo"
+        self.docs = self.root / "docs"
+        for folder in (self.primary, self.secondary, self.docs):
+            folder.mkdir()
+        self.store = ChatStore(self.root, lock=False)
+        self.events = []
+        self.host = self.new_host()
+
+    def new_host(self):
+        client = FakeTransport([])
+        host = ChatHost(self.store, client, self.events.append, child_factory=lambda: FakeTransport([]))
+        self.addCleanup(host.shutdown)
+        host.models = client.catalogue()
+        return host
+
+    def create_project(self):
+        self.host.handle({"command": "create_project", "request": "new-project", "name": "  Example  ",
+                          "folders": [str(self.primary), str(self.secondary), str(self.docs)]})
+        result = self.events[-1]
+        self.assertEqual((result["event"], result["request"]), ("project_created", "new-project"))
+        return result["project"]
+
+    def test_selection_persists_and_keeps_scope_separate_from_the_primary_folder(self):
+        self.host.handle({"command": "create", "workspace": str(self.primary), "approvalMode": "yolo"})
+        chat_id = self.host.view_id
+        plain = self.host.session(chat_id)
+        project = self.create_project()
+        self.assertEqual(extra_roots(plain, plain.chat), [])
+        self.host.handle({"command": "configure", "chat": chat_id, "workspace": project})
+        self.assertEqual(self.host.view_id, chat_id)
+        self.assertEqual((plain.chat["workspace"], plain.chat["projectID"], plain.chat["approvalMode"]),
+                         (str(self.primary), project, "manual"))
+        self.assertEqual(extra_roots(plain, plain.chat), [str(self.secondary), str(self.docs)])
+        with self.assertRaisesRegex(ValueError, "workspace changed"):
+            self.host.handle({"command": "configure", "chat": chat_id, "approvalMode": "yolo", "expectedWorkspace": str(self.primary)})
+        self.host.shutdown()
+        restarted = self.new_host()
+        restored = restarted.session(chat_id)
+        self.assertEqual(restored.chat["projectID"], project)
+        self.assertEqual(restarted.workspaces.named_projects[project]["name"], "Example")
+        self.assertEqual(extra_roots(restored, restored.chat), [str(self.secondary), str(self.docs)])
+        restarted.handle({"command": "configure", "chat": chat_id, "workspace": str(self.primary)})
+        self.assertNotIn("projectID", restored.chat)
+        self.assertEqual(extra_roots(restored, restored.chat), [])
+
+    def test_accept_edits_and_approved_git_commits_span_project_repositories(self):
+        from test_chat_agents import call
+
+        for folder in (self.primary, self.secondary):
+            subprocess.run(["git", "init", "-q", "-b", "main", str(folder)], check=True)
+        project = self.create_project()
+        self.host.handle({"command": "create", "workspace": project, "approvalMode": "accept_edits"})
+        chat = self.host.view_id
+        service = self.host.session(chat)
+        patch_text = (f"*** Begin Patch\n*** Add File: primary.txt\n+primary\n"
+                      f"*** Add File: {self.secondary / 'secondary.txt'}\n+secondary\n*** End Patch")
+        commands = []
+        for folder, file in ((self.primary, "primary.txt"), (self.secondary, "secondary.txt")):
+            git = f"git -C {shlex.quote(str(folder))}"
+            commands.extend([f"{git} add -- {file}",
+                             f"{git} -c user.name=ProjectTest -c user.email=project@example.test "
+                             "-c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm Project"])
+        service.transport.client.responses = [response("", patch_text), call("run_shell", {"command": " && ".join(commands)}), response()]
+        self.host.handle({"command": "send", "chat": chat, "text": "Edit and commit both repositories"})
+        deadline = time.monotonic() + 4
+        while service.busy and not service.approval and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIsNotNone(service.approval)
+        self.assertIn("git -C", service.approval["summary"])
+        self.assertEqual((self.primary / "primary.txt").read_text().strip(), "primary")
+        self.assertEqual((self.secondary / "secondary.txt").read_text().strip(), "secondary")
+        self.host.handle({"command": "approve", "chat": chat, "id": service.approval["id"], "allow": True})
+        service.thread.join(4)
+        self.assertFalse(service.busy)
+        for folder in (self.primary, self.secondary):
+            self.assertEqual(subprocess.check_output(["git", "-C", str(folder), "log", "-1", "--format=%s", "main"], text=True).strip(), "Project")
+        self.assertIn(self.host.workspace_key(str(self.secondary)), self.host.workspace_keys(str(self.primary), project=project))
+
+    def test_rejected_source_folder_leaves_no_project(self):
+        command = {"command": "create_project", "request": "bad-project", "name": "Example",
+                   "folders": [str(self.primary), str(self.root / "missing")]}
+        with self.assertRaisesRegex(ValueError, "unavailable") as failure:
+            self.host.handle(command)
+        self.host.reject(command, failure.exception)
+        self.assertEqual(self.events[-1]["request"], "bad-project")
+        self.assertIn("unavailable", self.events[-1]["notice"])
+        self.assertEqual(self.host.workspaces.named_projects, {})
+        with patch.object(self.host.workspaces, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.host.workspaces.create_project("Example", [str(self.primary)])
+        self.assertEqual(self.host.workspaces.named_projects, {})
 
 
 class AttachedFolderTests(unittest.TestCase):

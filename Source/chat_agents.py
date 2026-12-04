@@ -871,6 +871,9 @@ def handle_auxiliary(parent, command):
                         if item.get("kind") == "tool": item.setdefault("workspace", workspace)
                     parent.chat.setdefault("archives", []).append({key: copy.deepcopy(parent.chat[key]) for key in ("route", "account", "scope", "effort", "workspace", "messages")})
                     parent.chat.update(workspace=folder, messages=portable_history(parent.chat["entries"], vision=parent.choice().get("vision") is not False, reason="The user selected a different worktree. Earlier paths and results refer to the previous workspace."))
+                    if folder != workspace and parent.chat.pop("projectID", None):
+                        if parent.chat.get("approvalMode") == "yolo":
+                            parent.chat["approvalMode"] = "manual"
                     from chat_runtime import entry
                     parent.chat["entries"].append(entry("notice", "Workspace changed to " + folder + ". Earlier tool results refer to the previous workspace.", parent.chat["route"]))
                     parent.workspaces.remember(folder); parent.save(); parent.publish_workspaces(); parent.publish()

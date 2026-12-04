@@ -466,18 +466,20 @@ private struct ChatWorkspaceFooter: View {
 
     private var folderMenu: some View {
         let path = model.selected?.workspace ?? ""
-        return ChatFolderList(current: path, folders: model.pickerFolders, choose: model.chooseFolder, select: model.setFolder) {
+        let project = model.project(model.selected?.projectID)
+        return ChatFolderList(current: model.selected?.workspaceSelection ?? path, folders: model.pickerFolders,
+                              projects: model.namedProjects, createProject: model.createProject, choose: model.chooseFolder, select: model.setFolder) {
             HStack(spacing: 4) {
-                Image(systemName: "folder").font(.system(size: 11))
-                Text(path.isEmpty ? "Choose folder" : folderName(path)).font(HubTheme.Typography.detail)
+                Image(systemName: project == nil ? "folder" : "folder.on.folder").font(.system(size: 11))
+                Text(project?.name ?? (path.isEmpty ? "Choose folder" : folderName(path))).font(HubTheme.Typography.detail)
                     .lineLimit(1).truncationMode(.middle)
                 Image(systemName: "chevron.down").font(.system(size: 8))
             }
             .foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
         }
         .frame(maxWidth: 170, alignment: .leading).fixedSize()
-        .disabled(model.busy || model.branchBusy)
-        .accessibilityLabel("Working folder")
+        .disabled(!model.connected || model.busy || model.branchBusy)
+        .accessibilityLabel(project.map { "Project: " + $0.name } ?? "Working folder")
         .help(path == "providerhub:no-folder" ? "No Folder · private scratch space" : shortPath(path) + " — choose a workspace")
     }
 }
@@ -667,7 +669,8 @@ struct ChatWelcome: View {
                     Label(folderName(model.newThreadWorkspace), systemImage: "folder")
                     // With no chat selected this sets the folder the next one starts in.
                     if model.selectedID == nil {
-                        ChatFolderList(current: model.newThreadWorkspace, folders: model.pickerFolders, choose: model.chooseFolder, select: model.setFolder) { Text("Choose Folder…").underline() }
+                        ChatFolderList(current: model.newThreadWorkspace, folders: model.pickerFolders,
+                                       projects: model.namedProjects, createProject: model.createProject, choose: model.chooseFolder, select: model.setFolder) { Text("Choose Folder…").underline() }
                             .disabled(model.busy || model.branchBusy || !model.connected)
                     }
                 }
@@ -891,7 +894,11 @@ private struct ChatComposer: View {
             }
             Button("Cancel", role: .cancel) { yoloWorkspace = nil; yoloChatID = nil }
         } message: {
-            Text("YOLO edits files and runs commands in \(folderName(yoloWorkspace ?? "")) without asking first. This is asked once per folder.")
+            if let project = model.project(yoloWorkspace) {
+                Text("YOLO edits files and runs commands for \(project.name) without asking first. This project includes \(project.folders.count) source folders.")
+            } else {
+                Text("YOLO edits files and runs commands in \(folderName(yoloWorkspace ?? "")) without asking first. This is asked once per folder.")
+            }
         }
     }
 
@@ -1015,7 +1022,7 @@ private struct ChatComposer: View {
     /// YOLO asks once per folder before it is first used there; every other
     /// change, and a repeat choice, applies at once.
     private func chooseApprovalMode(_ mode: String) {
-        if mode == "yolo", let workspace = model.selected?.workspace, !ChatYoloAcknowledgement.contains(workspace) {
+        if mode == "yolo", let workspace = model.selected?.workspaceSelection, !ChatYoloAcknowledgement.contains(workspace) {
             yoloWorkspace = workspace; yoloChatID = model.selectedID; return
         }
         model.setApprovalMode(mode)

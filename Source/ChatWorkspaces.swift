@@ -8,6 +8,15 @@ struct ChatWorkspaceGroup: Identifiable {
     var id: String
     var chats: [ChatSummary]
     var secondaries: [String] = []
+    var project: ChatProject?
+    var name: String {
+        if let project { return project.name }
+        if id == "providerhub:no-folder" { return "No Folder" }
+        if id == NSHomeDirectory() { return "Home" }
+        let basename = (id as NSString).lastPathComponent
+        return basename.isEmpty ? "/" : basename
+    }
+    var primary: String { project?.primary ?? id }
 
     func visibleChats(showingAll: Bool) -> [ChatSummary] {
         showingAll || chats.count <= Self.threadPageSize ? chats : Array(chats.prefix(Self.threadPageSize))
@@ -18,12 +27,13 @@ struct ChatWorkspaceGroup: Identifiable {
     }
 
     static func identity(_ path: String) -> String {
-        if path == "providerhub:no-folder" { return path }
+        if path == "providerhub:no-folder" || path.hasPrefix("providerhub:project:") { return path }
         return URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
             .standardizedFileURL.resolvingSymlinksInPath().path
     }
 
-    static func rail(chats: [ChatSummary], folders: [String], projects: [String: [String]] = [:]) -> ChatRailGroups {
+    static func rail(chats: [ChatSummary], folders: [String], projects: [String: [String]] = [:],
+                     namedProjects: [ChatProject] = []) -> ChatRailGroups {
         var order: [String] = []
         var grouped: [String: [ChatSummary]] = [:]
         var resolvedPaths: [String: String] = [:]
@@ -33,25 +43,30 @@ struct ChatWorkspaceGroup: Identifiable {
             resolvedPaths[path] = key
             return key
         }
-        for path in folders + chats.map(\.workspace) {
+        let named = Dictionary(uniqueKeysWithValues: namedProjects.map { ($0.id, $0) })
+        for path in folders {
             let key = resolved(path)
             if grouped[key] == nil { order.append(key); grouped[key] = [] }
         }
-        for chat in chats { grouped[resolved(chat.workspace), default: []].append(chat) }
+        for project in namedProjects { order.append(project.id); grouped[project.id] = [] }
+        for chat in chats {
+            let key = chat.projectID.flatMap { named[$0]?.id } ?? resolved(chat.workspace)
+            if grouped[key] == nil { order.append(key) }
+            grouped[key, default: []].append(chat)
+        }
         let attached = Dictionary(uniqueKeysWithValues: projects.map { (resolved($0.key), $0.value.map(resolved)) })
         let all = order.map { path -> ChatWorkspaceGroup in
             ChatWorkspaceGroup(id: path, chats: (grouped[path] ?? []).sorted {
                 $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated
-            }, secondaries: attached[path] ?? [])
+            }, secondaries: attached[path] ?? [], project: named[path])
         }
-        // Promotion is purely a function of attachment: any workspace with at
-        // least one connected folder is a project; the last disconnect demotes it.
+        // Legacy attached workspaces still demote when their last folder disconnects.
         let recentFirst = chats.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }
         let scheduled = recentFirst.filter { ($0.scheduledCount ?? 0) > 0 }.sorted {
             ($0.scheduledNext ?? .infinity) < ($1.scheduledNext ?? .infinity)
         }
-        return ChatRailGroups(projects: all.filter { !$0.secondaries.isEmpty },
-                              workspaces: all.filter { $0.secondaries.isEmpty },
+        return ChatRailGroups(projects: all.filter { $0.project != nil || !$0.secondaries.isEmpty },
+                              workspaces: all.filter { $0.project == nil && $0.secondaries.isEmpty },
                               recents: Array(recentFirst.prefix(10)), scheduled: scheduled)
     }
 
@@ -141,8 +156,9 @@ struct ChatWorkspaceRail: View {
     private static let scheduledKey = "chat-rail-scheduled"
 
     var body: some View {
-        let rail = ChatWorkspaceGroup.rail(chats: model.chats, folders: model.recentFolders, projects: model.workspaceProjects)
-        let names = Dictionary(grouping: rail.projects + rail.workspaces) { ($0.id as NSString).lastPathComponent }
+        let rail = ChatWorkspaceGroup.rail(chats: model.chats, folders: model.recentFolders, projects: model.workspaceProjects,
+                                          namedProjects: model.namedProjects)
+        let names = Dictionary(grouping: rail.projects + rail.workspaces, by: \.name)
         VStack(alignment: .leading, spacing: 0) {
             VStack(spacing: 2) {
                 Button { model.newChat() } label: { actionLabel("square.and.pencil", "New chat", hint: "⌘N") }
@@ -187,11 +203,18 @@ struct ChatWorkspaceRail: View {
                     if !rail.projects.isEmpty {
                         sectionHeader("Projects")
                         ForEach(rail.projects) { group in
-                            workspaceHeader(group, duplicate: (names[(group.id as NSString).lastPathComponent]?.count ?? 0) > 1)
+                            workspaceHeader(group, duplicate: (names[group.name]?.count ?? 0) > 1)
                             if expansion.isOpen(group.id) {
                                 let showingAll = expansion.showsAll(group.id)
-                                ForEach(group.secondaries, id: \.self) { folder in
-                                    secondaryRow(folder, primary: group.id)
+                                if let project = group.project {
+                                    ForEach(project.folders, id: \.self) { folder in
+                                        sourceFolderRow(folder, isPrimary: folder == project.primary)
+                                    }
+                                } else {
+                                    ForEach(group.secondaries, id: \.self) { folder in
+                                        sourceFolderRow(folder)
+                                            .contextMenu { Button("Disconnect") { model.detachFolder(from: group.id, folder) } }
+                                    }
                                 }
                                 ForEach(group.visibleChats(showingAll: showingAll)) { chat in
                                     chatRow(chat, place: "project:\(group.id):\(chat.id)")
@@ -217,7 +240,7 @@ struct ChatWorkspaceRail: View {
                     }
                     sectionHeader("Workspaces")
                     ForEach(rail.workspaces) { group in
-                        workspaceHeader(group, duplicate: (names[(group.id as NSString).lastPathComponent]?.count ?? 0) > 1)
+                        workspaceHeader(group, duplicate: (names[group.name]?.count ?? 0) > 1)
                         if expansion.isOpen(group.id) {
                             let showingAll = expansion.showsAll(group.id)
                             ForEach(group.visibleChats(showingAll: showingAll)) { chat in
@@ -246,8 +269,8 @@ struct ChatWorkspaceRail: View {
             guard !Task.isCancelled else { return }
             model.searchTranscripts(searchText)
         }
-        .onChange(of: model.selectedID) { _, _ in
-            if let path = model.selected?.workspace { expansion.openWorkspace(ChatWorkspaceGroup.identity(path)) }
+        .onChange(of: [model.selectedID, model.selected?.workspaceSelection]) { _, _ in
+            if let chat = model.selected { expansion.openWorkspace(chat.projectID ?? ChatWorkspaceGroup.identity(chat.workspace)) }
         }
         .confirmationDialog("Delete “\(pendingDelete?.title ?? "")”?", isPresented: Binding(
             get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }
@@ -311,8 +334,7 @@ struct ChatWorkspaceRail: View {
     }
 
     private func workspaceHeader(_ group: ChatWorkspaceGroup, duplicate: Bool) -> some View {
-        let name = group.id == "providerhub:no-folder" ? "No Folder" : (group.id as NSString).lastPathComponent
-        let label = group.id == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
+        let label = group.name
         let open = expansion.isOpen(group.id)
         return HStack(spacing: 2) {
             Button {
@@ -321,15 +343,15 @@ struct ChatWorkspaceRail: View {
                 HStack(spacing: 8) {
                     Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
                         .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 16, height: 16)
-                    Image(systemName: "folder").font(.system(size: 13, weight: .medium))
+                    Image(systemName: group.project == nil ? "folder" : "folder.on.folder").font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Semantic.secondaryInk).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(label).font(.system(size: 15.6, weight: .semibold)).lineLimit(1)
-                        if duplicate { Text(group.id).font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle) }
+                        if duplicate { Text(group.primary).font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle) }
                     }
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
-            }.buttonStyle(.plain).help(group.id)
+            }.buttonStyle(.plain).help(group.primary)
                 .accessibilityLabel(label).accessibilityValue(open ? "Expanded" : "Collapsed")
             Button { model.newChat(in: group.id) } label: {
                 Image(systemName: "plus").font(.system(size: 11, weight: .medium)).frame(width: 22, height: 22).contentShape(Rectangle())
@@ -340,25 +362,23 @@ struct ChatWorkspaceRail: View {
         .onHover { over in hoveredGroup = over ? group.id : hoveredGroup == group.id ? nil : hoveredGroup }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveredGroup)
         .contextMenu {
-            Button("Attach folder…") { model.attachFolder(to: group.id) }
+            if group.project == nil { Button("Attach folder…") { model.attachFolder(to: group.id) } }
         }
     }
 
-    private func secondaryRow(_ folder: String, primary: String) -> some View {
+    private func sourceFolderRow(_ folder: String, isPrimary: Bool = false) -> some View {
         let name = (folder as NSString).lastPathComponent
         let label = folder == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
         return HStack(spacing: 8) {
             Image(systemName: "folder").font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk).frame(width: 16, height: 16)
             Text(label).font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
             Spacer(minLength: 0)
+            if isPrimary { Text("Primary").font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk) }
         }
         .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 3)
         .contentShape(Rectangle())
         .help(folder)
-        .accessibilityLabel("Attached folder \(label)")
-        .contextMenu {
-            Button("Disconnect") { model.detachFolder(from: primary, folder) }
-        }
+        .accessibilityLabel(isPrimary ? "Primary folder \(label)" : "Attached folder \(label)")
     }
 
     private func chatRow(_ chat: ChatSummary, place: String, showWorkspace: Bool = false) -> some View {
@@ -368,8 +388,7 @@ struct ChatWorkspaceRail: View {
     }
 
     private func showMoreRow(_ group: ChatWorkspaceGroup, place: String) -> some View {
-        let name = group.id == "providerhub:no-folder" ? "No Folder" : (group.id as NSString).lastPathComponent
-        let label = group.id == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name
+        let label = group.name
         return Button {
             expansion.showMore(group.id)
         } label: {
@@ -531,6 +550,7 @@ private struct ChatRailRow: View {
     private func detail(_ route: ChatRoute?) -> String {
         let label = route?.label ?? chat.route
         guard showWorkspace else { return label }
+        if let project = model.project(chat.projectID) { return project.name + " · " + label }
         let resolved = ChatWorkspaceGroup.identity(chat.workspace)
         let name = resolved == "providerhub:no-folder" ? "No Folder" : (resolved as NSString).lastPathComponent
         return (resolved == NSHomeDirectory() ? "Home" : name.isEmpty ? "/" : name) + " · " + label

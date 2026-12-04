@@ -298,6 +298,16 @@ import Combine
         let demoted = ChatWorkspaceGroup.rail(chats: railChats, folders: ["/tmp", "/var/tmp/proj"], projects: [:])
         check(demoted.projects.isEmpty && demoted.workspaces.map(\.id).contains(projID),
               "disconnecting every folder must demote the project")
+        let projectID = "providerhub:project:0123456789abcdef0123456789abcdef"
+        try send(["event":"catalogue", "models":[route], "folders":["/tmp", "/var/tmp/proj"],
+                  "namedProjects":[["id":projectID, "name":"Docs and app", "folders":["/var/tmp/proj", "/tmp/shared"]]]])
+        check(model.project(projectID)?.primary == "/var/tmp/proj", "named project catalogue lost its primary folder")
+        var namedChat = railChat("named", "2026-10-11T12:00:00Z", workspace: "/var/tmp/proj")
+        namedChat.projectID = projectID
+        let namedRail = ChatWorkspaceGroup.rail(chats: railChats + [namedChat], folders: ["/var/tmp/proj"], namedProjects: model.namedProjects)
+        check(namedRail.projects.first?.name == "Docs and app" && namedRail.projects.first?.chats.map(\.id) == ["named"],
+              "named project must have its own rail group and chat")
+        check(namedRail.workspaces.first?.chats.map(\.id) == ["r3", "r1"], "plain primary chats must remain grouped by folder")
         let many = (0..<14).map { n in
             railChat("c\(n)", String(format: "2026-10-%02dT%02d:00:00Z", n + 1, n), workspace: "/tmp")
         }
@@ -1681,7 +1691,7 @@ import Combine
             binary = root / "chat-model-tests"
             compiled = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
                 "-module-cache-path", str(root / "cache"), str(root / "Stubs.swift"),
-                str(Path(__file__).with_name("ChatModel.swift")), str(Path(__file__).with_name("ChatOutboundWriter.swift")), str(Path(__file__).with_name("ChatMentions.swift")), str(Path(__file__).with_name("ChatInspectorModel.swift")), str(Path(__file__).with_name("ChatWorkspaces.swift")), str(Path(__file__).with_name("ChatSharedTime.swift")), str(Path(__file__).with_name("ChatBlackboardModel.swift")), str(Path(__file__).with_name("ChatGitOverview.swift")), str(Path(__file__).with_name("ChatTeamControls.swift")), str(Path(__file__).with_name("ChatNotifications.swift")), str(root / "Cases.swift"),
+                str(Path(__file__).with_name("ChatModel.swift")), str(Path(__file__).with_name("ChatOutboundWriter.swift")), str(Path(__file__).with_name("ChatMentions.swift")), str(Path(__file__).with_name("ChatInspectorModel.swift")), str(Path(__file__).with_name("ChatWorkspaces.swift")), str(Path(__file__).with_name("ChatFolderPicker.swift")), str(Path(__file__).with_name("ChatSharedTime.swift")), str(Path(__file__).with_name("ChatBlackboardModel.swift")), str(Path(__file__).with_name("ChatGitOverview.swift")), str(Path(__file__).with_name("ChatTeamControls.swift")), str(Path(__file__).with_name("ChatNotifications.swift")), str(root / "Cases.swift"),
                 "-framework", "AppKit", "-framework", "SwiftUI", "-framework", "PDFKit", "-o", str(binary)], capture_output=True, text=True, timeout=90)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)

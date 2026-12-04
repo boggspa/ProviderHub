@@ -86,7 +86,7 @@ def blocked(host, service):
         return "Waiting for Chat's model list. Check that the gateway is running."
     if service._steering:
         return "Waiting for the previous update to finish interrupting the turn."
-    if service._branch_working or host.workspace_busy(service.chat["workspace"], branch_only=True):
+    if service._branch_working or host.workspace_busy(service.chat["workspace"], branch_only=True, project=service.chat.get("projectID")):
         return "Waiting for this checkout's branch operation to finish."
     if not service.busy and sum(other.busy for other in list(host.sessions.values())) >= host.max_active:
         return f"Waiting for one of the {host.max_active} running chats to finish."

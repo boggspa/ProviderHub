@@ -400,11 +400,11 @@ def _render_codex_citations(text, content, annotations):
     return "".join(output)
 
 
-def needs_approval(mode, name, arguments, workspace):
+def needs_approval(mode, name, arguments, workspace, project_folders=()):
     """One small permission decision, independent of anything the model says.
 
-Accept Edits only preauthorizes validated patches within the selected Git
-worktree. Shell always asks in that mode, including shell commands that appear
+Accept Edits only preauthorizes validated patches within selected Git
+folders. Shell always asks in that mode, including shell commands that appear
 to edit files: trying to infer a command's effects would be a policy engine.
 """
     if mode == "yolo":
@@ -412,42 +412,43 @@ to edit files: trying to infer a command's effects would be a policy engine.
     if mode != "accept_edits" or name != "apply_patch":
         return True
     folder = Path(workspace).resolve()
+    roots = (folder, *(Path(path).resolve() for path in project_folders))
     try:
-        result = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"],
-                                capture_output=True, text=True, timeout=3)
-        if result.returncode:
-            return True
-        root = Path(result.stdout.strip()).resolve(strict=True)
-        folder.relative_to(root)
-        paths = []
+        checked_roots = set()
         for line in arguments["patch"].splitlines():
             for prefix in ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "):
                 if line.startswith(prefix):
                     target = (folder / line[len(prefix):]).resolve()
-                    relative = target.relative_to(root)
-                    target.relative_to(folder)
-                    if ".git" in relative.parts:
+                    anchor = max((root for root in roots if target.is_relative_to(root)),
+                                 key=lambda root: len(root.parts), default=None)
+                    if anchor is None or ".git" in target.parts:
                         return True
-                    paths.append(target)
-        return not paths
+                    if anchor not in checked_roots:
+                        result = subprocess.run(["git", "-C", str(anchor), "rev-parse", "--show-toplevel"],
+                                                capture_output=True, text=True, timeout=3)
+                        if result.returncode:
+                            return True
+                        anchor.relative_to(Path(result.stdout.strip()).resolve(strict=True))
+                        checked_roots.add(anchor)
+        return not checked_roots
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         return True
 
 
-def extra_roots(service, chat):
-    """A chat's roots beyond its primary: its own folders, then its project's attached ones.
-
-Members, helpers and Side Chats use their owning chat's own folders. A chat
-without `folders` gets exactly `workspaces.secondaries(primary)`, as before.
-"""
-    attached = service.workspaces.secondaries(chat["workspace"])
+def workspace_owner(service, chat):
+    """Members, helpers and Side Chats use the owning chat's workspace scope."""
     owner = service
     for _ in range(8):
         parent = getattr(owner, "team_parent", None) or getattr(owner, "helper_parent", None)
         if parent is None or parent is owner: break
         owner = parent
-    source = owner.chat if owner is not service and isinstance(getattr(owner, "chat", None), dict) else chat
-    if source.get("workspace") != chat["workspace"]: return attached
+    source = getattr(owner, "chat", None)
+    return source if isinstance(source, dict) and source.get("workspace") == chat["workspace"] else chat
+
+
+def extra_roots(service, chat):
+    source = workspace_owner(service, chat)
+    attached = service.workspaces.secondaries(chat["workspace"], source.get("projectID"))
     own = [folder for folder in chat_tasks.folders(source) if folder not in attached]
     return [*own, *attached] if own else attached
 
@@ -1107,7 +1108,8 @@ class ChatService:
 
     def summaries(self):
         keys = ("id", "title", "updated", "route", "account", "workspace", "effort", "approvalMode", "scope")
-        return [{**{key: chat[key] for key in keys}, "workspace": self.workspaces.display_path(chat["workspace"]), **({"speed": chat["speed"]} if chat.get("speed") else {})}
+        return [{**{key: chat[key] for key in keys}, "workspace": self.workspaces.display_path(chat["workspace"]),
+                 **{key: chat[key] for key in ("speed", "projectID") if chat.get(key)}}
                 for chat in self.store.headers()]
 
     def publish(self, *, known_transcript=None):
@@ -1147,9 +1149,7 @@ class ChatService:
         self.publish_workspaces()
 
     def publish_workspaces(self):
-        self.emit({"event": "catalogue", "models": self.models, "folders": self.workspaces.folders[:],
-                   "projects": {primary: attached[:] for primary, attached in self.workspaces.projects.items()},
-                   "environments": list(self.workspaces.environments.values())})
+        self.emit({"event": "catalogue", "models": self.models, **self.workspaces.catalogue()})
 
     def current_workspace(self):
         if self.chat:
@@ -1230,6 +1230,7 @@ class ChatService:
         speed = self.check_speed(choice, speed)
         if approval_mode not in APPROVAL_MODES:
             raise ValueError("Choose Manual, Accept Edits, or YOLO.")
+        workspace, project = self.workspaces.resolve_workspace(workspace)
         folder = (self.workspaces.scratch(chat_id) if workspace == NO_FOLDER or self.workspaces.is_scratch(workspace)
                   else self.workspaces.remember(workspace))
         self.publish_workspaces()
@@ -1237,6 +1238,8 @@ class ChatService:
                      "route": choice["route"], "account": choice["account"], "scope": choice["scope"],
                      "workspace": str(folder), "effort": effort, "approvalMode": approval_mode,
                      "entries": [], "messages": [], "status": "ready"}
+        if project:
+            self.chat["projectID"] = project
         if speed:
             self.chat["speed"] = speed
         self.store.save(self.chat); self.publish()
@@ -1460,12 +1463,19 @@ class ChatService:
             self.chat = selected
             self.publish_workspaces(); self.publish()
         elif action == "configure":
-            if self.chat and command.get("expectedWorkspace", self.chat["workspace"]) not in (self.chat["workspace"], self.workspaces.display_path(self.chat["workspace"])):
-                raise ValueError("This chat's workspace changed. Choose its approval mode again.")
+            if self.chat and "expectedWorkspace" in command:
+                project = self.chat.get("projectID")
+                current = self.chat["workspace"]
+                expected = (project,) if project else (current, self.workspaces.display_path(current))
+                if command["expectedWorkspace"] not in expected:
+                    raise ValueError("This chat's workspace changed. Choose its approval mode again.")
             if chat_team.enabled(self.chat) and ("choice" in command or "effort" in command or "speed" in command):
                 raise ValueError("Choose each member's model and effort in Team.")
             choice = self.choice(command.get("choice") or (self.models[0]["id"] if not self.chat and self.models else None))
-            folder = command.get("workspace", self.current_workspace())
+            if "workspace" in command:
+                folder, project = self.workspaces.resolve_workspace(command["workspace"])
+            else:
+                folder, project = self.current_workspace(), (self.chat or {}).get("projectID")
             if folder == NO_FOLDER and self.chat and self.workspaces.is_scratch(self.chat["workspace"]):
                 folder = self.chat["workspace"]
             if "workspace" in command and folder != NO_FOLDER:
@@ -1477,6 +1487,8 @@ class ChatService:
             speed = self.check_speed(choice, command["speed"]) if "speed" in command else (
                 kept if kept in {option.get("id") for option in choice.get("speeds") or []} else "")
             mode = command.get("approvalMode", self.chat.get("approvalMode", "manual") if self.chat else "manual")
+            if "workspace" in command and project != (self.chat or {}).get("projectID") and mode == "yolo":
+                mode = "manual"
             if mode not in APPROVAL_MODES:
                 raise ValueError("Choose Manual, Accept Edits, or YOLO.")
             settings_only = (("effort" in command or "approvalMode" in command or "speed" in command)
@@ -1493,6 +1505,10 @@ class ChatService:
                 self.chat = previous.copy()
                 self.chat.update(workspace=folder, route=choice["route"], account=choice["account"], scope=choice["scope"],
                                  effort=effort, approvalMode=mode, status="ready")
+                if project:
+                    self.chat["projectID"] = project
+                else:
+                    self.chat.pop("projectID", None)
                 if team and folder != previous["workspace"]:
                     self.chat["team"] = {**team, "members": [{**member, "workspace": folder} for member in team["members"]]}
                 if speed:
@@ -1511,7 +1527,7 @@ class ChatService:
                 # CLI adapters already restart native reasoning when effort changes.
                 self.chat["speed"] = speed
                 self.chat["effort"] = effort; self.chat["approvalMode"] = mode; self.save(); self.publish()
-            elif self.chat and "choice" in command and folder == self.chat["workspace"]:
+            elif self.chat and "choice" in command and folder == self.chat["workspace"] and project == self.chat.get("projectID"):
                 if effort and effort not in choice["efforts"]:
                     raise ValueError("Choose a supported reasoning level.")
                 # Archive the exact provider context, then begin a fresh native
@@ -1536,7 +1552,7 @@ class ChatService:
                 self.add(entry("notice", "Switched to " + choice["label"] + ". " + summary, choice["route"]))
                 self.save(); self.publish()
             else:
-                self.create(choice["id"], folder, effort)
+                self.create(choice["id"], project or folder, effort)
         elif action == "attach_workspace":
             self.workspaces.attach(command.get("workspace") or self.current_workspace(), command["folder"])
             self.publish_workspaces()
@@ -1547,6 +1563,8 @@ class ChatService:
             if not self.chat or command.get("id") != self.chat["id"]:
                 raise ValueError("Select a chat before sending.")
             self.workspaces.ensure_mounted(self.chat["workspace"])
+            if self.chat.get("projectID"):
+                self.workspaces.resolve_workspace(self.chat["projectID"])
             choice = self.choice()
             if chat_team.enabled(self.chat): chat_team.validate_roster(self)
             if action == "send":
@@ -1640,7 +1658,7 @@ class ChatService:
         if isinstance(context, int) and context > 0:
             output = min(output, max(1, context // 4))
         permission = {"manual": "Manual: patches and shell commands need the user's Allow once.",
-                      "accept_edits": "Accept Edits: patches inside the selected Git repository are preauthorized; shell commands and other mutations need Allow once.",
+                      "accept_edits": "Accept Edits: patches inside the workspace's approved Git folders are preauthorized; shell commands and other mutations need Allow once.",
                       "yolo": "YOLO: the user preauthorized the available tools without approval prompts."}[chat.get("approvalMode", "manual")]
         attached = extra_roots(self, chat)
         payload = {"model": chat["route"], "messages": chat["messages"], "system": SYSTEM + "\nWorkspace: " + chat["workspace"] + "\nApproval mode: " + permission,
@@ -1657,6 +1675,9 @@ class ChatService:
                                   ". They share this chat's file tools and approvals. Absolute paths may target "
                                   "them; relative paths stay in the workspace, and shell commands run with the "
                                   "workspace as their working directory.")
+        if workspace_owner(self, chat).get("projectID"):
+            payload["system"] += ("\nThe workspace is the project's primary folder. For Git in another project folder, "
+                                  "use git -C with that folder's absolute path and check its current branch before committing.")
         search_enabled = self.preferences["webSearch"] and choice.get("supportsWebSearch") is True
         if search_enabled:
             # Hosted search is executed by the provider, never by ChatToolRunner.
@@ -1905,6 +1926,8 @@ class ChatService:
             # a project actually has attached folders. A chat's own folders
             # (chat_tasks.folders) join them.
             roots = extra_roots(self, chat)
+            project = workspace_owner(self, chat).get("projectID")
+            project_folders = self.workspaces.secondaries(chat["workspace"], project) if project else ()
             runner = self.runner_type(chat["workspace"], cancel_event=self.cancel, **({"roots": roots} if roots else {}))
             import itertools
             for round_index in itertools.count():
@@ -2057,7 +2080,7 @@ class ChatService:
                                 arguments = description.get("_browser_arguments", arguments)
                             else:
                                 description = runner.describe(name, arguments)
-                            must_ask = description["requires_approval"] and needs_approval(chat.get("approvalMode", "manual"), name, arguments, chat["workspace"])
+                            must_ask = description["requires_approval"] and needs_approval(chat.get("approvalMode", "manual"), name, arguments, chat["workspace"], project_folders)
                             allowed = not must_ask or self.approved(description["summary"], description.get("detail", arguments.get("patch")))
                             chat_team.start_tool(self, results, calls[position:])
                             if self.cancel.is_set(): raise InterruptedError("Stopped")
