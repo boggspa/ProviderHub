@@ -344,9 +344,15 @@ struct ChatUsageStrip: View {
     @State private var hovering = false
     /// Restarted by each manual step, so the figure just chosen keeps its turn.
     @State private var cycleToken = 0
+    /// Which way the last step went: 1 forward (the figure leaves to the
+    /// left and the next sweeps in from the right), -1 back (the reverse).
+    @State private var travel = 1
 
-    /// How long each element shows before the next.
-    static let cycle: TimeInterval = 10
+    /// How long each element shows before the next: three minutes, so a
+    /// figure stays long enough to read rather than flickering past.
+    static let cycle: TimeInterval = 180
+    /// The gentle sweep one figure leaves by and the next arrives on.
+    static let sweep: Animation = .easeInOut(duration: 0.7)
     /// The newest `now` a redraw used, so the header's day boundaries hold
     /// still between redraws within a session.
     @State private var now = Date()
@@ -382,7 +388,7 @@ struct ChatUsageStrip: View {
                         .background(Capsule().fill(Semantic.selection))
                         .lineLimit(1)
                 }
-                ChatUsageFigure(series: series, accents: accents).frame(height: element.figureHeight)
+                sweepingFigure(series, accents: accents, height: element.figureHeight)
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -401,7 +407,7 @@ struct ChatUsageStrip: View {
                     .fixedSize().accessibilityLabel("Usage provider filter")
                     stepButtons
                 }
-                ChatUsageFigure(series: series, accents: accents).frame(height: 38)
+                sweepingFigure(series, accents: accents, height: 38)
             }
         }
         .frame(maxWidth: .infinity)
@@ -412,7 +418,7 @@ struct ChatUsageStrip: View {
                 try? await Task.sleep(for: .seconds(Self.cycle))
                 guard !Task.isCancelled, !hovering else { continue }
                 now = Date()
-                element = ChatUsageElement.after(element)
+                advance(1)
             }
         }
         .accessibilityElement(children: .contain)
@@ -459,11 +465,47 @@ struct ChatUsageStrip: View {
     }
 
     private func stepButton(_ glyph: String, _ label: String, _ direction: Int) -> some View {
-        Button { element = ChatUsageElement.step(element, direction); cycleToken += 1 } label: {
+        Button { advance(direction); cycleToken += 1 } label: {
             Image(systemName: glyph).font(.system(size: 9, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
                 .frame(width: 20, height: 20).contentShape(Rectangle())
         }
         .buttonStyle(.plain).accessibilityLabel(label).help(label)
+    }
+
+    /// Steps `direction` elements along under the sweep. The direction lands
+    /// in its own update first, so the outgoing figure already carries the
+    /// edge it should leave by when the element changes under the animation.
+    private func advance(_ direction: Int) {
+        travel = direction < 0 ? -1 : 1
+        DispatchQueue.main.async {
+            withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : Self.sweep) {
+                element = ChatUsageElement.step(element, direction)
+            }
+        }
+    }
+
+    /// The figure inside a clipped frame of its own, keyed by element, so a
+    /// step sweeps the old figure out past the edge, where it is removed and
+    /// stops drawing, while the next sweeps in from the other side.
+    private func sweepingFigure(_ series: ChatUsageSeries, accents: ChatUsageAccents, height: CGFloat) -> some View {
+        ZStack {
+            ChatUsageFigure(series: series, accents: accents)
+                .id(series.element)
+                .transition(sweepTransition)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .clipped()
+    }
+
+    /// Forward: in from the right, out to the left. Back: the reverse. With
+    /// Reduce Motion the figures cross-fade in place instead.
+    private var sweepTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        let arriving: Edge = travel < 0 ? .leading : .trailing
+        let leaving: Edge = travel < 0 ? .trailing : .leading
+        return .asymmetric(insertion: .move(edge: arriving).combined(with: .opacity),
+                           removal: .move(edge: leaving).combined(with: .opacity))
     }
 
     private func providerChip(_ slice: ChatUsageSlice, accent: Color) -> some View {

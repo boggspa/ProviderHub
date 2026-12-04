@@ -200,6 +200,8 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         check(ChatUsageElement.step(.heatmapYear, -1) == .chartQuarter, "back from the first did not reach the last")
         check(ChatUsageElement.allCases.count == 4, "there are not four usage elements")
         check(Set(ChatUsageElement.allCases.map(\.rawValue)).count == 4, "two elements share a stored name")
+        // Each figure holds for at least three minutes before the sweep.
+        check(ChatUsageStrip.cycle >= 180, "a usage figure moves on before three minutes")
 
         // A compact count for the header.
         check(chatUsageCount(999) == "999" && chatUsageCount(1_500) == "1.5K" && chatUsageCount(2_000_000) == "2.0M" && chatUsageCount(3_000_000_000) == "3.0B",
