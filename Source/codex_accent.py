@@ -854,13 +854,14 @@ _WATCHER = r"""
           if (label && !labels.includes(label)) { labels.push(label); }
         }
         if (!labels.length) {
-          // The compact Desktop picker can wrap the model and effort in a
-          // responsive span or a tooltip. Use the marked model's sibling so
-          // the trigger's icon and accessible label are outside the search.
+          // Compact pickers place effort beside the marked model. The fitted
+          // picker groups the model with optional tier icons first, then puts
+          // its static effort word beside that group.
           const modelAnchor = trigger.querySelector("[data-model-selection-label]");
           if (modelAnchor) {
-            const label = modelAnchor.nextElementSibling;
-            if (modelAnchor.matches(":first-child") && label?.matches("span:last-child")) { labels.push(label); }
+            const modelPart = modelAnchor.closest('[class*="ModelPickerTriggerModelGroup-"]') || modelAnchor;
+            const label = modelPart.nextElementSibling;
+            if (modelPart.matches(":first-child") && label?.matches("span:last-child")) { labels.push(label); }
           } else {
             const content = trigger.querySelector("[data-tooltip-overflow-target]") || trigger;
             const wrapper = content.firstElementChild;

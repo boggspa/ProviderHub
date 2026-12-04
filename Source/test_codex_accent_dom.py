@@ -692,6 +692,31 @@ const cases = {
     assert.equal(await page.locator('#compact-effort').getAttribute('data-provider-hub-ultra'), null);
     assert.equal(await custom(page, 'compact-effort', '--provider-hub-ultra'), '');
   },
+  async fitted_static_effort_sits_beside_the_model_group(page) {
+    // Desktop 26.1123's fitLabel branch passes staticEffort to the picker.
+    const pill = `<button id="fitted" data-composer-navigation-target="reasoning" data-selected-reasoning-effort="xhigh">
+      <span class="sr-only">GPT-6.2 Astra Extra High</span><span data-tooltip-overflow-target><span class="ModelPickerTriggerContent-x">
+        <span class="ModelPickerTriggerLabel-xR9gDc"><span class="ModelPickerTriggerModelGroup-uBOG5R">
+          <svg id="tier" class="ModelPickerTriggerInlineModeIcon-LE39Bb"></svg>
+          <span id="fitted-model" data-model-selection-label="gpt-6-astra"><span>GPT-6.2 Astra</span></span>
+        </span><span id="fitted-effort" class="shrink-0 whitespace-nowrap text-tertiary">Extra High</span></span>
+      </span></span></button>`;
+    await mount(page, `<style>.text-tertiary{color:#999}</style>${pill}`);
+    assert.equal(await colour(page, 'fitted-effort'), colours.parent);
+    assert.equal(await colour(page, 'fitted-model'), 'rgb(221, 221, 221)');
+    assert.equal(await colour(page, 'tier'), 'rgb(221, 221, 221)');
+    await page.locator('#fitted-model').evaluate(el => el.setAttribute('data-model-selection-label', 'mistral/mistral-large-4'));
+    await flush(page);
+    assert.equal(await colour(page, 'fitted-effort'), colours.mistral);
+    await page.locator('#fitted').evaluate(el => {
+      el.setAttribute('data-selected-reasoning-effort', 'ultra');
+      const word = el.querySelector('#fitted-effort');
+      word.classList.replace('text-tertiary', 'text-chart-purple');
+      word.textContent = 'Ultra';
+    });
+    await flush(page);
+    assert.equal(await page.locator('#fitted-effort').getAttribute('data-provider-hub-ultra'), '1');
+  },
   async chatgpt_26_1120_group_header_and_grey_icons_in_the_wrapper(page) {
     // 26.1120 group header: label span > summary span > icon row > wrapper.
     // Icons may keep their own grey class inside the wrapper.
