@@ -13,6 +13,7 @@ public protocol ChatTranscriptItem {
     var kind: String { get }
     var text: String { get }
     var reasoningSummary: String? { get }
+    var hasAttachments: Bool { get }
     var route: String { get }
     var tool: String? { get }
     var summary: String? { get }
@@ -31,6 +32,8 @@ extension ChatTranscriptItem {
     public var time: Double? { nil }
     public var changedFiles: [String] { [] }
     public var reasoningSummary: String? { nil }
+    public var hasAttachments: Bool { false }
+    fileprivate var hasReplyContent: Bool { hasAttachments || !ChatReplySources.isBlank(text) }
     public var isHiddenReaction: Bool { kind == "tool" && tool == "react_to_message" && !isError }
     fileprivate var hasReasoningSummary: Bool { reasoningSummary?.isEmpty == false }
 }
@@ -186,9 +189,9 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
             guard let member = item.memberID, item.kind == "assistant" || item.kind == "tool" else {
                 flush(); output.append(item); continue
             }
-            if item.kind == "assistant", ChatReplySources.isBlank(item.text), !item.hasReasoningSummary, !isLive(item) { continue }
+            if item.kind == "assistant", !item.hasReplyContent, !item.hasReasoningSummary, !isLive(item) { continue }
             let key = member + "\u{1F}" + item.route
-            let reply = item.kind == "assistant" && !ChatReplySources.isBlank(item.text)
+            let reply = item.kind == "assistant" && item.hasReplyContent
             if reply || current[key] == nil {
                 current[key] = groups.count
                 groups.append([])
@@ -246,7 +249,7 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
             if item.kind == "user" { closeTurn() } else { turn.append(item) }
             switch item.kind {
             case "assistant", "tool":
-                if item.kind == "assistant", ChatReplySources.isBlank(item.text), !item.hasReasoningSummary, !isLive(item) { continue }
+                if item.kind == "assistant", !item.hasReplyContent, !item.hasReasoningSummary, !isLive(item) { continue }
                 let key = (item.memberID ?? "") + "\u{1F}" + item.route
                 if key != speaker || grouped.starts.contains(item.id) {
                     flush()

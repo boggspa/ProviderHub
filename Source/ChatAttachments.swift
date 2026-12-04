@@ -10,7 +10,6 @@ struct ChatAttachmentStrip: View {
     var attachments: [ChatAttachment]
     var remove: ((String) -> Void)?
     @State private var thumbnails: [String: NSImage] = [:]
-    @State private var preview: ChatAttachment?
     private typealias Semantic = HubTheme.Semantic
 
     var body: some View {
@@ -19,7 +18,7 @@ struct ChatAttachmentStrip: View {
                 ForEach(attachments) { file in
                     VStack(alignment: .leading, spacing: 4) {
                         Button {
-                            if file.kind == "image" { preview = file }
+                            if file.kind == "image" { ChatImageViewer.shared.show(NSImage(contentsOfFile: file.path), named: file.name) }
                             else { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)]) }
                         } label: {
                             if let image = thumbnails[file.id] { thumbnail(image) } else { chip(file) }
@@ -53,14 +52,6 @@ struct ChatAttachmentStrip: View {
                 images[file.id] = NSImage(cgImage: image, size: .zero)
             }
             thumbnails = images
-        }
-        .popover(item: $preview) { file in
-            VStack(alignment: .leading, spacing: 8) {
-                if let image = NSImage(contentsOfFile: file.path) {
-                    Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 520, maxHeight: 400)
-                }
-                Text(file.name).font(.system(size: 11)).foregroundStyle(.secondary)
-            }.padding(12)
         }
     }
 

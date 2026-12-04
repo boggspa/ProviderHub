@@ -544,10 +544,9 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
         "tool_choice": tool_choice,
     }
     if provider_id == "codex":
-        # Only this outer surface can render the hosted image tool's native
-        # progress/result items. Summarizers and Messages clients stay off.
-        request["native_image_generation"] = (payload.get("_provider_hub_surface") == "responses"
-                                               and (payload.get("tool_choice") or {}).get("type") != "none")
+        surface = payload.get("_provider_hub_surface")
+        can_show_images = surface == "responses" or (surface == "chat" and any(tool["name"] == "attach_image" for tool in tools))
+        request["native_image_generation"] = can_show_images and (payload.get("tool_choice") or {}).get("type") != "none"
     if structured_tools:
         request["host_tool_schema"] = cli_structured_reply.reply_schema(tools, tool_choice)
     if provider_id == "claude":

@@ -112,6 +112,12 @@ files can be attached, at 8 MiB per file and 20 MiB per message. Originals are
 copied into private Chat storage so saved thumbnails do not depend on the
 source staying in place. Removing a draft attachment does not delete its source.
 
+Assistant and Team replies can include images with or without a caption. Ask a
+member to attach a workspace image by name, for example “Attach the mockup in
+`design/home.png` to your reply.” The `attach_image` tool saves a copy with the
+reply. Click a thumbnail on either Mac client to switch between **Fit** and
+**Actual Size**, or tap it on iPhone to zoom the original in Quick Look.
+
 There is no message queue. During a turn, type an update and press Return or
 **Interrupt and send update**. Chat cancels the active request, waits for local
 tool cleanup, records its real result, then starts a fresh request with the

@@ -551,14 +551,35 @@ class MessagesStreamTests(unittest.TestCase):
                 {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}},
                 {"type": "message_stop"}]
 
-    def stream(self, events):
+    def stream(self, events, *, payload=None):
         response = self.wire(events); response.status = 200; response.getheader = lambda key, default="": "text/event-stream"
         class Connection:
             def request(self, *args): pass
             def getresponse(self): return response
             def close(self): pass
         client = GatewayClient(Path("/unused")); client.connect = Connection; client.headers = lambda: {}
-        return client.stream({}, threading.Event(), lambda text: None)
+        return client.stream(payload or {}, threading.Event(), lambda text: None)
+
+    def test_image_results_survive_the_chat_stream_with_separate_byte_limits(self):
+        import base64
+        from test_chat_attachments import PNG
+        import zlib
+        # Insert a valid ancillary PNG chunk so the SSE image frame exceeds the text limit.
+        chunk = b"teSt" + bytes(800_000)
+        raw = PNG[:-12] + (len(chunk) - 4).to_bytes(4, "big") + chunk + zlib.crc32(chunk).to_bytes(4, "big") + PNG[-12:]
+        encoded = base64.b64encode(raw).decode()
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encoded}}
+        events = [
+            {"type": "provider_hub_image_generation", "id": "drawing", "phase": "started"},
+            {"type": "content_block_start", "index": 0, "content_block": image},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "provider_hub_image_generation", "id": "drawing", "phase": "completed",
+             "status": "completed", "result": encoded},
+            {"type": "message_stop"}]
+        reply = self.stream(events, payload={"_provider_hub_surface": "chat"})
+        self.assertEqual(reply["content"], [image, image])
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            self.stream([{"type": "ping", "padding": "x" * 1_000_001}])
 
     def test_native_thinking_signature_and_tool_arguments_preserved(self):
         result = self.stream(self.events())

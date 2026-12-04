@@ -62,6 +62,9 @@ TOOL_DEFINITIONS = [
           "Binary or non-UTF-8 files are refused, naming the offending byte; inspect those with run_shell (file, xxd, od -c, strings, iconv).", {
         "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 1},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000}}, ["path"]),
+    _tool("attach_image", "Show a clickable snapshot of a workspace image beneath your current reply. "
+          "Use once per image. Supply a PNG, JPEG, GIF or WebP path in the workspace or an attached folder.", {
+        "path": {"type": "string"}}, ["path"]),
     _tool("search_files", "Search literal text in UTF-8 workspace files, or set names_only to search for a literal substring of filenames. Excludes symlinks and .git. Bounded scan.", {
         "pattern": {"type": "string"}, "path": {"type": "string"},
         "glob": {"type": "string"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 500},
@@ -189,7 +192,7 @@ class ChatToolRunner:
             os.close(fd)
             raise
 
-    def _read(self, anchor, path):
+    def _read_bytes(self, anchor, path, limit):
         parent = self._parent(anchor, path)
         try:
             fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
@@ -197,12 +200,16 @@ class ChatToolRunner:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Only regular files are supported")
-                data = stream.read(MAX_FILE + 1)
-                if len(data) > MAX_FILE:
-                    raise ValueError(f"File exceeds {MAX_FILE} bytes")
-                return data.decode("utf-8"), stat.S_IMODE(info.st_mode)
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError(f"File exceeds {limit} bytes")
+                return data, stat.S_IMODE(info.st_mode)
         finally:
             os.close(parent)
+
+    def _read(self, anchor, path):
+        raw, mode = self._read_bytes(anchor, path, MAX_FILE)
+        return raw.decode("utf-8"), mode
 
     def _read_text(self, anchor, path):
         """_read for read_file and patches: a decode failure names the byte instead of a traceback."""
@@ -242,7 +249,7 @@ class ChatToolRunner:
                     raise ValueError(f"Invalid {key}")
                 if value < spec["minimum"] or value > spec.get("maximum", 10**9):
                     raise ValueError(f"{key} is out of range")
-        if name in ("read_file", "search_files"):
+        if name in ("read_file", "search_files", "attach_image"):
             self._resolve(args.get("path", "."))
         if name == "apply_patch":
             return self._plan_patch(args["patch"])
@@ -267,6 +274,8 @@ class ChatToolRunner:
                 if line.startswith("*** Move to: "):
                     operations[-1] += f" → Move to: {line[13:]}"
             summary = "Apply patch:\n" + "\n".join(operations)
+        elif name == "attach_image":
+            summary = f"Attach image {args['path']}"
         elif name == "read_file":
             summary = f"Read {args['path']} (line {args.get('offset', 1)}, limit {args.get('limit', 500)})"
         else:
@@ -274,7 +283,7 @@ class ChatToolRunner:
             summary = f"Search {scope}{args.get('path', '.')} for {args['pattern']!r} (glob {args.get('glob', '*')})"
         return {"name": name, "summary": summary, "requires_approval": name in ("apply_patch", "run_shell")}
 
-    def execute(self, name, args):
+    def execute(self, name, args, *, attachment_root=None, remaining_bytes=None):
         start = time.monotonic()
         changed = []
         summary = f"{name} failed" if isinstance(name, str) else "Tool failed"
@@ -282,6 +291,17 @@ class ChatToolRunner:
         try:
             self._cancel()
             summary = self.describe(name, args)["summary"]
+            if name == "attach_image":
+                from chat_attachments import MAX_FILE_BYTES, save_output_image
+                if attachment_root is None:
+                    raise ValueError("No chat is available for image attachments.")
+                anchor, path = self._resolve(args["path"])
+                limit = min(MAX_FILE_BYTES, remaining_bytes) if remaining_bytes is not None else MAX_FILE_BYTES
+                raw, _ = self._read_bytes(anchor, path, limit)
+                file = save_output_image(attachment_root, raw, path.name)
+                return {"content": [{"type": "text", "text": f"Attached {path.name} to your reply."}],
+                        "reply_attachment": file, "is_error": False, "summary": summary, "changed_files": [],
+                        "duration_ms": int((time.monotonic() - start) * 1000)}
             if name == "read_file":
                 content, _ = self._read_text(*self._resolve(args["path"]))
                 lines = content.splitlines(keepends=True)

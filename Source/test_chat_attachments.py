@@ -89,6 +89,54 @@ class AttachmentTests(unittest.TestCase):
             prepare_tool_content([image, {"type": "image", "mimeType": "image/png", "data": "bad"}], self.store)
         self.assertEqual(set((self.store / "attachments").iterdir()), before)
 
+    def test_team_image_only_output_survives_reload_and_remote_download(self):
+        import test_chat_team
+        from test_chat_agents import call
+        from chat_remote import project_entry
+        from chat_remote_files import read_attachment
+
+        fixture = test_chat_team.TeamTests(); fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.root / "mockup.png"
+        source.write_bytes(PNG)
+        generated = fixtures.response("")
+        generated["content"] = [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                "data": base64.b64encode(PNG).decode()}}]
+        service = fixture.service([[call("attach_image", {"path": source.name}), fixtures.response("Finished")], [generated]])
+        members = fixture.configure(service)
+        fixture.send(service); fixture.finish(service)
+        source.rename(source.with_suffix(".moved"))
+
+        chat = fixture.store.load(service.chat["id"])
+        replies = {e["memberID"]: e for e in chat["entries"] if e["kind"] == "assistant" and e.get("attachments")}
+        self.assertEqual(set(replies), {member["id"] for member in members})
+        for member in members:
+            reply = replies[member["id"]]
+            self.assertEqual(reply["text"], "")
+            self.assertTrue(reply["recorded"])
+            file, = reply["attachments"]
+            self.assertEqual(Path(file["path"]).read_bytes(), PNG)
+            wire, = project_entry(reply)["attachments"]
+            self.assertEqual(wire["id"], file["id"])
+            self.assertNotIn("path", wire)
+            self.assertEqual(base64.b64decode(read_attachment(chat, fixture.store.root, file["id"], 0)["data"]), PNG)
+            with self.assertRaisesRegex(ValueError, "not found"):
+                read_attachment({"id": "other", "entries": []}, fixture.store.root, file["id"], 0)
+        self.assertEqual(replies[members[0]["id"]]["attachments"][0]["name"], "mockup.png")
+
+    def test_workspace_image_refuses_text_and_outside_paths(self):
+        from chat_tools import ChatToolRunner
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        runner = ChatToolRunner(str(workspace))
+        (workspace / "fake.png").write_text("plain text")
+        (self.root / "outside.png").write_bytes(PNG)
+        (workspace / "link.png").symlink_to(self.root / "outside.png")
+        for path in ["fake.png", "../outside.png", "link.png", str(self.root / "outside.png")]:
+            result = runner.execute("attach_image", {"path": path}, attachment_root=self.store)
+            self.assertTrue(result["is_error"], path)
+        self.assertFalse((self.store / "attachments").exists())
+
     def test_image_only_turn_is_saved_and_sent_with_pixels(self):
         fixture = fixtures.ChatRuntimeTests(); fixture.setUp()
         try:

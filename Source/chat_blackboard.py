@@ -376,17 +376,22 @@ def discard_files(store_root, chat_id, item):
             pass
 
 
-def attachments(chat, saved=None):
-    """Board files/links plus every file the user attached to a message, newest first."""
-    rows = [{**item, "source": "board"} for item in reversed((saved if saved is not None else board(chat))["attachments"])]
+def iter_attachments(chat, saved=None, *, include_output=False):
+    """Board files/links followed by message attachments, newest first in each group."""
+    for file in reversed((saved if saved is not None else board(chat))["attachments"]):
+        yield {**file, "source": "board"}
+    kinds = {"user", "assistant", "tool"} if include_output else {"user"}
     for item in reversed(chat.get("entries", [])):
-        if item.get("kind") != "user": continue
+        if item.get("kind") not in kinds: continue
         for file in reversed(item.get("attachments") or []):
             if not isinstance(file, dict) or not isinstance(file.get("id"), str) or not isinstance(file.get("path"), str): continue
             kind = "image" if file.get("kind") == "image" else kind_of(file.get("name", ""))
-            rows.append({"id": file["id"], "name": file.get("name", "file"), "kind": kind, "path": file["path"],
-                         "size": file.get("size", 0), "source": "message", "entryID": item["id"]})
-    return rows
+            yield {"id": file["id"], "name": file.get("name", "file"), "kind": kind, "path": file["path"],
+                   "size": file.get("size", 0), "source": "message", "entryID": item["id"]}
+
+
+def attachments(chat, saved=None):
+    return list(iter_attachments(chat, saved))
 
 
 def _owned_attachment(chat, identifier):

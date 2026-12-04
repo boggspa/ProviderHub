@@ -10,6 +10,7 @@ struct RemoteTranscriptItem: ChatTranscriptItem {
     var time: Double? { entry.time }
     var kind: String { entry.role }
     var text: String { entry.text }
+    var hasAttachments: Bool { !entry.attachments.isEmpty }
     var route: String { entry.route }
     var tool: String? { entry.tool.isEmpty ? nil : entry.tool }
     var summary: String? { entry.summary.isEmpty ? nil : entry.summary }
@@ -39,6 +40,7 @@ enum CompanionTranscriptState {
 }
 
 struct CompanionTranscript: View {
+    let model: CompanionModel
     let entries: [RemoteEntry]
     let chat: RemoteChat
     var connected = false
@@ -327,10 +329,13 @@ struct CompanionTranscript: View {
         case "assistant":
             let reply = ChatReplySources.split(entry.text)
             VStack(alignment: .leading, spacing: 8 * scale) {
-                if ChatReplySources.isBlank(reply.body), live.contains(item.id) {
+                if ChatReplySources.isBlank(reply.body), !item.hasAttachments, live.contains(item.id) {
                     ChatSharedShimmerText(text: "Thinking…", active: runIsOpen, accent: brand.accent, base: CompanionTheme.secondary)
                         .font(.system(size: textSize))
-                } else { CompanionMessageText(text: reply.body, size: textSize, streaming: live.contains(item.id)).equatable() }
+                } else if !ChatReplySources.isBlank(reply.body) {
+                    CompanionMessageText(text: reply.body, size: textSize, streaming: live.contains(item.id)).equatable()
+                }
+                attachmentStrip(entry)
                 if !reply.links.isEmpty {
                     HStack { ForEach(reply.links) { link in if let url = URL(string: link.url) { Link(link.title, destination: url).font(.system(size: 11 * scale)) } } }
                 }
@@ -365,6 +370,7 @@ struct CompanionTranscript: View {
             }.buttonStyle(.plain).companionHover()
                 .accessibilityValue(expanded.contains(item.id) ? "Expanded" : "Collapsed")
             if expanded.contains(item.id) {
+                attachmentStrip(item.entry)
                 if item.tool == "todo_write", let todos = ChatTodoChecklist.parse(item.detail ?? "") {
                     ChatSharedTodoChecklist(items: todos, scale: scale, accent: brand.accent, ink: CompanionTheme.ink, secondary: CompanionTheme.secondary)
                         .padding(10).frame(maxWidth: .infinity, alignment: .leading).companionCard(cornerRadius: CompanionTheme.blockRadius, accent: brand.accent)
@@ -412,8 +418,14 @@ struct CompanionTranscript: View {
         if !entry.attachments.isEmpty {
             let files = HStack {
                 ForEach(entry.attachments) { file in
-                    Label(file.name + " · " + ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file), systemImage: file.kind == "image" ? "photo" : "doc")
-                        .font(.system(size: 11 * scale)).padding(8).companionCard(cornerRadius: 8)
+                    if file.kind == "image", model.extendedControlsAvailable {
+                        CompanionFileTile(model: model, file: .object(["id": .string(file.id), "name": .string(file.name),
+                            "kind": .string(file.kind), "size": .number(Double(file.size))]), chat: chat.id)
+                    } else {
+                        Label(file.name + " · " + ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file),
+                              systemImage: file.kind == "image" ? "photo" : "doc")
+                            .font(.system(size: 11 * scale)).padding(8).companionCard(cornerRadius: 8)
+                    }
                 }
             }
             ViewThatFits(in: .horizontal) {

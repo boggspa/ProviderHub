@@ -348,9 +348,11 @@ class CliRoutesTest(unittest.TestCase):
         self.assertNotIn(OPEN_SENTINEL, plan["body"]["system"] or "")
         self.assertNotIn("<host_note>", plan["body"]["messages"][-1]["content"])
 
-    def test_native_images_only_enable_for_codex_responses_and_obey_no_tools(self):
+    def test_native_images_require_an_image_capable_surface_and_obey_no_tools(self):
         base = {"messages": [{"role": "user", "content": "Draw a bird"}]}
         for changes, expected in [({}, False), ({"_provider_hub_surface": "responses"}, True),
+                                  ({"_provider_hub_surface": "chat"}, False),
+                                  ({"_provider_hub_surface": "chat", "tools": [{"name": "attach_image"}]}, True),
                                   ({"_provider_hub_surface": "responses", "tool_choice": {
                                       "type": "none", "disable_parallel_tool_use": True}}, False)]:
             with self.subTest(changes=changes):

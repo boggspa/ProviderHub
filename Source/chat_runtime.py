@@ -30,7 +30,9 @@ from urllib.parse import urlsplit
 from bridge_core import gateway_token, load_settings, private_directory, state_root
 from chat_tools import ChatToolRunner, TOOL_DEFINITIONS
 from chat_peers import NAMES as PEER_TOOLS
-from chat_attachments import prepare_attachments, prepare_tool_content, bound_image_history
+from chat_attachments import (MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, prepare_attachments,
+                              prepare_tool_content, bound_image_history)
+from cli_images import normalize_image
 from chat_history import attachment_content, portable_history
 import chat_blackboard
 import chat_memory
@@ -729,6 +731,21 @@ class GatewayClient:
         connection = self.connect()
         blocks, fragments, usage = {}, {}, {}
         broken = {}
+        output_images = []
+        output_bytes = 0
+        generation_status = None
+
+        def collect_image(block):
+            nonlocal output_bytes
+            image = normalize_image(block)
+            # Each four base64 characters encodes up to three bytes.
+            data = image["source"]["data"]
+            padding = len(data) - len(data.rstrip("="))
+            output_bytes += len(data) // 4 * 3 - padding
+            if len(output_images) >= MAX_FILES or output_bytes > MAX_TOTAL_BYTES:
+                raise ValueError("Reply images exceed attachment limits.")
+            output_images.append(image)
+
         open_blocks = set()
         stopped = False
         reason = None
@@ -800,11 +817,26 @@ class GatewayClient:
                 elif kind == "provider_hub_reasoning_delta" and chat:
                     # Display-only frames have no replay block and use a separate slot.
                     summarize(-1, event.get("text"))
+                elif kind == "provider_hub_image_generation" and chat and event.get("phase") == "completed":
+                    generation_status = event.get("status")
+                    if generation_status == "completed":
+                        result = event.get("result")
+                        if not isinstance(result, str):
+                            raise ValueError("The provider returned an invalid image.")
+                        if not result.startswith("data:"):
+                            media = ("image/jpeg" if result.startswith("/9j/") else "image/webp" if result.startswith("UklGR")
+                                     else "image/gif" if result.startswith("R0lGOD") else "image/png")
+                            result = f"data:{media};base64,{result}"
+                        collect_image({"type": "input_image", "image_url": result})
                 elif kind == "content_block_start":
                     index = event["index"]
                     if index in blocks:
                         raise ModelRequestError("The model stream repeated a content block.", code="invalid_stream", retryable=True)
                     blocks[index] = copy.deepcopy(event["content_block"])
+                    if blocks[index].get("type") == "image":
+                        collect_image(blocks[index])
+                        # Keep the index for stream validation; count pixels against the image budget.
+                        blocks[index] = {"type": "image"}
                     fragments[index] = ""
                     open_blocks.add(index)
                     if blocks[index].get("type") == "text" and blocks[index].get("text"):
@@ -871,7 +903,9 @@ class GatewayClient:
             if broken:
                 index, raw = next(iter(broken.items()))
                 raise broken_tool_error(blocks[index].get("name"), raw, reason)
-            content = [blocks[index] for index in sorted(blocks)]
+            content = [blocks[index] for index in sorted(blocks) if blocks[index].get("type") != "image"] + output_images
+            if generation_status in {"failed", "incomplete"} and not any(b.get("type") in {"text", "image", "tool_use"} for b in content):
+                content.append({"type": "text", "text": "The provider could not finish generating the image."})
             if not content:
                 raise empty_response_error(reason)
             return {"role": "assistant", "content": content, "usage": usage, "stop_reason": reason}
@@ -886,17 +920,23 @@ class GatewayClient:
     def events(response):
         parts = []
         total = 0
-        while line := response.readline(1_000_001):
-            if len(line) > 1_000_000:
+        # An embedded image occupies one base64-encoded SSE frame.
+        limit = ((MAX_FILE_BYTES + 2) // 3) * 4 + 64_000
+        while line := response.readline(limit + 1):
+            if len(line) > limit:
                 raise ValueError("The gateway sent an oversized stream event.")
             text = line.decode("utf-8").rstrip("\r\n")
             if not text:
                 if parts:
-                    yield json.loads("\n".join(parts))
+                    event = json.loads("\n".join(parts))
+                    if total > 1_000_000 and not (event.get("type") == "provider_hub_image_generation" or
+                            event.get("type") == "content_block_start" and event.get("content_block", {}).get("type") == "image"):
+                        raise ValueError("The gateway sent an oversized stream event.")
+                    yield event
                     parts = []; total = 0
             elif text.startswith("data:"):
                 parts.append(text[5:].lstrip(" ")); total += len(text)
-                if total > 1_000_000:
+                if total > limit:
                     raise ValueError("The gateway sent an oversized stream event.")
 
 
@@ -1645,6 +1685,12 @@ class ChatService:
             allowed = self.approval_allowed and not self.cancel.is_set(); self.approval = None
         return allowed
 
+    def attachment_root(self):
+        owner = self
+        while getattr(owner, "team_parent", None) or getattr(owner, "helper_parent", None):
+            owner = getattr(owner, "team_parent", None) or owner.helper_parent
+        return self.store.root / owner.chat["id"]
+
     def request_round(self, payload, current, delta):
         """Retry only a provider round; no history or host action is replayed."""
         attempts = []
@@ -1658,7 +1704,7 @@ class ChatService:
             try:
                 chat_execution.guard(self)
                 message = self.transport.stream(payload, self.cancel, delta)
-                if not any(block.get("type") == "tool_use" or block.get("type") == "text" and block.get("text", "").strip()
+                if not any(block.get("type") in {"tool_use", "image"} or block.get("type") == "text" and block.get("text", "").strip()
                            for block in message["content"]):
                     raise empty_response_error(message.get("stop_reason"))
                 return message
@@ -1747,6 +1793,13 @@ class ChatService:
                     message = self.request_round(chat_team.round_payload(self, choice, round_index), current, delta)
                 content = message["content"]
                 current["text"] = "".join(block.get("text", "") for block in content if block.get("type") == "text")
+                images = [block for block in content if block.get("type") == "image"]
+                if images:
+                    files, _ = prepare_tool_content(images, self.attachment_root(), image_title="Image")
+                    current["attachments"] = files
+                    # Assistant-role history must replay on text-only routes too.
+                    content = [block for block in content if block.get("type") != "image"]
+                    content.append({"type": "text", "text": f"[{len(files)} image(s) saved with this reply.]"})
                 current["recorded"] = True
                 sources = [link for url, link in search_sources(content).items() if url not in current["text"]]
                 if sources:
@@ -1885,6 +1938,17 @@ class ChatService:
                                     result = self.peers.execute(self, name, arguments)
                                 elif self.capabilities and self.capabilities.handles(name):
                                     result = self.capabilities.execute(self, name, arguments)
+                                elif name == "attach_image":
+                                    files = current.get("attachments", [])
+                                    if len(files) >= MAX_FILES:
+                                        raise ValueError("Attach at most eight images per reply.")
+                                    result = runner.execute(name, arguments, attachment_root=self.attachment_root(),
+                                        remaining_bytes=MAX_TOTAL_BYTES - sum(file["size"] for file in files))
+                                    if file := result.pop("reply_attachment", None):
+                                        with self._mutex:
+                                            current.setdefault("attachments", []).append(file)
+                                            chat["_transcriptToken"] = uuid.uuid4().hex
+                                            self.emit({"event": "entry", "chat": chat["id"], "entry": current})
                                 else:
                                     result = runner.execute(name, arguments)
                             else:
@@ -1898,11 +1962,8 @@ class ChatService:
                     tool_attachments = []
                     if self.capabilities and self.capabilities.handles(name):
                         try:
-                            attachment_owner = self
-                            while getattr(attachment_owner, "team_parent", None) or getattr(attachment_owner, "helper_parent", None):
-                                attachment_owner = getattr(attachment_owner, "team_parent", None) or attachment_owner.helper_parent
                             tool_attachments, result["content"] = prepare_tool_content(
-                                result["content"], self.store.root / attachment_owner.chat["id"], vision=choice.get("vision") is not False)
+                                result["content"], self.attachment_root(), vision=choice.get("vision") is not False)
                         except (ValueError, OSError, TypeError) as exc:
                             result = {"content": [{"type": "text", "text": "The tool completed but its output could not be retained: " + str(exc)}],
                                       "is_error": True, "summary": str(name), "changed_files": []}

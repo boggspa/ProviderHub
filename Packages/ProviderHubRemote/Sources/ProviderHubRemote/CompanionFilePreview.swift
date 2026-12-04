@@ -12,31 +12,21 @@ extension CompanionModel {
         let id = file["id"].text
         let key = chat + "/" + id
         if let cached = downloadedFiles[key], FileManager.default.fileExists(atPath: cached.path) { return cached }
-        guard !fileDownloads.contains(key) else { throw RemoteControlFailure.rejected("This file is already downloading") }
         while fileDownloads.count >= 2 { try await Task.sleep(nanoseconds: 100_000_000); try Task.checkCancellation() }
+        guard !fileDownloads.contains(key) else { throw RemoteControlFailure.rejected("This file is already downloading") }
         fileDownloads.insert(key)
         defer { fileDownloads.remove(key) }
-        var offset = 0
-        var revision = ""
-        var bytes = Data()
+        var download = RemoteFileDownload(id: id)
         while true {
             try Task.checkCancellation()
-            var args: [String: RemoteValue] = ["attachment": .string(id), "offset": .number(Double(offset))]
-            if !revision.isEmpty { args["revision"] = .string(revision) }
-            let part = try await performControl("remote_attachment_read", args, chat: chat)
-            guard part["offset"].int == offset, let data = Data(base64Encoded: part["data"].text),
-                  part["size"].int <= 64 * 1024 * 1024, bytes.count + data.count <= 64 * 1024 * 1024,
-                  part["nextOffset"].int == offset + data.count else { throw RemoteControlFailure.rejected("Invalid attachment response") }
-            revision = part["revision"].text
-            bytes.append(data); offset += data.count
-            if part["done"].flag { guard offset == part["size"].int else { throw RemoteControlFailure.rejected("Incomplete download") }; break }
-            guard !data.isEmpty else { throw RemoteControlFailure.rejected("Attachment download stopped") }
+            let part = try await performControl("remote_attachment_read", download.arguments, chat: chat)
+            if try download.append(part) { break }
         }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ProviderHubPreviews").appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = (file["name"].text as NSString).lastPathComponent
         let url = folder.appendingPathComponent(name.isEmpty || name == "." || name == ".." ? "attachment" : name)
-        try bytes.write(to: url, options: .atomic)
+        try download.bytes.write(to: url, options: .atomic)
         downloadedFiles[key] = url
         return url
     }
@@ -44,9 +34,19 @@ extension CompanionModel {
     @MainActor
     func fetchThumbnail(_ file: RemoteValue, chat: String) async throws -> Data {
         let key = chat + "/" + file["id"].text
+        while loadingThumbnails.contains(key) || loadingThumbnails.count >= 2 {
+            if let cached = attachmentThumbnails[key] { return cached }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
         if let cached = attachmentThumbnails[key] { return cached }
+        try Task.checkCancellation()
+        loadingThumbnails.insert(key)
+        defer { loadingThumbnails.remove(key) }
         let result = try await performControl("remote_attachment_thumbnail", ["attachment": file["id"]], chat: chat)
         guard let image = Data(base64Encoded: result["data"].text), image.count <= 100000 else { throw RemoteControlFailure.rejected("Invalid thumbnail") }
+        if attachmentThumbnails.count >= 128, let victim = attachmentThumbnails.keys.first {
+            attachmentThumbnails.removeValue(forKey: victim)
+        }
         attachmentThumbnails[key] = image
         return image
     }
@@ -78,12 +78,12 @@ struct CompanionFileTile: View {
                     if loading { ProgressView().controlSize(.small) }
                 }.frame(width: 108, height: 64).clipShape(RoundedRectangle(cornerRadius: 5))
                 Text(file["name"].text).font(.system(size: 10.5)).lineLimit(1).truncationMode(.middle)
-                Text(file["authorName"].text + " · " + ByteCountFormatter.string(fromByteCount: Int64(file["size"].int), countStyle: .file)).font(.system(size: 9.5)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                Text((file["authorName"].text.isEmpty ? "" : file["authorName"].text + " · ") + ByteCountFormatter.string(fromByteCount: Int64(file["size"].int), countStyle: .file)).font(.system(size: 9.5)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
                 if !notice.isEmpty { Text(notice).font(.caption2).foregroundStyle(CompanionTheme.yolo).lineLimit(2) }
             }.frame(width: 108).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(loading).accessibilityLabel("Preview " + file["name"].text)
-        .task(id: chat + file["id"].text) {
-            if file["kind"].text == "image", file["size"].int <= 8 * 1024 * 1024 {
+        .task(id: chat + file["id"].text + String(model.isConnected)) {
+            if model.isConnected, file["kind"].text == "image", file["size"].int <= 8 * 1024 * 1024 {
                 thumbnail = try? await model.fetchThumbnail(file, chat: chat)
             }
         }
@@ -104,7 +104,10 @@ struct CompanionFileTile: View {
                 #if os(iOS)
                 previewing = true
                 #else
-                if let url { NSWorkspace.shared.open(url) }
+                if let url {
+                    if file["kind"].text == "image" { ChatImageViewer.shared.show(NSImage(contentsOf: url), named: file["name"].text) }
+                    else { NSWorkspace.shared.open(url) }
+                }
                 #endif
             }
         } catch { notice = error.localizedDescription }

@@ -100,6 +100,51 @@ final class TranscriptTests: XCTestCase {
         return text.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? NSColor
     }
 
+    @MainActor func testViewerTogglesBetweenFitAndOneScreenPixelPerImagePixel() throws {
+        _ = NSApplication.shared
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1600, pixelsHigh: 1200,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let original = NSImage(size: NSSize(width: 800, height: 600))
+        original.addRepresentation(bitmap)
+        ChatImageViewer.shared.show(original, named: "Viewer test")
+        let window = try XCTUnwrap(NSApp.windows.first { $0.title == "Viewer test" })
+        defer { window.close() }
+        window.setContentSize(NSSize(width: 400, height: 300))
+        let root = try XCTUnwrap(window.contentView)
+        root.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(root.subviews.compactMap { $0 as? NSScrollView }.first)
+        let zoom = try XCTUnwrap(root.subviews.compactMap { $0 as? NSSegmentedControl }.first)
+        let picture = try XCTUnwrap(scroll.documentView?.subviews.compactMap { $0 as? NSImageView }.first)
+        XCTAssertEqual(picture.frame.size, scroll.contentSize)
+        zoom.selectedSegment = 1
+        XCTAssertTrue(zoom.sendAction(zoom.action, to: zoom.target))
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(picture.frame.width * window.backingScaleFactor, 1600, accuracy: 0.01)
+        XCTAssertEqual(picture.frame.height * window.backingScaleFactor, 1200, accuracy: 0.01)
+    }
+
+    func testImageOnlyReplyDrawsClickableThumbnailAndOpensItsOriginal() throws {
+        let file = ["id": "image1", "name": "Mockup.png", "kind": "image", "size": 68] as [String: Any]
+        let entry = RemoteEntry.decode(["id": "reply", "role": "assistant", "memberID": "designer",
+            "memberName": "Designer", "attachments": [file]], fallback: "missing")
+        let bytes = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jGJ8AAAAASUVORK5CYII="))
+        let key = SegmentKey(id: "reply", kind: .entry, entries: [entry], thumbnails: ["image1": bytes])
+        let text = rendered(key)
+        XCTAssertFalse(text.string.contains("Thinking"))
+        XCTAssertTrue(text.string.contains("Mockup.png"))
+        XCTAssertNotNil(text.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment)
+        let link = try XCTUnwrap(text.attribute(.link, at: 0, effectiveRange: nil) as? String)
+        var snapshot = try XCTUnwrap(model("solo").transcript)
+        snapshot.entries = [entry]
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 700, height: 600))
+        view.show(snapshot)
+        let offset = view.document.offset(ofSegment: try XCTUnwrap(view.document.keys.firstIndex(where: { $0.id == entry.id })))
+        var opened: String?
+        view.onImage = { file, chat in opened = chat + "/" + file.id }
+        XCTAssertTrue(view.textView(view.textView, clickedOnLink: link, at: offset))
+        XCTAssertEqual(opened, snapshot.chat.id + "/image1")
+    }
+
     func testAnErrorIsATriangleBesideWordsInInk() {
         let entry = RemoteEntry(id: "x1", role: "error", text: "Claude (Anthropic API) CLI route failed", summary: "", detail: "",
                                 tool: "", memberName: "", isError: true)

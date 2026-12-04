@@ -165,6 +165,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         pairing.onRetry = { [weak self] in self?.model.wake() }
         pairing.onForget = { [weak self] in self?.forgetMac(nil) }
 
+        center.transcript.onThumbnail = { [weak self] file, chat, completion in
+            self?.model.performControl("remote_attachment_thumbnail", ["attachment": .string(file.id)], chat: chat) { result in
+                let data = (try? result.get()).flatMap { Data(base64Encoded: $0["data"].text) }
+                completion(data.flatMap { $0.count <= 100_000 ? $0 : nil })
+            }
+        }
+        center.transcript.onImage = { [weak self] file, chat in self?.model.openTranscriptImage(file, chat: chat) }
         center.transcript.onLoadOlder = { [weak self] in self?.model.loadOlder() }
         center.transcript.onEscape = { [weak self] in _ = self?.escape() }
         center.approval.onDecide = { [weak self] in self?.model.decide($0) }

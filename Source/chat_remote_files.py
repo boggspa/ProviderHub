@@ -4,6 +4,7 @@ Uploads are opaque chat-bound handles, never phone-supplied Mac paths. A final
 send copies originals through the normal chat attachment pipeline. Temporary
 staging expires, is capped, and is removed after acceptance or host shutdown.
 """
+from contextlib import nullcontext
 import base64
 import hashlib
 import os
@@ -20,12 +21,14 @@ LEASE = 15 * 60
 HANDLE = re.compile(r"[0-9a-f]{32}\Z")
 
 
-def read_attachment(chat, root, identifier, offset, *, expected=None, thumbnail=False):
+def read_attachment(chat, root, identifier, offset, *, expected=None, thumbnail=False, lock=None):
     """Serve a bounded chunk of an original already owned by this chat."""
-    from chat_blackboard import attachments
+    from chat_blackboard import iter_attachments
     if not isinstance(identifier, str) or len(identifier) > 128 or type(offset) is not int or offset < 0:
         raise ValueError("Choose an attachment in this chat")
-    row = next((r for r in attachments(chat) if r.get("id") == identifier), None)
+    # Capture ownership under the chat lock. Decoding a thumbnail may take seconds.
+    with lock if lock is not None else nullcontext():
+        row = next((r for r in iter_attachments(chat, include_output=True) if r.get("id") == identifier), None)
     if not row or not row.get("path") or row.get("url"): raise ValueError("Attachment not found in this chat")
     root = Path(root)
     parent = root / chat["id"] / ("blackboard" if row.get("source") == "board" else "attachments")

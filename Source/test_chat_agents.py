@@ -106,7 +106,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(request["output_config"], {"effort": "high"})
         self.assertNotIn("Parent task", json.dumps(request["messages"]))
         self.assertEqual({t["name"] for t in request["tools"]},
-                         {"read_file", "search_files", "apply_patch", "run_shell", "read_process", "stop_process",
+                         {"read_file", "search_files", "attach_image", "apply_patch", "run_shell", "read_process", "stop_process",
                           "request_user_input", "request_user_input_async", "wait_for_user_input"})
         self.assertEqual(child["workspace"], parent.chat["workspace"])
         self.assertEqual(child["approvalMode"], "manual")

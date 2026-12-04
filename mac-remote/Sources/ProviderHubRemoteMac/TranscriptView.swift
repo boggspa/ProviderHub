@@ -322,6 +322,12 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     let scroll = NSScrollView()
     let textView: TranscriptTextView
     /// Asks the Mac for the page before the first row the remote holds.
+    var onThumbnail: ((RemoteAttachment, String, @escaping (Data?) -> Void) -> Void)?
+    var onImage: ((RemoteAttachment, String) -> Void)?
+    private var thumbnails: [String: Data] = [:]
+    private var attempted = Set<String>()
+    private var loading = Set<String>()
+    private var previewSession = UUID()
     var onLoadOlder: (() -> Void)?
     var onEscape: (() -> Void)? {
         get { textView.onEscape }
@@ -423,6 +429,12 @@ final class TranscriptView: NSView, NSTextViewDelegate {
 
     /// The selected chat as it is now; nil when there is none.
     func show(_ next: TranscriptSnapshot?) {
+        if next?.chat.id != chatID || next?.connected != snapshot?.connected {
+            previewSession = UUID()
+            attempted.removeAll()
+            loading.removeAll()
+            if next?.chat.id != chatID { thumbnails.removeAll() }
+        }
         guard let next else {
             guard chatID != nil || document.storage.length > 0 else { return }
             snapshot = nil; chatID = nil
@@ -462,7 +474,32 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     private func layout(_ fresh: TranscriptOutline? = nil) -> TranscriptLayout {
         guard let snapshot else { return TranscriptLayout() }
         if let fresh { outline = fresh } else { outline = TranscriptBuilder.outline(snapshot) }
-        return TranscriptBuilder.layout(snapshot, outline: outline, expansion: expansion, style: style, page: page)
+        var layout = TranscriptBuilder.layout(snapshot, outline: outline, expansion: expansion, style: style, page: page)
+        var visible = Set<String>()
+        for index in layout.keys.indices {
+            let files = layout.keys[index].visibleImages
+            for file in files {
+                visible.insert(file.id)
+                if let data = thumbnails[file.id] { layout.keys[index].thumbnails[file.id] = data }
+                else if snapshot.connected, snapshot.supportsPreviews, loading.count < 2, !attempted.contains(file.id),
+                        let onThumbnail {
+                    let session = previewSession
+                    attempted.insert(file.id)
+                    loading.insert(file.id)
+                    onThumbnail(file, snapshot.chat.id) { [weak self] data in
+                        DispatchQueue.main.async {
+                            guard let self, self.previewSession == session else { return }
+                            self.loading.remove(file.id)
+                            if let data { self.thumbnails[file.id] = data }
+                            self.refresh(self.outline)
+                        }
+                    }
+                }
+            }
+        }
+        thumbnails = thumbnails.filter { visible.contains($0.key) }
+        attempted.formIntersection(visible.union(loading))
+        return layout
     }
 
     private func rebuild() {
@@ -758,6 +795,12 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         let parts = action.dropFirst(4).split(separator: ":", maxSplits: 1).map(String.init)
         let argument = parts.count > 1 ? parts[1] : ""
         switch parts.first {
+        case "image":
+            if let chatID, let index = document.segment(at: charIndex),
+               let file = document.keys[index].visibleImages.first(where: { $0.id == argument }) {
+                onImage?(file, chatID)
+            }
+            return true
         case "older": askOlder(); return true
         case "fold":
             let open = document.keys.first { $0.id == argument }?.open ?? false

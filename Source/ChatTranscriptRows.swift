@@ -10,7 +10,9 @@ import SwiftUI
 
 private typealias Semantic = HubTheme.Semantic
 
-extension ChatEntry: ChatTranscriptItem {}
+extension ChatEntry: ChatTranscriptItem {
+    var hasAttachments: Bool { attachments?.isEmpty == false }
+}
 
 /// The recorded patch of a local patch row, or nothing for every other tool;
 /// shell output that happens to look like a diff never counts as one.
@@ -315,12 +317,15 @@ struct AssistantRow: View {
         let blank = ChatReplySources.isBlank(reply.body)
         VStack(alignment: .leading, spacing: textStyle.scaled(8)) {
             if let summary = entry.reasoningSummary, !summary.isEmpty {
-                reasoning(summary, thinking: streaming && blank && entry.recorded != true)
-            } else if streaming && blank {
+                reasoning(summary, thinking: streaming && blank && !entry.hasAttachments && entry.recorded != true)
+            } else if streaming && blank && !entry.hasAttachments {
                 ChatShimmerText(text: "Thinking…", active: true, accent: accent).font(textStyle.font)
             }
             if !blank {
                 ChatTranscriptText(text: reply.body, streaming: streaming, message: entry.text)
+            }
+            if let attachments = entry.attachments, !attachments.isEmpty {
+                ChatAttachmentStrip(attachments: attachments)
             }
             if let mentionAccent, let mentions = entry.mentions, !mentions.isEmpty {
                 ChatSelectableText(text: recipients(mentions, accent: mentionAccent), font: textStyle.nsFont,

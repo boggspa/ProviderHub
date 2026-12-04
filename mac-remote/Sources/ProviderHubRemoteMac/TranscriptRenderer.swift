@@ -130,7 +130,7 @@ enum TranscriptRenderer {
             case "user": user(key, fonts, out)
             case "assistant": assistant(key, fonts, out)
             case "tool":
-                toolRow(key.entries[0], brand: key.brand, live: !key.live.isEmpty, open: key.open, gap: key.gap, indent: 0, rail: nil, fonts, out)
+                toolRow(key.entries[0], brand: key.brand, live: !key.live.isEmpty, open: key.open, thumbnails: key.thumbnails, gap: key.gap, indent: 0, rail: nil, fonts, out)
             case "question": question(key, fonts, out)
             default: notice(key, fonts, out)
             }
@@ -212,13 +212,37 @@ enum TranscriptRenderer {
                inline: [.toolTip: help as NSString], whole: whole, to: out)
     }
 
+    private static func images(_ entry: RemoteEntry, thumbnails: [String: Data], gap: CGFloat, indent: CGFloat = 0,
+                               alignment: NSTextAlignment = .left, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
+        for file in entry.attachments where file.kind == "image" {
+            let pen = Pen()
+            if let data = thumbnails[file.id], let image = NSImage(data: data), image.size.width > 0, image.size.height > 0 {
+                let ratio = min(fonts.z(108) / image.size.width, fonts.z(64) / image.size.height)
+                image.size = NSSize(width: image.size.width * ratio, height: image.size.height * ratio)
+                let thumbnail = NSTextAttachment()
+                thumbnail.attachmentCell = NSTextAttachmentCell(imageCell: image)
+                pen.add(NSAttributedString(attachment: thumbnail))
+            } else {
+                pen.add(InlineGlyph.symbol("photo", tint: .secondary, size: fonts.z(14), beside: fonts.small))
+            }
+            pen.add("  " + file.name, fonts.small, Theme.secondaryInk)
+            append(pen, style: paragraphStyle(before: gap, first: indent, head: indent, alignment: alignment),
+                   inline: [.link: "phr:image:" + file.id as NSString, .toolTip: "Preview " + file.name], to: out)
+        }
+    }
+
     private static func user(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
         let entry = key.entries[0]
         let padX = fonts.z(13), padY = fonts.z(8), inset = fonts.z(56)
         var gap = key.gap
-        if !entry.attachments.isEmpty {
+        if !key.visibleImages.isEmpty {
+            images(entry, thumbnails: key.thumbnails, gap: gap, alignment: .right, fonts, out)
+            gap = fonts.z(6)
+        }
+        let files = entry.attachments.filter { $0.kind != "image" }
+        if !files.isEmpty {
             let pen = Pen()
-            for (index, file) in entry.attachments.enumerated() {
+            for (index, file) in files.enumerated() {
                 if index > 0 { pen.add("    ", fonts.small, Theme.secondaryInk) }
                 pen.add(InlineGlyph.symbol("paperclip", tint: .secondary, size: fonts.z(10.5), beside: fonts.small))
                 pen.add(" " + file.name + " · " + Theme.bytes(file.size), fonts.small, Theme.secondaryInk)
@@ -282,15 +306,16 @@ enum TranscriptRenderer {
     private static func assistant(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
         let entry = key.entries[0]
         let reply = ChatReplySources.split(entry.text)
-        if ChatReplySources.isBlank(reply.body) {
+        if ChatReplySources.isBlank(reply.body) && entry.attachments.isEmpty {
             let pen = Pen()
             pen.add("Thinking…", fonts.body, Theme.secondaryInk)
             append(pen, style: paragraphStyle(before: key.gap), to: out)
-        } else {
+        } else if !ChatReplySources.isBlank(reply.body) {
             MarkdownRenderer.render(reply.body, id: key.id, gap: key.gap, lenient: entry.isLive || !key.live.isEmpty,
                                     copied: key.flags.first, fonts: fonts, into: out)
         }
         let rest = out.length
+        images(entry, thumbnails: key.thumbnails, gap: out.length == 0 ? key.gap : fonts.z(6), fonts, out)
         defer { fix(out, from: ChatReplySources.isBlank(reply.body) ? 0 : rest) }
         guard !reply.links.isEmpty else { return }
         let pen = Pen()
@@ -317,7 +342,7 @@ enum TranscriptRenderer {
     /// mono when it is code, any quieter context, the lines a patch changed,
     /// and a triangle when it failed. The disclosure follows the words, shown
     /// while the pointer is on the row or the row is open.
-    private static func toolRow(_ entry: RemoteEntry, brand: Presentation, live: Bool, open: Bool, gap: CGFloat, indent: CGFloat,
+    private static func toolRow(_ entry: RemoteEntry, brand: Presentation, live: Bool, open: Bool, thumbnails: [String: Data], gap: CGFloat, indent: CGFloat,
                                 rail: CGFloat?, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
         let item = TranscriptItem(entry: entry)
         let running = live && entry.detail == "Running…"
@@ -351,7 +376,12 @@ enum TranscriptRenderer {
         let tip = display.command ?? (item.summary ?? item.text).components(separatedBy: "\n").first ?? ""
         append(pen, style: paragraphStyle(before: gap, first: indent, head: indent, tail: -fonts.z(20), mode: .byTruncatingMiddle),
                inline: [.link: "phr:tool:" + entry.id as NSString, .toolTip: String(tip.prefix(400))], whole: whole, to: out)
-        if open { toolDetail(entry, display: display, indent: indent, rail: rail, fonts, out) }
+        if open {
+            images(entry, thumbnails: thumbnails, gap: fonts.z(6), indent: indent, fonts, out)
+            if entry.attachments.isEmpty || !entry.detail.isEmpty || !entry.text.isEmpty || display.command != nil {
+                toolDetail(entry, display: display, indent: indent, rail: rail, fonts, out)
+            }
+        }
     }
 
     /// How many lines of output an opened row shows before it says how many more there are.
@@ -440,7 +470,7 @@ enum TranscriptRenderer {
                inline: [.link: "phr:fold:" + key.id as NSString], whole: [.disclosure: key.open ? 1 : 0], to: out)
         guard key.open else { return }
         for entry in key.entries {
-            toolRow(entry, brand: key.brand, live: key.live.contains(entry.id), open: key.openTools.contains(entry.id),
+            toolRow(entry, brand: key.brand, live: key.live.contains(entry.id), open: key.openTools.contains(entry.id), thumbnails: key.thumbnails,
                     gap: fonts.z(5), indent: fonts.z(20), rail: fonts.z(7), fonts, out)
         }
     }

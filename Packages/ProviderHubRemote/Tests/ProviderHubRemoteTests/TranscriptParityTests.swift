@@ -28,6 +28,31 @@ final class TranscriptParityTests: XCTestCase {
         segments.compactMap { if case .fold(let items) = $0.content { return items.map(\.id) }; return nil }
     }
 
+    func testPreviewDownloadRequiresContiguousChunksOfOneOriginal() throws {
+        var download = RemoteFileDownload(id: "snapshot")
+        let start: [String: RemoteValue] = ["id": .string("snapshot"), "revision": .string("a"), "offset": .number(0),
+            "nextOffset": .number(2), "size": .number(3), "data": .string("AQI="), "done": .bool(false)]
+        XCTAssertFalse(try download.append(.object(start)))
+        XCTAssertEqual(download.arguments["offset"], .number(2))
+        XCTAssertEqual(download.arguments["revision"], .string("a"))
+        var end = start
+        end["offset"] = .number(2); end["nextOffset"] = .number(3)
+        end["data"] = .string("Aw=="); end["done"] = .bool(true)
+        XCTAssertThrowsError(try download.append(.object(start)))
+        XCTAssertThrowsError(try download.append(.object(end.merging(["revision": .string("b")]) { _, new in new })))
+        XCTAssertTrue(try download.append(.object(end)))
+        XCTAssertEqual(download.bytes, Data([1, 2, 3]))
+    }
+
+    func testCompletedImageOnlyReplyKeepsItsMemberSection() {
+        let image = RemoteEntry.decode(["id": "photo", "role": "assistant", "text": "",
+            "memberID": "sol", "memberName": "Sol", "route": "codex/sol",
+            "attachments": [["id": "image-id", "name": "Mockup.png", "kind": "image", "size": 321]]], fallback: "missing")
+        let rows = outline([entry("first", "assistant", text: "One moment"), entry("work"), image], open: false)
+        XCTAssertEqual(rows.filter(\.isSpeaker).map(\.id), ["speaker-first", "speaker-photo"])
+        XCTAssertTrue(rows.contains { $0.id == "photo" })
+    }
+
     func testOldStreamingPlaceholdersDoNotSplitAnActiveMembersToolRun() {
         let reply = entry("reply", "assistant", text: "Restoring the existing controls.")
         let tools = [entry("edit", tool: "apply_patch"), entry("run1"), entry("run2", detail: "Running…")]

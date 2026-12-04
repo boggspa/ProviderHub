@@ -8,6 +8,7 @@ struct TranscriptItem: ChatTranscriptItem {
     var time: Double? { entry.time }
     var kind: String { entry.role }
     var text: String { entry.text }
+    var hasAttachments: Bool { !entry.attachments.isEmpty }
     var route: String { entry.route }
     var tool: String? { entry.tool.isEmpty ? nil : entry.tool }
     var summary: String? { entry.summary.isEmpty ? nil : entry.summary }
@@ -37,6 +38,7 @@ struct TranscriptSnapshot {
     /// The Mac has not sent this chat's entries yet.
     var opening = false
     /// The link to the Mac is up, so an earlier page can be asked for.
+    var supportsPreviews = false
     var connected = true
 }
 
@@ -57,6 +59,7 @@ extension RemoteModel {
         snapshot.activities = liveActivities
         snapshot.workspace = configuration["workspace"].text
         snapshot.teamEnabled = team["enabled"].flag
+        snapshot.supportsPreviews = extendedControlsAvailable
         snapshot.connected = isConnected
         return snapshot
     }
@@ -104,7 +107,14 @@ struct SegmentKey: Equatable {
     var accents: [String] = []
     /// Set only where the column's width changes what is drawn.
     var width: CGFloat = 0
+    var thumbnails: [String: Data] = [:]
     var summary: RemoteValue = .null
+
+    var visibleImages: [RemoteAttachment] {
+        guard kind == .entry || (kind == .fold && open) else { return [] }
+        return entries.filter { $0.role != "tool" || (kind == .entry ? open : openTools.contains($0.id)) }
+            .flatMap(\.attachments).filter { $0.kind == "image" }
+    }
 }
 
 /// The outline of everything the store holds for the chat, and which of its

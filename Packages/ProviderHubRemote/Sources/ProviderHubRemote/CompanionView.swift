@@ -37,6 +37,7 @@ public final class CompanionModel: ObservableObject {
     /// Snapshots received, so a refresh can tell when the one it asked for lands.
     private var snapshots = 0
     var fileDownloads = Set<String>()
+    var loadingThumbnails = Set<String>()
     public weak var link: CompanionLink?
     @Published public var pairingText = ""
     private let connection: CompanionTransport
@@ -346,7 +347,7 @@ public struct CompanionView: View {
                     VStack(spacing: 0) {
                         if let chat = model.selectedChat {
                             if model.store.selectedID == chat.id {
-                                CompanionTranscript(entries: model.store.visibleEntries, chat: chat, connected: model.isConnected,
+                                CompanionTranscript(model: model, entries: model.store.visibleEntries, chat: chat, connected: model.isConnected,
                                     models: model.models, members: model.members, fallbackRoute: String(model.configuration["choice"].text.split(separator: "|").first ?? ""),
                                     hasOlder: model.store.hasOlder && model.extendedControlsAvailable, loadingOlder: model.historyLoading,
                                     loadOlder: { Task { @MainActor in await model.loadOlder() } }, turnSummaries: model.store.turnSummaries,

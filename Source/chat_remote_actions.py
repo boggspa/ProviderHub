@@ -248,8 +248,9 @@ def handle(host, command):
     service = host.session(chat)
     if action in {"remote_attachment_read", "remote_attachment_thumbnail"}:
         from chat_remote_files import read_attachment
-        with service._mutex:
-            return True, read_attachment(service.chat, host.store.root, command.get("attachment"), command.get("offset", 0), expected=command.get("revision"), thumbnail=action == "remote_attachment_thumbnail")
+        return True, read_attachment(service.chat, host.store.root, command.get("attachment"), command.get("offset", 0),
+                                     expected=command.get("revision"), thumbnail=action == "remote_attachment_thumbnail",
+                                     lock=service._mutex)
     if action == "remote_history":
         from chat_remote import project_entry
         before = command.get("before")

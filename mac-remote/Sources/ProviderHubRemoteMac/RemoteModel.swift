@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import ProviderHubRemoteCore
@@ -536,6 +537,26 @@ public final class RemoteModel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             self?.pendingControls.removeValue(forKey: id)?(.failure(RemoteFailure("The Mac did not acknowledge this action. Reconnect and inspect before retrying.")))
         }
+    }
+
+    private var previewRequest: UUID?
+
+    func openTranscriptImage(_ file: RemoteAttachment, chat: String) {
+        let request = UUID()
+        previewRequest = request
+        var download = RemoteFileDownload(id: file.id)
+        func next() {
+            performControl("remote_attachment_read", download.arguments, chat: chat) { [weak self] result in
+                guard let self, self.previewRequest == request, self.selectedChatID == chat else { return }
+                do {
+                    if try download.append(result.get()) {
+                        guard let image = NSImage(data: download.bytes) else { throw CocoaError(.fileReadCorruptFile) }
+                        DispatchQueue.main.async { ChatImageViewer.shared.show(image, named: file.name) }
+                    } else { next() }
+                } catch { self.fail(error.localizedDescription) }
+            }
+        }
+        next()
     }
 
     public func refreshInspector(_ tab: RemoteInspectorTab) {

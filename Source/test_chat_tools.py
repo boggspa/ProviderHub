@@ -27,7 +27,7 @@ class ChatToolsTests(unittest.TestCase):
 
     def test_contract_and_strict_arguments(self):
         self.assertEqual({t["name"] for t in TOOL_DEFINITIONS},
-                         {"read_file", "search_files", "apply_patch", "run_shell", "read_process", "stop_process"})
+                         {"read_file", "search_files", "attach_image", "apply_patch", "run_shell", "read_process", "stop_process"})
         for name, args in [("unknown", {}), ("read_file", {"path": "a", "offset": True}),
                            ("run_shell", {"command": "echo hi", "extra": 1}),
                            ("run_shell", {"command": "echo hi", "timeout": float("nan")}),
