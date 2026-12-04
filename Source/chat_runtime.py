@@ -1076,7 +1076,7 @@ class ChatService:
     def current_workspace(self):
         if self.chat:
             return self.chat["workspace"]
-        return self.workspaces.folders[0] if self.workspaces.folders else NO_FOLDER
+        return self.workspaces.folders[0] if self.workspaces.folders else str(Path.home())
 
     def recover_chat(self, chat):
         """Settle a saved chat when opened, before any new work can run."""

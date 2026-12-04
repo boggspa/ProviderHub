@@ -38,7 +38,7 @@ extension ChatModel {
     var isNewThread: Bool { selectedID != nil && newThreadStage == .fresh }
 
     /// The repository the next prompt works in, as the welcome names it.
-    var newThreadWorkspace: String { selected?.workspace ?? recentFolders.first ?? "providerhub:no-folder" }
+    var newThreadWorkspace: String { selected?.workspace ?? recentFolders.first ?? NSHomeDirectory() }
 }
 
 /// The welcome above a fresh composer: the working repository's name, which

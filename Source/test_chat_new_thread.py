@@ -169,7 +169,7 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         model.busy = false; model.selectedID = nil
         check(!model.isNewThread, "no chat open read as a new thread")
         model.selectedID = "chat"; model.recentFolders = []
-        check(model.newThreadWorkspace == "providerhub:no-folder", "a fresh chat without a workspace should start from scratch")
+        check(model.newThreadWorkspace == NSHomeDirectory(), "without a folder the home directory was not used")
 
         // The greeting follows the calendar's local time, including the overnight shift.
         var calendar = Calendar(identifier: .gregorian)

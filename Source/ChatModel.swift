@@ -783,7 +783,7 @@ final class ChatModel: ObservableObject {
         if connected, let stateChatID { write(["command": "git_status", "id": stateChatID, "chat": stateChatID]) }
     }
     func newChat() {
-        newChat(in: selected?.workspace ?? recentFolders.first ?? "providerhub:no-folder")
+        newChat(in: selected?.workspace ?? recentFolders.first ?? NSHomeDirectory())
     }
     func newChat(in workspace: String) {
         if let paneOwner { paneOwner.newChat(in: workspace); return }

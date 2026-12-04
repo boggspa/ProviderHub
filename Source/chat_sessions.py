@@ -21,7 +21,7 @@ import chat_schedule
 import chat_tasks
 from chat_team import live_editable as live_team_edit
 from chat_tools import ChatToolRunner
-from chat_workspaces import NO_FOLDER, ChatWorkspaces
+from chat_workspaces import ChatWorkspaces
 
 MAX_ACTIVE_CHATS = 16
 MAX_ACTIVE_REQUESTS = 16
@@ -955,7 +955,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             service = self.new_session()
             self._creating = service
             try:
-                workspace = command.get("workspace") or self.headers.get(self.view_id, {}).get("workspace") or (self.workspaces.folders[0] if self.workspaces.folders else NO_FOLDER)
+                workspace = command.get("workspace") or self.headers.get(self.view_id, {}).get("workspace") or (self.workspaces.folders[0] if self.workspaces.folders else str(Path.home()))
                 # Cmd+Return starts the next thread with the sent thread's setup:
                 # model, reasoning, speed, approval mode and, when on, its Team.
                 service.create(command.get("choice") or self.models[0]["id"], workspace,

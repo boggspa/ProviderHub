@@ -33,6 +33,16 @@ class EnvironmentTests(unittest.TestCase):
     def remote(self, action, chat, **arguments):
         return self.host.handle(command({"action": action, "chat": chat, "arguments": arguments}, "fixture"))
 
+    def test_scratch_is_an_explicit_choice_and_does_not_change_default_workspace(self):
+        from chat_runtime import ChatService
+        empty = ChatStore(self.root / "empty", lock=False)
+        service = ChatService(empty, FakeTransport([]), lambda event: None)
+        self.assertEqual(service.current_workspace(), str(Path.home()))
+        service.models = self.host.models
+        service.create(self.choice, NO_FOLDER)
+        self.assertNotEqual(service.current_workspace(), str(Path.home()))
+        self.assertTrue(service.workspaces.is_scratch(service.current_workspace()))
+
     def test_private_scratch_survives_restart_and_never_enters_recents(self):
         self.host.handle({"command": "configure", "chat": self.desktop, "workspace": NO_FOLDER})
         service = self.host.session(self.desktop)
