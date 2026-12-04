@@ -436,7 +436,7 @@ final class ChatModel: ObservableObject {
     var onSurfaceChange: (() -> Void)?
     private weak var bridge: BridgeModel?
     private var process: Process?
-    private var input: Pipe?
+    private var input: ChatOutboundWriter?
     private var output: Pipe?
     private var framer = ChatLineFramer()
     /// The worker line being consumed, for `payload`.
@@ -638,13 +638,18 @@ final class ChatModel: ObservableObject {
         do {
             do { try await bridge.startGateway() }
             catch { notice = "Saved chats remain available. " + error.localizedDescription }
-            if let previous = process, previous.isRunning {
-                if !retryingFailure { refresh(); return }
+            if let previous = process {
+                if previous.isRunning, !retryingFailure, input?.accepting == true { refresh(); return }
                 startupTimeout?.cancel(); startupTimeout = nil
                 process = nil
-                try? input?.fileHandleForWriting.close(); input = nil
+                input?.cancel(); input = nil
                 output?.fileHandleForReading.readabilityHandler = nil; output = nil
-                previous.terminate()
+                if previous.isRunning { previous.terminate() }
+                // A retry can overtake the old termination callback, including
+                // when shutdown was draining a blocked pipe. Settle that
+                // attachment's unacknowledged drafts before starting another.
+                disconnected("Reconnecting to Chat.")
+                clearConnectionFailure()
             }
             connected = false
             let child = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
@@ -674,7 +679,7 @@ final class ChatModel: ObservableObject {
                     guard let owner = self else { return }
                     guard owner.process === child else { return }
                     owner.startupTimeout?.cancel(); owner.startupTimeout = nil
-                    owner.process = nil; owner.input = nil
+                    owner.process = nil; owner.input?.cancel(); owner.input = nil
                     owner.output?.fileHandleForReading.readabilityHandler = nil; owner.output = nil
                     let detail = diagnostics.text
                     let reason = owner.workerFailure.isEmpty
@@ -686,20 +691,30 @@ final class ChatModel: ObservableObject {
             // A listener lives in the worker that opened it; a replacement
             // starts without one, even if the old one's exit is still queued.
             remoteStatus = [:]
-            framer = ChatLineFramer(); input = stdin; output = stdout; process = child
+            framer = ChatLineFramer(); output = stdout; process = child
+            input = try ChatOutboundWriter(handle: stdin.fileHandleForWriting) { [weak self, weak child] in
+                // Apply already framed acknowledgements before restoring any
+                // remaining drafts. A previous connection cannot fail this one.
+                reader.finish { [weak self, weak child] in
+                    guard let self, let child, self.process === child else { return }
+                    self.input?.cancel(); self.input = nil
+                    self.connectionFailed("Chat disconnected while sending. Your saved transcript is kept. Retry the connection.")
+                    if child.isRunning { child.terminate() }
+                }
+            }
             try child.run()
             startupTimeout?.cancel()
             let deadline = startupTimeoutSeconds
             startupTimeout = Task { @MainActor [weak self] in
                 do { try await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000)) } catch { return }
                 guard let self, self.process === child, !self.connected else { return }
-                self.process = nil; self.input = nil
+                self.process = nil; self.input?.cancel(); self.input = nil
                 self.output?.fileHandleForReading.readabilityHandler = nil; self.output = nil
                 if child.isRunning { child.terminate() }
                 self.connectionFailed("Chat worker did not become ready within \(deadline.formatted()) seconds. Saved chats are kept. Retry the connection.")
             }
         } catch {
-            process = nil; input = nil
+            process = nil; input?.cancel(); input = nil
             output?.fileHandleForReading.readabilityHandler = nil; output = nil
             connectionFailed("Could not start Chat: " + error.localizedDescription)
         }
@@ -721,8 +736,7 @@ final class ChatModel: ObservableObject {
 
     func shutdown() {
         write(["command": "shutdown"])
-        try? input?.fileHandleForWriting.close()
-        input = nil
+        input?.finish()
     }
     func refresh() { write(["command": "refresh"]) }
     func refreshPlugins() { write(["command": "plugins"]) }
@@ -1194,9 +1208,7 @@ final class ChatModel: ObservableObject {
     }
     @discardableResult private func write(_ message: [String: Any]) -> Bool {
         if let commandSink { return commandSink(message) }
-        guard let input, let data = try? JSONSerialization.data(withJSONObject: message) else { return false }
-        do { try input.fileHandleForWriting.write(contentsOf: data + Data([10])); return true }
-        catch { disconnected("Chat disconnected. Your saved transcript is kept."); return false }
+        return input?.submit(message) ?? false
     }
     private func decode<T: Decodable>(_ type: T.Type, _ raw: Any?) -> T? {
         guard let raw, JSONSerialization.isValidJSONObject(raw), let data = try? JSONSerialization.data(withJSONObject: raw) else { return nil }

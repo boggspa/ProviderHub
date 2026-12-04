@@ -137,6 +137,100 @@ import Combine
         try await awaitConnection { startup.connected }
         precondition(startup.connectionError.isEmpty, "retry must replace a failed worker that has not exited yet")
         startup.shutdown()
+        // A slow pipe must not prevent this main-actor task from releasing
+        // the reader. The worker opens its own gate only to fail the old,
+        // blocking implementation without hanging the test indefinitely.
+        let gate = workerFolder.appendingPathComponent("read-now")
+        let outputLog = workerFolder.appendingPathComponent("received.json")
+        try #"""
+        import json, os, pathlib, sys, time
+        root = pathlib.Path(__file__).parent
+        print(json.dumps({"event":"ready"}), flush=True)
+        deadline = time.monotonic() + 5
+        while not (root/"read-now").exists() and time.monotonic() < deadline: time.sleep(.01)
+        starved = not (root/"read-now").exists()
+        commands = []
+        for line in sys.stdin:
+            cmd = json.loads(line)
+            kind = cmd["command"]
+            if kind == "send":
+                assert cmd["text"] == "payload ↗\n" * 180000
+                commands.append("send")
+            elif commands: commands.append(kind)
+            if kind == "shutdown": break
+        (root/"received.tmp").write_text(json.dumps({"starved":starved, "commands":commands}))
+        os.replace(root/"received.tmp", root/"received.json")
+        """#.write(to: worker, atomically: true, encoding: .utf8)
+        let slow = ChatModel(bridge: bridge)
+        func prepareDraft(_ target: ChatModel) throws {
+            let route: [String: Any] = ["id": "test/a|account", "route": "test/a", "provider": "test", "label": "Test",
+                                        "account": "account", "accountLabel": "Test", "scope": "fixture", "efforts": [], "supportsTools": true]
+            target.models = [try decoder.decode(ChatRoute.self, from: JSONSerialization.data(withJSONObject: route))]
+            target.chats = [ChatSummary(id: "outbound", title: "Outbound", updated: "", route: "test/a", account: "account",
+                                        workspace: workerFolder.path, effort: "")]
+            target.selectedID = "outbound"
+            target.draft = String(repeating: "payload ↗\n", count: 180_000)
+        }
+        await slow.start(); try await awaitConnection { slow.connected }
+        try prepareDraft(slow)
+        slow.send(); slow.refresh(); slow.shutdown()
+        try Data().write(to: gate)
+        try await awaitConnection { FileManager.default.fileExists(atPath: outputLog.path) }
+        let received = try JSONSerialization.jsonObject(with: Data(contentsOf: outputLog)) as! [String: Any]
+        precondition(received["starved"] as? Bool == false, "the UI actor was blocked by a full worker pipe")
+        precondition(received["commands"] as? [String] == ["send", "refresh", "shutdown"], "JSON frames must drain in submission order before EOF")
+
+        // Closing the worker's read end while the process still lives must
+        // restore the unacknowledged draft once and allow a fresh connection.
+        try #"""
+        import json, os, pathlib, time
+        root = pathlib.Path(__file__).parent
+        print(json.dumps({"event":"ready"}), flush=True)
+        while not (root/"close-reader").exists(): time.sleep(.01)
+        os.close(0)
+        (root/"closed-reader").touch()
+        time.sleep(15)
+        """#.write(to: worker, atomically: true, encoding: .utf8)
+        let broken = ChatModel(bridge: bridge)
+        await broken.start(); try await awaitConnection { broken.connected }
+        try prepareDraft(broken)
+        let original = broken.draft
+        try Data().write(to: workerFolder.appendingPathComponent("close-reader"))
+        try await awaitConnection { FileManager.default.fileExists(atPath: workerFolder.appendingPathComponent("closed-reader").path) }
+        broken.send()
+        try await awaitConnection { !broken.connected && !broken.connectionError.isEmpty }
+        precondition(broken.draft == original, "a failed write must restore the complete prompt exactly once")
+        try "import json, sys\nprint(json.dumps({'event':'ready'}), flush=True)\nfor line in sys.stdin:\n if 'shutdown' in line: break\n".write(to: worker, atomically: true, encoding: .utf8)
+        await broken.start(); try await awaitConnection { broken.connected }
+        precondition(broken.draft == original && broken.connectionError.isEmpty, "reattaching must preserve the unsent draft")
+        broken.shutdown()
+
+        // A replacement attachment gets a new pipe. Even if the old writer
+        // was still draining, its queued send cannot turn up in the new one.
+        let replaced = ChatModel(bridge: bridge)
+        try "import json, time\nprint(json.dumps({'event':'ready'}), flush=True)\ntime.sleep(30)\n".write(to: worker, atomically: true, encoding: .utf8)
+        await replaced.start(); try await awaitConnection { replaced.connected }
+        try prepareDraft(replaced)
+        let replacingDraft = replaced.draft
+        replaced.send(); replaced.shutdown()
+        try #"""
+        import json, pathlib, sys
+        root = pathlib.Path(__file__).parent
+        print(json.dumps({"event":"ready"}), flush=True)
+        seen = []
+        for line in sys.stdin:
+            kind = json.loads(line)["command"]; seen.append(kind)
+            if kind == "shutdown": break
+        (root/"replacement.json").write_text(json.dumps(seen))
+        """#.write(to: worker, atomically: true, encoding: .utf8)
+        await replaced.start(); try await awaitConnection { replaced.connected }
+        precondition(replaced.draft == replacingDraft && !replaced.busy, "abandoning a blocked attachment must recover pending input")
+        replaced.shutdown()
+        let replacementLog = workerFolder.appendingPathComponent("replacement.json")
+        try await awaitConnection { FileManager.default.fileExists(atPath: replacementLog.path) }
+        let newCommands = try JSONSerialization.jsonObject(with: Data(contentsOf: replacementLog)) as! [String]
+        precondition(!newCommands.contains("send") && newCommands.last == "shutdown", "old commands crossed a connection boundary")
+
         func send(_ original: [String: Any]) throws {
             var event = original
             if ["state", "error", "rejected", "approval"].contains(event["event"] as? String ?? ""), event["chat"] == nil {
@@ -1587,7 +1681,7 @@ import Combine
             binary = root / "chat-model-tests"
             compiled = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
                 "-module-cache-path", str(root / "cache"), str(root / "Stubs.swift"),
-                str(Path(__file__).with_name("ChatModel.swift")), str(Path(__file__).with_name("ChatMentions.swift")), str(Path(__file__).with_name("ChatInspectorModel.swift")), str(Path(__file__).with_name("ChatWorkspaces.swift")), str(Path(__file__).with_name("ChatSharedTime.swift")), str(Path(__file__).with_name("ChatBlackboardModel.swift")), str(Path(__file__).with_name("ChatGitOverview.swift")), str(Path(__file__).with_name("ChatTeamControls.swift")), str(Path(__file__).with_name("ChatNotifications.swift")), str(root / "Cases.swift"),
+                str(Path(__file__).with_name("ChatModel.swift")), str(Path(__file__).with_name("ChatOutboundWriter.swift")), str(Path(__file__).with_name("ChatMentions.swift")), str(Path(__file__).with_name("ChatInspectorModel.swift")), str(Path(__file__).with_name("ChatWorkspaces.swift")), str(Path(__file__).with_name("ChatSharedTime.swift")), str(Path(__file__).with_name("ChatBlackboardModel.swift")), str(Path(__file__).with_name("ChatGitOverview.swift")), str(Path(__file__).with_name("ChatTeamControls.swift")), str(Path(__file__).with_name("ChatNotifications.swift")), str(root / "Cases.swift"),
                 "-framework", "AppKit", "-framework", "SwiftUI", "-framework", "PDFKit", "-o", str(binary)], capture_output=True, text=True, timeout=90)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
