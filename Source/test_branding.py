@@ -64,9 +64,8 @@ class BrandingTests(unittest.TestCase):
             "cerebras": ("Cerebras", "#BB584A"),
             "grok": ("Grok", "#757575"),
             "muse": ("Muse", "#1671EA"),
-            # Gemini wears Google's Antigravity green (TaskWraith's
-            # --provider-antigravity-color), not the retired Gemini blue.
-            "gemini": ("Gemini", "#308713"),
+            "gemini": ("Gemini", "#346EEC"),
+            "antigravity": ("AntiGravity", "#308713"),
         }
         for provider, (label, accent) in expected.items():
             with self.subTest(provider=provider):
@@ -74,8 +73,18 @@ class BrandingTests(unittest.TestCase):
                 self.assertEqual(presentation["runtimeProvider"], provider)
                 self.assertEqual(presentation["displayProvider"], label)
                 self.assertEqual(presentation["accent"], accent)
-        self.assertEqual(resolve_presentation("gemini", catalogue=self.catalogue)["hueKey"], "antigravity")
-        self.assertEqual(self.catalogue["accents"]["gemini"], "#346EEC")  # the contract keeps the retired hue
+        self.assertEqual(resolve_presentation("gemini", catalogue=self.catalogue)["hueKey"], "gemini")
+
+    def test_gemini_model_uses_its_runtime_provider_accent_and_honors_overrides(self):
+        model = "gemini-3.8-flash"
+        overrides = {"gemini": {"accent": "#123ABC"}}
+        gemini = resolve_presentation("gemini", model, catalogue=self.catalogue)
+        antigravity = resolve_presentation("antigravity", model, overrides, catalogue=self.catalogue)
+        customized = resolve_presentation("gemini", model, overrides, catalogue=self.catalogue)
+
+        self.assertEqual(gemini["accent"], "#346EEC")
+        self.assertEqual(antigravity["accent"], "#308713")
+        self.assertEqual(customized["accent"], "#123ABC")
 
     def test_accent_palette_holds_one_readable_luminance_band(self):
         """Accents are drawn as foreground on both the light and the dark

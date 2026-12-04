@@ -250,7 +250,7 @@
     },
     "gemini": {
       "displayProvider": "Gemini",
-      "hueKey": "antigravity",
+      "hueKey": "gemini",
       "shortCode": "GEM",
       "logo": {
         "light": "provider-logos/provider-logo-gemini.png"

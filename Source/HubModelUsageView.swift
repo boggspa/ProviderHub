@@ -263,7 +263,7 @@ struct HubModelUsageBranding {
         case "codex", "openai": return Chroma.codex
         case "claude": return Chroma.claude
         case "antigravity": return Chroma.antigravity
-        case "gemini": return Color(red: 0.25, green: 0.57, blue: 0.98)
+        case "gemini": return Color(red: 0x34 / 255, green: 0x6E / 255, blue: 0xEC / 255)
         case "mistral": return Chroma.vibe
         case "kimi": return Chroma.three
         case "grok": return Color(red: 0.62, green: 0.66, blue: 0.74)

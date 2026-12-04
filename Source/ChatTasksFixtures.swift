@@ -22,7 +22,7 @@ enum ChatTasksFixtures {
          {"id":"mistral","route":"mistral/mistral-medium","label":"Mistral Medium 3.5","provider":"mistral","account":"a","accountLabel":"Personal","scope":"s","efforts":["high"],"context":256000,"supportsTools":true,
           "presentation":{"runtimeProvider":"mistral","displayProvider":"Mistral","hueKey":"mistral","accent":"#D44404","shortCode":"MST","logo":{"light":"provider-logos/provider-logo-mistral.png","scale":1.08}}},
          {"id":"gemini","route":"gemini/gemini-3.5-pro","label":"Gemini 3.5 Pro","provider":"gemini","account":"a","accountLabel":"Personal","scope":"s","efforts":["high"],"context":1000000,"supportsTools":true,
-          "presentation":{"runtimeProvider":"gemini","displayProvider":"Gemini","hueKey":"antigravity","accent":"#308713","shortCode":"GEM","logo":{"light":"provider-logos/provider-logo-gemini.png"}}},
+          "presentation":{"runtimeProvider":"gemini","displayProvider":"Gemini","hueKey":"gemini","accent":"#346EEC","shortCode":"GEM","logo":{"light":"provider-logos/provider-logo-gemini.png"}}},
          {"id":"kimi","route":"kimi/kimi-k3","label":"Kimi K3","provider":"kimi","account":"a","accountLabel":"Personal","scope":"s","efforts":["high"],"context":256000,"supportsTools":true,
           "presentation":{"runtimeProvider":"kimi","displayProvider":"Kimi","hueKey":"kimi","accent":"#0073E6","shortCode":"KIM","logo":{"light":"provider-logos/provider-logo-kimi.png"}}},
          {"id":"grok","route":"grok/grok-5","label":"Grok 5","provider":"grok","account":"a","accountLabel":"Personal","scope":"s","efforts":["high"],"context":2000000,"supportsTools":true,

@@ -244,11 +244,9 @@ Six accents came with them, at TaskWraith's exact values: `codex` `#705AFF`,
 `#D72D82` and `openbmb` `#E22B17`. Two are aliases rather than new hues,
 mirroring the `var()` indirection upstream: `openai` resolves to `codex`, so
 an Ollama-hosted GPT-OSS wears the same violet the Codex seat does, and
-`google` resolves to `antigravity`, so Gemma wears Google's green rather than
-the retired Gemini blue. Every one of them measures 4.5:1 or better on white
-and sits inside the palette's shared luminance band, which the band test now
-checks for the whole palette rather than for the accents that happened to be
-there when it was written.
+`google` resolves to `antigravity`, so Gemma uses Google's green (`#308713`).
+Every one of them measures 4.5:1 or better on white and sits inside the
+palette's shared luminance band. The band test checks the entire palette.
 
 Each new class also gets a presentation entry so its chip carries a chosen
 mnemonic instead of a derived one — OpenAI and OpenBMB both derive `OPE`, and
