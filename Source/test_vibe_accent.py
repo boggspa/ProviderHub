@@ -113,6 +113,8 @@ class WatcherScriptTests(unittest.TestCase):
         self.assertIn("data-thread-item-key", script)
         self.assertIn("[data-step-state]", script)
         self.assertIn("data-provider-hub-effort", script)
+        self.assertIn("data-provider-hub-slider", script)
+        self.assertIn('data-slot="slider-range"', script)
         self.assertIn("function paintEffort", script)
 
     def test_script_parses_as_javascript_when_node_is_available(self):
@@ -136,17 +138,32 @@ catch (error) {
   process.stdout.write(JSON.stringify({skip: 'Playwright is not installed'}));
   process.exit(0);
 }
-const kimi = 'rgb(31, 111, 235)', mistral = 'rgb(212, 68, 4)', plain = 'rgb(120, 120, 120)';
-const styles = `<style>:root{color:rgb(10,20,30)} button{color:inherit} .text-subtle,.text-muted{color:rgb(120,120,120)} .hidden{display:none}</style>`;
+const kimi = 'rgb(31, 111, 235)', mistral = 'rgb(212, 68, 4)', plain = 'rgb(120, 120, 120)', brand = 'rgb(250, 80, 15)';
+const styles = `<style>:root{color:rgb(10,20,30)} button{color:inherit} .text-subtle,.text-muted{color:rgb(120,120,120)} .text-brand-500{color:rgb(250,80,15)} .bg-state-brand{background-color:rgb(250,80,15)} .hidden{display:none}</style>`;
 const fixtureScript = input.script.replace('String(location.href)', '"lechat://app/code/p/s"');
 const flush = (page) => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 const colour = (page, id) => page.locator('#' + id).evaluate(el => getComputedStyle(el).color);
+const bgColour = (page, id) => page.locator('#' + id).evaluate(el => getComputedStyle(el).backgroundColor);
 const icon = '<svg class="size-4 shrink-0"></svg>';
+const checkIcon = (id) => `<svg id="${id}" role="img" aria-label="Selected" class="text-brand-500 size-4 shrink-0"><path d="M4.5 11.5L10 17L20 7" stroke="currentColor"/></svg>`;
 // button.group/model-picker > span.hidden @lg/chat-input-row:inline > [model text, preview span?, " · Low" span]
 const pill = (model, effort, preview = '') =>
   `<button class="group/model-picker gap-2 px-2">${icon}<span class="hidden @lg/chat-input-row:inline" id="label">${model}${preview ? `<span class="transition-colors text-subtle" id="preview"> ${preview}</span>` : ''}${effort ? `<span class="transition-colors text-subtle" id="effort">${effort}</span>` : ''}</span></button>`;
+const pill180 = (model, effort = '', preview = '') =>
+  `<button class="group/model-picker text-subtle"><svg id="pill-icon" aria-hidden="true" data-icon-asset="model" class="size-4 shrink-0"></svg><span class="hidden @lg/chat-input-row:inline" id="label">${model}${effort ? ` ${effort}` : ''}${preview ? `<span class="ms-2 font-normal text-subtle" id="preview">${preview}</span>` : ''}</span><svg id="pill-chevron" class="size-4 shrink-0 text-icon-default-subtle"></svg></button>`;
 const menu = () => `<div role="menu"><div role="menuitem" aria-haspopup="menu" data-state="open"><svg data-icon-asset="thinking" class="mt-0.5 size-4 shrink-0"></svg><span class="flex min-w-0 flex-1 flex-col gap-0.5"><span class="text-sm text-default" id="thinking-title">Thinking</span><span class="text-xs text-muted" id="thinking-level">Low</span></span></div>
   <div role="menu"><div role="menuitem" id="low-row"><span class="truncate">Low</span><input type="radio" checked><label id="low-radio" style="background-color:rgb(1,2,3)"></label></div></div></div>`;
+const menu180 = (selected = 'kimi', level = 'High', includeModels = true) => `<div role="menu" id="picker-menu">${includeModels ? `
+  <div role="menuitem" id="row-kimi"><div class="flex items-center gap-2 flex-1 min-w-0"><svg id="icon-kimi" aria-hidden="true" data-icon-asset="model" class="size-4 shrink-0"></svg><span class="truncate">Kimi K2</span></div>${selected === 'kimi' ? checkIcon('check-kimi') : ''}</div>
+  <div role="menuitem" id="row-mistral"><div class="flex items-center gap-2 flex-1 min-w-0"><svg id="icon-mistral" aria-hidden="true" data-icon-asset="le-chonk" class="size-4 shrink-0"></svg><span class="truncate">GLM 5.2</span></div>${selected === 'mistral' ? checkIcon('check-mistral') : ''}</div>
+  <div role="menuitem" id="row-foreign"><div class="flex items-center gap-2 flex-1 min-w-0"><svg id="icon-foreign" aria-hidden="true" data-icon-asset="model" class="size-4 shrink-0"></svg><span class="truncate">local-llama</span></div>${selected === 'foreign' ? checkIcon('check-foreign') : ''}</div>` : ''}
+  <div role="group" aria-label="Thinking" id="thinking-group" class="px-2 py-1.5">
+    <div class="flex items-center gap-2"><svg id="thinking-icon" data-icon-asset="thinking" class="size-4 shrink-0"></svg><span id="thinking-title" class="min-w-0 flex-1">Thinking</span><span id="thinking-level" class="text-muted min-w-0 text-end">${level}</span></div>
+    <span dir="ltr" data-orientation="horizontal"><span data-slot="slider-track"><span id="slider-range" data-slot="slider-range" class="bg-state-brand"></span></span><span data-slot="slider-thumb" data-focus-ring=""><span id="slider-handle"></span></span></span>
+  </div>
+  <div role="menuitem" id="compact-row"><svg id="compact-icon" class="size-4 shrink-0"></svg>Compact conversation</div>
+</div>
+<div role="menu" id="approval-menu"><div role="menuitemradio" id="approval-row" aria-checked="true"><svg id="approval-icon" data-icon-asset="smart-approve" class="mt-0.5 size-4 shrink-0"></svg><div><span>Smart approve</span></div></div></div>`;
 const mount = async (page, content) => {
   await page.setContent(styles + content);
   const installed = await page.evaluate(fixtureScript);
@@ -201,6 +218,95 @@ const cases = {
     }));
     assert.equal(writes, 0);
   },
+  async vibe_180_rows_checkmark_and_thinking_slider_follow_selected_model(page) {
+    await mount(page, pill180('Kimi K2', 'High') + menu180('kimi', 'High'));
+    await page.evaluate(() => {
+      // Simulate Vibe 1.8.0 React fiber model.id props and split pill text nodes.
+      document.getElementById('row-kimi').__reactFiber$t = { return: { memoizedProps: { model: { id: 'kimi/kimi-k2' } } } };
+      document.getElementById('row-mistral').__reactFiber$t = { return: { memoizedProps: { model: { id: 'mistral/glm-5-2' } } } };
+      document.getElementById('row-foreign').__reactFiber$t = { return: { memoizedProps: { model: { id: 'local-llama' } } } };
+      const label = document.getElementById('label');
+      label.replaceChildren(document.createTextNode('Kimi K2'), document.createTextNode(' '), document.createTextNode('High'));
+    });
+    await flush(page);
+    assert.equal(await colour(page, 'check-kimi'), kimi);
+    assert.equal(await bgColour(page, 'slider-range'), kimi);
+    assert.equal(await colour(page, 'thinking-level'), kimi);
+    assert.equal(await colour(page, 'thinking-title'), 'rgb(10, 20, 30)');
+    assert.equal(await page.locator('#icon-kimi').evaluate(el => el.getAttribute('data-provider-hub-logo')), 'tint');
+    assert.equal(await page.locator('#icon-mistral').evaluate(el => el.getAttribute('data-provider-hub-logo')), 'tint');
+    assert.equal(await page.locator('#icon-foreign').evaluate(el => el.hasAttribute('data-provider-hub-logo')), false);
+    assert.equal(await page.locator('#row-foreign').evaluate(el => el.hasAttribute('data-provider-hub-item')), false);
+    assert.equal(await page.locator('#compact-row').evaluate(el => el.hasAttribute('data-provider-hub-item')), false);
+    assert.equal(await page.locator('#compact-icon').evaluate(el => el.hasAttribute('data-provider-hub-logo')), false);
+    assert.equal(await page.locator('#approval-row').evaluate(el => el.hasAttribute('data-provider-hub-item')), false);
+    assert.equal(await page.locator('#approval-icon').evaluate(el => el.hasAttribute('data-provider-hub-logo')), false);
+    assert.equal(await page.locator('#pill-chevron').evaluate(el => el.hasAttribute('data-provider-hub-logo')), false);
+    const kimiHighlights = await page.evaluate(() => [...CSS.highlights.keys()]);
+    assert.deepEqual(kimiHighlights, ['provider-hub-vibe-effort-1f6feb']);
+    // Switch selected model in the menu to Mistral: slider, checkmark, and pill follow.
+    await page.evaluate(() => {
+      document.getElementById('check-kimi').remove();
+      const check = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      check.id = 'check-mistral';
+      check.setAttribute('role', 'img');
+      check.setAttribute('class', 'text-brand-500 size-4 shrink-0');
+      document.getElementById('row-mistral').appendChild(check);
+      const label = document.getElementById('label');
+      label.replaceChildren(document.createTextNode('GLM 5.2'), document.createTextNode(' '), document.createTextNode('Extra high'));
+      document.getElementById('thinking-level').textContent = 'Extra high';
+    });
+    await flush(page);
+    assert.equal(await colour(page, 'check-mistral'), mistral);
+    assert.equal(await bgColour(page, 'slider-range'), mistral);
+    assert.equal(await colour(page, 'thinking-level'), mistral);
+    assert.deepEqual(await page.evaluate(() => [...CSS.highlights.keys()]), ['provider-hub-vibe-effort-d44404']);
+    // Switch selected model to a foreign row: slider and pill unpaint back to native.
+    await page.evaluate(() => {
+      document.getElementById('check-mistral').remove();
+      const check = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      check.id = 'check-foreign';
+      check.setAttribute('role', 'img');
+      check.setAttribute('class', 'text-brand-500 size-4 shrink-0');
+      document.getElementById('row-foreign').appendChild(check);
+      const label = document.getElementById('label');
+      label.replaceChildren(document.createTextNode('local-llama'), document.createTextNode(' '), document.createTextNode('High'));
+    });
+    await flush(page);
+    assert.equal(await bgColour(page, 'slider-range'), brand);
+    assert.equal(await colour(page, 'thinking-level'), plain);
+    assert.equal(await page.locator('#thinking-group').evaluate(el => el.hasAttribute('data-provider-hub-slider')), false);
+    assert.deepEqual(await page.evaluate(() => [...CSS.highlights.keys()]), []);
+  },
+  async vibe_180_slider_falls_back_to_composer_when_menu_has_no_model_rows(page) {
+    await mount(page, pill180('Kimi K2', 'High') + menu180('kimi', 'High', false));
+    assert.equal(await bgColour(page, 'slider-range'), kimi);
+    assert.equal(await colour(page, 'thinking-level'), kimi);
+    assert.equal(await page.evaluate(() => window.__providerHubVibe.status().sliders), 1);
+  },
+  async vibe_180_pill_preview_and_off_only_do_not_highlight_wrong_text(page) {
+    await mount(page, pill180('Kimi K2', '', 'Preview'));
+    assert.deepEqual(await page.evaluate(() => [...CSS.highlights.keys()]), []);
+    assert.equal(await colour(page, 'preview'), plain);
+    await page.evaluate(() => {
+      const label = document.getElementById('label');
+      const preview = document.getElementById('preview');
+      label.replaceChildren(document.createTextNode('Kimi K2'), document.createTextNode(' '), document.createTextNode('Extra high'), preview);
+    });
+    await flush(page);
+    assert.deepEqual(await page.evaluate(() => [...CSS.highlights.keys()]), ['provider-hub-vibe-effort-1f6feb']);
+    assert.equal(await colour(page, 'preview'), plain);
+  },
+  async vibe_180_painting_settles_without_a_mutation_loop(page) {
+    await mount(page, pill180('Kimi K2', 'High') + menu180('kimi', 'High'));
+    const writes = await page.evaluate(() => new Promise(resolve => {
+      let count = 0;
+      const observer = new MutationObserver(records => { count += records.length; });
+      observer.observe(document.documentElement, { subtree: true, attributes: true, childList: true, characterData: true });
+      setTimeout(() => resolve(count), 400);
+    }));
+    assert.equal(writes, 0);
+  },
 };
 (async () => {
   let browser;
@@ -231,8 +337,8 @@ class EffortAccentBrowserTests(unittest.TestCase):
             self.skipTest("Node is not installed")
         catalogue = {"routes": {"kimi/kimi-k2": {"accent": "#1F6FEB", "provider": "Kimi"},
                                 "mistral/glm-5-2": {"accent": "#D44404", "provider": "Mistral"}},
-                     "labels": {"Kimi K2": "kimi/kimi-k2", "GLM 5.2": "mistral/glm-5-2"},
-                     "native": None, "providers": {}, "foreign": [], "logos": {}}
+                     "labels": {"Kimi K2": "kimi/kimi-k2", "GLM 5.2": "mistral/glm-5-2", "local-llama": "local-llama"},
+                     "native": None, "providers": {}, "foreign": ["local-llama"], "logos": {}}
         result = subprocess.run([node, "-e", EFFORT_BROWSER_TESTS], input=json.dumps({
             "script": watcher_script(catalogue),
             "executablePath": os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")}),
@@ -241,7 +347,7 @@ class EffortAccentBrowserTests(unittest.TestCase):
         report = json.loads(result.stdout)
         if report.get("skip"):
             self.skipTest(report["skip"])
-        self.assertGreaterEqual(len(report["results"]), 5)
+        self.assertGreaterEqual(len(report["results"]), 9)
         for name, error in report["results"].items():
             with self.subTest(case=name):
                 self.assertIsNone(error, error)

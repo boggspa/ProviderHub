@@ -11,19 +11,29 @@ app is spawned as a child of the worker with Chromium's
 ``lechat://app`` documents over that pipe. The pipe loop, the launch and the
 LaunchServices-like environment are ``codex_accent``'s.
 
-What the watcher keys on, observed in Vibe 1.3.0's renderer bundle
-(``composer-model-controls`` and ``enable-connector-task-callback`` chunks):
+What the watcher keys on, observed in Vibe 1.3.0 and 1.8.0's renderer bundles
+(``use-composer-goal-mode``, ``chat-input``, ``slider``, and
+``enable-connector-task-callback`` chunks):
 
 * Picker rows are ``role="menuitem"`` elements holding the model icon (an
-  ``svg.size-4.shrink-0``), the label and an ``<input type="radio">`` whose
-  checked fill is its sibling ``<label>``. The radio's ``value`` prop never
-  reaches the input (``AuraRadio`` keeps it), so the row's alias is read from
-  its React fiber: ``ModelMenuItems`` keys each row by ``model.id``, which is
-  the alias. The Hub writes each route as its own alias (``vibe_catalogue``),
+  ``svg.size-4.shrink-0`` with ``data-icon-asset`` in 1.8.0), a truncated
+  label, and either a ``ModelPickerSelectedCheck`` (``svg[role="img"]`` in
+  1.8.0) or an ``<input type="radio">`` whose checked fill is its sibling
+  ``<label>`` (1.3.0). The row's alias is read from its React fiber
+  (``ModelRow``'s ``model.id`` prop or keyed fiber in 1.8.0; ``ModelMenuItems``
+  key in 1.3.0). The Hub writes each route as its own alias (``vibe_catalogue``),
   so a Hub row is matched exactly by route; the label is the fallback.
 * The composer pill (``button.group/model-picker``) and the menu's "Model"
   sub-trigger show the selected model's label, which is the config row's
   display name, or ``"<display name> (<alias>)"`` when two rows share a name.
+  In 1.8.0 the effort text follows as a plain text node (painted via the CSS
+  Custom Highlight API without mutating React's text nodes); in 1.3.0 it sits
+  in a trailing ``text-subtle`` span.
+* The inline Thinking slider in 1.8.0 renders ``div[role="group"]`` holding
+  ``svg[data-icon-asset="thinking"]``, the current level label, and an
+  ``AuraSlider`` whose filled bar is ``[data-slot="slider-range"]``. Both the
+  filled bar and level label take the accent of the menu's currently selected
+  model (falling back to the composer pill when no model rows are rendered).
 * Tool steps render ``div[data-step-state][data-step-has-tool-icon]`` around a
   ``span.text-icon-default-muted`` glyph (or a ``svg`` check mark, or a spinner
   whose top border carries the colour); a running step's title is an
@@ -241,10 +251,19 @@ _WATCHER = r"""
   const ITEM = 'data-provider-hub-item';
   const TURN = 'data-provider-hub-turn';
   const EFFORT = 'data-provider-hub-effort';
+  const SLIDER = 'data-provider-hub-slider';
   const STYLE_ID = 'provider-hub-vibe-accent';
-  const ICON = 'svg[class~="size-4"][class~="shrink-0"]:not([data-icon-asset="thinking"]):not([class~="absolute"])';
+  const HIGHLIGHT_STYLE_ID = 'provider-hub-vibe-effort-highlights';
+  const HIGHLIGHT_PREFIX = 'provider-hub-vibe-effort-';
+  const NON_MODEL_ASSETS = ':not([data-icon-asset="thinking"]):not([data-icon-asset="ask"]):not([data-icon-asset="accept-edits"]):not([data-icon-asset="auto-approve"]):not([data-icon-asset="smart-approve"])';
+  const ICON = `svg[class~="size-4"][class~="shrink-0"]:not([role="img"]):not([class~="absolute"]):not([class~="text-icon-default-subtle"])${NON_MODEL_ASSETS}`;
+  const MODEL_ASSET = `svg[data-icon-asset]${NON_MODEL_ASSETS}`;
+  const ROW_CHECK = 'svg[role="img"][class~="text-brand-500"], :scope > svg[role="img"]';
+  const MENU_CHECK = '[role="menuitem"] > svg[role="img"], [role="menuitem"] svg[role="img"][class~="text-brand-500"]';
+  const SLIDER_GROUP = '[role="group"]:has(svg[data-icon-asset="thinking"])';
   const TRIGGER = 'button[class~="group/model-picker"]';
   const SUB_TRIGGER = '[role="menuitem"][aria-haspopup]';
+  const EFFORT_WORD = /^(?:off|low|medium|high|extra\s+high|xhigh|max)$/i;
   const STYLE = `
     svg[${LOGO}] { background-image: var(--provider-hub-logo-light) !important; background-repeat: no-repeat !important;
       background-position: center !important; background-size: var(--provider-hub-logo-size, 100%) !important; border-radius: 3px; }
@@ -257,7 +276,12 @@ _WATCHER = r"""
     svg[${LOGO}="tint"] > * { opacity: 1 !important; }
     [${ITEM}] :has(> input[type="radio"]:checked) > label,
     [${ITEM}] input[type="radio"]:checked ~ label { background-color: var(--provider-hub-accent) !important; }
+    [${ITEM}] svg[role="img"][class~="text-brand-500"],
+    [${ITEM}] > svg[role="img"] { color: var(--provider-hub-accent) !important; }
     [${EFFORT}] { color: var(--provider-hub-accent) !important; }
+    [${SLIDER}] [data-slot="slider-range"] { background-color: var(--provider-hub-accent) !important; }
+    [${SLIDER}] [data-slot="slider-thumb"][data-focus-ring] > span { border-color: var(--provider-hub-accent) !important;
+      box-shadow: 0 0 0 3px color-mix(in oklab, var(--provider-hub-accent) 45%, transparent) !important; }
     [${TURN}] [data-step-state] > span[class~="text-icon-default-muted"],
     [${TURN}] [data-step-state] > svg[class~="text-icon-default-muted"] { color: var(--provider-hub-turn-accent) !important; }
     [${TURN}] [data-step-state] > span[class~="animate-spin"] { border-top-color: var(--provider-hub-turn-accent) !important; }
@@ -267,7 +291,8 @@ _WATCHER = r"""
   let data = DATA;
   let index = [];
   const learned = new Map();
-  const stats = { items: 0, icons: 0, turns: 0, composer: null };
+  const registeredHighlights = new Set();
+  const stats = { items: 0, icons: 0, sliders: 0, turns: 0, composer: null };
 
   const clean = (text) => String(text || '').replace(/\s+/g, ' ').trim();
   function reindex() {
@@ -277,6 +302,7 @@ _WATCHER = r"""
   }
   const NATIVE = '__native__';
   const ROUTE = /(?:^|[\s(])([a-z0-9][a-z0-9-]*)\/[A-Za-z0-9][\w.:-]*/;
+  const known = (alias) => Boolean(alias && (data.routes[alias] || (data.foreign || []).includes(alias)));
   function entryFor(alias) {
     if (!alias) return null;
     if (data.routes[alias]) return data.routes[alias];
@@ -284,24 +310,44 @@ _WATCHER = r"""
     if ((data.foreign || []).includes(alias)) return null;
     return data.native || null;
   }
-  function aliasInText(text) {
+  function matchInText(text) {
     const value = clean(text);
     if (!value) return null;
-    for (const [label, alias] of index) if (value.includes(label)) return alias;
+    for (const [label, alias] of index) if (value.includes(label)) return { alias, label };
     // A route the catalogue no longer lists still names its provider.
     const route = value.match(ROUTE);
-    if (route && (data.providers || {})[route[1]]) return 'provider:' + route[1];
+    if (route && (data.providers || {})[route[1]]) return { alias: 'provider:' + route[1], label: route[0].trim() };
     return null;
   }
-  // ModelMenuItems keys each row by model.id, the alias; the radio's value
-  // prop never reaches the DOM. Walk up from the row's host fiber to the
-  // first keyed fiber: in Vibe 1.3.0 that is the DropdownMenuItem fiber,
-  // 15 levels above the row's div (Radix wraps it in slots and providers).
+  function aliasInText(text) {
+    const found = matchInText(text);
+    return found ? found.alias : null;
+  }
+  // ModelRow (1.8.0) and ModelMenuItems (1.3.0) key each row by model.id,
+  // the alias. Walk up from the row's host fiber to read ModelRow's model.id
+  // prop or the keyed fiber (Radix wraps menuitem in slots and providers).
   function fiberKey(element) {
     const name = Object.keys(element).find((key) => key.startsWith('__reactFiber$'));
     let fiber = name ? element[name] : null;
-    for (let depth = 0; fiber && depth < 24; depth += 1, fiber = fiber.return) {
-      if (typeof fiber.key === 'string' && fiber.key) return fiber.key;
+    let first = null;
+    for (let depth = 0; fiber && depth < 32; depth += 1, fiber = fiber.return) {
+      const modelId = fiber.memoizedProps && fiber.memoizedProps.model && fiber.memoizedProps.model.id;
+      if (typeof modelId === 'string' && modelId) return modelId;
+      if (typeof fiber.key === 'string' && fiber.key) {
+        if (known(fiber.key)) return fiber.key;
+        if (first === null) first = fiber.key;
+      }
+    }
+    return first;
+  }
+  function fiberSelectedModel(element) {
+    const name = Object.keys(element).find((key) => key.startsWith('__reactFiber$'));
+    let fiber = name ? element[name] : null;
+    for (let depth = 0; fiber && depth < 32; depth += 1, fiber = fiber.return) {
+      const selected = fiber.memoizedProps && fiber.memoizedProps.selection && fiber.memoizedProps.selection.selectedModel;
+      if (selected && typeof selected.id === 'string' && selected.id) {
+        return { id: selected.id, label: typeof selected.label === 'string' ? clean(selected.label) : '' };
+      }
     }
     return null;
   }
@@ -331,63 +377,225 @@ _WATCHER = r"""
     stats.icons += 1;
   }
 
+  function isModelRow(item, icon, labelNode) {
+    if (!icon) return false;
+    if (item.querySelector('input[type="radio"]')) return true;
+    if (!item.matches('[role="menuitem"]') || !labelNode) return false;
+    if (icon.matches(MODEL_ASSET)) return true;
+    if (item.querySelector(ROW_CHECK)) return true;
+    const menu = item.closest('[role="menu"]');
+    if (menu && (menu.querySelector(SLIDER_GROUP) || menu.querySelector(MENU_CHECK))) return true;
+    return false;
+  }
+
   function paintMenu() {
-    for (const input of document.querySelectorAll('[role^="menuitem"] input[type="radio"]')) {
-      const item = input.closest('[role^="menuitem"]');
-      const icon = item && item.querySelector(ICON);
-      // Thinking-level rows carry a radio too, but no model icon.
-      if (!item || !icon) continue;
-      const label = clean(item.querySelector('[class~="truncate"]')?.textContent);
+    const menuSelected = new Map();
+    const paintedItems = new Set();
+    for (const item of document.querySelectorAll('[role^="menuitem"]')) {
+      const icon = item.querySelector(ICON);
+      const labelNode = item.querySelector('[class~="truncate"]');
+      if (!isModelRow(item, icon, labelNode)) continue;
+      const label = clean(labelNode?.textContent);
       const key = fiberKey(item);
-      const known = (alias) => alias && (data.routes[alias] || (data.foreign || []).includes(alias));
       // A row nobody configured is one of Vibe's own served models.
       const alias = known(key) ? key : (aliasInText(label) || NATIVE);
       const entry = entryFor(alias);
       if (label && learned.get(label) !== alias) { learned.set(label, alias); reindex(); }
       paintIcon(icon, entry);
-      if (entry) { setAttribute(item, ITEM, alias); setProperty(item, '--provider-hub-accent', entry.accent); stats.items += 1; }
-      else unpaint(item, ITEM, ['--provider-hub-accent']);
+      if (entry) {
+        setAttribute(item, ITEM, alias);
+        setProperty(item, '--provider-hub-accent', entry.accent);
+        paintedItems.add(item);
+        stats.items += 1;
+      } else unpaint(item, ITEM, ['--provider-hub-accent']);
+      const radio = item.querySelector('input[type="radio"]');
+      const selected = Boolean(item.querySelector(ROW_CHECK) || (radio && radio.checked));
+      if (selected) menuSelected.set(item.closest('[role="menu"]') || null, alias);
     }
+    return { menuSelected, paintedItems };
+  }
+
+  function resolveHostAlias(host) {
+    const fromText = aliasInText(host.textContent);
+    if (fromText) return fromText;
+    if (host.matches(TRIGGER)) {
+      const selected = fiberSelectedModel(host);
+      if (selected) {
+        const alias = known(selected.id) ? selected.id
+          : (selected.label && aliasInText(selected.label))
+          || (!selected.id.startsWith('__') && selected.id !== 'default' ? NATIVE : null);
+        if (alias && selected.label && learned.get(selected.label) !== alias) {
+          learned.set(selected.label, alias);
+          reindex();
+        }
+        return alias;
+      }
+    }
+    return null;
   }
 
   function paintSelected() {
     let composer = null;
+    let openComposer = null;
     for (const host of document.querySelectorAll(`${TRIGGER}, ${SUB_TRIGGER}`)) {
       const icon = host.querySelector(ICON);
-      if (!icon) continue;
-      const alias = aliasInText(host.textContent);
-      if (host.matches(TRIGGER) && alias && composer === null) composer = alias;
-      paintIcon(icon, alias ? entryFor(alias) : null);
+      const alias = resolveHostAlias(host);
+      if (host.matches(TRIGGER) && alias) {
+        if (composer === null) composer = alias;
+        if (openComposer === null && (host.getAttribute('data-state') === 'open' || host.getAttribute('aria-expanded') === 'true')) {
+          openComposer = alias;
+        }
+      }
+      if (icon) paintIcon(icon, alias ? entryFor(alias) : null);
     }
-    stats.composer = composer;
-    return composer;
+    const active = openComposer || composer;
+    stats.composer = active;
+    return active;
   }
 
-  // The effort level ("Low", "High") is an AuraTypography span (class
-  // text-subtle) in the pill's label span, after the model label's text and
-  // an optional "Preview" span of the same kind: [model, preview?, " · Low"].
-  // Only the span that opens with the " · " separator (or stands alone when
-  // the pill shows no model) is the level. The menu's "Thinking" sub-trigger
-  // holds it as the last span of a flex-col span (text-xs, text-muted); the
-  // sub-menu's rows carry a radio but no model icon. The menu is portalled,
-  // so all of these take the composer model's accent.
-  function paintEffort(composer) {
-    const entry = composer ? entryFor(composer) : null;
-    const targets = new Set();
-    if (entry) {
-      for (const host of document.querySelectorAll(TRIGGER)) {
-        const label = host.querySelector('span[class~="hidden"]');
-        const level = label && label.lastElementChild;
-        if (level && level.tagName === 'SPAN' && level.className.includes('text-subtle')
-            && (label.childNodes.length === 1 || clean(level.textContent).startsWith('\u00b7'))) targets.add(level);
+  function trimmedRange(node) {
+    const raw = node.data || '';
+    const start = raw.search(/\S/);
+    if (start < 0) return null;
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, raw.trimEnd().length);
+    return range;
+  }
+
+  function pillEffortRange(label, alias) {
+    // Direct Text nodes before any trailing badge span (e.g. Preview).
+    const texts = [];
+    for (const child of label.childNodes) {
+      if (child.nodeType === 1) break;
+      if (child.nodeType === 3) texts.push(child);
+    }
+    if (!texts.length) return null;
+    let lastNonEmpty = -1;
+    for (let i = texts.length - 1; i >= 0; i -= 1) {
+      if (texts[i].data.trim()) { lastNonEmpty = i; break; }
+    }
+    if (lastNonEmpty < 0) return null;
+    // Vibe 1.8.0 React output: [<ModelName/>, " ", <ReasoningEffortLabel/>].
+    if (lastNonEmpty >= 2 && /^\s+$/.test(texts[lastNonEmpty - 1].data)) {
+      if (texts.slice(0, lastNonEmpty - 1).some((node) => node.data.trim())) {
+        return trimmedRange(texts[lastNonEmpty]);
       }
+    }
+    // Single/merged text node fallback ("Model High", "Model Extra high").
+    if (texts.length === 1) {
+      const node = texts[0];
+      const raw = node.data || '';
+      const matched = matchInText(raw);
+      if (!matched || matched.alias !== alias) return null;
+      const at = raw.indexOf(matched.label);
+      if (at < 0) return null;
+      const tailOffset = at + matched.label.length;
+      const tail = raw.slice(tailOffset);
+      const ws = tail.match(/^\s+/);
+      if (!ws) return null;
+      const word = tail.slice(ws[0].length).trimEnd();
+      if (!EFFORT_WORD.test(word)) return null;
+      const range = document.createRange();
+      range.setStart(node, tailOffset + ws[0].length);
+      range.setEnd(node, tailOffset + ws[0].length + word.length);
+      return range;
+    }
+    return null;
+  }
+
+  function syncHighlights(entries) {
+    if (typeof Highlight !== 'function' || !window.CSS || !CSS.highlights) return;
+    const grouped = new Map();
+    for (const { range, accent } of entries) {
+      const hex = String(accent || '').toLowerCase();
+      if (!/^#[0-9a-f]{6}$/.test(hex)) continue;
+      const name = HIGHLIGHT_PREFIX + hex.slice(1);
+      if (!grouped.has(name)) grouped.set(name, { accent: hex.toUpperCase(), ranges: [] });
+      grouped.get(name).ranges.push(range);
+    }
+    for (const name of [...registeredHighlights]) {
+      if (!grouped.has(name)) {
+        CSS.highlights.delete(name);
+        registeredHighlights.delete(name);
+      }
+    }
+    let css = '';
+    for (const [name, group] of grouped) {
+      CSS.highlights.set(name, new Highlight(...group.ranges));
+      registeredHighlights.add(name);
+      css += `::highlight(${name}) { color: ${group.accent}; }\n`;
+    }
+    let style = document.getElementById(HIGHLIGHT_STYLE_ID);
+    if (css) {
+      if (!style && document.head) {
+        style = document.createElement('style');
+        style.id = HIGHLIGHT_STYLE_ID;
+        document.head.appendChild(style);
+      }
+      if (style && style.textContent !== css) style.textContent = css;
+    } else if (style && style.textContent !== '') {
+      style.textContent = '';
+    }
+  }
+
+  // Effort controls across Vibe 1.8.0 and 1.3.0:
+  // * Composer pill: 1.8.0 renders [model, " ", effort, preview?] as plain text
+  //   nodes (highlighted via CSS.highlights without touching React nodes);
+  //   1.3.0 renders a trailing text-subtle span opening with " · ".
+  // * 1.8.0 inline Thinking slider: a [role="group"] containing the thinking
+  //   icon, current level span, and AuraSlider range bar, taking the accent of
+  //   the currently selected model in that menu (falling back to composer).
+  // * 1.3.0 Thinking sub-trigger and sub-menu checked radio.
+  function paintEffort(composer, menuSelected, paintedItems) {
+    const entry = composer ? entryFor(composer) : null;
+    const targets = new Map();
+    const effortRanges = [];
+    for (const host of document.querySelectorAll(TRIGGER)) {
+      const hostAlias = resolveHostAlias(host);
+      const hostEntry = hostAlias ? entryFor(hostAlias) : null;
+      if (!hostEntry) continue;
+      const label = host.querySelector('span[class~="hidden"]');
+      if (!label) continue;
+      const level = label.lastElementChild;
+      if (level && level.tagName === 'SPAN' && level.className.includes('text-subtle')
+          && (label.childNodes.length === 1 || clean(level.textContent).startsWith('\u00b7'))) {
+        targets.set(level, { alias: hostAlias, entry: hostEntry });
+      } else {
+        const range = pillEffortRange(label, hostAlias);
+        if (range) effortRanges.push({ range, accent: hostEntry.accent });
+      }
+    }
+    syncHighlights(effortRanges);
+    const activeSliders = new Set();
+    for (const group of document.querySelectorAll(SLIDER_GROUP)) {
+      const menu = group.closest('[role="menu"]') || null;
+      const alias = menuSelected.has(menu) ? menuSelected.get(menu) : composer;
+      const sliderEntry = alias ? entryFor(alias) : null;
+      if (sliderEntry) {
+        setAttribute(group, SLIDER, alias);
+        setProperty(group, '--provider-hub-accent', sliderEntry.accent);
+        activeSliders.add(group);
+        stats.sliders += 1;
+        const icon = group.querySelector('svg[data-icon-asset="thinking"]');
+        const row = icon && icon.parentElement;
+        const level = row && row.children.length >= 3 ? row.lastElementChild : null;
+        if (level && level.tagName === 'SPAN' && level.children.length === 0) {
+          targets.set(level, { alias, entry: sliderEntry });
+        }
+      } else unpaint(group, SLIDER, ['--provider-hub-accent']);
+    }
+    for (const group of document.querySelectorAll(`[${SLIDER}]`)) {
+      if (!activeSliders.has(group)) unpaint(group, SLIDER, ['--provider-hub-accent']);
+    }
+    if (entry) {
       for (const host of document.querySelectorAll(SUB_TRIGGER)) {
         if (!host.querySelector('svg[data-icon-asset="thinking"]')) continue;
         const level = host.querySelector('span[class~="flex-col"] > span:last-child');
-        if (level && level.children.length === 0) targets.add(level);
+        if (level && level.children.length === 0) targets.set(level, { alias: composer, entry });
       }
     }
-    for (const span of targets) { setAttribute(span, EFFORT, composer); setProperty(span, '--provider-hub-accent', entry.accent); }
+    for (const [span, info] of targets) { setAttribute(span, EFFORT, info.alias); setProperty(span, '--provider-hub-accent', info.entry.accent); }
     for (const span of document.querySelectorAll(`[${EFFORT}]`)) if (!targets.has(span)) unpaint(span, EFFORT, ['--provider-hub-accent']);
     // The thinking sub-menu's checked radio. Other composer menus (approval
     // policy) also hold icon-less radio rows, so only while the Thinking
@@ -397,9 +605,13 @@ _WATCHER = r"""
     for (const input of document.querySelectorAll('[role^="menuitem"] input[type="radio"]')) {
       const item = input.closest('[role^="menuitem"]');
       if (!item || item.querySelector(ICON)) continue;
-      if (entry && thinkingOpen) { setAttribute(item, ITEM, composer); setProperty(item, '--provider-hub-accent', entry.accent); }
-      else unpaint(item, ITEM, ['--provider-hub-accent']);
+      if (entry && thinkingOpen) {
+        setAttribute(item, ITEM, composer);
+        setProperty(item, '--provider-hub-accent', entry.accent);
+        paintedItems.add(item);
+      } else unpaint(item, ITEM, ['--provider-hub-accent']);
     }
+    for (const item of document.querySelectorAll(`[${ITEM}]`)) if (!paintedItems.has(item)) unpaint(item, ITEM, ['--provider-hub-accent']);
   }
 
   function paintTurns(composer) {
@@ -429,7 +641,7 @@ _WATCHER = r"""
   }
 
   function paint() {
-    stats.items = 0; stats.icons = 0;
+    stats.items = 0; stats.icons = 0; stats.sliders = 0;
     try {
       if (!document.getElementById(STYLE_ID) && document.head) {
         const style = document.createElement('style');
@@ -437,9 +649,9 @@ _WATCHER = r"""
         style.textContent = STYLE;
         document.head.appendChild(style);
       }
-      paintMenu();
+      const { menuSelected, paintedItems } = paintMenu();
       const composer = paintSelected();
-      paintEffort(composer);
+      paintEffort(composer, menuSelected, paintedItems);
       paintTurns(composer);
     } catch (error) {
       stats.error = String(error && error.message || error).slice(0, 200);
@@ -457,7 +669,7 @@ _WATCHER = r"""
     const root = document.documentElement;
     if (!root) return false;
     observer.observe(root, { childList: true, subtree: true, characterData: true,
-                             attributes: true, attributeFilter: ['aria-checked', 'data-state', 'value', 'class'] });
+                             attributes: true, attributeFilter: ['aria-checked', 'aria-expanded', 'data-state', 'value', 'class'] });
     return true;
   }
   if (!observe()) document.addEventListener('DOMContentLoaded', () => { observe(); schedule(); }, { once: true });

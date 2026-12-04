@@ -31,15 +31,15 @@ from providers import PROVIDERS
 PROVIDER_ID = "provider_hub"
 PROVIDER_NAME = "Provider Hub"
 
-#: Vibe's config schema accepts exactly these thinking levels, and no others.
-VIBE_THINKING_LEVELS = ("off", "low", "medium", "high", "max")
+#: Standard thinking levels Vibe 1.8.0's config schema and Thinking slider know.
+VIBE_THINKING_LEVELS = ("off", "low", "medium", "high", "xhigh", "max")
 
 #: Hub rank -> Vibe level. Monotone, so a rank the Hub counts as more
-#: thinking never lands on a lower Vibe level. ``xhigh`` and ``ultra`` fold
-#: onto ``high``/``max`` because Vibe has no rung between them.
+#: thinking never lands on a lower Vibe level. ``ultra`` folds onto ``max``
+#: because Vibe has no rung above ``max``.
 VIBE_THINKING = {
     "none": "off", "minimal": "off", "low": "low", "medium": "medium",
-    "high": "high", "xhigh": "high", "max": "max", "ultra": "max",
+    "high": "high", "xhigh": "xhigh", "max": "max", "ultra": "max",
 }
 
 #: Vibe samples at 0.2 unless told otherwise. Every model the Hub routes
@@ -49,7 +49,7 @@ VIBE_TEMPERATURE = 1.0
 
 
 def thinking_levels(spec: dict) -> list[str]:
-    """Vibe's five levels, as many as the route actually advertises.
+    """Vibe's thinking levels, as many as the route actually advertises.
 
     A route with no reasoning axis offers ``off`` only: Vibe sends the
     level on every request, and offering a rung the provider cannot serve

@@ -36,12 +36,17 @@ class ProjectionTests(unittest.TestCase):
         # row has to carry the qualified id and not the bare model name.
         self.assertEqual(projection["models"][0]["name"], "codex/gpt-5.2-codex")
 
-    def test_xhigh_and_ultra_fold_onto_vibes_own_levels(self):
+    def test_xhigh_is_preserved_and_ultra_folds_onto_vibes_own_levels(self):
         spec = {"effort_modes": ["none", "low", "medium", "high", "xhigh", "max", "ultra"]}
-        self.assertEqual(thinking_levels(spec), ["off", "low", "medium", "high", "max"])
-        # Vibe's schema rejects any other level, so the wider Hub ranks are
-        # folded rather than published.
-        self.assertLessEqual(set(thinking_levels(spec)), {"off", "low", "medium", "high", "max"})
+        self.assertEqual(thinking_levels(spec), ["off", "low", "medium", "high", "xhigh", "max"])
+        # Vibe 1.8.0 knows off through max including xhigh; ultra folds to max.
+        self.assertLessEqual(set(thinking_levels(spec)), {"off", "low", "medium", "high", "xhigh", "max"})
+
+    def test_xhigh_without_max_is_preserved_for_routes_that_top_out_at_xhigh(self):
+        spec = {"effort_modes": ["low", "medium", "high", "xhigh"], "default_effort": "xhigh"}
+        levels = thinking_levels(spec)
+        self.assertEqual(levels, ["low", "medium", "high", "xhigh"])
+        self.assertEqual(default_thinking(spec, levels), "xhigh")
 
     def test_a_route_without_reasoning_offers_off_only(self):
         self.assertEqual(thinking_levels({"effort_modes": [], "reasoning": False}), ["off"])

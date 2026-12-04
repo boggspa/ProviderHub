@@ -28,8 +28,8 @@ Vibe rewrites its own `config.toml` (migrations, `active_model`, settings), so t
 a formatting-preserving merge (`tomlkit`, vendored under `Source/vendor`). It adds rows rather
 than replacing the file, and every row it owns is identified by `provider = "provider_hub"`.
 
-Reasoning levels map onto Vibe's five (`off`, `low`, `medium`, `high`, `max`); `xhigh` folds to
-`high` and `ultra` to `max`. A route with no reasoning axis offers `off` only. Rows with no tool
+Reasoning levels map onto Vibe 1.8.0's six (`off`, `low`, `medium`, `high`, `xhigh`, `max`);
+`ultra` folds to `max`. A route with no reasoning axis offers `off` only. Rows with no tool
 support and agent-mode routes are left out and reported.
 
 ## Lifecycle
@@ -75,6 +75,7 @@ journal. `test_launch_plan.py` drives the Swift launch orchestration with a Vibe
 
 - `Source/vibe_catalogue.py`: projection of Hub routes into Vibe model rows, and the digest.
 - `Source/vibe_profile.py`: reversible, formatting-preserving edit of `config.toml`.
+- `Source/vibe_accent.py`: DevTools-pipe watcher painting provider logos, selected checkmarks, inline Thinking slider accents, and tool-step accents in Vibe.
 - `Source/VibeHarness.swift`: launch, restore, running detection, recovery polling.
 - `Source/gateway.py`: `vibe-status`, `vibe-prepare`, `vibe-activate`, `vibe-restore`.
 - `Source/launch_selection.py`: Vibe surface in the launch and omission projection.
