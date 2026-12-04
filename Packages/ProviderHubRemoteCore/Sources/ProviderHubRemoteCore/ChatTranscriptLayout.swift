@@ -13,6 +13,9 @@ public protocol ChatTranscriptItem {
     var kind: String { get }
     var text: String { get }
     var reasoningSummary: String? { get }
+    var reasoningSeconds: Double? { get }
+    var providerActivityLine: String? { get }
+    var recorded: Bool? { get }
     var hasAttachments: Bool { get }
     var route: String { get }
     var tool: String? { get }
@@ -32,6 +35,16 @@ extension ChatTranscriptItem {
     public var time: Double? { nil }
     public var changedFiles: [String] { [] }
     public var reasoningSummary: String? { nil }
+    public var reasoningSeconds: Double? { nil }
+    public var providerActivityLine: String? { nil }
+    public var recorded: Bool? { nil }
+    public var thoughtLabel: String {
+        guard let seconds = reasoningSeconds, seconds.isFinite, seconds >= 0 else { return "Thought" }
+        if seconds < 1 { return "Thought for <1s" }
+        let minutes = seconds >= 60
+        let value = (minutes ? seconds / 60 : seconds).rounded(.down)
+        return "Thought for " + String(format: "%.0f", value) + (minutes ? "m" : "s")
+    }
     public var hasAttachments: Bool { false }
     fileprivate var hasReplyContent: Bool { hasAttachments || !ChatReplySources.isBlank(text) }
     public var isHiddenReaction: Bool { kind == "tool" && tool == "react_to_message" && !isError }
@@ -229,7 +242,12 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
         }
         func flush() {
             guard !run.isEmpty else { return }
-            if run.count >= minimumFold { pushInBlock(.fold(run)) } else { run.forEach { pushInBlock(.entry($0)) } }
+            let includesThought = run.count > 1 && run.contains { $0.kind == "assistant" }
+            if run.count >= minimumFold || includesThought {
+                pushInBlock(.fold(run))
+            } else {
+                run.forEach { pushInBlock(.entry($0)) }
+            }
             run.removeAll()
         }
         /// A Team turn that changed files ends with one table of them, so the
@@ -257,7 +275,9 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
                     push(.speaker(item), .speaker)
                     lastSpeaker = item; opened = true
                 }
-                if item.kind == "tool", item.agentID == nil, item.agentIDs?.isEmpty != false {
+                let completedThought = item.kind == "assistant" && item.hasReasoningSummary && !item.hasReplyContent
+                    && (!isLive(item) || item.recorded == true || item.reasoningSeconds != nil)
+                if completedThought || (item.kind == "tool" && item.agentID == nil && item.agentIDs?.isEmpty != false) {
                     run.append(item)
                 } else {
                     flush(); pushInBlock(.entry(item))
@@ -469,23 +489,50 @@ public struct ChatToolFoldSummary: Equatable {
     public var failed: Bool
     public var latest: String
 
+    public static func activity<Item: ChatTranscriptItem>(_ items: [Item]) -> String {
+        var tools: [String?] = []
+        var thoughts = 0, updates = 0
+        var thoughtLabel = ""
+        for item in items {
+            if item.kind != "assistant" { tools.append(item.tool) }
+            else if item.providerActivityLine != nil { updates += 1 }
+            else { thoughts += 1; thoughtLabel = item.thoughtLabel }
+        }
+        var parts: [String] = []
+        if thoughts > 0 { parts.append(thoughts == 1 ? thoughtLabel : "\(thoughts) thoughts") }
+        if updates > 0 { parts.append(updates == 1 ? "1 update" : "\(updates) updates") }
+        if !tools.isEmpty { parts.append(ChatToolDisplay.activity(tools)) }
+        return parts.joined(separator: ", ")
+    }
+
     public static func collect<Item: ChatTranscriptItem>(_ items: [Item]) -> Self {
         var glyphs: [String] = []
         for item in items {
-            let glyph = ChatToolDisplay.glyph(item.tool)
+            let glyph: String
+            if item.kind == "assistant" {
+                glyph = item.providerActivityLine == nil ? "reasoning" : "team_status"
+            } else {
+                glyph = ChatToolDisplay.glyph(item.tool)
+            }
             if !glyphs.contains(glyph) { glyphs.append(glyph) }
+        }
+        // Keep thinking visible even after three distinct kinds of tool have run.
+        if let index = glyphs.firstIndex(of: "reasoning"), index >= 3 {
+            glyphs.remove(at: index)
+            glyphs.insert("reasoning", at: 2)
         }
         let patches = items.filter { $0.tool == "apply_patch" }.compactMap {
             ChatPatchStats.count($0.detail?.isEmpty == false ? $0.detail! : $0.text)
         }
-        let latest = items.last.map {
-            ChatToolDisplay.describe(tool: $0.tool, summary: $0.summary ?? $0.text, live: $0.detail == "Running…")
+        let latest = items.last.map { item in
+            if item.kind == "assistant" { return item.providerActivityLine ?? "" }
+            let step = ChatToolDisplay.describe(tool: item.tool, summary: item.summary ?? item.text, live: item.detail == "Running…")
+            return step.verb + (step.subject.isEmpty ? "" : " " + step.subject)
         }
-        return Self(glyphs: Array(glyphs.prefix(3)), activity: ChatToolDisplay.activity(items.map(\.tool)),
+        return Self(glyphs: Array(glyphs.prefix(3)), activity: activity(items),
             files: Set(items.flatMap(\.changedFiles)).count,
             stats: patches.isEmpty ? nil : patches.reduce(ChatPatchStats(), +),
-            failed: items.contains(where: \.isError),
-            latest: latest.map { $0.verb + ($0.subject.isEmpty ? "" : " " + $0.subject) } ?? "")
+            failed: items.contains(where: \.isError), latest: latest ?? "")
     }
 }
 

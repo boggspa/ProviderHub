@@ -85,6 +85,12 @@ struct ChatToolGlyph: View {
     }
 
     private static let paths: [String: Path] = {
+        // TaskWraith tool-call-icons.catalog.svg, tool-icon-reasoning.
+        let reasoning = svg(["M7.1 15.2C4.8 15 3.5 13.2 3.6 10.9 3.7 8.2 5.8 6.4 8.2 6.9 9 4.7 11.4 3.7 13.7 4.6 15.5 5.3 16.4 6.6 16.5 8.2 18.7 8.6 20.1 10.1 19.9 12.2 19.7 14.5 17.9 15.7 15.9 15.6H12.3L8.8 18.9 9.5 15.4Z",
+                             "M9.1 10.7 11.2 10.7 11.2 8.9",
+                             "M11.2 10.7 13.5 13",
+                             "M14.8 10.2 16.2 10.2"],
+                            circles: [(8.2, 10.7, 0.55), (14, 13.5, 0.55)])
         let file = lines([[7.2,3.3,15.7,3,20.2,7.4,20,20.8,6.7,20.5,6.3,4.2],
                           [15.4,3.2,15.8,7.7,20,7.4], [4.2,6.1,4.5,21.4,16.6,21.1],
                           [9.1,10.1,17.1,9.8], [9.2,13.3,16.4,13.2], [9.1,16.5,14.2,16.7]], closed: [0])
@@ -120,7 +126,7 @@ struct ChatToolGlyph: View {
         let todo = svg(["M5.2 4.1 18.8 4.5 18.4 19.5 5.4 19.1Z", "M8 8.2 9.5 9.7 12.1 7.1", "M13.8 8.5 16.5 8.4",
                         "M8 13.9 9.4 15.2 12 12.6", "M13.5 14.1 16.8 14", "M8.1 17.1 10.5 17", "M13.4 17.1 16.1 17",
                         "M7.1 4.2 7.3 2.8 16.3 3.1 16.5 4.4"])
-        return ["read_file": file, "run_shell": shell, "search_files": search, "web_search": browser, "apply_patch": patch,
+        return ["reasoning": reasoning, "read_file": file, "run_shell": shell, "search_files": search, "web_search": browser, "apply_patch": patch,
                 "memory": memory, "delegate": delegate, "team_status": status, "handoff": handoff, "blackboard": pin, "todo": todo]
     }()
 }

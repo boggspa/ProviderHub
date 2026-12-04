@@ -297,10 +297,12 @@ struct AssistantRow: View {
     var entry: ChatEntry
     var accent: Color
     var streaming: Bool
+    var reasoningExpansion: Binding<Bool>? = nil
     /// The user's reaction toggle; nil shows reactions without one.
     var onReact: ((String, Bool) -> Void)? = nil
     var mentionAccent: ((String) -> Color)? = nil
-    @State private var showsReasoning = false
+    @State private var inspectorExpansion = false
+    private var expansion: Binding<Bool> { reasoningExpansion ?? $inspectorExpansion }
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.chatHues) private var hues
 
@@ -322,9 +324,23 @@ struct AssistantRow: View {
         let reply = ChatReplySources.split(entry.text)
         let blank = ChatReplySources.isBlank(reply.body)
         VStack(alignment: .leading, spacing: textStyle.scaled(8)) {
-            if let summary = entry.reasoningSummary, !summary.isEmpty {
-                reasoning(summary, thinking: streaming && blank && !entry.hasAttachments && entry.recorded != true)
-            } else if streaming && blank && !entry.hasAttachments {
+            let active = streaming && blank && !entry.hasAttachments && entry.recorded != true
+            if entry.usesProviderActivity {
+                if let line = entry.providerActivityLine {
+                    HStack(spacing: textStyle.scaled(6)) {
+                        ChatToolGlyph(name: "team_status", size: textStyle.scaled(15)).foregroundStyle(accent)
+                        ChatShimmerText(text: line, active: active, accent: accent)
+                            .font(active ? textStyle.font : textStyle.system(11.5, weight: .medium))
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                    .accessibilityLabel(line)
+                    .help(line)
+                } else if active {
+                    ChatShimmerText(text: "Working…", active: true, accent: accent).font(textStyle.font)
+                }
+            } else if let summary = entry.reasoningSummary, !summary.isEmpty {
+                reasoning(summary, thinking: active && entry.reasoningSeconds == nil)
+            } else if active {
                 ChatShimmerText(text: "Thinking…", active: true, accent: accent).font(textStyle.font)
             }
             if !blank {
@@ -349,12 +365,13 @@ struct AssistantRow: View {
     private func reasoning(_ summary: String, thinking: Bool) -> some View {
         VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
             Button {
-                showsReasoning.toggle()
+                expansion.wrappedValue.toggle()
             } label: {
                 HStack(spacing: textStyle.scaled(6)) {
-                    ChatShimmerText(text: thinking ? "Thinking…" : "Reasoning summary", active: thinking, accent: accent)
+                    ChatToolGlyph(name: "reasoning", size: textStyle.scaled(15)).foregroundStyle(accent)
+                    ChatShimmerText(text: thinking ? "Thinking…" : entry.thoughtLabel, active: thinking, accent: accent)
                         .font(thinking ? textStyle.font : textStyle.system(11.5, weight: .medium))
-                    Image(systemName: showsReasoning ? "chevron.down" : "chevron.right")
+                    Image(systemName: expansion.wrappedValue ? "chevron.down" : "chevron.right")
                         .font(textStyle.system(8.5, weight: .semibold))
                         .foregroundStyle(Semantic.secondaryInk)
                         .accessibilityHidden(true)
@@ -362,10 +379,10 @@ struct AssistantRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(showsReasoning ? "Hide reasoning summary" : "Show reasoning summary")
-            .accessibilityLabel(thinking ? "Thinking, reasoning summary" : "Reasoning summary")
-            .accessibilityValue(showsReasoning ? "Expanded" : "Collapsed")
-            if showsReasoning {
+            .help(expansion.wrappedValue ? "Hide reasoning summary" : "Show reasoning summary")
+            .accessibilityLabel(thinking ? "Thinking, reasoning summary" : entry.thoughtLabel)
+            .accessibilityValue(expansion.wrappedValue ? "Expanded" : "Collapsed")
+            if expansion.wrappedValue {
                 ChatCappedHeight(ceiling: textStyle.scaled(180)) {
                     ScrollView(.vertical) {
                         ChatReasoningSummaryText(summary: summary, accent: accent)

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import cli_routes
 from cerebras_replay import CerebrasStreamAdapter, validate_messages
+from chat_remote import project_entry
 from chat_runtime import ChatService, ChatStore, GatewayClient, MAX_REASONING_SUMMARY
 from gemini_provider import GeminiStreamAdapter, validate_messages as validate_gemini_messages
 from protocol import StreamTranslator
@@ -97,12 +98,13 @@ class ReasoningSummaryTests(unittest.TestCase):
         self.assertFalse(service.busy)
 
     def test_codex_relay_marks_only_published_parts_and_caps_the_ui_copy(self):
-        long = "🧪" * MAX_REASONING_SUMMARY
+        long = "🧪" * (MAX_REASONING_SUMMARY + 1)
         adapter = SimpleNamespace(NONBLOCKING_CLOSE=True, run_turn=lambda request, **_: iter([
             {"type": "thinking_delta", "thinking_kind": "reasoning", "text": "private trace"},
             {"type": "thinking_delta", "thinking_kind": "summary", "part_index": 0, "text": "First <!--"},
             {"type": "thinking_delta", "thinking_kind": "summary", "part_index": 0, "text": " -->"},
             {"type": "thinking_delta", "thinking_kind": "summary", "part_index": 1, "text": long},
+            {"type": "thinking_delta", "thinking_kind": "summary", "part_index": 2, "text": "Running tests"},
             {"type": "text_delta", "text": "Answer"}, {"type": "message_stop", "stop_reason": "end_turn"},
         ]))
         route = "codex/gpt-6"
@@ -120,11 +122,7 @@ class ReasoningSummaryTests(unittest.TestCase):
                     {"type": "thinking", "thinking": "private trace"},
                     {"type": "thinking", "thinking": "First <!-- -->"}, {"type": "thinking", "thinking": long}])
                 if surface == "chat":
-                    self.assertEqual(len(reasoning), 2)
-                    self.assertEqual(reasoning[0], "First")
-                    self.assertTrue(reasoning[1].startswith("First\n\n🧪"))
-                    self.assertTrue(reasoning[1].endswith("…"))
-                    self.assertLessEqual(len(reasoning[1]), MAX_REASONING_SUMMARY + 1)
+                    self.assertEqual(reasoning, ["First", long[:MAX_REASONING_SUMMARY] + "…", "Running tests"])
                 else:
                     self.assertEqual(reasoning, [])
 
@@ -158,14 +156,69 @@ class ReasoningSummaryTests(unittest.TestCase):
         visible = [event["entry"] for event in self.events if event["event"] == "entry" and event["entry"]["kind"] == "assistant"]
         self.assertEqual([(item["text"], item.get("reasoningSummary"), item["recorded"]) for item in visible],
                          [("", None, False), ("", "Inspect", False), ("", "Inspect the files.", False),
-                          ("Answer", "Inspect the files.", True)])
+                          ("", "Inspect the files.", False), ("Answer", "Inspect the files.", True)])
+        self.assertNotIn("reasoningSeconds", visible[-3])
+        self.assertGreaterEqual(visible[-2]["reasoningSeconds"], 0)
+        self.assertEqual(visible[-2]["reasoningSeconds"], visible[-1]["reasoningSeconds"])
         saved = self.store.load(service.chat["id"])
         self.assertEqual(saved["entries"][-1], visible[-1])
+        remote = project_entry(saved["entries"][-1])
+        self.assertNotIn("reasoningSeconds", remote)
+        self.assertNotIn("reasoningSummary", remote)
+        self.assertNotIn("Inspect the files", json.dumps(remote))
+        self.assertNotIn("reasoningSeconds", json.dumps(saved["messages"]))
+        self.assertNotIn("reasoningSummary", json.dumps(saved["messages"]))
         self.assertEqual(saved["messages"][-1]["content"][:2], [
             {"type": "thinking", "thinking": "Inspect the files.", "signature": "private-signature"}, redacted])
         transcript = json.dumps(self.events)
         self.assertNotIn("private-signature", transcript)
         self.assertNotIn("opaque-envelope", transcript)
+
+    def test_timing_excludes_wait_before_summary_and_answer_stream_after_it(self):
+        clock = 0.0
+
+        def stream(payload, cancel, delta):
+            nonlocal clock
+            clock = 25.0
+            delta("", reasoning_summary="First")
+            clock = 31.0
+            delta("", reasoning_summary="First, second")
+            clock = 37.5
+            delta("Answer")
+            clock = 80.0
+            delta(".")
+            return {"content": [{"type": "text", "text": "Answer."}]}
+
+        transport = SimpleNamespace(stream=stream)
+        service = self.service(transport, "claude/claude-opus-5-5", source="keychain")
+        current = {"id": "round", "text": "", "kind": "assistant"}
+        with patch("chat_runtime.time.monotonic", side_effect=lambda: clock):
+            service.request_round({"model": "claude/claude-opus-5-5"}, current, lambda *args, **kwargs: None)
+        self.assertEqual(current["reasoningSeconds"], 12.5)
+
+    def test_tool_argument_stream_is_outside_thinking_duration(self):
+        thought = block(0, {"type": "thinking", "thinking": "Check the file"}, published=True)
+        tool = block(1, {"type": "tool_use", "id": "call", "name": "read_file", "input": {}},
+                     {"type": "input_json_delta", "partial_json": '{"path":"test"}'})
+        transport = client(self.root, [wire_message(thought, tool)])
+        events = transport.events
+        clock = 0.0
+
+        def streamed(response):
+            nonlocal clock
+            for event in events(response):
+                clock += 1
+                if event.get("delta", {}).get("type") == "input_json_delta":
+                    clock += 90
+                yield event
+
+        transport.events = streamed
+        service = self.service(transport, "claude/claude-opus-5-5", source="keychain")
+        current = {"id": "round"}
+        payload = {"model": "claude/claude-opus-5-5", "_provider_hub_surface": "chat"}
+        with patch("chat_runtime.time.monotonic", side_effect=lambda: clock):
+            service.request_round(payload, current, lambda *args, **kwargs: None)
+        self.assertEqual(current["reasoningSeconds"], 2.0)
 
     def test_parallel_team_streams_and_reload_keep_each_summary_with_its_own_member(self):
         ready = threading.Barrier(3)
@@ -290,6 +343,7 @@ class ReasoningSummaryTests(unittest.TestCase):
         self.finish(service)
         saved = self.store.load(service.chat["id"])
         self.assertNotIn("reasoningSummary", saved["entries"][-1])
+        self.assertNotIn("reasoningSeconds", saved["entries"][-1])
         self.assertEqual(saved["messages"][-1]["content"][0]["thinking"], "replay trace")
 
         thought = wire_thinking(0, "Published but no answer", published=True)
@@ -301,6 +355,7 @@ class ReasoningSummaryTests(unittest.TestCase):
         saved = self.store.load(service.chat["id"])
         self.assertEqual(saved["entries"][-1]["text"], "Answer")
         self.assertNotIn("reasoningSummary", saved["entries"][-1])
+        self.assertNotIn("reasoningSeconds", saved["entries"][-1])
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires Swift and SwiftUI")
@@ -310,15 +365,16 @@ class DesktopReasoningTests(unittest.TestCase):
         model_source = (source / "ChatModel.swift").read_text()
         transcript = (source / "ChatTranscript.swift").read_text()
         models = model_source[model_source.index("struct ChatQuestionRecord"):model_source.index("struct ChatApproval")]
+        disclosures = transcript[transcript.index("@MainActor\nfinal class ChatTranscriptDisclosures"):transcript.index("@MainActor\nstruct ChatTranscript: View")]
         row_key = transcript[transcript.index("private struct ChatTranscriptRowKey"):transcript.index("private struct ErrorRow")]
         cases = r'''
 import SwiftUI
 struct ChatMention: Decodable, Equatable {}
 extension ChatEntry: ChatTranscriptItem {}
-''' + models + row_key + r'''
+''' + models + row_key + disclosures + r'''
 @main struct Cases {
     static func main() throws {
-        let legacy = Data(#"{"id":"a","kind":"assistant","text":"","route":"codex/gpt-6","isError":false,"changedFiles":[],"memberID":"one","memberName":"One"}"#.utf8)
+        let legacy = Data(#"{"id":"a","kind":"assistant","text":"","route":"claude/claude-opus-5-5","isError":false,"changedFiles":[],"memberID":"one","memberName":"One"}"#.utf8)
         let old = try JSONDecoder().decode(ChatEntry.self, from: legacy)
         precondition(old.reasoningSummary == nil)
         var event = try JSONSerialization.jsonObject(with: legacy) as! [String: Any]
@@ -332,6 +388,47 @@ extension ChatEntry: ChatTranscriptItem {}
         peer.reasoningSummary = nil
         precondition(ChatTranscriptSegment.outline([entry, peer]) { $0.id == "b" }.map(\.id) == ["speaker-a", "a", "speaker-b", "b"])
         precondition(ChatTranscriptSegment.outline([entry, peer]) { _ in false }.map(\.id) == ["speaker-a", "a"])
+        var timed = entry
+        timed.reasoningSeconds = 61
+        precondition(timed.thoughtLabel == "Thought for 1m" && entry.thoughtLabel == "Thought")
+        precondition(!ChatTranscriptRowKey.same(entry, timed))
+        timed.reasoningSeconds = 8.2
+        precondition(timed.thoughtLabel == "Thought for 8s")
+        timed.reasoningSeconds = 0.1
+        precondition(timed.thoughtLabel == "Thought for <1s")
+        var tool = entry
+        tool.id = "tool"; tool.kind = "tool"; tool.tool = "run_shell"; tool.reasoningSummary = nil
+        var next = entry
+        next.id = "next"
+        let live = ChatTranscriptSegment.outline([timed, peer, tool, next]) { $0.id == "next" || $0.id == "b" }
+        precondition(live.map(\.id) == ["speaker-a", "fold-a", "next", "speaker-b", "b"])
+        let completed = ChatTranscriptSegment.outline([timed, peer, tool, next]) { $0.id == "b" }
+        precondition(completed.map(\.id) == ["speaker-a", "fold-a", "speaker-b", "b"])
+        guard case .fold(let steps) = completed[1].content else { fatalError() }
+        precondition(steps.map(\.id) == ["a", "tool", "next"])
+        let fold = ChatToolFoldSummary.collect([timed, tool])
+        precondition(fold.glyphs == ["reasoning", "run_shell"] && fold.activity == "Thought for <1s, 1 command")
+        var activity = timed
+        activity.route = "codex/gpt-6"
+        activity.reasoningSummary = "Checking requirements\nReading the config"
+        let updatedFold = ChatToolFoldSummary.collect([activity, tool])
+        precondition(updatedFold.activity == "1 update, 1 command")
+        precondition(updatedFold.glyphs == ["team_status", "run_shell"])
+        precondition(ChatToolFoldSummary.collect([activity]).latest == "Reading the config")
+        let state = ChatTranscriptDisclosures()
+        state.chats["one", default: .init()].expanded.insert("a")
+        var choices = state.chats["one"]!
+        precondition(choices.isOpen("fold-a", children: ["a", "tool"]))
+        choices.setFold("fold-a", open: false, children: ["a", "tool"])
+        precondition(!choices.isOpen("fold-a", children: ["a", "tool", "next"]))
+        choices.expanded.insert("next")
+        precondition(choices.isOpen("fold-a", children: ["a", "tool", "next"]))
+        state.chats["one"] = choices
+        precondition(state.chats["two", default: .init()].expanded.isEmpty)
+        precondition(state.chats["one"]!.expanded == ["a", "next"])
+        choices.setExpanded("next", open: false, inFold: "fold-a")
+        precondition(choices.isOpen("fold-a", children: ["a", "tool", "next"]))
+        precondition(!choices.expanded.contains("next"))
         var solo = entry
         solo.memberID = nil; solo.memberName = nil
         precondition(ChatTranscriptSegment.outline([solo]) { _ in false }.map(\.id) == ["speaker-a", "a"])
@@ -343,5 +440,5 @@ extension ChatEntry: ChatTranscriptItem {}
             executable = swift.with_suffix("")
             swift.write_text(cases)
             subprocess.run(["xcrun", "swiftc", "-parse-as-library", str(source / "ChatTranscriptLayout.swift"),
-                            str(swift), "-o", str(executable)], check=True, timeout=60)
+                            str(source / "ChatProviderActivity.swift"), str(swift), "-o", str(executable)], check=True, timeout=60)
             subprocess.run([str(executable)], check=True, timeout=10)

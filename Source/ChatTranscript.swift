@@ -148,16 +148,54 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
     }
 }
 
+/// Session-local disclosure choices outlive row regrouping, paging and chat switches.
+@MainActor
+final class ChatTranscriptDisclosures: ObservableObject {
+    struct Choices {
+        var expanded: Set<String> = []
+        var openFolds: Set<String> = []
+        // Children already expanded when the user explicitly collapsed the fold.
+        var hiddenChildren: [String: Set<String>] = [:]
+
+        mutating func setExpanded(_ child: String, open: Bool, inFold fold: String? = nil) {
+            // Toggling a visible child leaves its enclosing disclosure open.
+            if let fold { openFolds.insert(fold) }
+            if open { expanded.insert(child) } else { expanded.remove(child) }
+        }
+
+        func isOpen(_ fold: String, children: [String]) -> Bool {
+            openFolds.contains(fold) || children.contains {
+                expanded.contains($0) && hiddenChildren[fold]?.contains($0) != true
+            }
+        }
+
+        mutating func setFold(_ fold: String, open: Bool, children: [String]) {
+            if open {
+                openFolds.insert(fold)
+                hiddenChildren.removeValue(forKey: fold)
+            } else {
+                openFolds.remove(fold)
+                hiddenChildren[fold] = expanded.intersection(children)
+            }
+        }
+    }
+    @Published var chats: [String: Choices] = [:]
+}
+
 @MainActor
 struct ChatTranscript: View {
     @ObservedObject var model: ChatModel
     @State private var searching = false
     /// Bumped by Cmd-F so an open find bar takes focus again.
     @State private var searchFocusRequest = 0
-    @State private var expanded: Set<String> = []
-    /// Explicit open/closed choices per fold; a fold without one stays closed
-    /// unless it holds a row the user expanded.
-    @State private var foldChoice: [String: Bool] = [:]
+    @ObservedObject private var disclosures: ChatTranscriptDisclosures
+    private var chatKey: String { model.stateChatID ?? "" }
+    private var choices: ChatTranscriptDisclosures.Choices { disclosures.chats[chatKey] ?? .init() }
+
+    init(model: ChatModel) {
+        self.model = model
+        self.disclosures = model.transcriptDisclosures
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chatTextStyle) private var textStyle
     @StateObject private var follow = ChatTranscriptFollow()
@@ -345,6 +383,7 @@ struct ChatTranscript: View {
     private func rowKey(_ entries: [ChatEntry], after speaker: ChatEntry? = nil, liveEntryIDs: Set<String>, last: String?,
                         fold: String? = nil, live: Bool = false) -> ChatTranscriptRowKey {
         var shown = ChatTranscriptRowKey.Shown()
+        shown.chatID = model.stateChatID
         shown.speaker = speaker?.memberName
         for entry in entries {
             // Its own route's colour, then those of routes its @mentions and reactions name.
@@ -353,7 +392,7 @@ struct ChatTranscript: View {
                 shown.accents.append(model.accent(for: route))
             }
             if liveEntryIDs.contains(entry.id) { shown.streaming.insert(entry.id) }
-            if expanded.contains(entry.id) { shown.expanded.insert(entry.id) }
+            if choices.expanded.contains(entry.id) { shown.expanded.insert(entry.id) }
             if let ids = entry.agentIDs, !ids.isEmpty {
                 shown.running.append(model.agents.contains { ids.contains($0.id) && $0.busy })
             } else if let agentID = entry.agentID {
@@ -361,7 +400,7 @@ struct ChatTranscript: View {
             }
         }
         shown.last = entries.contains { $0.id == last }
-        shown.foldChoice = fold.flatMap { foldChoice[$0] }
+        shown.foldChoice = fold.map { choices.isOpen($0, children: entries.map(\.id)) }
         shown.live = live
         shown.busy = model.busy; shown.connected = model.connected; shown.team = model.team?.enabled == true
         shown.workspace = model.selected?.workspace
@@ -413,8 +452,11 @@ struct ChatTranscript: View {
         let target = segments[index].id
         var inFold = false
         follow.pause()
-        expanded.insert(entryID)
-        if case .fold = segments[index].content { foldChoice[target] = true; inFold = true }
+        disclosures.chats[chatKey, default: .init()].expanded.insert(entryID)
+        if case .fold(let entries) = segments[index].content {
+            disclosures.chats[chatKey, default: .init()].setFold(target, open: true, children: entries.map(\.id))
+            inFold = true
+        }
         window = window.around(index, in: segments)
         func scroll(to id: String) {
             if reduceMotion { proxy.scrollTo(id, anchor: .center) }
@@ -429,7 +471,7 @@ struct ChatTranscript: View {
         }
     }
 
-    @ViewBuilder private func row(_ entry: ChatEntry, after speaker: ChatEntry? = nil, liveEntryIDs: Set<String>) -> some View {
+    @ViewBuilder private func row(_ entry: ChatEntry, after speaker: ChatEntry? = nil, liveEntryIDs: Set<String>, inFold fold: String? = nil) -> some View {
         let last = entry.id == model.entries.last?.id
         let live = model.busy && entry.detail == "Running…"
         let canPin = model.team?.enabled == true && model.connected && ["user", "assistant", "tool"].contains(entry.kind)
@@ -443,7 +485,7 @@ struct ChatTranscript: View {
             UserRow(entry: entry, accent: { model.accent(for: $0) }, onReact: react)
         case "assistant":
             AssistantRow(entry: entry, accent: model.accent(for: entry.route), streaming: liveEntryIDs.contains(entry.id),
-                         onReact: react, mentionAccent: { model.accent(for: $0) })
+                         reasoningExpansion: expandedBinding(entry.id, inFold: fold), onReact: react, mentionAccent: { model.accent(for: $0) })
         case "question":
             // A pending question is drawn by the pinned stack above the
             // composer, so it is not drawn twice. The answered ones stay in
@@ -456,18 +498,18 @@ struct ChatTranscript: View {
         case "tool":
             if let ids = entry.agentIDs, !ids.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    ToolRow(entry: entry, accent: model.accent(for: entry.route), expanded: expandedBinding(entry.id), workspace: entry.workspace ?? model.selected?.workspace, onInspect: {
+                    ToolRow(entry: entry, accent: model.accent(for: entry.route), expanded: expandedBinding(entry.id, inFold: fold), workspace: entry.workspace ?? model.selected?.workspace, onInspect: {
                         model.inspectedAgentID = nil; model.showInspector(.agents)
                     }, running: model.agents.contains { ids.contains($0.id) && $0.busy }, live: live)
                     // Under the tool row's text, past its glyph, as its details are.
                     ChatParallelLanes(model: model, agentIDs: ids).padding(.leading, textStyle.scaled(22))
                 }
             } else if let agentID = entry.agentID {
-                ToolRow(entry: entry, accent: model.accent(for: entry.route), expanded: expandedBinding(entry.id), workspace: model.selected?.workspace, onInspect: {
+                ToolRow(entry: entry, accent: model.accent(for: entry.route), expanded: expandedBinding(entry.id, inFold: fold), workspace: model.selected?.workspace, onInspect: {
                     model.inspectedAgentID = agentID; model.showInspector(.agents)
                 }, running: model.agents.first { $0.id == agentID }?.busy == true, live: live)
             } else {
-                ToolRow(entry: entry, accent: model.accent(for: entry.route), expanded: expandedBinding(entry.id),
+                ToolRow(entry: entry, accent: model.accent(for: entry.route), expanded: expandedBinding(entry.id, inFold: fold),
                         workspace: entry.workspace ?? model.selected?.workspace, live: live)
             }
         case "error":
@@ -504,8 +546,11 @@ struct ChatTranscript: View {
         model.postToBlackboard(key: "quote-" + entry.id.lowercased(), body: body, category: "note", quote: entry.id)
     }
 
-    private func expandedBinding(_ id: String) -> Binding<Bool> {
-        Binding(get: { expanded.contains(id) }, set: { if $0 { expanded.insert(id) } else { expanded.remove(id) } })
+    private func expandedBinding(_ id: String, inFold fold: String? = nil) -> Binding<Bool> {
+        let key = chatKey
+        return Binding(get: { disclosures.chats[key]?.expanded.contains(id) == true }, set: { open in
+            disclosures.chats[key, default: .init()].setExpanded(id, open: open, inFold: fold)
+        })
     }
 
     /// A run of local tool rows behind one disclosure. It opens only by hand
@@ -516,21 +561,24 @@ struct ChatTranscript: View {
     /// it open. Open, the steps hang from a hairline under the header's glyphs.
     @ViewBuilder private func fold(_ entries: [ChatEntry], live: Bool, liveEntryIDs: Set<String>) -> some View {
         let id = ChatTranscriptSegment<ChatEntry>.foldID(entries)
-        let open = foldChoice[id] ?? entries.contains { expanded.contains($0.id) }
+        let children = entries.map(\.id)
+        let open = choices.isOpen(id, children: children)
         ChatFoldHoverGroup(open: open) { hovering in
             VStack(alignment: .leading, spacing: textStyle.scaled(4)) {
                 Button {
-                    if reduceMotion { foldChoice[id] = !open } else { withAnimation(.easeInOut(duration: 0.15)) { foldChoice[id] = !open } }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
+                        disclosures.chats[chatKey, default: .init()].setFold(id, open: !open, children: children)
+                    }
                 } label: {
                     ChatFoldHeader(entries: entries, live: live, open: open, accent: model.accent(for: entries.first?.route ?? ""), hovering: hovering)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel((live ? "Working, " : "Worked, ") + ChatToolDisplay.activity(entries.map(\.tool)))
+                .accessibilityLabel((live ? "Working, " : "Worked, ") + ChatToolFoldSummary.activity(entries))
                 .accessibilityValue(open ? "Expanded" : "Collapsed")
                 if open {
                     // Each row is a scroll target of its own, so a jump from the
                     // activity strip lands on the row, not the fold's centre.
-                    VStack(alignment: .leading, spacing: textStyle.scaled(2)) { ForEach(entries) { entry in row(entry, liveEntryIDs: liveEntryIDs).id(entry.id) } }
+                    VStack(alignment: .leading, spacing: textStyle.scaled(2)) { ForEach(entries) { entry in row(entry, liveEntryIDs: liveEntryIDs, inFold: id).id(entry.id) } }
                         .padding(.leading, textStyle.scaled(18))
                         .overlay(alignment: .leading) {
                             Rectangle().fill(Semantic.hairline).frame(width: 1).padding(.leading, textStyle.scaled(7)).padding(.vertical, 2)
@@ -573,6 +621,7 @@ private struct ChatTranscriptRowBox<Content: View>: View, Equatable {
 /// all else they read (`Shown`).
 private struct ChatTranscriptRowKey: Equatable {
     struct Shown: Equatable {
+        var chatID: String?
         var speaker: String?
         var accents: [Color] = []
         var streaming: Set<String> = []
@@ -602,6 +651,7 @@ private struct ChatTranscriptRowKey: Equatable {
         guard a.changedFiles == b.changedFiles, a.agentID == b.agentID, a.agentIDs == b.agentIDs, a.workspace == b.workspace else { return false }
         guard a.memberID == b.memberID, a.memberName == b.memberName, a.contributionID == b.contributionID else { return false }
         guard a.clientRequest == b.clientRequest, a.textOffset == b.textOffset, a.reasoningSummary == b.reasoningSummary,
+              a.reasoningSeconds == b.reasoningSeconds,
               a.mentions == b.mentions, a.scheduledFor == b.scheduledFor,
               a.tasks == b.tasks else { return false }
         return same(a.attachments, b.attachments) && same(a.question, b.question) && same(a.reactions, b.reactions)
