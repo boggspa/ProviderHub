@@ -127,7 +127,7 @@ final class RosterChip: NSButton {
     var labels = true { didSet { if labels != oldValue { invalidateIntrinsicContentSize(); needsDisplay = true } } }
     private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
     private var tracking: NSTrackingArea?
-    private static let pad: CGFloat = 7, gap: CGFloat = 5, plate: CGFloat = 20, step: CGFloat = 17
+    private static let pad: CGFloat = 7, gap: CGFloat = 5, plate: CGFloat = 20, step: CGFloat = 19
     private(set) var visible = ChatRosterMark.macLimit
 
     init() {

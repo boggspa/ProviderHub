@@ -355,7 +355,7 @@ struct ChatComposerRosterMarks<Mark: View>: View {
         ViewThatFits(in: .horizontal) {
             ForEach((1...max(1, min(count, limit))).reversed(), id: \.self) { visible in
                 HStack(spacing: 4) {
-                    HStack(spacing: -size * 0.15) {
+                    HStack(spacing: -size * 0.05) {
                         ForEach(0..<min(visible, count), id: \.self) { index in
                             mark(index).zIndex(Double(count - index))
                         }
