@@ -599,7 +599,7 @@ class TestTranslate(unittest.TestCase):
             {"type": "text", "text": "I'll list the files."}]}}
         events = [event for payload in [snapshot, snapshot]
                   for event in module._translate(payload, state)]
-        self.assertEqual(events, [{"type": "thinking_delta", "text": "Published thinking."},
+        self.assertEqual(events, [{"type": "thinking_delta", "text": "Published thinking.", "thinking_kind": "summary"},
                                   {"type": "text_delta", "text": "I'll list the files."}])
 
     def test_snapshot_recovers_suffix_and_unstreamed_blocks(self):
@@ -618,12 +618,12 @@ class TestTranslate(unittest.TestCase):
         ]
         events = [event for payload in stream for event in module._translate(payload, state)]
         self.assertEqual(events, [
-            {"type": "thinking_delta", "text": "Think"},
+            {"type": "thinking_delta", "text": "Think", "thinking_kind": "summary"},
             {"type": "text_delta", "text": "First"},
-            {"type": "thinking_delta", "text": "ing."},
+            {"type": "thinking_delta", "text": "ing.", "thinking_kind": "summary"},
             {"type": "text_delta", "text": " block."},
             {"type": "text_delta", "text": "Second block."},
-            {"type": "thinking_delta", "text": "More published thinking."},
+            {"type": "thinking_delta", "text": "More published thinking.", "thinking_kind": "summary"},
         ])
 
     def test_identical_text_in_distinct_messages_is_preserved(self):

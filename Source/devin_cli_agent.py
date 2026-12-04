@@ -746,7 +746,9 @@ def _update_events(item: dict, toolset: HostToolset | None = None,
     if "thought" in kind or "reasoning" in kind:
         text = _content_text(update)
         if text:
-            yield {"type": "thinking_delta", "text": text}
+            # Devin's own published thought chunks: the only thinking that
+            # cli_routes may show as a Thinking summary.
+            yield {"type": "thinking_delta", "text": text, "thinking_kind": "summary"}
     elif "agent_message" in kind or "assistant_message" in kind:
         text = _content_text(update)
         if text:

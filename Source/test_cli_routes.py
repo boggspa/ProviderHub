@@ -781,6 +781,55 @@ class ParseToolStreamTest(unittest.TestCase):
         self.assertNotIn("source_id", json.dumps(emitted))
 
 
+class CliThinkingSummaryTest(unittest.TestCase):
+    """Only each adapter's own published thinking becomes a Thinking summary."""
+
+    def _marked(self, provider_id, events):
+        # A generator, as the adapters supply: _mark_chat_summaries closes it.
+        return list(cli_routes._mark_chat_summaries((event for event in events), provider_id))
+
+    def test_devin_and_grok_publish_only_summary_tagged_thinking(self):
+        for provider_id in ("devin-cli", "grok"):
+            events = self._marked(provider_id, [
+                {"type": "thinking_delta", "text": "Plan.", "thinking_kind": "summary"},
+                {"type": "thinking_delta", "text": "Grok backend activity: XSearch.\n", "thinking_kind": "activity"},
+                {"type": "thinking_delta", "text": "raw", "thinking_kind": "reasoning"},
+                {"type": "thinking_delta", "text": "untagged"},
+                {"type": "text_delta", "text": "Answer"},
+            ])
+            flags = [event.get("published_summary") is True for event in events if event["type"] == "thinking_delta"]
+            self.assertEqual(flags, [True, False, False, False], provider_id)
+            self.assertNotIn("published_summary", events[-1])
+
+    def test_claude_and_codex_publishing_is_unchanged(self):
+        claude = self._marked("claude", [{"type": "thinking_delta", "text": "x"}])
+        self.assertIs(claude[0]["published_summary"], True)
+        codex = self._marked("codex", [
+            {"type": "thinking_delta", "text": "s", "thinking_kind": "summary"},
+            {"type": "thinking_delta", "text": "r", "thinking_kind": "reasoning"}])
+        self.assertEqual([event.get("published_summary") is True for event in codex], [True, False])
+
+    def test_relay_flags_only_the_published_block(self):
+        emitted = []
+        relay_cli_turn(iter(self._marked("grok", [
+            {"type": "thinking_delta", "text": "Plan.", "thinking_kind": "summary"},
+            {"type": "thinking_delta", "text": "Grok backend activity: XSearch.\n", "thinking_kind": "activity"},
+            {"type": "message_stop", "stop_reason": "end_turn"}])), emitted.append, model="m")
+        starts = [event for event in emitted if event["type"] == "content_block_start"]
+        self.assertEqual(len(starts), 2)
+        self.assertIs(starts[0].get("provider_hub_reasoning_summary"), True)
+        self.assertNotIn("provider_hub_reasoning_summary", starts[1])
+
+    def test_plan_requests_summaries_only_for_streamed_chat(self):
+        chat = {"messages": [{"role": "user", "content": "hi"}], "stream": True,
+                "_provider_hub_surface": "chat"}
+        for provider_id, model in (("devin-cli", "devin-model"), ("grok", "grok-4.7")):
+            plan = plan_turn(provider_id, model, chat, {}, wanted_output=1024)
+            self.assertIs(plan["body"].get("chat_reasoning_summaries"), True, provider_id)
+            buffered = plan_turn(provider_id, model, {**chat, "stream": False}, {}, wanted_output=1024)
+            self.assertNotIn("chat_reasoning_summaries", buffered["body"], provider_id)
+
+
 class RegistrationTest(unittest.TestCase):
     """The provider registrations the CLI toggle depends on."""
 

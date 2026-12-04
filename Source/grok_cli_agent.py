@@ -849,6 +849,10 @@ class _TurnState:
             message["blocks"][key] = previous + text
         if kind == "text":
             self.emitted_text = True
+        if kind == "thinking":
+            # Grok publishes its thinking blocks; cli_routes shows only these
+            # as Thinking summaries. Synthesised notes are tagged differently.
+            return {"type": "thinking_delta", "text": fragment, "thinking_kind": "summary"}
         return {"type": kind + "_delta", "text": fragment}
 
     def host_call(self, call):
@@ -861,7 +865,9 @@ class _TurnState:
             if identifier in self.backend_calls:
                 return None
             self.backend_calls.add(identifier)
-            return {"type": "thinking_delta", "text": f"Grok backend activity: {arguments['variant']}.\n"}
+            # Provider Hub's own note, not Grok's reasoning: tagged "activity", never "summary", so it is not published.
+            return {"type": "thinking_delta", "text": f"Grok backend activity: {arguments['variant']}.\n",
+                    "thinking_kind": "activity"}
         if not self.native_tools_disabled:
             raise ToolCallError("grok attempted a native CLI tool before confirming tool isolation")
         identifier = call.get("id")

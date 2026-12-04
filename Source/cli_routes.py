@@ -578,6 +578,9 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
         elif provider_id == "claude" and CLAUDE_CLI_ALIASES.get(upstream_model, upstream_model) in CLAUDE_MODEL_LABELS:
             # Claude Code delivers the visible thinking blocks for these models.
             request["chat_reasoning_summaries"] = True
+        elif provider_id in SUMMARY_THINKING_PROVIDERS:
+            # Only thinking the adapter tags "summary" is published; see _mark_chat_summaries.
+            request["chat_reasoning_summaries"] = True
     if images:
         request["images"] = images
     if config_dir:
@@ -653,6 +656,13 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
 CLI_TURN_TIMEOUT = 1140
 
 
+#: CLI routes whose adapters tag their own published thinking as
+#: thinking_kind "summary" (Codex summary sections, Devin thought chunks,
+#: Grok thinking blocks). Raw reasoning and Provider Hub's own notes (tagged
+#: "activity") are never published as a Thinking summary.
+SUMMARY_THINKING_PROVIDERS = frozenset({"codex", "devin-cli", "grok"})
+
+
 def run_turn(provider_id: str, request: dict, *, parse_tool_calls: bool = False, timeout: int = CLI_TURN_TIMEOUT):
     """Start the adapter's turn generator (text_delta/thinking_delta/stop)."""
     adapter = adapter_for(provider_id)
@@ -681,7 +691,8 @@ def _mark_chat_summaries(events, provider_id):
     try:
         for event in events:
             if event.get("type") == "thinking_delta" and (
-                    provider_id == "claude" or (provider_id == "codex" and event.get("thinking_kind") == "summary")):
+                    provider_id == "claude"
+                    or (provider_id in SUMMARY_THINKING_PROVIDERS and event.get("thinking_kind") == "summary")):
                 event = {**event, "published_summary": True}
             yield event
     finally:
