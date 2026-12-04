@@ -13,12 +13,17 @@ struct CompanionMentionField: View {
     var enabled: Bool
     var mentions: [CompanionMentionTarget]
     @ObservedObject var menu: CompanionMentionMenu
+    var onAttachmentDrop: (([NSItemProvider]) -> Bool)? = nil
 
     var body: some View {
         // No flexible frame here: a `.frame(maxHeight:)` takes the whole
         // proposed height whenever its child is smaller, which is what grew
         // the empty composer to its ceiling. The editor sizes itself.
+        #if os(iOS)
+        MentionTextEditor(text: $text, placeholder: placeholder, enabled: enabled, mentions: mentions, menu: menu, onAttachmentDrop: onAttachmentDrop)
+        #else
         MentionTextEditor(text: $text, placeholder: placeholder, enabled: enabled, mentions: mentions, menu: menu)
+        #endif
     }
 }
 
@@ -238,8 +243,11 @@ struct MentionTextEditor: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    var onAttachmentDrop: (([NSItemProvider]) -> Bool)? = nil
+
     func makeUIView(context: Context) -> MentionUITextView {
         let view = MentionUITextView()
+        view.addInteraction(UIDropInteraction(delegate: context.coordinator))
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
         view.textColor = .label
@@ -290,7 +298,17 @@ struct MentionTextEditor: UIViewRepresentable {
         context.coordinator.apply(view)
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIDropInteractionDelegate {
+        func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+            parent.enabled && parent.onAttachmentDrop != nil && session.items.contains { CompanionModel.supportsAttachmentDrop($0.itemProvider) }
+        }
+        func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+            UIDropProposal(operation: .copy)
+        }
+        func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+            _ = parent.onAttachmentDrop?(session.items.map(\.itemProvider))
+        }
+
         var parent: MentionTextEditor
         weak var view: MentionUITextView?
         var applying = false

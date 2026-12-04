@@ -42,6 +42,19 @@ final class ShellTests: RemoteTestCase {
         XCTAssertEqual(Rail.age(chats[0], now: Date(timeIntervalSince1970: now)), "1m")
     }
 
+    func testScheduledRailOrdersNextDueBeforeFailedAndKeepsSearchUnique() {
+        var soon = chat("soon", "Soon", folder: nil, updated: 1)
+        var later = chat("later", "Later", folder: nil, updated: 3)
+        var failed = chat("failed", "Failed", folder: nil, updated: 5)
+        soon.scheduledCount = 2; soon.scheduledNext = 100
+        later.scheduledCount = 1; later.scheduledNext = 200
+        failed.scheduledCount = 1
+        let chats = [failed, later, soon]
+        let items = Rail.items(chats, collapsed: [Rail.recentsKey])
+        XCTAssertEqual(Array(items.dropFirst(2)), [soon, later, failed].map { .chat(id: $0.id, place: "scheduled:" + $0.id, showsFolder: true) })
+        XCTAssertEqual(Rail.items(chats, collapsed: [], search: "soon").count, 1)
+    }
+
     func testFoldingAndTwoFoldersWithOneName() {
         let now = Date().timeIntervalSince1970
         let chats = [chat("a", "One", folder: "/Users/x/work/app", updated: now), chat("b", "Two", folder: "/Users/x/play/app", updated: now - 5)]
@@ -96,7 +109,7 @@ final class ShellTests: RemoteTestCase {
 
     // MARK: The header
 
-    func testTheHeaderShowsWhereTheChatWorksAndWhatItUsed() {
+    func testWorkspaceFooterAndComposerShowTheSelectedChat() {
         let (model, transport) = make("context")
         let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)
         defer { controller.window?.close() }
@@ -105,11 +118,13 @@ final class ShellTests: RemoteTestCase {
         XCTAssertNil(window?.toolbar, "the header carries the window's buttons now")
         XCTAssertTrue(window?.styleMask.contains(.fullSizeContentView) ?? false)
         let header = views(HeaderView.self, in: controller.window!.contentView!).first
-        XCTAssertEqual(header?.state.folder, Fixtures.workspace)
-        XCTAssertEqual(header?.state.git?.branch, "main")
-        XCTAssertEqual(header?.state.git?.files, 3)
-        XCTAssertEqual(header?.state.used, 172_900)
-        XCTAssertEqual(header?.state.limit, 950_000)
+        let footer = views(WorkspaceFooter.self, in: controller.window!.contentView!).first
+        let ring = views(ContextButton.self, in: controller.window!.contentView!).first
+        XCTAssertEqual(footer?.folder, Fixtures.workspace)
+        XCTAssertEqual(footer?.git?.branch, "main")
+        XCTAssertEqual(footer?.git?.files, 3)
+        XCTAssertEqual(ring?.context?.total.used, 172_900)
+        XCTAssertEqual(ring?.context?.total.limit, 950_000)
         XCTAssertEqual(header?.shown.buttons, ["Hide saved chats", "Hide inspector"])
         XCTAssertNil(header?.shown.zoom)
         // A Mac that answers git_status for a remote is asked when the chat opens.
@@ -121,17 +136,17 @@ final class ShellTests: RemoteTestCase {
         XCTAssertEqual(header?.shown.zoom, "115%")
     }
 
-    func testAWorkingTeamShowsARingPerMember() {
+    func testWorkingTeamContextRetainsMemberReadingsAndUnknownWindows() {
         let (model, _) = make("team")
         let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)
         defer { controller.window?.close() }
-        let header = views(HeaderView.self, in: controller.window!.contentView!).first
-        XCTAssertEqual(header?.state.team, true)
-        XCTAssertEqual(header?.state.members.map(\.name), ["Sol", "Opus", "Medium"])
-        XCTAssertEqual(header?.state.members.map(\.used), [172_900, 812_000, nil])
-        XCTAssertEqual(header?.state.members.first { $0.active }?.name, "Opus")
-        XCTAssertNil(header?.state.used, "a working Team's windows are never added up")
-        XCTAssertEqual(header?.height(for: header!.state, width: 900), 58, "a Team puts the folder and Git line on a second row")
+        let context = views(ContextButton.self, in: controller.window!.contentView!).first?.context
+        XCTAssertEqual(context?.isTeam, true)
+        XCTAssertEqual(context?.seats.map(\.name), ["Sol", "Opus", "Medium"])
+        XCTAssertEqual(context?.seats.map(\.usage.used), [172_900, 812_000, nil])
+        XCTAssertEqual(context?.seats.first { $0.working }?.name, "Opus")
+        XCTAssertEqual(context?.total.used, 984_900)
+        XCTAssertNil(context?.total.limit, "the third member's window is unknown")
     }
 
     func testAMacThatAnswersGitIsAskedWhenAChatOpens() {
@@ -140,10 +155,10 @@ final class ShellTests: RemoteTestCase {
         XCTAssertTrue(model.gitAvailable)
         model.refreshGit()
         XCTAssertNotNil(control(transport, "git_status"))
-        XCTAssertEqual(GitSummary(.object(["branch": .string("main"), "files": .number(1), "added": .number(2), "deleted": .number(0),
+        XCTAssertEqual(CompanionGitSummary(.object(["branch": .string("main"), "files": .number(1), "added": .number(2), "deleted": .number(0),
                                            "ahead": .number(0), "behind": .null, "upstream": .null]))?.explanation,
                        "main · ↑ counts local commits; no upstream; tracked diff totals")
-        XCTAssertNil(GitSummary(.null), "outside a repository there is no Git line")
+        XCTAssertNil(CompanionGitSummary(.null), "outside a repository there is no Git line")
     }
 
     // MARK: Glass

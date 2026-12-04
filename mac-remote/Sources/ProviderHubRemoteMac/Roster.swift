@@ -47,17 +47,9 @@ extension RemoteModel {
         }
     }
 
-    /// The chat's context in use against its model's window, for the ring the
-    /// Mac draws before the turn time and the header's figure. It comes from
-    /// `usage` on the Mac's configuration panel (Provider Hub 0.5.71 on); an
-    /// older Mac sends none, and there is no ring. While a Team works the Mac
-    /// rings each member instead, and the chat's own figure speaks for none of them.
-    var contextUse: (used: Int, limit: Int)? {
-        guard selectionBound, let used = configuration["usage"].optionalInt else { return nil }
-        if team["enabled"].flag, runIsOpen || team["status"].text == "working" { return nil }
-        let choice = configuration["choice"].text
-        guard let limit = models.first(where: { $0["id"].text == choice })?["context"].optionalInt, limit > 0 else { return nil }
-        return (used, limit)
+    /// Only the host's selected chat can supply these readings.
+    func composerContext(_ chat: RemoteChat) -> CompanionContext {
+        CompanionContext(chat: chat, configuration: configuration, team: team, models: models, running: runIsOpen)
     }
 
     /// A member's look: its own route, or before it has run, its chosen model's.
@@ -68,25 +60,34 @@ extension RemoteModel {
 
     /// The roster chip for the chat on screen, as the Mac's: a solo chat's
     /// model with the account where its provider has several and the effort,
-    /// then its speed; a Team's members in roster order, those working ringed
-    /// in their accent. A solo chat's chip opens between turns, a Team's
+    /// then its speed; Team members have individual status dots. A solo chat's chip opens between turns, a Team's
     /// whenever the Mac takes Team changes for it.
     func rosterChip(_ chat: RemoteChat) -> ComposerState.Chip {
         var chip = ComposerState.Chip()
         let bound = selectionBound
         if bound, team["enabled"].flag {
-            chip.members = members.map { brand(member: $0) }
-            chip.working = members.map { $0["status"].text == "working" }
+            let seats = composerContext(chat).seats
+            chip.members = seats.map { seat in
+                var brand = Branding.presentation(route: seat.route, label: seat.model, models: models)
+                brand.logo = brand.logo.composerLogo(route: seat.route)
+                return brand
+            }
+            chip.states = seats.map(\.status)
             chip.opens = teamEditable
             let names = members.map { $0["name"].text }.joined(separator: ", ")
             chip.help = "Team: " + names
-            chip.value = "\(members.count) members: " + names
+            chip.value = "\(seats.count) members: " + seats.map {
+                $0.status == .idle ? $0.name : $0.name + ", " + $0.status.rawValue
+            }.joined(separator: "; ")
             return chip
         }
         let choice = bound ? configuration["choice"].text : ""
         let row = models.first { $0["id"].text == choice }
         chip.name = row?["label"].text ?? chat.displayModel
-        chip.brand = Branding.presentation(route: choice.isEmpty ? chat.route ?? "" : Branding.route(ofChoice: choice), label: chip.name, models: models)
+        let route = choice.isEmpty ? chat.route ?? "" : Branding.route(ofChoice: choice)
+        chip.brand = Branding.presentation(route: route, label: chip.name, models: models)
+        chip.brand.logo = chip.brand.logo.composerLogo(route: route)
+        chip.states = [ChatRosterMark(status: bound ? store.selectedStatus : "", active: bound && runIsOpen)]
         let effort = bound ? configuration["effort"].text : ""
         let accounts = row.map { row in Set(models.filter { $0["provider"] == row["provider"] }.map { $0["accountLabel"].text }) } ?? []
         let details = [accounts.count > 1 ? row?["accountLabel"].text ?? "" : "", effort.isEmpty ? "" : ChatSharedEffort.title(effort)].filter { !$0.isEmpty }
@@ -116,7 +117,7 @@ extension CompanionPickerChoice {
 
 /// The roster chip. A solo chat shows its model: mark, name, then the account
 /// where its provider has several and the effort, then speed and a chevron;
-/// a Team shows its seats as one row of overlapping plates. A click opens the
+/// a Team shows its seats as one row of slightly overlapping provider marks. A click opens the
 /// roster picker. A solo chat mid-turn keeps the model it is using, so its
 /// chip is a plain label until the turn ends; a working Team's chip still
 /// opens, and its edits land at each member's next safe point.
@@ -126,7 +127,8 @@ final class RosterChip: NSButton {
     var labels = true { didSet { if labels != oldValue { invalidateIntrinsicContentSize(); needsDisplay = true } } }
     private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
     private var tracking: NSTrackingArea?
-    private static let pad: CGFloat = 7, gap: CGFloat = 5, plate: CGFloat = 20, shown = 5
+    private static let pad: CGFloat = 7, gap: CGFloat = 5, plate: CGFloat = 20, step: CGFloat = 17
+    private(set) var visible = ChatRosterMark.macLimit
 
     init() {
         super.init(frame: .zero)
@@ -158,7 +160,7 @@ final class RosterChip: NSButton {
         NSAttributedString(string: chip.detail, attributes: [.font: Theme.font(11), .foregroundColor: Theme.secondaryInk])
     }
     private var more: NSAttributedString? {
-        chip.members.count > Self.shown ? NSAttributedString(string: "+\(chip.members.count - Self.shown)", attributes: [
+        chip.members.count > visible ? NSAttributedString(string: "+\(chip.members.count - visible)", attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium), .foregroundColor: Theme.secondaryInk]) : nil
     }
     private var chevron: NSImage { Symbols.tinted("chevron.down", size: 7.5, weight: .semibold, color: Theme.secondaryInk) }
@@ -167,13 +169,13 @@ final class RosterChip: NSButton {
     private func pieces(labels: Bool) -> [CGFloat] {
         var widths: [CGFloat] = []
         if chip.members.isEmpty {
-            widths.append(14)
+            widths.append(Self.plate)
             if labels, !chip.name.isEmpty { widths.append(ceil(name.size().width)) }
             if labels, !chip.detail.isEmpty { widths.append(ceil(detail.size().width)) }
             if !chip.speed.isEmpty { widths.append(chip.speed == "ultrafast" ? 15 : 9) }
         } else {
-            let plates = min(chip.members.count, Self.shown)
-            widths.append(Self.plate + CGFloat(plates - 1) * Self.plate * 0.7)
+            let plates = min(chip.members.count, visible)
+            widths.append(Self.plate + CGFloat(plates - 1) * Self.step)
             if let more { widths.append(ceil(more.size().width) - Self.gap + Self.plate * 0.2) }
         }
         if chip.opens { widths.append(chevron.size.width) }
@@ -186,6 +188,13 @@ final class RosterChip: NSButton {
     }
     /// Its width with its words, whether or not it shows them now.
     var fullWidth: CGFloat { width(labels: true) }
+    func fitTeam(in space: CGFloat) {
+        guard !chip.members.isEmpty else { return }
+        let old = visible
+        visible = min(ChatRosterMark.macLimit, chip.members.count)
+        while visible > 1, width(labels: false) > space { visible -= 1 }
+        if old != visible { invalidateIntrinsicContentSize(); needsDisplay = true }
+    }
     override var intrinsicContentSize: NSSize { NSSize(width: width(labels: labels), height: 26) }
 
     override func updateTrackingAreas() {
@@ -211,8 +220,8 @@ final class RosterChip: NSButton {
             x += ceil(size.width) + Self.gap
         }
         if chip.members.isEmpty {
-            ProviderMark.draw(chip.brand, in: NSRect(x: x, y: mid - 7, width: 14, height: 14))
-            x += 14 + Self.gap
+            drawMark(chip.brand, at: x, status: chip.states.first ?? .idle, reserveDot: false)
+            x += Self.plate + Self.gap
             if labels, !chip.name.isEmpty { text(name) }
             if labels, !chip.detail.isEmpty { text(detail) }
             if !chip.speed.isEmpty {
@@ -225,26 +234,29 @@ final class RosterChip: NSButton {
                 x += (count == 2 ? 15 : 9) + Self.gap
             }
         } else {
-            // The first seat on top, as the roster reads left to right.
-            let plates = min(chip.members.count, Self.shown)
-            for index in stride(from: plates - 1, through: 0, by: -1) {
-                let rect = NSRect(x: x + CGFloat(index) * Self.plate * 0.7, y: mid - Self.plate / 2, width: Self.plate, height: Self.plate)
-                Theme.composerFill.setFill()
-                let disc = NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5))
-                disc.fill()
-                let working = chip.working.indices.contains(index) && chip.working[index]
-                (working ? chip.members[index].accent : Theme.composerRim).setStroke()
-                disc.lineWidth = working ? 1.5 : 1
-                disc.stroke()
-                ProviderMark.draw(chip.members[index], in: rect.insetBy(dx: 3.5, dy: 3.5))
+            let plates = min(chip.members.count, visible)
+            for index in (0..<plates).reversed() {
+                drawMark(chip.members[index], at: x + CGFloat(index) * Self.step, status: chip.states[index], reserveDot: true)
             }
-            x += Self.plate + CGFloat(plates - 1) * Self.plate * 0.7 + Self.gap
+            x += Self.plate + CGFloat(plates - 1) * Self.step + Self.gap
             if let more { x += Self.plate * 0.2 - Self.gap; text(more) }
         }
         if chip.opens {
             let image = chevron
             image.draw(in: NSRect(x: x, y: mid - image.size.height / 2 + 0.5, width: image.size.width, height: image.size.height),
                        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+    }
+
+    private func drawMark(_ brand: Presentation, at x: CGFloat, status: ChatRosterMark, reserveDot: Bool) {
+        let top = bounds.midY - (Self.plate + (reserveDot || status != .idle ? 5 : 0)) / 2
+        ProviderMark.draw(brand, in: NSRect(x: x, y: top, width: Self.plate, height: Self.plate))
+        let dot = NSBezierPath(ovalIn: NSRect(x: x + Self.plate / 2 - 2, y: top + Self.plate + 1, width: 4, height: 4))
+        switch status {
+        case .working: brand.accent.setFill(); dot.fill()
+        case .waiting: Theme.contextWarn.setFill(); dot.fill()
+        case .done: Theme.secondaryInk.setStroke(); dot.lineWidth = 1; dot.stroke()
+        case .idle: break
         }
     }
 

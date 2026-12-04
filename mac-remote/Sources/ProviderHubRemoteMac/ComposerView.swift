@@ -16,8 +16,7 @@ struct ComposerState: Equatable {
         var detail = ""
         var speed = ""
         var members: [Presentation] = []
-        /// Which members are working, in roster order: their plates take their accent.
-        var working: [Bool] = []
+        var states: [ChatRosterMark] = []
         /// It opens the roster picker; otherwise it is a label.
         var opens = false
         var help = ""
@@ -50,12 +49,24 @@ struct ComposerState: Equatable {
     /// The clock that sends later, from companion extension 6, and how many wait.
     var schedules = false
     var scheduled = 0
-    /// The chat's context in use and its model's window, for the ring before
-    /// the turn time; nil while the Mac has not said, or while a Team works.
-    var contextUsed: Int?
-    var contextLimit: Int?
+    var context: CompanionContext?
+    var folder = ""
+    var git: CompanionGitSummary?
     /// The chat's accent: the clock with banked messages, and an update's arrow.
     var accentHex = ""
+}
+
+enum ComposerDrop {
+    static let types: [NSPasteboard.PasteboardType] = [.fileURL, .png, .tiff]
+    static func supports(_ board: NSPasteboard) -> Bool { board.availableType(from: types) != nil }
+
+    static func receive(_ board: NSPasteboard, files: (([URL]) -> Bool)?, image: ((String, Data) -> Bool)?) -> Bool {
+        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        if !urls.isEmpty { return files?(urls) ?? false }
+        if let data = board.data(forType: .png) { return image?("Dropped image.png", data) ?? false }
+        if let data = board.data(forType: .tiff) { return image?("Dropped image.tiff", data) ?? false }
+        return false
+    }
 }
 
 /// The draft. Return sends it and Shift- or Option-Return starts a new line,
@@ -115,15 +126,16 @@ final class ComposerTextView: NSTextView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        files(on: sender.draggingPasteboard).isEmpty ? super.draggingEntered(sender) : .copy
+        ComposerDrop.supports(sender.draggingPasteboard) && isEditable ? .copy : super.draggingEntered(sender)
     }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        files(on: sender.draggingPasteboard).isEmpty ? super.draggingUpdated(sender) : .copy
+        ComposerDrop.supports(sender.draggingPasteboard) && isEditable ? .copy : super.draggingUpdated(sender)
     }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = files(on: sender.draggingPasteboard)
-        if urls.isEmpty { return super.performDragOperation(sender) }
-        return onFiles?(urls) ?? false
+        if ComposerDrop.supports(sender.draggingPasteboard) {
+            return ComposerDrop.receive(sender.draggingPasteboard, files: onFiles, image: onData)
+        }
+        return super.performDragOperation(sender)
     }
 }
 
@@ -215,7 +227,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
     private let approval = MenuButton(label: "Approval mode")
     private let spacer = Make.spacer()
     private let chip = RosterChip()
-    private let ring = ContextRing()
+    private let ring = ContextButton()
     private let turn = Make.label("", .monospacedDigitSystemFont(ofSize: 11, weight: .regular), Theme.secondaryInk)
     private lazy var clock = GlyphButton("clock", size: 12.5, label: "Send later", target: self, action: #selector(openSchedule(_:)))
     private lazy var interrupt = GlyphButton("arrow.uturn.forward", size: 13, weight: .semibold, side: 28, label: "Interrupt and send update",
@@ -240,6 +252,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
         translatesAutoresizingMaskIntoConstraints = false
 
         textView.delegate = self
+        textView.registerForDraggedTypes(Array(Set(textView.registeredDraggedTypes + ComposerDrop.types)))
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
@@ -252,11 +265,11 @@ final class ComposerView: NSView, NSTextViewDelegate {
         textView.onCommandReturn = { [weak self] in self?.onSend?() }
         textView.onFocus = { [weak self] in self?.focused = $0 }
         textView.onFiles = { [weak self] urls in
-            guard let self, self.state.canAttach else { return false }
+            guard let self, self.state.canAttach, self.state.enabled, !self.state.sendingFiles else { return false }
             self.onFiles?(urls); return true
         }
         textView.onData = { [weak self] name, data in
-            guard let self, self.state.canAttach else { return false }
+            guard let self, self.state.canAttach, self.state.enabled, !self.state.sendingFiles else { return false }
             self.onData?(name, data); return true
         }
         scroll.documentView = textView
@@ -292,7 +305,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
         filesHeight = files.heightAnchor.constraint(equalToConstant: 0)
         filesGap = scroll.topAnchor.constraint(equalTo: files.bottomAnchor)
         NSLayoutConstraint.activate([
-            files.topAnchor.constraint(equalTo: topAnchor, constant: 10),
+            files.topAnchor.constraint(equalTo: topAnchor, constant: 12),
             files.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             files.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
             filesHeight, filesGap,
@@ -305,7 +318,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
             bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             bar.heightAnchor.constraint(equalToConstant: 28),
-            bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
         ])
         applyFont()
     }
@@ -321,12 +334,8 @@ final class ComposerView: NSView, NSTextViewDelegate {
         // On glass too the card is the Mac's opaque writing surface
         // (HubTheme.Semantic.composerFill) on the transcript's paper: a blur
         // here would punch through the paper, and the Mac draws none.
-        // YOLO is the one mode worth marking on the composer itself: a faint
-        // red outline. Otherwise the rim is neutral, a step brighter while the
-        // draft has the keyboard.
-        if state.approvalMode == "yolo" { Theme.failure.withAlphaComponent(focused ? 0.55 : 0.38).setStroke() }
-        else { (focused ? Theme.composerRimFocused : Theme.composerRim).setStroke() }
-        path.lineWidth = 1
+        (focused ? Theme.composerRimFocused : Theme.composerRim).setStroke()
+        path.lineWidth = 0.5
         path.stroke()
     }
 
@@ -361,7 +370,6 @@ final class ComposerView: NSView, NSTextViewDelegate {
         textView.placeholder = next.placeholder
         textView.isEditable = next.enabled
         if next.mentions != old.mentions { paintMentions(); refreshMentions() }
-        if next.approvalMode != old.approvalMode { needsDisplay = true }
 
         attach.isHidden = !next.canAttach
         attach.isEnabled = next.enabled && !next.sendingFiles
@@ -382,7 +390,9 @@ final class ComposerView: NSView, NSTextViewDelegate {
         chip.show(next.chip)
         chip.isEnabled = next.chip.opens
         chip.isHidden = next.chip.name.isEmpty && next.chip.members.isEmpty
-        ring.show(used: next.contextUsed, limit: next.contextLimit, accent: next.chip.brand.accent)
+        var brands = next.brands
+        if next.context?.isTeam == false { brands[next.chatID] = next.chip.brand }
+        ring.update(next.context, chat: next.chatID, brands: brands)
 
         let accent = Theme.accent(next.accentHex)
         clock.isHidden = !next.schedules
@@ -420,6 +430,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
             let custom = bar.customSpacing(after: view)
             needed += custom == NSStackView.useDefaultSpacing ? bar.spacing : custom
         }
+        chip.fitTeam(in: bar.frame.width - needed + chip.fullWidth + approval.fullWidth - approval.compactWidth)
         let roomy = needed <= bar.frame.width
         if chip.labels != roomy { chip.labels = roomy }
         if approval.compact == roomy { approval.compact = !roomy }
@@ -611,71 +622,6 @@ final class ComposerView: NSView, NSTextViewDelegate {
         textView.breakUndoCoalescing()
         if spaced { textView.setSelectedRange(NSRange(location: textView.selectedRange().location + 1, length: 0)) }
         window?.makeFirstResponder(textView)
-    }
-}
-
-/// The chat's context as a ring, as the Mac's ChatContextRing draws it: the
-/// provider's accent, amber from 80% and red from 95%, on a faint track.
-/// It holds still; it changes only when the Mac reports new figures.
-final class ContextRing: NSView {
-    private(set) var fraction: Double?
-    private var tint = Theme.secondaryInk
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        translatesAutoresizingMaskIntoConstraints = false
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.levelIndicator)
-        isHidden = true
-    }
-    required init?(coder: NSCoder) { nil }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: 18, height: 26) }
-
-    /// "172.9K", as the Mac writes a token count.
-    static func count(_ value: Int) -> String {
-        if value >= 1_000_000 { return String(format: "%.1fM", Double(value) / 1_000_000) }
-        if value >= 1_000 { return String(format: "%.1fK", Double(value) / 1_000) }
-        return String(value)
-    }
-
-    func show(used: Int?, limit: Int?, accent: NSColor) {
-        guard let used, let limit, limit > 0 else {
-            fraction = nil
-            isHidden = true
-            return
-        }
-        let next = min(1, max(0, Double(used) / Double(limit)))
-        let tone = next >= 0.95 ? Theme.failure : next >= 0.8 ? Theme.contextWarn : accent
-        isHidden = false
-        guard next != fraction || tone != tint else { return }
-        fraction = next
-        tint = tone
-        let percent = Int((next * 100).rounded())
-        toolTip = "\(percent)% of context used · \(Self.count(used)) / \(Self.count(limit))"
-        setAccessibilityLabel("Context used")
-        setAccessibilityValue("\(percent)%")
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let fraction else { return }
-        let center = NSPoint(x: bounds.midX, y: bounds.midY), radius: CGFloat = 6
-        let track = NSBezierPath()
-        track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
-        track.lineWidth = 2
-        tint.withAlphaComponent(0.22).setStroke()
-        track.stroke()
-        guard fraction > 0 else { return }
-        // From twelve o'clock, clockwise.
-        let arc = NSBezierPath()
-        arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - 360 * CGFloat(fraction), clockwise: true)
-        arc.lineWidth = 2
-        arc.lineCapStyle = .round
-        tint.setStroke()
-        arc.stroke()
     }
 }
 

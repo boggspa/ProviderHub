@@ -100,6 +100,18 @@ final class TasksTests: XCTestCase {
         XCTAssertEqual(board.running, 1, "Read-only activity leaves the host's scheduled count intact")
     }
 
+    func testCardsInterleaveChatStateAndDrawABoardTeamOnce() throws {
+        var panel = board
+        func activity(_ id: String, _ status: String, running: Bool = false) -> [String: Any] {
+            ["chat": id, "title": id, "active": running, "lanes": [["kind": "tasks", "status": status, "done": 0, "total": 1]]]
+        }
+        panel["activity"] = [activity(team, "paused"), activity("running", "in_progress", running: true), activity("blocked", "blocked")]
+        let value = try JSONDecoder().decode(RemoteValue.self, from: JSONSerialization.data(withJSONObject: panel))
+        let cards = try XCTUnwrap(RemoteTasksBoard(value)).orderedCards
+        XCTAssertEqual(cards.prefix(3).map(\.id), [team, "blocked", "running"])
+        XCTAssertEqual(cards.filter { $0.id == team }.count, 1)
+    }
+
     func testTheBoardSurvivesSelectionAndTeamTasksDoNot() throws {
         var store = try store()
         try store.receive(["method": "session.delta", "params": ["cursor": 2, "event": ["event": "control", "chat": "a", "panel": "teamTasks", "value": [

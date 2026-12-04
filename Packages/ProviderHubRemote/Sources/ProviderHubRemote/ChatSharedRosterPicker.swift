@@ -320,6 +320,56 @@ struct ChatSharedRosterStack<Mark: View>: View {
     }
 }
 
+/// A provider mark with its run state below it. A hollow completion dot stays
+/// distinct from a working dot even when the provider's accent is green.
+struct ChatRosterStatusIcon<Mark: View>: View {
+    var status: ChatRosterMark
+    var accent: Color
+    var size: CGFloat
+    @ViewBuilder var mark: () -> Mark
+
+    var body: some View {
+        VStack(spacing: 1) {
+            mark().frame(width: size, height: size)
+            ZStack {
+                switch status {
+                case .working: Circle().fill(accent)
+                case .waiting: Circle().fill(.orange)
+                case .done: Circle().strokeBorder(.secondary, lineWidth: 1)
+                case .idle: Color.clear
+                }
+            }.frame(width: 4, height: 4)
+        }
+    }
+}
+
+/// Preserve roster order, including repeated providers. The overflow counts
+/// everyone outside the visible prefix and the whole row opens one picker.
+struct ChatComposerRosterMarks<Mark: View>: View {
+    var count: Int
+    var limit: Int
+    var size: CGFloat
+    @ViewBuilder var mark: (Int) -> Mark
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            ForEach((1...max(1, min(count, limit))).reversed(), id: \.self) { visible in
+                HStack(spacing: 4) {
+                    HStack(spacing: -size * 0.15) {
+                        ForEach(0..<min(visible, count), id: \.self) { index in
+                            mark(index).zIndex(Double(count - index))
+                        }
+                    }
+                    if count > visible {
+                        Text("+\(count - visible)").font(.system(size: size * 0.63, weight: .medium))
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }.fixedSize()
+            }
+        }
+    }
+}
+
 /// This device's Team presets (ChatTeamPresets), published for the picker's menu.
 @MainActor
 final class ChatTeamPresetStore: ObservableObject {

@@ -281,10 +281,8 @@ struct CompanionTranscript: View {
 
     /// A chat with no turns yet says who it will talk to, as the Mac does.
     private var invitation: some View {
-        let folder = (workspace as NSString).lastPathComponent
-        let who = teamEnabled ? "the Team" : chat.displayModel
-        return VStack(spacing: 6) {
-            Text(folder.isEmpty ? "Message \(who)." : "Message \(who) about \(folder).").font(.system(size: textSize))
+        VStack(spacing: 6) {
+            Text(chat.invitation(workspace: workspace, team: teamEnabled)).font(.system(size: textSize, weight: .medium))
             Text("Tools run on your Mac inside that folder and ask before changing files, unless the chat allows them.")
                 .font(.system(size: 12 * scale)).foregroundStyle(CompanionTheme.secondary)
         }.multilineTextAlignment(.center).frame(maxWidth: 460).frame(maxWidth: .infinity).padding(.top, 60)

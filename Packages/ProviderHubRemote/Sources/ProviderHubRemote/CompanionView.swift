@@ -302,6 +302,7 @@ public struct CompanionView: View {
     @State private var tasksOpen = false
     @State private var tasksChat: String?
     @State private var importingFiles = false
+    @State private var dropTargeted = false
     @StateObject private var mentionMenu = CompanionMentionMenu()
     #if os(iOS)
     @State private var photos: [PhotosPickerItem] = []
@@ -491,40 +492,7 @@ public struct CompanionView: View {
                 Button { settings = true } label: { Image(systemName: "gearshape").frame(width: 40, height: 40) }
                     .companionHover().accessibilityLabel("Connection and appearance settings")
             }.buttonStyle(.plain)
-            if model.selectedChat != nil, model.team["enabled"].flag || !model.configuration["workspace"].text.isEmpty {
-                chatStatus.padding(.horizontal, 6).padding(.bottom, 10)
-            }
         }.padding(.horizontal, 10)
-    }
-
-    /// The Mac header's second half, as status: the Team and its members while
-    /// a Team runs the chat, otherwise the working folder. The model and the
-    /// Team's roster are picked from the chip in the composer.
-    @ViewBuilder private var chatStatus: some View {
-        if model.team["enabled"].flag {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
-                    Button { inspectorTab = .agents; inspector = true } label: {
-                        Label("Team · \(model.members.count)", systemImage: "person.3").font(.caption.weight(.medium))
-                    }
-                    ForEach(model.members, id: \.self) { member in
-                        Button { inspectorTab = .agents; inspector = true } label: {
-                            let brand = model.brand(of: member)
-                            ChatSharedMemberChip(name: member["name"].text, model: member["label"].text,
-                                used: member["usage"].optionalInt, limit: member["context"].optionalInt,
-                                active: member["status"].text == "working", accent: brand.accent,
-                                ink: CompanionTheme.ink, secondary: CompanionTheme.secondary) {
-                                    CompanionProviderMark(presentation: brand, size: 13)
-                                }.padding(.vertical, 4)
-                        }
-                    }
-                }
-            }.buttonStyle(.plain)
-        } else {
-            let folder = (model.configuration["workspace"].text as NSString).lastPathComponent
-            Label(folder, systemImage: "folder").font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
-                .accessibilityLabel("Working folder " + folder)
-        }
     }
 
     private func viewInTasks(_ chat: String) {
@@ -703,9 +671,10 @@ public struct CompanionView: View {
                 }
                 CompanionMentionField(text: $model.draft, placeholder: placeholder(chat),
                     enabled: model.isConnected && !model.store.needsSnapshot,
-                    mentions: model.mentionTargets, menu: mentionMenu)
+                    mentions: model.mentionTargets, menu: mentionMenu,
+                    onAttachmentDrop: model.extendedControlsAvailable && !model.attachmentSending ? { model.acceptAttachmentDrop($0, chat: chat.id) } : nil)
                     .accessibilityLabel("Message to \(chat.title)")
-                    .padding(.horizontal, 14).padding(.top, 5)
+                    .padding(.horizontal, 14).padding(.top, 12)
                 // On a narrow phone the solo model's effort and name give way first,
                 // then the turn time and approval name. The Team stack fits its
                 // marks to the remaining width in the compact row.
@@ -722,10 +691,20 @@ public struct CompanionView: View {
                         .padding(.leading, 10)
                         .alignmentGuide(.top) { $0[.bottom] + 6 }
                 }
-                // YOLO is the one mode worth marking on the composer itself.
                 .modifier(CompanionElevation(cornerRadius: sizeClass == .compact ? 22 : 16,
-                    rim: model.approvalMode == "yolo" ? CompanionTheme.yolo.opacity(0.38) : CompanionTheme.composerRim))
+                    rim: dropTargeted ? chat.providerAccent : CompanionTheme.composerRim, lineWidth: dropTargeted ? 2 : 0.5))
+                .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted) { model.acceptAttachmentDrop($0, chat: chat.id) }
+            if model.selectionBound {
+                CompanionWorkspaceFooter(workspace: model.configuration["workspace"].text,
+                                         git: CompanionGitSummary(model.store.controls["git"] ?? .null)) {
+                    inspectorTab = .changes
+                    inspector = true
+                }
+            }
         }.modifier(CompanionColumn()).padding(.top, 8).padding(.bottom, 10)
+        .task(id: scenePhase == .active ? model.gitRefreshKey : nil) {
+            if scenePhase == .active, model.gitRefreshKey != nil { model.control("git_status") }
+        }
         .sheet(isPresented: $rosterOpen) { CompanionRosterSheet(model: model) }
         .sheet(isPresented: $scheduleOpen) { CompanionScheduleSheet(model: model, accent: chat.providerAccent) }
     }
@@ -756,6 +735,9 @@ public struct CompanionView: View {
             }
             Spacer(minLength: 8)
             CompanionRosterChip(model: model, detail: chip) { rosterOpen = true }
+            if let context = model.composerContext, !context.seats.isEmpty {
+                CompanionContextButton(context: context, models: model.models).id(chat.id)
+            }
             if turnTime, let started = model.turnStartedAt { CompanionTurnTime(startedAt: started).font(.footnote).padding(.horizontal, 6) }
             if model.scheduleAvailable {
                 CompanionScheduleButton(model: model, accent: chat.providerAccent) { scheduleOpen = true }.padding(.trailing, 4)
@@ -778,7 +760,7 @@ public struct CompanionView: View {
                     .keyboardShortcut(model.runIsOpen ? KeyboardShortcut(".", modifiers: .command) : KeyboardShortcut(.return, modifiers: .command))
                     .accessibilityLabel(model.runIsOpen ? "Stop this chat" : "Send message")
             }
-        }.buttonStyle(.plain).padding(.leading, 5).padding(.trailing, 9).padding(.bottom, 8)
+        }.buttonStyle(.plain).padding(.leading, 5).padding(.trailing, 9).padding(.bottom, 10)
     }
 
     /// A 32-point circle whose touch target is the 44 points around it.
@@ -860,12 +842,22 @@ struct CompanionChatList: View {
     /// Called once a chat has been chosen, so a sheet can close.
     var chosen: () -> Void = {}
     @State private var query = ""
+    @State private var scheduleChat: RemoteChat?
+    @State private var scheduledExpanded = true
     @AppStorage("companionSurface") private var surfaceStyle = "solid"
 
     var body: some View {
         let chats = query.isEmpty ? model.store.chats : model.store.chats.filter { $0.title.localizedCaseInsensitiveContains(query) }
         ScrollView {
             LazyVStack(spacing: 2) {
+                let scheduled = RemoteChat.scheduled(in: chats)
+                if query.isEmpty, !scheduled.isEmpty {
+                    DisclosureGroup("Scheduled", isExpanded: $scheduledExpanded) {
+                        ForEach(scheduled) { chat in row(chat, opensSchedule: true) }
+                    }.font(.subheadline).padding(.horizontal, 6)
+                    Text("Recents").font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6).accessibilityAddTraits(.isHeader)
+                }
                 ForEach(chats) { row($0) }
                 if chats.isEmpty && !query.isEmpty {
                     Text("No chat titles match.").font(.footnote).foregroundStyle(CompanionTheme.secondary).padding(.top, 24)
@@ -880,43 +872,68 @@ struct CompanionChatList: View {
         .searchable(text: $query, prompt: "Search chats")
         #endif
         .refreshable { await model.refreshSnapshot() }
+        .sheet(item: $scheduleChat) { owner in
+            if model.selectedChatID == owner.id, model.selectionBound {
+                CompanionScheduleSheet(model: model, accent: owner.providerAccent)
+            } else {
+                ProgressView("Opening schedule…").presentationDetents([.medium])
+            }
+        }
+        .onChange(of: model.selectedChatID) { _, chat in
+            if let owner = scheduleChat, owner.id != chat { scheduleChat = nil }
+        }
         .background(CompanionTheme.pane(.sidebar, surfaceStyle: surfaceStyle)).foregroundStyle(CompanionTheme.ink)
     }
 
-    private func row(_ chat: RemoteChat) -> some View {
+    private func openSchedule(_ chat: RemoteChat) {
+        if model.selectedChatID != chat.id { model.select(chat.id) }
+        scheduleChat = chat
+    }
+
+    private func row(_ chat: RemoteChat, opensSchedule: Bool = false) -> some View {
         let selected = chat.id == model.selectedChatID
         let shape = RoundedRectangle(cornerRadius: CompanionTheme.rowRadius, style: .continuous)
-        return Button { model.select(chat.id); chosen() } label: {
-            HStack(spacing: 10) {
-                CompanionProviderMark(presentation: CompanionBranding.presentation(route: chat.route ?? "", label: chat.displayModel, models: model.models), size: 16)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(chat.title).font(.subheadline.weight(.medium)).lineLimit(1)
-                    // How the chat stands, its age and its banked messages never
-                    // give way, as the Mac rail's do not: the model truncates first.
-                    // The age keeps its own time, so an idle list does not show a stale one.
-                    HStack(spacing: 0) {
-                        Text(chat.displayModel).lineLimit(1)
-                        if let standing = chat.standing { Text(" · " + standing).fixedSize() }
-                        if let updated = chat.updated {
-                            TimelineView(.everyMinute) { _ in Text(" · " + ChatRailTime.short(Date(timeIntervalSince1970: updated))).fixedSize() }
-                        }
-                        CompanionScheduledMark(chat: chat)
-                    }.font(.caption).foregroundStyle(CompanionTheme.secondary)
-                }
-                Spacer(minLength: 0)
-                if chat.waiting {
-                    Image(systemName: "hand.raised.fill").font(.footnote).foregroundStyle(CompanionTheme.manual).accessibilityLabel("Waiting on you")
-                } else if chat.running {
-                    ProgressView().controlSize(.small).tint(chat.providerAccent).accessibilityLabel("Working")
-                } else if chat.status == "error" {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(CompanionTheme.yolo).accessibilityLabel("Failed")
-                }
-            }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .background(selected ? CompanionTheme.selection : .clear, in: shape)
-                .overlay(alignment: .leading) {
-                    if selected { RoundedRectangle(cornerRadius: 1).fill(chat.providerAccent).frame(width: 2).padding(.vertical, 9) }
-                }
-                .contentShape(shape)
-        }.buttonStyle(.plain).companionHover().accessibilityAddTraits(selected ? .isSelected : [])
+        return HStack(spacing: 0) {
+            Button {
+                if opensSchedule && model.isConnected && model.scheduleAvailable { openSchedule(chat) }
+                else { model.select(chat.id); chosen() }
+            } label: {
+                HStack(spacing: 10) {
+                    CompanionProviderMark(presentation: CompanionBranding.presentation(route: chat.route ?? "", label: chat.displayModel, models: model.models), size: 16)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(chat.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                        // How the chat stands, its age and its banked messages never
+                        // give way, as the Mac rail's do not: the model truncates first.
+                        // The age keeps its own time, so an idle list does not show a stale one.
+                        HStack(spacing: 0) {
+                            Text(chat.displayModel).lineLimit(1)
+                            if let standing = chat.standing { Text(" · " + standing).fixedSize() }
+                            if let updated = chat.updated {
+                                TimelineView(.everyMinute) { _ in Text(" · " + ChatRailTime.short(Date(timeIntervalSince1970: updated))).fixedSize() }
+                            }
+                        }.font(.caption).foregroundStyle(CompanionTheme.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if chat.waiting {
+                        Image(systemName: "hand.raised.fill").font(.footnote).foregroundStyle(CompanionTheme.manual).accessibilityLabel("Waiting on you")
+                    } else if chat.running {
+                        ProgressView().controlSize(.small).tint(chat.providerAccent).accessibilityLabel("Working")
+                    } else if chat.status == "error" {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(CompanionTheme.yolo).accessibilityLabel("Failed")
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 10).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(shape)
+            }
+            if (chat.scheduledCount ?? 0) > 0 {
+                Button { openSchedule(chat) } label: {
+                    CompanionScheduledMark(chat: chat).frame(minWidth: 44, minHeight: 44)
+                }.disabled(!model.isConnected || !model.scheduleAvailable)
+                    .accessibilityLabel("Manage scheduled messages in " + chat.title)
+            }
+        }.background(selected ? CompanionTheme.selection : .clear, in: shape)
+            .overlay(alignment: .leading) {
+                if selected { RoundedRectangle(cornerRadius: 1).fill(chat.providerAccent).frame(width: 2).padding(.vertical, 9) }
+            }
+            .buttonStyle(.plain).companionHover().accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

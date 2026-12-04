@@ -1,12 +1,11 @@
 # Provider Hub Remote
 
 A native Mac client for the chats running in Provider Hub on another Mac. Its
-rail lists that Mac's chats as the Mac's own rail does, the latest under
-Recents and every one under its workspace folder, with Search (⇧⌘F) and New
-chat (⌘N); the header names the chat's folder, branch and Git changes and
-shows how much of its context window it has used, with a ring for each member
-while a Team works. It shows a chat's transcript as it streams, and lets you
-reply, steer a running turn, stop it, allow or deny a tool call, answer a
+rail lists recent chats, scheduled messages and host workspaces.
+Search (⇧⌘F) and New chat (⌘N) sit above the list. Under the composer,
+the workspace footer shows the folder, branch and Git changes. The context
+ring beside the roster opens usage for the model or each Team member. The app
+shows a chat's transcript as it streams and lets you reply, steer a running turn, stop it, allow or deny a tool call, answer a
 model's question, attach files, schedule messages for later, start a chat,
 and see the chat's changes, Team, to-dos, Blackboard and background
 processes. The composer's model chip opens the same roster picker as the Mac
@@ -15,6 +14,8 @@ change a Team (its members, run settings and presets) at any time. Provider
 Hub does all the work: models, provider keys, tools and files stay on that
 Mac. This app is a window onto it, over the same end-to-end encrypted channel
 the iPhone companion uses.
+
+The [companion design notes](../docs/companion-design-parity.md) cover the shared composer and platform-specific controls.
 
 When that Mac's Provider Hub has the Tasks board, a Code / Tasks switch heads
 the rail (⌘1 and ⌘2, View > Code and View > Tasks). Tasks shows the Inbox in
@@ -118,7 +119,7 @@ two can be laid side by side: `picker-solo`, `picker-team`, `picker-six`,
 `picker-off`, `picker-error` and `picker-run` draw the roster picker alone,
 `sched-later` and `sched-list` the schedule panel alone, and `sched-one` and
 `sched-three` the window with messages banked; `context` shows the composer's
-context ring as it will be once the Mac sends a chat's token use. The
+context ring with reported token usage. The
 transcript's are `rows` (an error, a notice and a call still running),
 `rows-team` (a member parked after failures, and a checkpoint),
 `history` (a chat far longer than one page) and `history-short` (its first
@@ -183,7 +184,7 @@ inside the popover's own edge and arrow.
 - Side chats and the shared browser stay on the Provider Hub Mac; their places
   in the inspector say so.
 - The context rings need a Provider Hub that sends a chat's token use to its
-  devices (0.5.71 on), the header's Git line one that answers `git_status`
+  devices (0.5.71 on), the workspace footer’s Git counts one that answers `git_status`
   for them (options version 4), and the Workspaces folders one that sends
   each chat's folder; until then the rail lists every chat under Recents.
 - Search looks through the titles, models and folders of the chats the rail

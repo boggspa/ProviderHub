@@ -149,8 +149,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     // MARK: Wiring
 
+    private var scheduleToOpen: String?
+
     private func wire() {
         sidebar.onSelect = { [weak self] in self?.model.select($0) }
+        sidebar.onSchedule = { [weak self] chat in
+            guard let self else { return }
+            if !self.model.scheduleAvailable || !self.model.isConnected { self.model.select(chat); return }
+            self.scheduleToOpen = chat
+            if self.model.selectedChatID != chat { self.model.select(chat) }
+            self.refresher.signal()
+        }
         sidebar.onConnection = { [weak self] in self?.showConnection(nil) }
         sidebar.onNewChat = { [weak self] in self?.openNewChat(in: $0) }
 
@@ -158,7 +167,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         header.onToggleSidebar = { [weak self] in self?.toggleSidebar(nil) }
         header.onNewChat = { [weak self] in self?.newChat(nil) }
         header.onToggleInspector = { [weak self] in self?.toggleInspector(nil) }
-        header.onShowChanges = { [weak self] in self?.show(.changes) }
+        center.workspaceFooter.onShowChanges = { [weak self] in self?.show(.changes) }
         header.onActualSize = { [weak self] in self?.actualSize(nil) }
 
         pairing.onConnect = { [weak self] in self?.model.connect(text: $0) }
@@ -194,6 +203,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             self.model.answer(question, answers: answers, dismiss: dismiss)
             self.center.drafts.clear(question.id)
         }
+        center.onImage = { [weak self] name, data in self?.model.addAttachment(name: name, data: data) }
         center.onFiles = { [weak self] in self?.model.addAttachments($0) }
 
         let composer = center.composer
@@ -422,6 +432,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         inspector.update(model)
         roster.update()
         schedule.update()
+        if let chat = scheduleToOpen {
+            if chat != model.selectedChatID || !model.isConnected { scheduleToOpen = nil }
+            else if model.selectionBound, model.store.controls["scheduled"] != nil {
+                scheduleToOpen = nil
+                schedule.show(from: center.composer.scheduleAnchor)
+            }
+        }
         newChatSheet?.update()
     }
 
@@ -480,29 +497,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         guard let chat else { return state }
         state.hasChat = true
         state.title = chat.title
-        state.accent = chat.providerAccent
-        guard model.selectionBound else { return state }
-        state.folder = model.configuration["workspace"].text
-        state.git = GitSummary(model.git)
-        let team = model.team
-        state.team = team["enabled"].flag
-        if state.team, model.runIsOpen || team["status"].text == "working" {
-            // Every member's own window while the Team works; never added up.
-            let working = Set(team["activeMemberIDs"].rows.map(\.text) + [team["activeMemberID"].text])
-            state.members = model.members.map { member in
-                MemberUse(id: member["id"].text, name: member["name"].text, model: member["label"].text,
-                          used: member["usage"].optionalInt, limit: member["context"].optionalInt, brand: model.brand(member: member),
-                          active: member["status"].text == "working" || working.contains(member["id"].text))
-            }
-        } else if let use = model.contextUse {
-            state.used = use.used; state.limit = use.limit
-        } else if let used = model.configuration["usage"].optionalInt {
-            state.used = used
-        }
         return state
     }
 
-    /// The header's Git line: asked for when a chat opens and when a run
+    /// The workspace footer's Git line: asked for when a chat opens and when a run
     /// ends, as the Mac's is, and on a refresh at least thirty seconds after
     /// the last ask while the app is in front.
     private var gitAsked: (chat: String, at: Date)?
@@ -546,7 +544,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         state.schedules = model.scheduleAvailable && model.selectionBound
         state.scheduled = state.schedules ? model.scheduled.count : 0
         state.accentHex = chat.accent ?? ""
-        if let use = model.contextUse { state.contextUsed = use.used; state.contextLimit = use.limit }
+        if model.selectionBound {
+            state.context = model.composerContext(chat)
+            state.folder = model.configuration["workspace"].text
+            state.git = CompanionGitSummary(model.git)
+        }
         return state
     }
 

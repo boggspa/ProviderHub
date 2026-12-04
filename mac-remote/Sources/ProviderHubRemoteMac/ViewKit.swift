@@ -469,6 +469,7 @@ final class MenuButton: NSButton {
 
     /// Its width with its words, whether or not it shows them now.
     var fullWidth: CGFloat { width(words: text.length > 0) }
+    var compactWidth: CGFloat { width(words: false) }
 
     private func width(words: Bool) -> CGFloat {
         var width = Self.pad * 2 + marksWidth + (words ? ceil(text.size().width) : 0)

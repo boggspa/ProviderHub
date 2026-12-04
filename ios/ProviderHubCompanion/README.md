@@ -182,15 +182,14 @@ accent hairline. System, Light/Dark and Glass/Solid choices are in Settings.
 iPhone uses a chat-list sheet; wide iPad layouts show a chat rail that the
 sidebar button hides and restores, as on the Mac.
 
-The header is one row: chats and New Chat on the left, the chat's title
-between, inspector and Settings on the right. Beneath it is the Mac header's
-second half: the Team and its members, or the model with its reasoning effort
-and the working folder. Effort is chosen in the model picker. The connection
-only appears while it is missing ("Connecting" or "Offline"). In Glass, the
-transcript's opaque sheet runs from the header rule to the bottom edge, under
-the live activity lines and the composer. The composer is one line tall when
-empty, grows with its text and scrolls past about six lines. Its footer
-matches the Mac: approval mode, the chat's status (solo chats) and turn time.
+The header carries chat navigation, the title, inspector and Settings. The
+composer shows the provider mark for a solo chat or up to four overlapping
+Team marks with status dots and a remaining-member count. The context ring
+opens the reported usage and window for each model. The folder, branch and
+available Git counts appear beneath the composer, where tapping the counts
+opens Changes. The composer stays above the keyboard and grows with the draft.
+The [companion design notes](../../docs/companion-design-parity.md) describe
+the corresponding Mac layouts and host-only features.
 
 Text uses native Dynamic Type. Tool rows expand for detail; code blocks are
 selectable and scroll horizontally. Approvals stay beside the composer and

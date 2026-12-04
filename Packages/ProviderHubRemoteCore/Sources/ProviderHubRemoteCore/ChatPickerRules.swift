@@ -75,6 +75,27 @@ public enum ChatPickerList {
 
 // MARK: - The roster
 
+/// Display rules for the roster picker on the host and both companions.
+public enum ChatRosterMark: String {
+    case idle, working, waiting, done
+
+    public init(status: String, active: Bool = false) {
+        switch status.lowercased() {
+        case "working", "active", "running", "continuing": self = .working
+        case "done", "completed", "team finished": self = .done
+        case "waiting", "queued", "needs_input", "waiting for approval": self = .waiting
+        default: self = active ? .working : .idle
+        }
+    }
+
+    public static let macLimit = 8
+    public static let phoneLimit = 4
+
+    public static func accentSilhouette(_ runtimeProvider: String) -> Bool {
+        ["antigravity", "gemini", "devin", "devin-cli"].contains(runtimeProvider)
+    }
+}
+
 /// A seat as the picker drafts it.
 public struct ChatRosterSeat: Identifiable, Equatable {
     public var id: String

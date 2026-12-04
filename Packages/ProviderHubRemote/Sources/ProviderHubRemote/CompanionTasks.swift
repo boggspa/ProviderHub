@@ -246,17 +246,18 @@ public struct CompanionTasksView: View {
                 if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(CompanionTheme.yolo).textSelection(.enabled) }
                 inbox(board)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Teams").font(.subheadline.weight(.semibold))
-                    if board.teams.isEmpty {
+                    Text("Teams and chats").font(.subheadline.weight(.semibold))
+                    if board.orderedCards.isEmpty {
                         Text("No Teams on the board yet. Make one from +, or put a chat on the board on your Mac.")
                             .font(.footnote).foregroundStyle(CompanionTheme.secondary)
                     }
-                    ForEach(board.orderedTeams) { team in teamCard(team) }
-                }
-                if !board.activity.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Chat activity").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                        ForEach(board.activity) { thread in activityCard(thread, expanded: false) }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], alignment: .leading, spacing: 12) {
+                        ForEach(board.orderedCards) { card in
+                            switch card {
+                            case .team(let team): teamCard(team)
+                            case .chat(let thread): activityCard(thread, expanded: false)
+                            }
+                        }
                     }
                 }
                 if board.truncated {
@@ -276,7 +277,7 @@ public struct CompanionTasksView: View {
                     }.font(.subheadline.weight(.semibold)).buttonStyle(.plain)
                 }
                 Spacer()
-                CompanionTaskChip(text: thread.stateLabel, color: thread.active ? CompanionTheme.brand : CompanionTheme.secondary)
+                CompanionTaskChip(text: thread.stateLabel, color: thread.active ? CompanionTheme.brand : thread.needsAttention ? CompanionTheme.yolo : CompanionTheme.secondary)
             }
             ForEach(expanded ? thread.lanes : Array(thread.lanes.prefix(1))) { lane in
                 VStack(alignment: .leading, spacing: 3) {

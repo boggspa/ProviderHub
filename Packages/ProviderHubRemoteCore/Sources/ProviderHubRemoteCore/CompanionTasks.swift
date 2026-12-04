@@ -243,9 +243,13 @@ public struct RemoteChatActivity: Equatable, Identifiable {
     public let folders: [RemoteFolder]
     public let lanes: [Lane]
     public var id: String { chat }
+    public var needsAttention: Bool {
+        lanes.contains { $0.done < $0.total && ["paused", "blocked"].contains($0.status) }
+    }
     public var stateLabel: String {
         if active { return "Running" }
-        return !truncated && lanes.allSatisfy { $0.done == $0.total } ? "Work complete" : "Idle"
+        if needsAttention { return "Needs attention" }
+        return !truncated && lanes.allSatisfy { $0.done >= $0.total } ? "Work complete" : "Idle"
     }
 
     init?(_ value: RemoteValue) {
@@ -297,6 +301,30 @@ public struct RemoteTasksBoard: Equatable {
     /// the user's order within each.
     public var orderedTeams: [RemoteBoardTeam] {
         teams.enumerated().sorted { ($0.element.state.rank, $0.offset) < ($1.element.state.rank, $1.offset) }.map(\.element)
+    }
+    public enum Card: Identifiable {
+        case team(RemoteBoardTeam), chat(RemoteChatActivity)
+        public var id: String {
+            switch self { case .team(let team): return team.chat; case .chat(let chat): return chat.id }
+        }
+        fileprivate var rank: Int {
+            switch self {
+            case .team(let team): return team.state.rank
+            case .chat(let chat):
+                if chat.active { return RemoteBoardState.working.rank }
+                if chat.needsAttention { return RemoteBoardState.failed.rank }
+                return chat.stateLabel == "Work complete" ? 5 : RemoteBoardState.idle.rank
+            }
+        }
+        public var folders: [RemoteFolder] {
+            switch self { case .team(let team): return team.folders; case .chat(let chat): return chat.folders }
+        }
+    }
+
+    public var orderedCards: [Card] {
+        let teamIDs = Set(teams.map(\.chat))
+        let cards = teams.map(Card.team) + activity.filter { !teamIDs.contains($0.chat) }.map(Card.chat)
+        return cards.enumerated().sorted { ($0.element.rank, $0.offset) < ($1.element.rank, $1.offset) }.map(\.element)
     }
     public func team(_ chat: String) -> RemoteBoardTeam? { teams.first { $0.chat == chat } }
     public func thread(_ chat: String) -> RemoteChatActivity? { activity.first { $0.chat == chat } }

@@ -104,6 +104,28 @@ final class PresentationTests: XCTestCase {
 
     /// Inspector Blackboard tiles fill two rows column by column; a lone or odd
     /// last file makes a short column, never an empty row.
+    func testRosterKeepsRepeatedProvidersAndResolvesEverySeatsState() {
+        let chat = RemoteChat(id: "chat", title: "Team", status: "working", busy: true, pendingApproval: false)
+        let states = ["working", "ready", "done", "waiting", "queued", "ready", "ready", "ready", "ready", "ready"]
+        let members: [RemoteValue] = states.enumerated().map { index, state in
+            .object(["id": .string(String(index)), "choice": .string("antigravity/model|seat"),
+                     "status": .string(state), "usage": index == 0 ? .number(0) : .null, "context": .number(100)])
+        }
+        let team = RemoteValue.object(["enabled": .bool(true), "members": .array(members), "activeMemberIDs": .array([.string("1")])])
+        let context = CompanionContext(chat: chat, configuration: .null, team: team, models: [], running: true)
+        XCTAssertEqual(context.seats.count, 10)
+        XCTAssertEqual(context.seats.prefix(5).map(\.status), [.working, .working, .done, .waiting, .waiting])
+        XCTAssertEqual(context.total.used, 0)
+        XCTAssertEqual(context.total.limit, 1_000)
+        let original: RemoteValue = .object(["template": .bool(false)])
+        for key in ["antigravity", "gemini", "devin", "devin-cli"] {
+            let logo = original.composerLogo(route: key + "/model")
+            XCTAssertTrue(logo["template"].flag)
+            XCTAssertEqual(logo["tint"].text, "accent")
+        }
+        XCTAssertEqual(original.composerLogo(route: "claude/opus"), original)
+    }
+
     func testBlackboardTilesFillTwoRowsColumnByColumn() {
         typealias Layout = ChatSharedBlackboardTileLayout
         XCTAssertTrue(Layout.columns([Int]()).isEmpty)

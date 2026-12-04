@@ -42,6 +42,7 @@ enum Rail {
     enum Item: Equatable {
         /// The Recents heading, which folds.
         case recents(open: Bool)
+        case scheduled(open: Bool)
         case section(String)
         /// A folder's heading: its path, its name, the path again when two
         /// folders share a name, and whether its chats show.
@@ -52,6 +53,7 @@ enum Rail {
     }
 
     static let recentsKey = "~recents"
+    static let scheduledKey = "~scheduled"
     static let otherKey = "~other"
 
     /// The rail as the Mac lays it out: the ten chats that moved last, then
@@ -79,6 +81,14 @@ enum Rail {
         if !collapsed.contains(recentsKey) {
             for chat in grouped ? Array(newest.prefix(10)) : newest {
                 items.append(.chat(id: chat.id, place: "recent:" + chat.id, showsFolder: grouped))
+            }
+        }
+        let scheduled = RemoteChat.scheduled(in: newest)
+        if !scheduled.isEmpty {
+            let open = !collapsed.contains(scheduledKey)
+            items.append(.scheduled(open: open))
+            if open {
+                items += scheduled.map { .chat(id: $0.id, place: "scheduled:" + $0.id, showsFolder: true) }
             }
         }
         guard grouped else { return items }
@@ -130,6 +140,7 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     var onSelect: ((String) -> Void)?
+    var onSchedule: ((String) -> Void)?
     var onConnection: (() -> Void)?
     /// New chat, in a folder or (nil) the one on screen.
     var onNewChat: ((String?) -> Void)?
@@ -300,9 +311,13 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
         let index = table.clickedRow
         guard items.indices.contains(index) else { return }
         switch items[index] {
-        case .chat(let id, _, _):
-            onSelect?(id)
+        case .chat(let id, let place, _):
+            let cell = table.view(atColumn: 0, row: index, makeIfNecessary: false) as? RailCell
+            let point = window?.mouseLocationOutsideOfEventStream
+            let hitClock = point.map { p in cell.map { $0.clockHit.contains($0.convert(p, from: nil)) } ?? false } ?? false
+            if place.hasPrefix("scheduled:") || hitClock { onSchedule?(id) } else { onSelect?(id) }
             if searching { endSearch() }
+        case .scheduled: toggle(Rail.scheduledKey)
         case .recents:
             toggle(Rail.recentsKey)
         case .workspace(let path, _, _, _):
@@ -323,7 +338,7 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard items.indices.contains(row) else { return 30 }
         switch items[row] {
-        case .recents: return 30
+        case .recents, .scheduled: return 30
         case .section: return 34
         case .workspace(_, _, let detail, _): return detail.isEmpty ? 32 : 44
         case .chat: return 46
@@ -357,6 +372,7 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
     var listed: [String] {
         items.map { item in
             switch item {
+            case .scheduled(let open): return "Scheduled" + (open ? "" : " (folded)")
             case .recents(let open): return "Recents" + (open ? "" : " (folded)")
             case .section(let title): return "# " + title
             case .workspace(_, let label, _, let open): return "> " + label + (open ? "" : " (folded)")
@@ -371,6 +387,7 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
         guard items.indices.contains(index) else { return }
         switch items[index] {
         case .chat(let id, _, _): onSelect?(id)
+        case .scheduled: toggle(Rail.scheduledKey)
         case .recents: toggle(Rail.recentsKey)
         case .workspace(let path, _, _, _): if onPlus { onNewChat?(path) } else { toggle(path) }
         default: break
@@ -467,19 +484,21 @@ private final class RailRowView: NSTableRowView {
 private final class RailCell: NSView {
     private(set) var item: Rail.Item?
     private(set) var row: SidebarView.Row?
+    private(set) var clockHit = NSRect.zero
     var hovered = false { didSet { if hovered != oldValue, case .workspace = item { needsDisplay = true } } }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? {
-        switch item { case .chat, .recents, .workspace: return .button; default: return .staticText }
+        switch item { case .chat, .recents, .scheduled, .workspace: return .button; default: return .staticText }
     }
 
     func show(_ item: Rail.Item, row: SidebarView.Row?) {
         guard item != self.item || row != self.row else { return }
         self.item = item
         self.row = row
+        clockHit = .zero
         let spins = row.map { $0.chat.running && !$0.chat.waiting } ?? false
         if spins { Spinner.shared.add(self) { [weak self] in self?.markRect ?? .zero } } else { Spinner.shared.remove(self) }
         switch item {
@@ -488,6 +507,7 @@ private final class RailCell: NSView {
                 [row.chat.title, Rail.detail(row.chat, showsFolder: showsFolder), row.chat.running ? "Working" : nil,
                  row.selected ? "Selected" : nil].compactMap { $0 }.joined(separator: ", ")
             })
+        case .scheduled(let open): setAccessibilityLabel("Scheduled, " + (open ? "expanded" : "collapsed"))
         case .recents(let open): setAccessibilityLabel("Recents, " + (open ? "expanded" : "collapsed"))
         case .section(let title): setAccessibilityLabel(title)
         case .workspace(_, let label, _, let open): setAccessibilityLabel(label + ", " + (open ? "expanded" : "collapsed"))
@@ -513,8 +533,8 @@ private final class RailCell: NSView {
                 .draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         }
         switch item {
-        case .recents(let open):
-            text("Recents", Theme.font(11, .semibold), Theme.secondaryInk, NSRect(x: 18, y: 12, width: bounds.width - 60, height: 15))
+        case .scheduled(let open), .recents(let open):
+            text(item == .scheduled(open: open) ? "Scheduled" : "Recents", Theme.font(11, .semibold), Theme.secondaryInk, NSRect(x: 18, y: 12, width: bounds.width - 60, height: 15))
             glyph(open ? "chevron.down" : "chevron.right", size: 8, weight: .semibold, color: Theme.secondaryInk.withAlphaComponent(0.42),
                   center: NSPoint(x: bounds.maxX - 20, y: 19.5))
         case .section(let title):
@@ -522,7 +542,8 @@ private final class RailCell: NSView {
         case .workspace(_, let label, let detail, let open):
             glyph(open ? "chevron.down" : "chevron.right", size: 8.5, weight: .semibold, color: Theme.secondaryInk,
                   center: NSPoint(x: 26, y: 19))
-            text(label, Theme.font(12, .semibold), Theme.ink, NSRect(x: 42, y: 11, width: bounds.width - 42 - 34, height: 16))
+            glyph("folder", size: 13, weight: .medium, color: Theme.secondaryInk, center: NSPoint(x: 44, y: 18))
+            text(label, Theme.font(13, .semibold), Theme.ink, NSRect(x: 56, y: 10, width: bounds.width - 56 - 34, height: 18))
             if !detail.isEmpty {
                 let middle = NSMutableParagraphStyle()
                 middle.lineBreakMode = .byTruncatingMiddle
@@ -584,6 +605,7 @@ private final class RailCell: NSView {
         }
         if let clock, let count = chat.scheduledCount {
             x += 6
+            clockHit = NSRect(x: x - 3, y: 20, width: bounds.width - x + 3, height: 22)
             image(clock, in: NSRect(x: x, y: 26, width: clock.size.width, height: 13))
             x += clock.size.width
             if count > 1 {

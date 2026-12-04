@@ -96,6 +96,70 @@ extension CompanionModel {
         attachmentDrafts[chat] = current + [RemoteDraftAttachment(name: name, data: data)]
     }
 
+    /// Read the file while the provider's temporary URL is valid, with the
+    /// same single-file limit as the upload. Never resolve a web URL as a file.
+    private static func droppedFile(_ url: URL, suggestedName: String? = nil) throws -> RemoteDraftAttachment {
+        guard url.isFileURL else { throw RemoteControlFailure.rejected("Choose a local file") }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        let limit = 8 * 1024 * 1024
+        guard info.isRegularFile == true, (info.fileSize ?? 0) <= limit else {
+            throw RemoteControlFailure.rejected("Choose a file no larger than 8 MiB")
+        }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let data = try file.read(upToCount: limit + 1) ?? Data()
+        var name = suggestedName.map { ($0 as NSString).lastPathComponent } ?? url.lastPathComponent
+        if (name as NSString).pathExtension.isEmpty, !url.pathExtension.isEmpty { name += "." + url.pathExtension }
+        return RemoteDraftAttachment(name: name, data: data)
+    }
+
+    static func supportsAttachmentDrop(_ provider: NSItemProvider) -> Bool {
+        provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+            || provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+    }
+
+    @MainActor
+    func acceptAttachmentDrop(_ providers: [NSItemProvider], chat: String) -> Bool {
+        let items = providers.filter(Self.supportsAttachmentDrop)
+        guard isConnected, selectionBound, selectedChatID == chat, extendedControlsAvailable,
+              !attachmentSending, !items.isEmpty else { return false }
+        guard items.count + (attachmentDrafts[chat]?.count ?? 0) <= 8 else {
+            composeNotice = "Attach up to eight files"; return true
+        }
+        Task { @MainActor in
+            for provider in items {
+                do {
+                    let attachment: RemoteDraftAttachment = try await withCheckedThrowingContinuation { continuation in
+                        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, error in
+                                continuation.resume(with: Result {
+                                    if let error { throw error }
+                                    let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                                    guard let url else { throw RemoteControlFailure.rejected("Could not read the dropped file") }
+                                    return try Self.droppedFile(url)
+                                })
+                            }
+                        } else {
+                            let suggestedName = provider.suggestedName
+                            provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, error in
+                                continuation.resume(with: Result {
+                                    if let error { throw error }
+                                    guard let url else { throw RemoteControlFailure.rejected("Could not read the dropped image") }
+                                    return try Self.droppedFile(url, suggestedName: suggestedName)
+                                })
+                            }
+                        }
+                    }
+                    guard selectedChatID == chat, !attachmentSending else { return }
+                    try addAttachment(name: attachment.name, data: attachment.data)
+                } catch { if selectedChatID == chat { composeNotice = error.localizedDescription } }
+            }
+        }
+        return true
+    }
+
     public func removeAttachment(_ id: String, chat: String) {
         attachmentDrafts[chat]?.removeAll { $0.id == id }
         if isConnected && chat == selectedChatID {

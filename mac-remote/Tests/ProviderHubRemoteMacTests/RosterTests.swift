@@ -119,9 +119,9 @@ final class RosterTests: RemoteTestCase {
         let (team, _) = make("team")
         let marks = team.rosterChip(team.selectedChat!)
         XCTAssertEqual(marks.members.count, 3)
-        XCTAssertEqual(marks.working, [false, true, false])
+        XCTAssertEqual(marks.states, [.waiting, .working, .waiting])
         XCTAssertTrue(marks.opens, "a working Team still takes changes, at each member's next safe point")
-        XCTAssertEqual(marks.value, "3 members: Sol, Opus, Medium")
+        XCTAssertEqual(marks.value, "3 members: Sol, waiting; Opus, working; Medium, waiting")
 
         let (solo, _) = make("chat")
         let running = solo.rosterChip(solo.selectedChat!)
@@ -135,17 +135,33 @@ final class RosterTests: RemoteTestCase {
         XCTAssertTrue(idle.rosterChip(idle.selectedChat!).opens)
     }
 
-    func testTheContextRingWaitsForTheMacsFigure() {
+    func testTenMemberChipCapsAtEightAndRefitsWithoutDroppingPickerMembers() {
+        let (model, _) = make("team")
+        var state = model.rosterChip(model.selectedChat!)
+        state.members = Array(repeating: state.members[0], count: 10)
+        state.states = Array(repeating: .waiting, count: 10)
+        let chip = RosterChip()
+        chip.show(state)
+        chip.fitTeam(in: 500)
+        XCTAssertEqual(chip.visible, 8)
+        chip.fitTeam(in: 95)
+        XCTAssertLessThan(chip.visible, 8)
+        XCTAssertGreaterThanOrEqual(chip.visible, 1)
+        XCTAssertEqual(chip.chip.members.count, 10)
+        chip.fitTeam(in: 500)
+        XCTAssertEqual(chip.visible, 8)
+    }
+
+    func testModelContextDistinguishesUnreportedUsageFromZero() {
         let (model, _) = make("context")
-        XCTAssertEqual(model.contextUse?.used, 172_900)
-        XCTAssertEqual(model.contextUse?.limit, 950_000)
-        let (today, _) = make("chat")
-        XCTAssertNil(today.contextUse, "hosts so far send no token use, so there is no ring")
-        let ring = ContextRing()
-        ring.show(used: 172_900, limit: 950_000, accent: .systemPurple)
-        XCTAssertFalse(ring.isHidden)
-        XCTAssertEqual(ring.toolTip, "18% of context used · 172.9K / 950.0K")
-        ring.show(used: nil, limit: 950_000, accent: .systemPurple)
+        let reported = model.composerContext(model.selectedChat!)
+        XCTAssertEqual(reported.total.readout, "172.9K / 950K")
+        let (older, _) = make("chat")
+        XCTAssertNil(older.composerContext(older.selectedChat!).total.used)
+        let ring = ContextButton()
+        ring.update(reported, chat: model.selectedChat!.id, brands: [:])
+        XCTAssertEqual(ring.accessibilityValue() as? String, "172.9K / 950K")
+        ring.update(nil, chat: "", brands: [:])
         XCTAssertTrue(ring.isHidden)
     }
 

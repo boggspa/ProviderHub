@@ -86,13 +86,21 @@ struct ChatRosterChip: View {
         let identity = route.map { ($0.presentation?.displayProvider ?? $0.provider) + " · " + $0.accountLabel } ?? "Choose a model"
         let locked = members.isEmpty && (model.busy || model.branchBusy)
         let names = members.map(\.name).joined(separator: ", ")
-        let workingNames = members.filter { $0.status == "working" }.map(\.name)
-        let workingStatus = workingNames.isEmpty ? "" : ". Working: " + workingNames.joined(separator: ", ")
+        let activeIDs = Set(model.team?.activeMemberIDs ?? [])
+        let teamValue = "\(members.count) members: " + members.map { member in
+            let status = ChatRosterMark(status: member.status, active: activeIDs.contains(member.id) || member.id == model.team?.activeMemberID)
+            return status == .idle ? member.name : member.name + ", " + status.rawValue
+        }.joined(separator: "; ")
         let modelValue = ([name] + details).joined(separator: ", ")
-        let teamValue = "\(members.count) members: " + names + workingStatus
         let face = chatToolbarPill {
             if members.isEmpty {
-                mark(route?.presentation)
+                let status = ChatRosterMark(status: model.status, active: model.busy)
+                if status == .idle { mark(route?.presentation) }
+                else {
+                    ChatRosterStatusIcon(status: status, accent: route?.accent ?? Semantic.secondaryInk, size: markSize) {
+                        mark(route?.presentation)
+                    }
+                }
                 if labels {
                     Text(name).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink)
                     if !details.isEmpty {
@@ -104,9 +112,14 @@ struct ChatRosterChip: View {
                         .accessibilityLabel(speed == "ultrafast" ? "Ultrafast" : "Fast")
                 }
             } else {
-                Image(systemName: "person.2").font(.system(size: 12))
-                    .foregroundStyle(Semantic.secondaryInk)
-                if labels { Text("Team").font(HubTheme.Typography.detail) }
+                ChatComposerRosterMarks(count: members.count, limit: ChatRosterMark.macLimit, size: markSize) { index in
+                    let member = members[index]
+                    let route = model.models.first { $0.id == member.choice }
+                    ChatRosterStatusIcon(status: .init(status: member.status, active: activeIDs.contains(member.id) || member.id == model.team?.activeMemberID),
+                                         accent: route?.accent ?? model.accent(for: member.route), size: markSize) {
+                        mark(route?.presentation)
+                    }
+                }
             }
             if !locked {
                 Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
@@ -131,7 +144,7 @@ struct ChatRosterChip: View {
     @ViewBuilder private func mark(_ presentation: ProviderPresentation?) -> some View {
         if let presentation {
             ProviderMark(presentation: presentation, size: markSize,
-                         accentSilhouette: ["antigravity", "gemini", "devin", "devin-cli"].contains(presentation.runtimeProvider))
+                         accentSilhouette: ChatRosterMark.accentSilhouette(presentation.runtimeProvider))
         } else {
             ChatProviderIcon(size: markSize)
         }

@@ -201,10 +201,8 @@ enum TranscriptBuilder {
         let speaking = liveSpeakers(shown.segments, live: live)
         var keys: [SegmentKey] = []
         if snapshot.entries.isEmpty, !snapshot.hasOlder, !snapshot.runIsOpen {
-            let folder = (snapshot.workspace as NSString).lastPathComponent
-            let who = snapshot.teamEnabled ? "the Team" : snapshot.chat.displayModel
             keys.append(SegmentKey(id: "~invitation", kind: .invitation, gap: 60 * zoom,
-                                   note: folder.isEmpty ? "Message \(who)." : "Message \(who) about \(folder).",
+                                   note: snapshot.chat.invitation(workspace: snapshot.workspace, team: snapshot.teamEnabled),
                                    detail: "Tools run on your Mac inside that folder and ask before changing files, unless the chat allows them."))
         }
         // Every row the remote holds is laid out and the Mac has more: the

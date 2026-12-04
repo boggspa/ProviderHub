@@ -45,39 +45,53 @@ struct CompanionRosterChip: View {
     var detail: Detail
     var open: () -> Void
 
+    private func composerBrand(route: String, label: String) -> CompanionPresentation {
+        var brand = CompanionBranding.presentation(route: route, label: label, models: model.models)
+        brand.logo = brand.logo.composerLogo(route: route)
+        return brand
+    }
+
     var body: some View {
-        let members = model.team["enabled"].flag ? model.members : []
+        let context = model.composerContext
+        let seats = context?.isTeam == true ? context?.seats ?? [] : []
         let chat = model.selectedChat
-        let choice = model.configuration["choice"].text
+        let choice = model.selectionBound ? model.configuration["choice"].text : ""
         let row = model.models.first { $0["id"].text == choice }
-        let brand = CompanionBranding.presentation(route: chat?.route ?? String(choice.split(separator: "|").first ?? ""),
-                                                   label: chat?.displayModel ?? "Assistant", models: model.models)
+        let solo = context?.seats.first
+        let route = solo?.route ?? chat?.route ?? ""
+        let brand = composerBrand(route: route, label: chat?.displayModel ?? "Assistant")
         let name = row?["label"].text ?? chat?.displayModel ?? "Model"
         let effort = model.configuration["effort"].text, speed = model.configuration["speed"].text
         let accounts = Set(model.models.filter { $0["provider"] == row?["provider"] }.map { $0["accountLabel"].text })
         let details = [accounts.count > 1 ? row?["accountLabel"].text : nil, effort.isEmpty ? nil : ChatSharedEffort.title(effort)]
             .compactMap { $0 }.filter { !$0.isEmpty }
-        let opens = members.isEmpty ? model.configurable : model.isConnected && model.controlSurfaceAvailable && model.selectionBound
+        let opens = seats.isEmpty ? model.configurable : model.isConnected && model.controlSurfaceAvailable && model.selectionBound
         let face = HStack(spacing: 5) {
-            if members.isEmpty {
-                CompanionProviderMark(presentation: brand, size: 15)
+            if seats.isEmpty {
+                if let solo, solo.status != .idle {
+                    ChatRosterStatusIcon(status: solo.status, accent: brand.accent, size: 20) {
+                        CompanionProviderMark(presentation: brand, size: 20)
+                    }
+                } else { CompanionProviderMark(presentation: brand, size: 20) }
                 if detail != .mark { Text(name).font(.footnote.weight(.medium)).lineLimit(1) }
                 if detail == .full, !details.isEmpty {
                     Text(details.joined(separator: " · ")).font(.footnote).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
                 }
                 if !speed.isEmpty { ChatSpeedGlyph(speed: speed).foregroundStyle(brand.accent) }
             } else {
-                ChatSharedRosterStack(count: members.count, size: 22, limit: nil, fill: CompanionTheme.composerFill,
-                                      rim: CompanionTheme.composerRim, secondary: CompanionTheme.secondary,
-                                      working: { members[$0]["status"].text == "working" ? model.brand(of: members[$0]).accent : nil }) { index in
-                    CompanionProviderMark(presentation: model.brand(of: members[index]), size: 14)
+                ChatComposerRosterMarks(count: seats.count, limit: ChatRosterMark.phoneLimit, size: 20) { index in
+                    let seat = seats[index]
+                    let brand = composerBrand(route: seat.route, label: seat.model)
+                    ChatRosterStatusIcon(status: seat.status, accent: brand.accent, size: 20) {
+                        CompanionProviderMark(presentation: brand, size: 20)
+                    }
                 }
             }
             if opens { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(CompanionTheme.secondary) }
         }
         .padding(.horizontal, 6).frame(height: 38).contentShape(Rectangle())
-        let value = members.isEmpty ? ([name] + details).joined(separator: ", ")
-            : "\(members.count) members: " + members.map { $0["name"].text }.joined(separator: ", ")
+        let value = seats.isEmpty ? ([name] + details).joined(separator: ", ")
+            : "\(seats.count) members: " + seats.map { $0.status == .idle ? $0.name : $0.name + ", " + $0.status.rawValue }.joined(separator: "; ")
         Group {
             if opens { Button(action: open) { face }.buttonStyle(.plain).companionHover() }
             else { face.accessibilityElement(children: .ignore) }
@@ -86,7 +100,7 @@ struct CompanionRosterChip: View {
         // what is left and squeeze the chip's text; the row's variants decide
         // what the chip shows.
         .layoutPriority(1)
-        .accessibilityLabel(members.isEmpty ? "Model" : "Team").accessibilityValue(value)
+        .accessibilityLabel(seats.isEmpty ? "Model" : "Team").accessibilityValue(value)
     }
 }
 

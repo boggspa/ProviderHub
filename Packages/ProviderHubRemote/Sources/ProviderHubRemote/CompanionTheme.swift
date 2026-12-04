@@ -98,6 +98,7 @@ struct CompanionColumn: ViewModifier {
 struct CompanionElevation: ViewModifier {
     var cornerRadius: CGFloat
     var rim = CompanionTheme.composerRim
+    var lineWidth: CGFloat = 1
     @Environment(\.colorScheme) private var scheme
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -105,7 +106,7 @@ struct CompanionElevation: ViewModifier {
         content
             .background(shape.fill(CompanionTheme.composerFill)
                 .shadow(color: .black.opacity(dark ? 0.30 : 0.10), radius: dark ? 6 : 7, y: dark ? 3 : 4))
-            .overlay(shape.strokeBorder(rim, lineWidth: 1))
+            .overlay(shape.strokeBorder(rim, lineWidth: lineWidth))
     }
 }
 

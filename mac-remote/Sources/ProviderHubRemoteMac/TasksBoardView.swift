@@ -988,9 +988,8 @@ final class TasksBoardView: FillView {
     }
 
     private func layoutBoard(_ board: RemoteTasksBoard, width: CGFloat) -> CGFloat {
-        let teams = board.ordered(in: folder)
-        let activity = board.activity.filter { thread in folder == nil || thread.folders.contains { $0.path == folder } }
-        if teams.isEmpty && activity.isEmpty {
+        let cards = board.orderedCards.filter { card in folder == nil || card.folders.contains { $0.path == folder } }
+        if cards.isEmpty {
             let label = Make.label(folder == nil ? "No Teams or recent chat activity. New Team (⇧⌘N) makes a Team." : "No Teams or recent chat activity in that folder.",
                                    Theme.font(12), Theme.secondaryInk, lines: 0)
             label.translatesAutoresizingMaskIntoConstraints = true
@@ -1001,11 +1000,20 @@ final class TasksBoardView: FillView {
         let columns = max(1, min(4, Int((width - 40 + 16) / (300 + 16))))
         let cardWidth = floor((width - 40 - CGFloat(columns - 1) * 16) / CGFloat(columns))
         var heights = Array(repeating: CGFloat(20), count: columns)
-        for team in teams {
+        for item in cards {
             let column = heights.indices.min { heights[$0] < heights[$1] } ?? 0
+            let x = 20 + CGFloat(column) * (cardWidth + 16)
+            if case .chat(let thread) = item {
+                let card = activityCard(thread, expanded: false, width: cardWidth)
+                card.frame.origin = NSPoint(x: x, y: heights[column])
+                document.addSubview(card)
+                heights[column] = card.frame.maxY + 16
+                continue
+            }
+            guard case .team(let team) = item else { continue }
             let height = TeamCard.height(team, width: cardWidth)
             let card = TeamCard(team, models: state.models)
-            card.frame = NSRect(x: 20 + CGFloat(column) * (cardWidth + 16), y: heights[column], width: cardWidth, height: height)
+            card.frame = NSRect(x: x, y: heights[column], width: cardWidth, height: height)
             card.onExpand = { [weak self] in self?.expand(team.chat) }
             card.onOpen = { [weak self] in self?.onOpenInCode?(team.chat) }
             card.onDecide = { [weak self] in self?.onDecide?(team, $0) }
@@ -1016,16 +1024,8 @@ final class TasksBoardView: FillView {
             heights[column] += height + 16
         }
         var bottom = (heights.max() ?? 0) + 4
-        if !activity.isEmpty {
-            let heading = Make.label("Chat activity", Theme.font(14, .semibold))
-            heading.translatesAutoresizingMaskIntoConstraints = true
-            heading.frame = NSRect(x: 20, y: bottom, width: width - 40, height: 20)
-            document.addSubview(heading)
-            bottom += 28
-            for thread in activity { bottom = addActivity(thread, expanded: false, y: bottom, width: width) }
-        }
         // A board the Mac cut to fit says so, quietly, under the cards.
-        if board.truncated || teams.contains(where: \.truncated) {
+        if board.truncated || board.teams.contains(where: \.truncated) {
             bottom = addNote(Self.truncatedNote, y: bottom, width: width)
         }
         return bottom
@@ -1034,12 +1034,17 @@ final class TasksBoardView: FillView {
     static let truncatedNote = "Some lists are shortened to fit. Provider Hub on your Mac shows them in full."
 
     private func addActivity(_ thread: RemoteChatActivity, expanded: Bool, y: CGFloat, width: CGFloat) -> CGFloat {
-        let card = ChatActivityCard(thread, expanded: expanded, width: width - 40)
+        let card = activityCard(thread, expanded: expanded, width: width - 40)
         card.frame.origin = NSPoint(x: 20, y: y)
-        card.onExpand = { [weak self] in self?.expand(thread.chat) }
-        card.onOpen = { [weak self] in self?.onOpenInCode?(thread.chat) }
         document.addSubview(card)
         return card.frame.maxY + 12
+    }
+
+    private func activityCard(_ thread: RemoteChatActivity, expanded: Bool, width: CGFloat) -> ChatActivityCard {
+        let card = ChatActivityCard(thread, expanded: expanded, width: width)
+        card.onExpand = { [weak self] in self?.expand(thread.chat) }
+        card.onOpen = { [weak self] in self?.onOpenInCode?(thread.chat) }
+        return card
     }
 
     private func addNote(_ text: String, y: CGFloat, width: CGFloat) -> CGFloat {

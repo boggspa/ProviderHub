@@ -32,6 +32,7 @@ final class CenterView: FillView {
     let header = HeaderView()
     let transcript = TranscriptView(frame: .zero)
     let composer = ComposerView()
+    let workspaceFooter = WorkspaceFooter()
     let activity = ActivityStrip()
     let approval = ApprovalCard()
     let notice = NoticeBar()
@@ -39,6 +40,7 @@ final class CenterView: FillView {
     let drafts = QuestionDrafts()
     var onAnswer: ((RemoteQuestion, [String: [String]], Bool) -> Void)?
     var onFiles: (([URL]) -> Void)?
+    var onImage: ((String, Data) -> Void)?
 
     /// The transcript's paper runs under the live line, the cards and the
     /// composer to the window's bottom edge, as on the Mac.
@@ -50,7 +52,6 @@ final class CenterView: FillView {
     private let emptyDetail = Make.label("", Theme.font(12.5), Theme.secondaryInk, lines: 0)
     private var questionCards: [QuestionCard] = []
     private var columnWidth: NSLayoutConstraint!
-    private var headerHeight: NSLayoutConstraint!
     private var canAttach = false
 
     init() {
@@ -62,7 +63,6 @@ final class CenterView: FillView {
         addSubview(transcript)
         addSubview(dock)
         dock.addSubview(column)
-        headerHeight = header.heightAnchor.constraint(equalToConstant: 36)
 
         // The cards take the height they need, up to half the pane; past that
         // they scroll, so a long question never squeezes the transcript out.
@@ -81,6 +81,7 @@ final class CenterView: FillView {
         column.add(scheduled)
         column.add(composer.mentionList, fill: false)
         column.add(composer)
+        column.add(workspaceFooter)
         // The lines bring their own room below them, as the Mac's do.
         column.setCustomSpacing(0, after: activity)
         column.setCustomSpacing(0, after: scheduled)
@@ -101,7 +102,7 @@ final class CenterView: FillView {
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
-            headerHeight,
+            header.heightAnchor.constraint(equalToConstant: 36),
             transcript.topAnchor.constraint(equalTo: header.bottomAnchor),
             transcript.leadingAnchor.constraint(equalTo: leadingAnchor),
             transcript.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -127,16 +128,9 @@ final class CenterView: FillView {
             emptyDetail.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
             emptyDetail.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -40),
         ])
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes(ComposerDrop.types)
     }
     required init?(coder: NSCoder) { nil }
-
-    /// A narrower pane can move the header's folder and Git line to a second row.
-    override func layout() {
-        let height = header.height(for: header.state, width: bounds.width)
-        if headerHeight.constant != height { headerHeight.constant = height }
-        super.layout()
-    }
 
     var zoom: CGFloat = 1 {
         didSet {
@@ -148,8 +142,6 @@ final class CenterView: FillView {
 
     func update(_ state: CenterState, header next: HeaderState) {
         header.update(next)
-        let height = header.height(for: next, width: bounds.width)
-        if headerHeight.constant != height { headerHeight.constant = height }
         let chosen = state.transcript != nil
         transcript.isHidden = !chosen
         dock.isHidden = !chosen
@@ -158,11 +150,12 @@ final class CenterView: FillView {
         emptyTitle.stringValue = state.emptyTitle
         emptyDetail.stringValue = state.emptyDetail
         transcript.show(state.transcript)
+        composer.update(state.composer)
+        workspaceFooter.update(folder: state.composer.folder, git: state.composer.git)
         guard chosen else { return }
-        canAttach = state.composer.canAttach
+        canAttach = state.composer.canAttach && state.composer.enabled && !state.composer.sendingFiles
         activity.update(rows: state.activity, brands: state.activityBrands, note: state.activityNote, zoom: zoom)
         scheduled.update(state.scheduled, accent: state.accent, zoom: zoom)
-        composer.update(state.composer)
         approval.update(state.approval, elsewhere: state.approvalElsewhere, enabled: state.connected)
         notice.update(state.notice, failure: state.noticeIsFailure, closable: state.noticeClosable)
         show(state.questions, accent: state.accent, enabled: state.connected)
@@ -187,16 +180,15 @@ final class CenterView: FillView {
 
     // MARK: Dropped files
 
-    private func files(_ sender: NSDraggingInfo) -> [URL] {
-        guard canAttach, !dock.isHidden else { return [] }
-        return (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+    private func accepts(_ sender: NSDraggingInfo) -> Bool {
+        canAttach && !dock.isHidden && ComposerDrop.supports(sender.draggingPasteboard)
     }
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { files(sender).isEmpty ? [] : .copy }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { files(sender).isEmpty ? [] : .copy }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender) ? .copy : [] }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender) ? .copy : [] }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = files(sender)
-        guard !urls.isEmpty else { return false }
-        onFiles?(urls)
-        return true
+        guard accepts(sender) else { return false }
+        return ComposerDrop.receive(sender.draggingPasteboard,
+            files: { urls in self.onFiles?(urls); return true },
+            image: { name, data in self.onImage?(name, data); return true })
     }
 }
