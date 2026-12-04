@@ -947,7 +947,7 @@ def translate_response(
 
 
 class GeminiStreamAdapter:
-    """Buffer Gemini Chat chunks so the opaque replay block remains first."""
+    """Buffer signed output while relaying separate reasoning deltas to Chat."""
 
     def __init__(
         self,
@@ -958,6 +958,7 @@ class GeminiStreamAdapter:
         replay_key,
         *,
         model_spec: dict | None = None,
+        display_reasoning: bool = False,
     ):
         self.requested_model = requested_model
         self.names = dict(tool_name_map or {})
@@ -968,6 +969,7 @@ class GeminiStreamAdapter:
         _key_bytes(replay_key)
         self.replay_key = replay_key
         self.model_spec = copy.deepcopy(model_spec) if isinstance(model_spec, dict) else {}
+        self.display_reasoning = display_reasoning
         self.identifier = "msg_" + secrets.token_hex(12)
         self.text_parts = []
         self.reasoning_parts = []
@@ -1019,6 +1021,7 @@ class GeminiStreamAdapter:
         choices = chunk.get("choices", [])
         if not isinstance(choices, list):
             raise GeminiError("Gemini stream choices must be an array.")
+        events = []
         for choice in choices:
             if not isinstance(choice, dict):
                 raise GeminiError("Gemini stream choice must be an object.")
@@ -1038,6 +1041,8 @@ class GeminiStreamAdapter:
             reasoning = _reasoning_field(delta)
             if reasoning:
                 self.reasoning_parts.append(reasoning)
+                if self.display_reasoning:
+                    events.append({"type": "provider_hub_reasoning_delta", "text": reasoning})
             candidate = _google_signature(delta.get("extra_content"), "Gemini assistant message")
             self.message_signature = self._merge_signature(
                 self.message_signature, candidate, "Gemini message thought signature",
@@ -1080,7 +1085,7 @@ class GeminiStreamAdapter:
                 state["signature"] = self._merge_signature(
                     state["signature"], candidate, "Gemini tool thought signature",
                 )
-        return []
+        return events
 
     def _assembled(self, text: str) -> tuple[list[dict], list[str | None]]:
         visible = []
@@ -1117,8 +1122,11 @@ class GeminiStreamAdapter:
         self.ended = True
         if self.finish is None:
             raise GeminiError("Gemini stream ended before a completion signal.")
-        summary, text = _split_thoughts("".join(self.text_parts))
-        summary = _joined_summary("".join(self.reasoning_parts), summary)
+        tagged_summary, text = _split_thoughts("".join(self.text_parts))
+        field_summary = "".join(self.reasoning_parts).strip()
+        if field_summary == tagged_summary:
+            tagged_summary = ""
+        summary = _joined_summary(field_summary, tagged_summary)
         visible, signatures = self._assembled(text)
         if signatures and _strict_tool_signature(self.upstream_model, self.model_spec) and not signatures[0]:
             raise GeminiError("Gemini streamed tool calls without the required thought signature.")
@@ -1130,6 +1138,9 @@ class GeminiStreamAdapter:
         if not blocks:
             raise GeminiError("Gemini stream returned no assistant content.")
         events = []
+        relayed = self.display_reasoning and bool(field_summary)
+        if relayed and tagged_summary:
+            events.append({"type": "provider_hub_reasoning_delta", "text": "\n\n" + tagged_summary})
         for index, block in enumerate(blocks):
             start = {"type": "content_block_start", "index": index, "content_block": {
                 **copy.deepcopy(block),
@@ -1137,7 +1148,7 @@ class GeminiStreamAdapter:
                 **({"thinking": ""} if block["type"] == "thinking" else {}),
                 **({"input": {}} if block["type"] == "tool_use" else {}),
             }}
-            if block["type"] == "thinking":
+            if block["type"] == "thinking" and not relayed:
                 # Google's own published summary: local wire flag for the
                 # desktop Thinking disclosure, outside the replayed block.
                 start["provider_hub_reasoning_summary"] = True

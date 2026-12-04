@@ -925,6 +925,21 @@ class ThoughtSummaryTests(unittest.TestCase):
         self.assertEqual(blocks, [{"type": "thinking", "thinking": "Field summary.\n\nStill going"}])
         self.assertEqual(stop, "max_tokens")
 
+    def test_chat_receives_structured_summary_before_answer_without_double_display(self):
+        adapter = GeminiStreamAdapter(REQUESTED, {}, MODEL, SCOPE, REPLAY_KEY, display_reasoning=True)
+        adapter.start()
+        self.assertEqual(adapter.feed({"choices": [{"delta": {"reasoning_content": "Plan the check."}}]}),
+                         [{"type": "provider_hub_reasoning_delta", "text": "Plan the check."}])
+        adapter.feed({"choices": [{"delta": {"content": "<thought>Plan the check.</thought>Done."},
+                                   "finish_reason": "stop"}]})
+        events = adapter.end()
+        self.assertFalse(any(event.get("provider_hub_reasoning_summary")
+                             or event["type"] == "provider_hub_reasoning_delta" for event in events))
+        blocks, stop, _usage = reconstruct(events)
+        self.assertEqual(blocks, [{"type": "thinking", "thinking": "Plan the check."},
+                                  {"type": "text", "text": "Done."}])
+        self.assertEqual(stop, "end_turn")
+
 
 if __name__ == "__main__":
     unittest.main()

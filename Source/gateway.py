@@ -1477,7 +1477,8 @@ they exit or restart, so none of them can interrupt another's requests.
                 display_reasoning = plan.get("surface") == "chat"
                 if plan["provider_id"] == "gemini":
                     translator = GeminiStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"],
-                                                     self.runtime.replay_key, model_spec=plan["model_spec"])
+                                                     self.runtime.replay_key, model_spec=plan["model_spec"],
+                                                     display_reasoning=display_reasoning)
                 elif plan["provider_id"] == "cerebras":
                     translator = CerebrasStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"], self.runtime.replay_key,
                                                        require_tool_reasoning=plan["replay_required"], display_reasoning=display_reasoning)

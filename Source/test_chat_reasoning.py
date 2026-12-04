@@ -15,6 +15,7 @@ from unittest.mock import patch
 import cli_routes
 from cerebras_replay import CerebrasStreamAdapter, validate_messages
 from chat_runtime import ChatService, ChatStore, GatewayClient, MAX_REASONING_SUMMARY
+from gemini_provider import GeminiStreamAdapter, validate_messages as validate_gemini_messages
 from protocol import StreamTranslator
 from provider_requests import prepare_request
 from test_chat_runtime import model
@@ -259,6 +260,27 @@ class ReasoningSummaryTests(unittest.TestCase):
         self.assertEqual(saved["entries"][-1]["reasoningSummary"], "Inspect first")
         self.assertEqual(saved["entries"][-1]["text"], "Answer")
         self.assertEqual(validate_messages([saved["messages"][-1]], "gpt-oss-120b", "scope", key), {0: "Inspect first"})
+
+    def test_gemini_structured_and_tagged_thoughts_reach_the_same_disclosure(self):
+        upstream = "gemini-3-flash-preview"
+        route = "gemini/" + upstream
+        key = b"local-test-key" * 3
+        for field in ({"reasoning_content": "Review first."}, {"content": "<thought>Review first.</thought>"}):
+            with self.subTest(field=field):
+                adapter = GeminiStreamAdapter(route, {}, upstream, "scope", key, display_reasoning=True)
+                events = adapter.start() + adapter.feed({"choices": [{"delta": field}]})
+                events += adapter.feed({"choices": [{"delta": {"content": "Answer", "extra_content": {
+                    "google": {"thought_signature": "signed-history"}
+                }}, "finish_reason": "stop"}]}) + adapter.end()
+                service = self.service(client(self.root, [events]), route, source="keychain")
+                self.send(service)
+                self.finish(service)
+                saved = self.store.load(service.chat["id"])
+                self.assertEqual(saved["entries"][-1]["reasoningSummary"], "Review first.")
+                self.assertEqual(saved["entries"][-1]["text"], "Answer")
+                self.assertEqual(validate_gemini_messages([saved["messages"][-1]], upstream, "scope", key)[0]["message"],
+                                 "signed-history")
+                self.assertNotIn("signed-history", json.dumps(saved["entries"]))
 
     def test_unsupported_provider_stays_plain_and_corrected_attempt_clears_summary(self):
         thought = wire_thinking(0, "replay trace")
