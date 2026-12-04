@@ -66,6 +66,7 @@ from antigravity_profile import AntigravityProfile
 from gemini_bridge import (is_gemini_path as is_gemini_request, serve as serve_gemini,
                            serve_models as serve_gemini_models)
 from chat_catalogue import chat_choices, chat_connection, native_search_available
+from chat_provider_activity import completion_activity_events, uses_provider_activity
 from codex_profile import CodexProfile
 from codex_projects import disk_root_projects
 from codex_runtime import qualify_runtime, runtime_signature
@@ -1475,6 +1476,8 @@ they exit or restart, so none of them can interrupt another's requests.
                 self.json_response(200, result)
             else:
                 display_reasoning = plan.get("surface") == "chat"
+                display_activity = (display_reasoning and plan["protocol"] == "chat_completions"
+                                    and uses_provider_activity(plan["route"]))
                 if plan["provider_id"] == "gemini":
                     translator = GeminiStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"],
                                                      self.runtime.replay_key, model_spec=plan["model_spec"],
@@ -1483,7 +1486,8 @@ they exit or restart, so none of them can interrupt another's requests.
                     translator = CerebrasStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"], self.runtime.replay_key,
                                                        require_tool_reasoning=plan["replay_required"], display_reasoning=display_reasoning)
                 else:
-                    translator = (StreamTranslator(payload["model"], names, display_reasoning=display_reasoning)
+                    translator = (StreamTranslator(payload["model"], names,
+                                                   display_reasoning=display_reasoning and not display_activity)
                                   if plan["protocol"] == "chat_completions" else None)
                 native_reasoning = display_reasoning and plan["provider_id"] != "claude"
                 self.send_response(200)
@@ -1541,6 +1545,9 @@ they exit or restart, so none of them can interrupt another's requests.
                             if chunk.get("error") or chunk.get("type") == "error":
                                 raise BridgeError("The provider reported an error during generation.")
                             if translator:
+                                if display_activity:
+                                    for event in completion_activity_events(chunk):
+                                        emit(event)
                                 for event in translator.feed(chunk):
                                     emit(event)
                             else:

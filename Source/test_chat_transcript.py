@@ -825,6 +825,7 @@ class ChatTranscriptTests(unittest.TestCase):
 import Foundation
 struct ChatEntry: ChatTranscriptItem {
     var id: String; var kind: String; var text = ""; var route = "claude/opus"
+    var reasoningSummary: String? = nil
     var tool: String? = nil; var summary: String? = nil; var detail: String? = nil
     var isError = false; var memberID: String? = "member"; var memberName: String? = "Opus"
     var contributionID: String? = "run"; var agentID: String? = nil; var agentIDs: [String]? = nil
@@ -870,13 +871,25 @@ import Foundation
         var stale = current[0]; stale.id = "old"; stale.contributionID = "previous"
         check(rows(Array(current.reversed()) + [stale], largeTeam).map(\.entryID) == current.map(\.id))
         check(rows([stale], largeTeam).allSatisfy { $0.entryID == nil })
+        var codex = ChatEntry(id: "codex", kind: "assistant", route: "codex/gpt-6")
+        func activity() -> ChatActivity {
+            ChatActivity(id: "codex", name: "Sol", route: codex.route, entry: codex, streaming: true)
+        }
+        check(activity().verb == "Working…" && activity().providerActivityLine == nil)
+        codex.reasoningSummary = "Reading files\n\nChecking the fixture\r\n "
+        check(activity().providerActivityLine == "Checking the fixture")
+        codex.text = "Tests are green."
+        check(activity().verb == "Replying…" && activity().providerActivityLine == nil)
+        codex.text = ""; codex.route = "gemini/gpt-lookalike"
+        check(activity().verb == "Thinking…" && activity().providerActivityLine == nil)
         let outline = ChatTranscriptSegment<ChatEntry>.outline([work, reaction]) { _ in false }
         check(outline.contains { $0.id == "work" })
         print("Activity reaction jump checks passed")
     }
 }
 '''
-        self.run_native(["ChatTranscriptLayout.swift"], cases, "Activity reaction jump checks passed", stubs=stubs)
+        self.run_native(["ChatTranscriptLayout.swift", "ChatProviderActivity.swift"], cases,
+                        "Activity reaction jump checks passed", stubs=stubs)
 
     def run_native(self, files, cases, marker, stubs=None):
         source = Path(__file__).parent

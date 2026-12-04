@@ -22,6 +22,7 @@ struct ChatActivity: Identifiable, Equatable {
     var name: String
     var route: String
     var verb: String
+    var providerActivityLine: String?
     var subject = ""
     var code = false
     /// The row to jump to; nil while the speaker has no row of its own yet.
@@ -37,7 +38,7 @@ struct ChatActivity: Identifiable, Equatable {
 
     /// A working speaker described by its newest row: a running tool reads
     /// as that tool's live phrasing, a streaming reply as "Replying…", and
-    /// anything else (a model request in flight) as "Thinking…".
+    /// a model request in flight from its latest published activity, if available.
     init(id: String, name: String, route: String, entry: ChatEntry?, streaming: Bool) {
         self.id = id; self.name = name; self.route = route
         self.entryID = entry?.id
@@ -46,6 +47,9 @@ struct ChatActivity: Identifiable, Equatable {
             verb = display.verb; subject = display.subject; code = display.code
         } else if let entry, entry.kind == "assistant", streaming, !ChatReplySources.isBlank(entry.text) {
             verb = "Replying…"
+        } else if ChatProviderActivity.supports(route: route) {
+            verb = "Working…"
+            if streaming { providerActivityLine = entry?.providerActivityLine }
         } else {
             verb = "Thinking…"
         }
@@ -65,7 +69,7 @@ struct ChatActivity: Identifiable, Equatable {
         guard let transition, !transition.isEmpty else { return rows }
         return rows.map { row in
             var row = row
-            row.verb = transition; row.subject = ""; row.code = false; row.live = true
+            row.verb = transition; row.providerActivityLine = nil; row.subject = ""; row.code = false; row.live = true
             return row
         }
     }
@@ -205,7 +209,7 @@ struct ChatActivityStrip: View {
         .buttonStyle(.plain)
         .disabled(row.entryID == nil)
         .help(row.entryID == nil ? "" : "Show " + row.name + "’s current row")
-        .accessibilityLabel(row.name + " " + row.verb + (row.subject.isEmpty ? "" : " " + row.subject))
+        .accessibilityLabel(row.name + " " + (row.providerActivityLine ?? row.verb) + (row.subject.isEmpty ? "" : " " + row.subject))
     }
 
     /// Shelving the helper, beside the line that shows it working: the
@@ -223,8 +227,10 @@ struct ChatActivityStrip: View {
     }
 
     private func activityLabel(_ row: ChatActivity) -> some View {
-        ChatSharedActivityLabel(name: row.name, verb: row.verb, subject: row.subject, code: row.code, live: row.live,
-            accent: model.accent(for: row.route), ink: Semantic.ink, secondary: Semantic.secondaryInk, scale: textStyle.scaled(1)) {
+        ChatSharedActivityLabel(name: row.name, verb: row.providerActivityLine ?? row.verb,
+            subject: row.subject, code: row.code, live: row.live,
+            accent: model.accent(for: row.route), ink: Semantic.ink, secondary: Semantic.secondaryInk,
+            scale: textStyle.scaled(1), truncatesVerb: row.providerActivityLine != nil) {
                 ChatProviderIcon(presentation: model.route(named: row.route)?.presentation, size: textStyle.scaled(13))
             }
     }

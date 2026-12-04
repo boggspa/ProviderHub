@@ -281,6 +281,23 @@ class MockProvider(BaseHTTPRequestHandler):
             ], "tool_use"))
 
     def handle_cerebras(self, body):
+        if self.mode == "completion_activity":
+            self.send_sse([
+                {"choices": [{"delta": {
+                    "reasoning_content": "Private completion trace",
+                    "reasoning_details": [
+                        {"type": "reasoning.text", "text": "Private detail"},
+                        {"type": "reasoning.encrypted", "data": "Opaque private envelope"},
+                        {"type": "reasoning.summary", "summary": "Reading ", "index": 0},
+                    ],
+                }}]},
+                {"choices": [{"delta": {"reasoning_details": [
+                    {"type": "reasoning.summary", "summary": "the fixture.", "index": 0},
+                    {"type": "reasoning.summary", "summary": "Running checks.", "index": 1},
+                ]}}]},
+                {"choices": [{"delta": {"content": "Done."}, "finish_reason": "stop"}]},
+            ], chat=True)
+            return
         if self.mode == "completion_reasoning":
             self.send_sse([
                 {"choices": [{"delta": {"reasoning_content": "Inspect the request."}}]},
@@ -731,6 +748,24 @@ class GatewayHubHTTPTests(unittest.TestCase):
                 self.assertEqual([event["text"] for event in events
                                   if event["type"] == "provider_hub_reasoning_delta"], expected)
                 self.assertEqual(reconstruct_content(events), [{"type": "text", "text": "Done."}])
+
+    def test_codex_completion_activity_frames_exclude_private_reasoning(self):
+        route = self.start_gateway("codex", "gpt-6", {})
+        MockProvider.mode = "completion_activity"
+        payload = {"model": route, "max_tokens": 256, "stream": True,
+                   "messages": [{"role": "user", "content": "Inspect the fixture"}]}
+        for surface, expected in (("chat", [(0, "Reading "), (0, "the fixture."), (1, "Running checks.")]),
+                                  ("messages", [])):
+            with self.subTest(surface=surface):
+                status, raw, _ = self.request({**payload, "_provider_hub_surface": surface})
+                self.assertEqual(status, 200, raw)
+                events = parse_sse(raw)
+                self.assertEqual([(event["index"], event["text"]) for event in events
+                                  if event["type"] == "provider_hub_activity_delta"], expected)
+                self.assertFalse(any(event["type"] == "provider_hub_reasoning_delta" for event in events))
+                self.assertEqual(reconstruct_content(events), [{"type": "text", "text": "Done."}])
+                self.assertNotIn(b"Private", raw)
+                self.assertNotIn(b"Opaque", raw)
 
     def test_upstream_http_rate_and_error_statuses_are_private_and_attributed(self):
         self.start_gateway("deepseek", "deepseek-flash", {"reasoning_history": "native"})

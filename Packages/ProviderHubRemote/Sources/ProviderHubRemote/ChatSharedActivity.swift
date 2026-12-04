@@ -132,13 +132,16 @@ struct ChatSharedActivityLabel<Mark: View>: View {
     var ink: Color
     var secondary: Color
     var scale: CGFloat = 1
+    var truncatesVerb = false
     @ViewBuilder var mark: () -> Mark
     var body: some View {
         HStack(spacing: 6 * scale) {
             mark()
             Text(name).font(.system(size: 11.5 * scale, weight: .semibold)).foregroundStyle(ink).lineLimit(1).fixedSize()
             ChatSharedShimmerText(text: verb, active: live, accent: accent, base: secondary)
-                .font(.system(size: 11.5 * scale, weight: .medium)).fixedSize()
+                .font(.system(size: 11.5 * scale, weight: .medium))
+                .lineLimit(truncatesVerb ? 1 : nil)
+                .fixedSize(horizontal: !truncatesVerb, vertical: true)
             if !subject.isEmpty {
                 Text(subject).font(.system(size: (code ? 11 : 11.5) * scale, design: code ? .monospaced : .default))
                     .foregroundStyle(secondary).lineLimit(1).truncationMode(.middle)
