@@ -1,5 +1,39 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// Finder offers the original file URL. Image-only drags (e.g. a screenshot)
+/// need a local file for the same attachment pipeline.
+struct ComposerFileDrop: Transferable {
+    let url: URL
+
+    init(fileURL data: Data) throws {
+        guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else { throw CocoaError(.fileReadCorruptFile) }
+        self.url = url
+    }
+
+    init(image data: Data) throws {
+        guard let image = NSImage(data: data) else { throw CocoaError(.fileReadCorruptFile) }
+        self.url = try Self.saveImage(image, named: "Dropped image")
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: .fileURL) { try Self(fileURL: $0) }
+        DataRepresentation(importedContentType: .image) { try Self(image: $0) }
+    }
+
+    static func saveImage(_ image: NSImage, named name: String) throws -> URL {
+        guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else { throw CocoaError(.fileReadCorruptFile) }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ProviderHubChatPaste")
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        let url = directory.appendingPathComponent(name + " " + formatter.string(from: Date()) + ".png")
+        try png.write(to: url)
+        return url
+    }
+}
 
 /// A plain NSTextView: Return and ⌘Return send, Shift-Return and Option-Return
 /// insert a line, and the view grows with its text from one line to about ten.
@@ -14,6 +48,8 @@ struct ComposerTextView: NSViewRepresentable {
     var onSendFresh: (() -> Void)? = nil
     /// Files or an image on the pasteboard; return true to consume the paste.
     var onPasteFiles: (([URL]) -> Bool)? = nil
+    var onDropFiles: (([URL]) -> Bool)? = nil
+    var onDropTargeted: ((Bool) -> Void)? = nil
     /// Team members `@` can address. Their tags are tinted exactly as the
     /// worker will route them; outside a Team the list is empty.
     var mentions: [ChatMentionTarget] = []
@@ -29,6 +65,13 @@ struct ComposerTextView: NSViewRepresentable {
         var onSend: (() -> Void)?
         var onSendFresh: (() -> Void)?
         var onPasteFiles: (([URL]) -> Bool)?
+        var onDropFiles: (([URL]) -> Bool)? {
+            didSet { if (onDropFiles == nil) != (oldValue == nil) { updateDragTypeRegistration() } }
+        }
+        var onDropTargeted: ((Bool) -> Void)?
+        private var dropTargeted = false {
+            didSet { if dropTargeted != oldValue { onDropTargeted?(dropTargeted) } }
+        }
         var onFocus: ((Bool) -> Void)?
         /// An input method's composition changed. AppKit posts no text change
         /// for marked text, so the draft follows it through here; otherwise a
@@ -82,19 +125,59 @@ struct ComposerTextView: NSViewRepresentable {
             // Text wins over an image unless the text is only the image's URL.
             let text = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let textIsLink = text.map { $0.range(of: #"^https?://\S+$"#, options: .regularExpression) != nil } ?? true
-            guard textIsLink, let image = NSImage(pasteboard: board), let tiff = image.tiffRepresentation,
-                  let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ProviderHubChatPaste", isDirectory: true)
-            let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-            let stem = "Pasted image " + formatter.string(from: Date())
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                var url = directory.appendingPathComponent(stem + ".png")
-                var copy = 2
-                while FileManager.default.fileExists(atPath: url.path) { url = directory.appendingPathComponent("\(stem) \(copy).png"); copy += 1 }
-                try png.write(to: url)
-                return [url]
-            } catch { return nil }
+            guard textIsLink, let image = NSImage(pasteboard: board), let url = try? ComposerFileDrop.saveImage(image, named: "Pasted image") else { return nil }
+            return [url]
+        }
+
+        private static let attachmentTypes: [NSPasteboard.PasteboardType] = [.fileURL] + NSImage.imageTypes
+            .filter { UTType($0)?.conforms(to: .image) == true }
+            .map { NSPasteboard.PasteboardType($0) }
+
+        override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+            super.acceptableDragTypes + (onDropFiles == nil ? [] : Self.attachmentTypes)
+        }
+
+        private func isAttachmentDrag(_ board: NSPasteboard) -> Bool {
+            onDropFiles != nil && board.availableType(from: Self.attachmentTypes) != nil
+        }
+
+        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+            guard isAttachmentDrag(sender.draggingPasteboard) else { return super.draggingEntered(sender) }
+            dropTargeted = isEditable
+            return isEditable ? .copy : []
+        }
+
+        override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+            guard isAttachmentDrag(sender.draggingPasteboard) else { return super.draggingUpdated(sender) }
+            dropTargeted = isEditable
+            return isEditable ? .copy : []
+        }
+
+        override func draggingExited(_ sender: NSDraggingInfo?) {
+            dropTargeted = false
+            super.draggingExited(sender)
+        }
+
+        override func draggingEnded(_ sender: NSDraggingInfo) {
+            dropTargeted = false
+            super.draggingEnded(sender)
+        }
+
+        override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            isAttachmentDrag(sender.draggingPasteboard) ? isEditable : super.prepareForDragOperation(sender)
+        }
+
+        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+            let board = sender.draggingPasteboard
+            guard isAttachmentDrag(board) else { return super.performDragOperation(sender) }
+            dropTargeted = false
+            guard isEditable, let onDropFiles else { return false }
+            let urls = (board.pasteboardItems ?? []).compactMap { item -> URL? in
+                guard let type = item.availableType(from: Self.attachmentTypes), let data = item.data(forType: type) else { return nil }
+                let file = try? (type == .fileURL ? ComposerFileDrop(fileURL: data) : ComposerFileDrop(image: data))
+                return file?.url
+            }
+            return !urls.isEmpty && onDropFiles(urls)
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -276,6 +359,8 @@ struct ComposerTextView: NSViewRepresentable {
         view.onSend = onSend
         view.onSendFresh = onSendFresh
         view.onPasteFiles = onPasteFiles
+        view.onDropFiles = onDropFiles
+        view.onDropTargeted = onDropTargeted
         view.onFocus = onFocus
         view.placeholder = placeholder
         var repaint = coordinator.members != mentions

@@ -161,7 +161,7 @@ struct ChatWindow: View {
         // Chat's own settings menu also switches Glass/Solid, which the
         // window, not this view, has to apply.
         .onChange(of: windowStyle) { _, _ in (NSApp.delegate as? AppDelegate)?.applyWindowStyle() }
-        .dropDestination(for: URL.self, action: { urls, _ in acceptFolder(urls) }, isTargeted: { dropTargeted = $0 })
+        .dropDestination(for: URL.self, action: { urls, _ in model.acceptChatDrop(urls) }, isTargeted: { dropTargeted = $0 })
         .overlay { if dropTargeted { dropHint } }
         .onAppear {
             if !model.chats.isEmpty { workspace.reconcile(model) }
@@ -204,21 +204,23 @@ struct ChatWindow: View {
             }
             .allowsHitTesting(false)
     }
+}
 
+private extension ChatModel {
     /// A folder changes the workspace, which waits for the turn to end; files
     /// attach to the draft at any time, as the + button does, so a dropped
     /// screenshot can ride along with an update mid-turn.
-    private func acceptFolder(_ urls: [URL]) -> Bool {
-        guard model.connected else { return false }
+    func acceptChatDrop(_ urls: [URL]) -> Bool {
+        guard connected else { return false }
         var isDirectory: ObjCBool = false
         for url in urls where FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) {
             if isDirectory.boolValue {
-                guard !model.busy, !model.branchBusy else { model.notice = "Finish or stop the turn before changing folder."; return false }
-                model.setFolder(url.path); return true
+                guard !busy, !branchBusy else { notice = "Finish or stop the turn before changing folder."; return false }
+                setFolder(url.path); return true
             }
         }
-        guard model.selectedID != nil else { return false }
-        model.addAttachments(urls)
+        guard selectedID != nil else { return false }
+        addAttachments(urls)
         return !urls.isEmpty
     }
 }
@@ -891,6 +893,8 @@ private struct ChatComposer: View {
     @ObservedObject var model: ChatModel
     @State private var height: CGFloat = 22
     @State private var focused = false
+    @State private var cardDropTargeted = false
+    @State private var editorDropTargeted = false
     @StateObject private var mentionMenu = ChatMentionMenu()
     /// The workspace waiting on a first-time YOLO confirmation, while shown.
     @State private var yoloWorkspace: String?
@@ -908,7 +912,8 @@ private struct ChatComposer: View {
                                  onPasteFiles: { urls in
                     guard editable else { return false }
                     model.addAttachments(urls); return true
-                }, mentions: model.mentionTargets, mentionMenu: mentionMenu,
+                }, onDropFiles: model.acceptChatDrop, onDropTargeted: { editorDropTargeted = $0 },
+                                 mentions: model.mentionTargets, mentionMenu: mentionMenu,
                                  // Focus can change inside a SwiftUI update, where state may not.
                                  onFocus: { value in DispatchQueue.main.async { focused = value } })
                     .frame(height: height)
@@ -923,6 +928,10 @@ private struct ChatComposer: View {
             }
             .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 8)
             .background(composerSurface)
+            .contentShape(Rectangle())
+            .dropDestination(for: ComposerFileDrop.self) { files, _ in
+                model.acceptChatDrop(files.map(\.url))
+            } isTargeted: { cardDropTargeted = $0 }
             .overlay(alignment: .topLeading) {
                 ChatMentionList(menu: mentionMenu, model: model).padding(.leading, 6).alignmentGuide(.top) { $0[.bottom] + 6 }
             }
@@ -955,7 +964,7 @@ private struct ChatComposer: View {
         let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.composer, style: .continuous)
         return shape.fill(hues.composerFill ?? Semantic.composerFill)
             .chatElevation()
-            .overlay(shape.strokeBorder(rim, lineWidth: 1))
+            .overlay(shape.strokeBorder(targeted ? model.activeAccent : rim, lineWidth: targeted ? 2 : 1))
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: focused)
     }
 
@@ -967,6 +976,7 @@ private struct ChatComposer: View {
         return focused ? Semantic.composerRimFocused : Semantic.composerRim
     }
 
+    private var targeted: Bool { editable && (cardDropTargeted || editorDropTargeted) }
     private var editable: Bool { model.connected && model.selectedID != nil }
     private var yolo: Bool { model.selectedID != nil && model.approvalMode == "yolo" }
     private var hasDraft: Bool {

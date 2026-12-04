@@ -1,4 +1,4 @@
-"""Drive the real Chat composer text view: input-method compositions, @Name tints and sends."""
+"""Drive the real Chat composer text view: file drops, input-method compositions, @Name tints and sends."""
 from pathlib import Path
 import platform
 import shutil
@@ -48,6 +48,26 @@ struct Composer: View {
 }
 
 @main struct Cases {
+    final class Drag: NSObject, NSDraggingInfo {
+        let draggingPasteboard = NSPasteboard.withUniqueName()
+        var draggingDestinationWindow: NSWindow?
+        var draggingLocation = NSPoint.zero
+        let draggingSourceOperationMask = NSDragOperation.copy
+        let draggedImageLocation = NSPoint.zero
+        var draggedImage: NSImage? { nil }
+        var draggingSource: Any? { nil }
+        let draggingSequenceNumber = 1
+        var draggingFormation = NSDraggingFormation.none
+        var animatesToDestination = false
+        var numberOfValidItemsForDrop = 1
+        var springLoadingHighlight = NSSpringLoadingHighlight.none
+        func slideDraggedImage(to screenPoint: NSPoint) {}
+        func resetSpringLoading() {}
+        func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?,
+            classes: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+            using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    }
+
     @MainActor static func main() {
         var failures: [String] = []
         func check(_ yes: Bool, _ text: String) { if !yes { failures.append(text) } }
@@ -76,6 +96,78 @@ struct Composer: View {
             text.setMarkedText(marked, selectedRange: NSRange(location: (marked as NSString).length, length: 0), replacementRange: none)
         }
         func tinted(_ location: Int) -> Bool { text.textStorage?.attribute(.chatCodeChip, at: location, effectiveRange: nil) != nil }
+
+        // Finder supplies both a file URL and text. Over the editor that
+        // must deliver the original file only once, even over selected text.
+        draft.text = "existing draft"; settle()
+        text.setSelectedRange(NSRange(location: 0, length: 8))
+        var batches: [[URL]] = [], targeted: [Bool] = []
+        text.onDropFiles = { batches.append($0); return true }
+        text.onDropTargeted = { targeted.append($0) }
+        let drag = Drag(), board = drag.draggingPasteboard
+        drag.draggingDestinationWindow = window
+        let file = URL(fileURLWithPath: "/tmp/Finder image #2.png")
+        let finder = NSPasteboardItem()
+        finder.setString(file.absoluteString, forType: .fileURL)
+        finder.setString(file.path, forType: .string)
+        let pixels = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 3, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let png = pixels.representation(using: .png, properties: [:])!
+        finder.setData(png, forType: .png)
+        let screenshot = NSPasteboardItem()
+        screenshot.setData(png, forType: .png)
+        board.writeObjects([finder, screenshot])
+        check(text.registeredDraggedTypes.contains(.fileURL) && text.registeredDraggedTypes.contains(.png),
+              "editor did not register attachment drop types")
+        check(text.draggingEntered(drag) == .copy && text.draggingUpdated(drag) == .copy &&
+              text.prepareForDragOperation(drag), "editor refused the image drag")
+        check(batches.isEmpty && targeted == [true], "hover imported a file or failed to highlight")
+        check(text.performDragOperation(drag), "drop failed")
+        check(batches.count == 1 && batches[0].count == 2 && batches[0].first == file,
+              "file URL and image representations were not handled per item")
+        if let raw = batches.first?.last, raw != file {
+            let bitmap = (try? Data(contentsOf: raw)).flatMap(NSBitmapImageRep.init(data:))
+            check(raw.pathExtension == "png" && bitmap?.pixelsWide == 2 && bitmap?.pixelsHigh == 3,
+                  "screenshot did not become a readable PNG")
+            try? FileManager.default.removeItem(at: raw)
+        }
+        check(targeted == [true, false] && text.string == "existing draft" && draft.text == text.string &&
+              text.selectedRange() == NSRange(location: 0, length: 8), "drop changed the text, selection, or hover state")
+        _ = text.draggingEntered(drag)
+        text.draggingEnded(drag)
+        check(targeted.suffix(2) == [true, false] && batches.count == 1, "cancelled drag left the target active")
+        text.isEditable = false
+        check(text.draggingEntered(drag).isEmpty && !text.performDragOperation(drag) && batches.count == 1,
+              "disabled editor accepted a drop")
+        text.isEditable = true
+        // A text-only drag still follows NSTextView's normal insertion path.
+        board.clearContents()
+        board.setString("dragged words", forType: .string)
+        drag.draggingLocation = text.convert(NSPoint(x: 8, y: 8), to: nil)
+        check(!text.draggingEntered(drag).isEmpty && text.prepareForDragOperation(drag) && text.performDragOperation(drag),
+              "editor refused ordinary dragged text")
+        check(text.string.contains("dragged words") && batches.count == 1, "dragged words became an attachment")
+        board.releaseGlobally()
+
+        // Exercise the Transferable used by the card around the native editor.
+        func cardDrop(_ provider: NSItemProvider) -> URL? {
+            var loaded: Result<ComposerFileDrop, Error>?
+            _ = provider.loadTransferable(type: ComposerFileDrop.self) { result in
+                Task { @MainActor in loaded = result }
+            }
+            let deadline = Date().addingTimeInterval(3)
+            while loaded == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            return try? loaded?.get().url
+        }
+        check(cardDrop(NSItemProvider(object: file as NSURL)) == file, "card failed to import a Finder URL")
+        let imageProvider = NSItemProvider(item: png as NSData, typeIdentifier: "public.png")
+        if let url = cardDrop(imageProvider) {
+            check((try? Data(contentsOf: url)).flatMap(NSBitmapImageRep.init(data:))?.pixelsHigh == 3,
+                  "card imported an unreadable screenshot")
+            try? FileManager.default.removeItem(at: url)
+        } else { check(false, "card failed to import an image-only drop") }
+
+        draft.text = ""; settle()
 
         // AppKit reports no text change for a composition, yet it is in the
         // draft as soon as it shows, and an update meanwhile (a streamed
@@ -322,7 +414,7 @@ struct FocusBrowser: NSViewRepresentable {
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "the native composer needs macOS")
 class ComposerTests(unittest.TestCase):
-    def test_compositions_stay_in_the_draft_and_send_as_shown(self):
+    def test_drops_attach_and_compositions_send_as_shown(self):
         self.run_cases(CASES, "composer cases passed")
 
     def test_keyboard_navigation_types_and_sends_in_the_destination_pane(self):
