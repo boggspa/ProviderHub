@@ -363,14 +363,14 @@ struct AssistantRow: View {
                 ChatCappedHeight(ceiling: textStyle.scaled(180)) {
                     ScrollView(.vertical) {
                         Text(verbatim: summary)
-                            .font(textStyle.system(12))
-                            .foregroundStyle(Semantic.secondaryInk)
+                            .font(textStyle.system(12).italic())
+                            .foregroundStyle(Semantic.ink)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(textStyle.scaled(8))
                     }
                 }
-                .background(Semantic.raisedSurface, in: RoundedRectangle(cornerRadius: textStyle.scaled(6)))
+                .background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: textStyle.scaled(6)))
             }
         }
     }
