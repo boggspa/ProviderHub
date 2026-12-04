@@ -10,13 +10,21 @@
  with the history rather than with its square, whatever the machine.
 """
 import json
+import os
 from pathlib import Path
 import statistics
+import struct
 import tempfile
+import threading
 import time
 import unittest
+from unittest.mock import patch
+import zlib
 
+import chat_history
+import chat_team
 from chat_runtime import ChatStore, ChatService
+from chat_sessions import ChatHost
 from protocol import compact_conversation, conversation_units, estimated_tokens
 from test_chat_runtime import FakeTransport, model, response
 
@@ -209,6 +217,123 @@ class SendPerformanceTests(unittest.TestCase):
         service.handle({"command": "send", "id": service.chat["id"], "text": "Go"})
         service.thread.join(20)
         self.assertLess((transport.left_at - started) * 1000, 500)
+
+
+class TeamLaunchPerformanceTests(unittest.TestCase):
+    """Launching a large Team wave must batch durability and fanout events."""
+
+    @staticmethod
+    def _make_png(width=32, height=32):
+        def chunk(kind, data):
+            return struct.pack("!I", len(data)) + kind + data + struct.pack("!I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        raw = b"".join(b"\x00" + (b"\x10\x20\x30" * width) for _ in range(height))
+        ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+    def test_large_team_wave_launch_batches_journal_and_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = ChatStore(root, lock=False)
+            catalogue = [model(f"ollama/model-{i}", "") for i in range(12)]
+            prompt = "Analyze this specification.\n" + ("x" * 95 + "\n") * 980
+            events = []
+            barrier = threading.Barrier(13)
+            release = threading.Event()
+            self.addCleanup(release.set)
+
+            def make_transport():
+                class Gated(FakeTransport):
+                    def stream(self, payload, cancel, delta):
+                        barrier.wait(15)
+                        release.wait(15)
+                        return response("Done")
+                transport = Gated([])
+                transport.rows = catalogue
+                return transport
+
+            host = ChatHost(store, make_transport(), events.append, child_factory=make_transport)
+            self.addCleanup(host.shutdown)
+            host.models = catalogue
+            host.handle({"command": "create", "choice": catalogue[0]["id"], "workspace": str(root)})
+            cid = host.view_id
+            specs = [{"choice": catalogue[i]["id"], "name": f"Member {i + 1}", "effort": "", "responsibility": ""}
+                     for i in range(12)]
+            host.handle({"command": "configure_team", "id": cid, "enabled": True, "members": specs})
+            events.clear()
+
+            fsyncs = 0
+            real_fsync = os.fsync
+            def counting_fsync(fd):
+                nonlocal fsyncs
+                fsyncs += 1
+                return real_fsync(fd)
+
+            with patch("os.fsync", side_effect=counting_fsync):
+                host.handle({"command": "send", "id": cid, "text": prompt})
+                barrier.wait(15)
+                launch_fsyncs = fsyncs
+                launch_events = list(events)
+                recovered = ChatStore(root, lock=False).load(cid)
+
+            release.set()
+            host.sessions[cid].thread.join(15)
+
+            # One fsync for send's snapshot + one for the batched wave checkpoint.
+            self.assertLessEqual(launch_fsyncs, 3, f"launch performed {launch_fsyncs} fsyncs")
+            team_events = sum(1 for e in launch_events if e.get("event") == "team")
+            state_events = sum(1 for e in launch_events if e.get("event") == "state")
+            self.assertLessEqual(team_events, 3, f"launch emitted {team_events} team events")
+            self.assertLessEqual(state_events, 2, f"launch emitted {state_events} state events")
+            # Mid-flight journal recovery restores every member's private prompt context.
+            self.assertEqual(len(recovered["team"]["members"]), 12)
+            for member in recovered["team"]["members"]:
+                self.assertIn("Analyze this specification.", json.dumps(member["messages"]))
+
+    def test_large_attachment_wave_caches_attachments_and_folds_without_double_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            img = root / "diagram.png"
+            img.write_bytes(self._make_png())
+            store = ChatStore(root, lock=False)
+            catalogue = [model(f"ollama/model-{i}", "") for i in range(4)]
+            barrier = threading.Barrier(5)
+            release = threading.Event()
+            self.addCleanup(release.set)
+
+            def make_transport():
+                class Gated(FakeTransport):
+                    def stream(self, payload, cancel, delta):
+                        barrier.wait(15)
+                        release.wait(15)
+                        return response("Done")
+                transport = Gated([])
+                transport.rows = catalogue
+                return transport
+
+            host = ChatHost(store, make_transport(), lambda event: None, child_factory=make_transport)
+            self.addCleanup(host.shutdown)
+            host.models = catalogue
+            host.handle({"command": "create", "choice": catalogue[0]["id"], "workspace": str(root)})
+            cid = host.view_id
+            specs = [{"choice": catalogue[i]["id"], "name": f"Member {i + 1}", "effort": "", "responsibility": ""}
+                     for i in range(4)]
+            host.handle({"command": "configure_team", "id": cid, "enabled": True, "members": specs})
+
+            with patch("chat_history.attachment_content", wraps=chat_history.attachment_content) as attach_spy, \
+                 patch.object(chat_team, "JOURNAL_CHECKPOINT_BYTES", 1024):
+                host.handle({"command": "send", "id": cid, "text": "Inspect image", "attachments": [{"path": str(img)}]})
+                barrier.wait(15)
+                journal_exists = chat_team.journal_path(store, cid).exists()
+                recovered = ChatStore(root, lock=False).load(cid)
+                attach_calls = attach_spy.call_count
+
+            release.set()
+            host.sessions[cid].thread.join(15)
+
+            self.assertEqual(attach_calls, 1)
+            self.assertFalse(journal_exists)
+            for member in recovered["team"]["members"]:
+                self.assertIn("image", json.dumps(member["messages"]))
 
 
 if __name__ == "__main__":

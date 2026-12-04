@@ -40,15 +40,17 @@ struct ChatTeamControls: View {
             }.frame(minHeight: 20)
             if expanded {
             if let team = model.team {
+                let lookups = Self.lookups(models: model.models, tasks: model.teamTasks)
                 guideLine(team.taskMode ? "One task, worked independently." : "One contribution each.")
                 if !team.enabled {
                     // The roster picker offers a roster of two or more back.
                     Text(team.members.count > 1 ? "Team is off. The model chip in the composer restores it." : "Team is off.")
                         .font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk)
                 }
+                let unassignedRows = lookups.tasksByOwner[""] ?? []
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Unassigned · \(model.teamTasks.filter { $0.owner.isEmpty && $0.status != "completed" }.count)")
+                        Text("Unassigned · \(unassignedRows.reduce(0) { $0 + ($1.status != "completed" ? 1 : 0) })")
                             .font(.system(size: 12, weight: .semibold)).foregroundStyle(Semantic.ink)
                         Spacer()
                         Button { taskTitle = ""; newTaskFor = "" } label: {
@@ -64,13 +66,15 @@ struct ChatTeamControls: View {
                                 }.padding(14).frame(width: 280)
                             }
                     }
-                    taskList(owner: "", members: team.members)
+                    taskList(owner: "", rows: unassignedRows, members: team.members)
                 }.padding(10)
                     .chatSharedCard(fill: Semantic.cardFill, rim: Semantic.hairline)
                     .overlay { dropRing("") }
                     .onDrop(of: [.chatTeamTask], isTargeted: targeting("")) { receive($0, owner: "") }
                     .accessibilityHint("Drop a task here to unassign it.")
-                ForEach(team.members) { member in memberCard(member, team: team) }
+                ForEach(team.members) { member in
+                    memberCard(member, team: team, lookups: lookups)
+                }
                 if !model.teamTasksNotice.isEmpty {
                     Text(model.teamTasksNotice).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).textSelection(.enabled)
                 }
@@ -106,11 +110,12 @@ struct ChatTeamControls: View {
                 }
             }
             } else if let team = model.team {
+                let routesByID = Dictionary(model.models.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 12) {
                         ForEach(team.members) { member in
                             HStack(spacing: 4) {
-                                ChatProviderIcon(presentation: model.models.first { $0.id == member.choice }?.presentation, size: 12)
+                                ChatProviderIcon(presentation: routesByID[member.choice]?.presentation, size: 12)
                                 Text(member.name).font(.system(size: 11, weight: .medium))
                             }.help("\(member.name) · \(member.status)")
                         }
@@ -118,6 +123,31 @@ struct ChatTeamControls: View {
                 }.chatSharedCard(fill: Semantic.cardFill, rim: Semantic.hairline)
             }
         }.padding(14)
+    }
+
+    private struct Lookups {
+        var routesByID: [String: ChatRoute]
+        var sharedProviders: Set<String>
+        var tasksByOwner: [String: [ChatTeamTask]]
+    }
+
+    /// Build route, multi-account provider and task maps in one pass per render
+    /// instead of scanning the catalogue and task list separately for every member.
+    private static func lookups(models: [ChatRoute], tasks: [ChatTeamTask]) -> Lookups {
+        var routesByID: [String: ChatRoute] = [:]
+        routesByID.reserveCapacity(models.count)
+        var firstAccount: [String: String] = [:]
+        var sharedProviders = Set<String>()
+        for route in models {
+            if routesByID[route.id] == nil { routesByID[route.id] = route }
+            if let prior = firstAccount[route.provider] {
+                if prior != route.account { sharedProviders.insert(route.provider) }
+            } else {
+                firstAccount[route.provider] = route.account
+            }
+        }
+        let tasksByOwner = Dictionary(grouping: tasks, by: \.owner)
+        return Lookups(routesByID: routesByID, sharedProviders: sharedProviders, tasksByOwner: tasksByOwner)
     }
 
     /// One short line stays in the panel; how a Team shares the chat is one
@@ -142,15 +172,16 @@ struct ChatTeamControls: View {
 
     /// A member's card and the tasks it holds; a task chip dropped on it is
     /// assigned to that member.
-    private func memberCard(_ member: ChatTeamMember, team: ChatTeamSnapshot) -> some View {
-        let route = model.models.first { $0.id == member.choice }
+    private func memberCard(_ member: ChatTeamMember, team: ChatTeamSnapshot, lookups: Lookups) -> some View {
+        let route = lookups.routesByID[member.choice]
         let accent = route?.accent ?? model.accent(for: member.route)
         // Which account only matters when its provider has several.
-        let shared = route.map { own in Set(model.models.filter { $0.provider == own.provider }.map(\.account)).count > 1 } ?? false
+        let shared = route.map { lookups.sharedProviders.contains($0.provider) } ?? false
         let identity = [member.label, shared ? route?.accountLabel ?? member.account : "",
                         member.effort.isEmpty ? "" : ChatSharedEffort.title(member.effort)].filter { !$0.isEmpty }.joined(separator: " · ")
         let removing = member.pendingChange?.remove == true
         let working = member.status == "working" && member.pendingChange == nil && member.memberStoppedByUser != true
+        let rows = lookups.tasksByOwner[member.id] ?? []
         return VStack(alignment: .leading, spacing: 8) {
             ChatSharedMemberRow(name: member.name, model: identity,
                 status: member.status, responsibility: member.responsibility, nextStep: member.nextStep,
@@ -163,22 +194,20 @@ struct ChatTeamControls: View {
                 framed: false, control: { model.controlTeamMember(member.id, start: $0) }) {
                     ChatProviderIcon(presentation: route?.presentation, size: 16)
                 }
-            taskList(owner: member.id, members: team.members)
+            taskList(owner: member.id, rows: rows, members: team.members)
         }.padding(10)
         .chatSharedCard(fill: Semantic.cardFill, rim: Semantic.hairline, working: working ? accent : nil)
         .overlay { dropRing(member.id) }
         .onDrop(of: [.chatTeamTask], isTargeted: targeting(member.id)) { receive($0, owner: member.id) }
         .accessibilityHint("Drop a task chip here to assign it to \(member.name).")
     }
-    @ViewBuilder private func taskList(owner: String, members: [ChatTeamMember]) -> some View {
-        let rows = model.teamTasks.filter { $0.owner == owner }
+    @ViewBuilder private func taskList(owner: String, rows: [ChatTeamTask], members: [ChatTeamMember]) -> some View {
         let open = expandedTasks.contains(owner)
-        let active = rows.filter { $0.status == "in_progress" }
-        let attention = rows.filter { $0.status == "blocked" || $0.status == "paused" }
-        let pending = rows.filter { $0.status == "pending" }
-        let completed = rows.filter { $0.status == "completed" }.sorted {
-            ($0.completedAt ?? $0.updated ?? "") > ($1.completedAt ?? $1.updated ?? "")
-        }
+        let buckets = TaskBuckets(rows)
+        let active = buckets.active
+        let attention = buckets.attention
+        let pending = buckets.pending
+        let completed = buckets.completed
         let primary = active.first ?? attention.first ?? completed.first
         VStack(alignment: .leading, spacing: 5) {
             if open {
@@ -211,6 +240,28 @@ struct ChatTeamControls: View {
                     .accessibilityValue(open ? "Expanded" : "Collapsed")
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private struct TaskBuckets {
+        var active: [ChatTeamTask] = []
+        var attention: [ChatTeamTask] = []
+        var pending: [ChatTeamTask] = []
+        var completed: [ChatTeamTask] = []
+
+        init(_ rows: [ChatTeamTask]) {
+            for row in rows {
+                switch row.status {
+                case "in_progress": active.append(row)
+                case "blocked", "paused": attention.append(row)
+                case "pending": pending.append(row)
+                case "completed": completed.append(row)
+                default: break
+                }
+            }
+            if completed.count > 1 {
+                completed.sort { ($0.completedAt ?? $0.updated ?? "") > ($1.completedAt ?? $1.updated ?? "") }
+            }
+        }
     }
 
     @ViewBuilder private func taskGroup(_ title: String, rows: [ChatTeamTask], members: [ChatTeamMember]) -> some View {

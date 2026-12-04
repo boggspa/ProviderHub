@@ -696,6 +696,43 @@ class AttachmentBoundTests(unittest.TestCase):
         while chunk := far.recv(1 << 20): received += len(chunk)
         self.assertLessEqual(received, sent * len(data))
 
+    def test_writer_batches_queued_frames_in_order(self):
+        near, far = socket.socketpair()
+        self.addCleanup(near.close); self.addCleanup(far.close)
+        attachment = chat_host.Attachment(near, "desktop", "test", limit_bytes=8 * 1024 * 1024, limit_frames=10_000)
+        first_entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        sendall_calls = 0
+        real_sendall = near.sendall
+        class GatedSocket:
+            def __getattr__(self, name): return getattr(near, name)
+            def sendall(self, data):
+                nonlocal sendall_calls
+                sendall_calls += 1
+                if sendall_calls == 1:
+                    first_entered.set()
+                    release.wait(5)
+                return real_sendall(data)
+        attachment.connection = GatedSocket()
+        attachment.start()
+        frames = [chat_host.frame({"event": "delta", "seq": i, "text": "tok"}) for i in range(150)]
+        self.assertTrue(attachment.send(frames[0]))
+        self.assertTrue(first_entered.wait(5))
+        for item in frames[1:]:
+            self.assertTrue(attachment.send(item))
+        release.set()
+        expected = b"".join(frames)
+        received = bytearray()
+        far.settimeout(5)
+        while len(received) < len(expected):
+            chunk = far.recv(65536)
+            if not chunk: break
+            received.extend(chunk)
+        attachment.close("done")
+        attachment.join(5)
+        self.assertEqual(bytes(received), expected)
+        self.assertLessEqual(sendall_calls, 10)
+
 
 if __name__ == "__main__":
     unittest.main()

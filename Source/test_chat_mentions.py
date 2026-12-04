@@ -108,7 +108,9 @@ import SwiftUI
             ChatMentions.typing(text, caret: caret).map { "\($0.start):\($0.query)" } ?? "none"
         }
         for (text, caret, expected) in [("@", 1, "0:"), ("hi @So", 6, "3:So"), ("(@Ki", 4, "1:Ki"), ("a@b", 3, "none"),
-                                         ("@Sol x", 6, "none"), ("```\n@So", 7, "none"), ("`@So", 4, "none"), ("@So", 0, "none")] {
+                                         ("@Sol x", 6, "none"), ("```\n@So", 7, "none"), ("`@So", 4, "none"), ("@So", 0, "none"),
+                                         ("` @So`", 5, "none"), ("```\nfoo\n```\n@So", 15, "12:So"),
+                                         ("~~~\n@So", 7, "none"), ("plain\n`code`\n@So", 16, "13:So")] {
             check(typing(text, caret) == expected, "typing \(text.debugDescription) at \(caret): \(typing(text, caret))")
         }
         check(ChatMentions.candidates("o", members: members).map(\.id) == ["o", "o2", "s", "z"], "candidates: prefix first, then contains")

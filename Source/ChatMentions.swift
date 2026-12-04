@@ -93,21 +93,30 @@ enum ChatMentions {
     private static let openers = Set("\t\n\u{0B}\u{0C}\r\u{85}([{\"'\u{201C}\u{2018},;*".unicodeScalars)
 
     static func resolve(_ text: String, members: [ChatMentionTarget]) -> [Match] {
+        guard hasByte(text, 0x40) else { return [] }
         let string = text as NSString
-        guard string.range(of: "@").location != NSNotFound else { return [] }
-        let roster = addressable(members).map { ($0, Array($0.name.utf16)) }.sorted { $0.1.count > $1.1.count }
-        let code = codeRanges(string)
+        let length = string.length
+        let roster = addressable(members).map { ($0, $0.name.utf16.map(folded)) }.sorted { $0.1.count > $1.1.count }
+        guard !roster.isEmpty else { return [] }
+        var units = [unichar](repeating: 0, count: length)
+        string.getCharacters(&units, range: NSRange(location: 0, length: length))
+        let code = (hasByte(text, 0x60) || hasByte(text, 0x7E)) ? codeRanges(units) : []
         var matches: [Match] = [], seen = Set<String>(), next = 0, c = 0
-        while next < string.length {
-            let at = string.range(of: "@", options: .literal, range: NSRange(location: next, length: string.length - next)).location
-            guard at != NSNotFound else { break }
+        while next < length {
+            var at = next
+            while at < length, units[at] != 0x40 { at += 1 }
+            guard at < length else { break }
             next = at + 1
             while c < code.count, NSMaxRange(code[c]) <= at { c += 1 }
-            guard at == 0 || opens(scalar(endingAt: at, in: string)), !(c < code.count && code[c].location <= at) else { continue }
+            if c < code.count, code[c].location <= at {
+                next = NSMaxRange(code[c])
+                continue
+            }
+            guard at == 0 || opens(scalar(endingAt: at, in: units)) else { continue }
             for (member, name) in roster {
                 let end = at + 1 + name.count
-                guard end <= string.length, reads(string, at: at + 1, name),
-                      end == string.length || !continuesName(scalar(startingAt: end, in: string)) else { continue }
+                guard end <= length, readsFolded(units, at: at + 1, name),
+                      end == length || !continuesName(scalar(startingAt: end, in: units)) else { continue }
                 if matches.count < recorded || !seen.contains(member.id) {
                     matches.append(Match(target: member, range: NSRange(location: at, length: name.count + 1)))
                     seen.insert(member.id)
@@ -148,15 +157,16 @@ enum ChatMentions {
     /// partial name after it, while no whitespace has been typed, the `@`
     /// follows an opener and it is not in code. The list closes at a space.
     static func typing(_ text: String, caret: Int) -> (start: Int, query: String)? {
+        guard caret > 0, hasByte(text, 0x40) else { return nil }
         let string = text as NSString
-        guard caret > 0, caret <= string.length else { return nil }
+        guard caret <= string.length else { return nil }
         var index = caret
         while index > 0, caret - index <= 60 {
             let unit = string.character(at: index - 1)
             if unit == 0x40 {
                 let at = index - 1
                 guard at == 0 || opens(scalar(endingAt: at, in: string)),
-                      !codeRanges(string).contains(where: { NSLocationInRange(at, $0) }) else { return nil }
+                      !isInCode(text, string: string, at: at) else { return nil }
                 return (at, string.substring(with: NSRange(location: index, length: caret - index)))
             }
             if let scalar = Unicode.Scalar(unit), CharacterSet.whitespacesAndNewlines.contains(scalar) { return nil }
@@ -177,44 +187,91 @@ enum ChatMentions {
 
     /// Fenced blocks (``` or ~~~) and backtick spans on one line, in order.
     static func codeRanges(_ string: NSString) -> [NSRange] {
+        let length = string.length
+        guard length > 0 else { return [] }
+        var units = [unichar](repeating: 0, count: length)
+        string.getCharacters(&units, range: NSRange(location: 0, length: length))
+        return codeRanges(units)
+    }
+
+    private static func codeRanges(_ units: [unichar]) -> [NSRange] {
+        let length = units.count
         var ranges: [NSRange] = [], fence: (mark: unichar, run: Int, start: Int)?, start = 0
-        while true {
-            let newline = string.range(of: "\n", options: .literal, range: NSRange(location: start, length: string.length - start)).location
-            let end = newline == NSNotFound ? string.length : newline
-            let lineEnd = newline == NSNotFound ? string.length : newline + 1
-            let mark = fenceMark(string, from: start, to: end)
+        while start <= length {
+            var end = start
+            var hasBacktick = false
+            while end < length {
+                let unit = units[end]
+                if unit == 0x0A { break }
+                if unit == 0x60 { hasBacktick = true }
+                end += 1
+            }
+            let lineEnd = end < length ? end + 1 : length
+            let mark = fenceMark(units, from: start, to: end)
             if let open = fence {
                 if let mark, mark.mark == open.mark, mark.run >= open.run {
                     ranges.append(NSRange(location: open.start, length: lineEnd - open.start)); fence = nil
                 }
             } else if let mark {
                 fence = (mark.mark, mark.run, start)
-            } else {
-                ranges += inlineCode(string, from: start, to: end)
+            } else if hasBacktick {
+                ranges += inlineCode(units, from: start, to: end)
             }
-            if newline == NSNotFound { break }
+            if end == length { break }
             start = lineEnd
         }
-        if let open = fence { ranges.append(NSRange(location: open.start, length: string.length - open.start)) }
+        if let open = fence { ranges.append(NSRange(location: open.start, length: length - open.start)) }
         return ranges
     }
 
-    private static func fenceMark(_ string: NSString, from start: Int, to end: Int) -> (mark: unichar, run: Int)? {
+    /// True when `location` sits inside a fenced block or a one-line backtick span.
+    /// Scans only through the end of `location`'s line, skipping inline spans on earlier lines.
+    private static func isInCode(_ text: String, string: NSString, at location: Int) -> Bool {
+        guard hasByte(text, 0x60) || hasByte(text, 0x7E) else { return false }
+        let length = string.length
+        guard location >= 0, location < length else { return false }
+        let nextNewline = string.range(of: "\n", options: .literal, range: NSRange(location: location, length: length - location)).location
+        let prefixLength = nextNewline == NSNotFound ? length : nextNewline + 1
+        let prefixRange = NSRange(location: 0, length: prefixLength)
+        var units = [unichar](repeating: 0, count: prefixLength)
+        string.getCharacters(&units, range: prefixRange)
+        var fence: (mark: unichar, run: Int)?, start = 0
+        while start < prefixLength {
+            var end = start
+            while end < prefixLength, units[end] != 0x0A { end += 1 }
+            let lineEnd = end < prefixLength ? end + 1 : prefixLength
+            let mark = fenceMark(units, from: start, to: end)
+            if location < lineEnd {
+                if fence != nil || mark != nil { return true }
+                return inlineCode(units, from: start, to: end).contains { NSLocationInRange(location, $0) }
+            }
+            if let open = fence {
+                if let mark, mark.mark == open.mark, mark.run >= open.run { fence = nil }
+            } else if let mark {
+                fence = mark
+            }
+            start = lineEnd
+        }
+        return false
+    }
+
+    private static func fenceMark(_ units: [unichar], from start: Int, to end: Int) -> (mark: unichar, run: Int)? {
         var index = start
-        while index < end, string.character(at: index) == 0x20 { index += 1 }
-        guard index < end, [0x60, 0x7E].contains(string.character(at: index)) else { return nil }
-        let mark = string.character(at: index)
+        while index < end, units[index] == 0x20 { index += 1 }
+        guard index < end else { return nil }
+        let mark = units[index]
+        guard mark == 0x60 || mark == 0x7E else { return nil }
         var run = index
-        while run < end, string.character(at: run) == mark { run += 1 }
+        while run < end, units[run] == mark { run += 1 }
         return run - index >= 3 ? (mark, run - index) : nil
     }
 
-    private static func inlineCode(_ string: NSString, from start: Int, to end: Int) -> [NSRange] {
+    private static func inlineCode(_ units: [unichar], from start: Int, to end: Int) -> [NSRange] {
         var runs: [(at: Int, length: Int)] = [], index = start
         while index < end {
-            guard string.character(at: index) == 0x60 else { index += 1; continue }
+            guard units[index] == 0x60 else { index += 1; continue }
             var run = index
-            while run < end, string.character(at: run) == 0x60 { run += 1 }
+            while run < end, units[run] == 0x60 { run += 1 }
             runs.append((index, run - index)); index = run
         }
         var spans: [NSRange] = [], k = 0
@@ -235,6 +292,18 @@ enum ChatMentions {
     private static func reads(_ string: NSString, at location: Int, _ name: [UInt16]) -> Bool {
         for (offset, unit) in name.enumerated() where folded(string.character(at: location + offset)) != folded(unit) { return false }
         return true
+    }
+
+    private static func readsFolded(_ units: [unichar], at location: Int, _ foldedName: [UInt16]) -> Bool {
+        for (offset, unit) in foldedName.enumerated() where folded(units[location + offset]) != unit { return false }
+        return true
+    }
+
+    private static func hasByte(_ text: String, _ byte: UInt8) -> Bool {
+        text.utf8.withContiguousStorageIfAvailable { buffer in
+            guard let base = buffer.baseAddress, !buffer.isEmpty else { return false }
+            return memchr(base, Int32(byte), buffer.count) != nil
+        } ?? text.utf8.contains(byte)
     }
 
     private static func folded(_ unit: UInt16) -> UInt16 { (0x41...0x5A).contains(unit) ? unit + 0x20 : unit }
@@ -270,6 +339,22 @@ enum ChatMentions {
         let unit = string.character(at: end - 1)
         if UTF16.isTrailSurrogate(unit), end >= 2, UTF16.isLeadSurrogate(string.character(at: end - 2)) {
             return combined(string.character(at: end - 2), unit)
+        }
+        return Unicode.Scalar(unit)
+    }
+
+    private static func scalar(endingAt end: Int, in units: [unichar]) -> Unicode.Scalar? {
+        let unit = units[end - 1]
+        if UTF16.isTrailSurrogate(unit), end >= 2, UTF16.isLeadSurrogate(units[end - 2]) {
+            return combined(units[end - 2], unit)
+        }
+        return Unicode.Scalar(unit)
+    }
+
+    private static func scalar(startingAt start: Int, in units: [unichar]) -> Unicode.Scalar? {
+        let unit = units[start]
+        if UTF16.isLeadSurrogate(unit), start + 1 < units.count, UTF16.isTrailSurrogate(units[start + 1]) {
+            return combined(unit, units[start + 1])
         }
         return Unicode.Scalar(unit)
     }

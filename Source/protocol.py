@@ -330,21 +330,41 @@ def model_effort(payload: dict, spec: dict):
     return normalized
 
 
+def _strip_images(value):
+    """Return (text_only_value, image_count), reusing untouched subtrees."""
+    if isinstance(value, dict):
+        if value.get("type") == "image":
+            return {"type": "image"}, 1
+        images = 0
+        copied = None
+        for key, item in value.items():
+            if isinstance(item, (dict, list)):
+                cleaned, count = _strip_images(item)
+                if count:
+                    if copied is None:
+                        copied = dict(value)
+                    copied[key] = cleaned
+                    images += count
+        return (copied if copied is not None else value), images
+    if isinstance(value, list):
+        images = 0
+        copied = None
+        for index, item in enumerate(value):
+            if isinstance(item, (dict, list)):
+                cleaned, count = _strip_images(item)
+                if count:
+                    if copied is None:
+                        copied = list(value)
+                    copied[index] = cleaned
+                    images += count
+        return (copied if copied is not None else value), images
+    return value, 0
+
+
 def estimated_tokens(payload: dict) -> int:
     # Local estimate, explicitly labelled in the HTTP response and app docs.
     # Includes system instructions and schemas; not used for usage billing.
-    images = 0
-    def text_only(value):
-        nonlocal images
-        if isinstance(value, dict):
-            if value.get("type") == "image":
-                images += 1
-                return {"type": "image"}
-            return {key: text_only(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [text_only(item) for item in value]
-        return value
-    subset = text_only({k: payload[k] for k in ("system", "messages", "tools") if k in payload})
+    subset, images = _strip_images({k: payload[k] for k in ("system", "messages", "tools") if k in payload})
     return max(1, math.ceil(len(json.dumps(subset, ensure_ascii=False).encode()) / 3) + images * 4096)
 
 
@@ -385,18 +405,8 @@ class _PrefixEstimator:
         cached = self._parts.get(id(value))
         if cached is not None and cached[0] is value:
             return cached[1], cached[2]
-        images = 0
-        def text_only(item):
-            nonlocal images
-            if isinstance(item, dict):
-                if item.get("type") == "image":
-                    images += 1
-                    return {"type": "image"}
-                return {key: text_only(nested) for key, nested in item.items()}
-            if isinstance(item, list):
-                return [text_only(nested) for nested in item]
-            return item
-        length = len(self._encode(text_only(value)).encode())
+        cleaned, images = _strip_images(value)
+        length = len(self._encode(cleaned).encode())
         self._parts[id(value)] = (value, length, images)
         return length, images
 

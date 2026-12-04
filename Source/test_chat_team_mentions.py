@@ -148,5 +148,20 @@ class PeerMentionTests(unittest.TestCase):
         saved_source = next(r for r in saved['entries'] if r['id'] == source['id'])
         self.assertEqual(saved_source['peerDeliveries'][0]['status'], 'delivered')
 
+    def test_resolve_handles_large_fenced_inline_and_astral_offsets(self):
+        _, members, _ = self.fixture()
+        fenced = '```python\n' + ('# @Bob @Alice inside code\n' * 2000) + '```\n'
+        tilde = '~~~\n@Alice in tilde\n~~~\n'
+        inline = 'Check `inline @Bob` and 😀 @Bob then @Alice\n```\n@Bob unclosed'
+        text = fenced + tilde + inline
+        found = mentions.resolve(text, members)
+        self.assertEqual([item['id'] for item in found], ['b', 'a'])
+        bob_offset = len(text[:text.index('😀 @Bob') + 2].encode('utf-16-le')) // 2
+        alice_offset = len(text[:text.index('then @Alice') + 5].encode('utf-16-le')) // 2
+        self.assertEqual(found[0]['start'], bob_offset)
+        self.assertEqual(found[0]['length'], 4)
+        self.assertEqual(found[1]['start'], alice_offset)
+        self.assertEqual(found[1]['length'], 6)
+
 
 if __name__ == '__main__': unittest.main()

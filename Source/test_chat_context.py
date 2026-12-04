@@ -2,6 +2,7 @@ import copy
 import unittest
 
 from chat_context import ContextProjection, append_note
+from chat_context import _prefix_and_full_digest
 from cli_live_session import continuation
 from codex_session_pool import Lease, digest, history_blocks
 
@@ -198,3 +199,16 @@ class ContextTests(unittest.TestCase):
                 self.assertLess(estimated_tokens(payload), 16000)
             self.assertNotIn("Snapshot 0:", str(payload["messages"]))
             self.assertNotIn("Snapshot", str(service.chat["messages"]))
+
+    def test_single_pass_prefix_digest_matches_independent_digests_and_keeps_isolation(self):
+        raw = answer(answer([reference("initial task " + "x" * 500)], "call-1"), "call-2")
+        blocks = history_blocks(raw)
+        for split in range(len(blocks) + 1):
+            prefix, full = _prefix_and_full_digest(blocks, split)
+            self.assertEqual(prefix, digest(blocks[:split]))
+            self.assertEqual(full, digest(blocks))
+        projector = ContextProjection()
+        first = projector.apply(raw[:1], reference("v1"), key="chat")
+        first[0]["content"].append({"type": "text", "text": "caller mutation"})
+        second = projector.apply(raw[:3], reference("v1"), key="chat")
+        self.assertNotIn("caller mutation", str(second))

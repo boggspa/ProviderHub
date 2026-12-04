@@ -5,8 +5,31 @@ new tool result, so the CLI receives them before continuing without replacing
 its already-consumed prefix. User steering is never converted into a result.
 """
 from copy import deepcopy
+import hashlib
+import json
 
 from codex_session_pool import digest, history_blocks
+
+
+def _prefix_and_full_digest(blocks, split):
+    """Compute digest(blocks[:split]) and digest(blocks) in one serialization pass."""
+    hasher = hashlib.sha256(b"[")
+    prefix_digest = None
+    dumps = json.dumps
+    for index, item in enumerate(blocks):
+        if index == split:
+            snapshot = hasher.copy()
+            snapshot.update(b"]")
+            prefix_digest = snapshot.hexdigest()
+        if index:
+            hasher.update(b",")
+        hasher.update(dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    if prefix_digest is None and split == len(blocks):
+        snapshot = hasher.copy()
+        snapshot.update(b"]")
+        prefix_digest = snapshot.hexdigest()
+    hasher.update(b"]")
+    return prefix_digest, hasher.hexdigest()
 
 
 def native_context(choice):
@@ -158,8 +181,12 @@ class ContextProjection:
     def apply(self, messages, reference, *, key):
         base = history_blocks(messages)
         fingerprint = digest(reference)
-        continues = (key == self.key and len(base) >= self.count
-                     and digest(base[:self.count]) == self.prefix)
+        if key == self.key and len(base) >= self.count:
+            prefix_digest, full_digest = _prefix_and_full_digest(base, self.count)
+            continues = prefix_digest == self.prefix
+        else:
+            full_digest = digest(base)
+            continues = False
         # No fresh input is not a delivery boundary. Rebuild if the reference
         # changed, rather than mutating an already-consumed result in place.
         if continues and len(base) == self.count:
@@ -200,7 +227,12 @@ class ContextProjection:
                             (text or "The saved reference snapshot is now empty."))
                     append_note(fresh, note)
             self.parts = None if current is None else {name: digest(text) for name, text in current.items()}
-        projected = [*deepcopy(self.projected), *fresh] if continues else fresh
-        self.key, self.count, self.prefix = key, len(base), digest(base)
-        self.reference, self.projected = fingerprint, deepcopy(projected)
+        if continues:
+            projected = [*deepcopy(self.projected), *fresh]
+            self.projected.extend(deepcopy(fresh))
+        else:
+            projected = fresh
+            self.projected = deepcopy(fresh)
+        self.key, self.count, self.prefix = key, len(base), full_digest
+        self.reference = fingerprint
         return projected

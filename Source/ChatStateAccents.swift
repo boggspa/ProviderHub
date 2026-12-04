@@ -108,8 +108,9 @@ struct ChatComposerContext: View {
 
     private var seats: [ChatContextSeat] {
         if let team = model.team, team.enabled {
+            let routesByID = Dictionary(model.models.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             return team.members.map { member in
-                let route = model.models.first { $0.id == member.choice }
+                let route = routesByID[member.choice]
                 // The runtime reports the effective cap, including smaller model windows.
                 let usage = ChatContextUsage(used: member.usage, limit: member.context)
                 return ChatContextSeat(id: member.id, name: member.name, modelName: member.label, route: route,
@@ -123,21 +124,31 @@ struct ChatComposerContext: View {
                                 working: model.busy, usage: usage)]
     }
 
+    private var summary: (title: String, total: ChatContextUsage)? {
+        if let team = model.team, team.enabled {
+            guard !team.members.isEmpty else { return nil }
+            let total = ChatContextUsage.total(team.members.map { ChatContextUsage(used: $0.usage, limit: $0.context) })
+            return ("Team context", total)
+        }
+        guard model.selected != nil else { return nil }
+        let usage = ChatContextUsage(used: model.tokenUsage, limit: model.contextLimit ?? model.selectedRoute?.context)
+        return ("Model context", usage)
+    }
+
     var body: some View {
-        let seats = seats
-        if !seats.isEmpty {
-            let total = ChatContextUsage.total(seats.map(\.usage))
-            let title = model.team?.enabled == true ? "Team context" : "Model context"
+        if let summary {
+            let total = summary.total
+            let title = summary.title
             Button { showing.toggle() } label: {
-                ChatContextRing(used: total.used ?? 0, limit: total.limit ?? 0, accent: .white, size: 14, showsPressure: false)
-                    .shadow(color: scheme == .light ? .black.opacity(0.65) : .clear, radius: 0.8)
-                    .frame(width: 26, height: 26).contentShape(Rectangle())
+                ComposerContextButtonFace(used: total.used ?? 0, limit: total.limit ?? 0, light: scheme == .light)
+                    .equatable()
             }
             .buttonStyle(.plain).modifier(ChatHoverFill())
             .accessibilityLabel(title).accessibilityValue(total.readout)
             .accessibilityHint("Show context usage by model")
             .help(title + " · " + total.readout)
             .popover(isPresented: $showing, arrowEdge: .top) {
+                let seats = self.seats
                 let panel = VStack(alignment: .leading, spacing: 9) {
                     HStack {
                         Text(title).font(.system(size: 13, weight: .semibold))
@@ -193,6 +204,17 @@ struct ChatComposerContext: View {
                       + " · " + seat.usage.readout)
             }
         }
+    }
+}
+
+private struct ComposerContextButtonFace: View, Equatable {
+    var used: Int
+    var limit: Int
+    var light: Bool
+    var body: some View {
+        ChatContextRing(used: used, limit: limit, accent: .white, size: 14, showsPressure: false)
+            .shadow(color: light ? .black.opacity(0.65) : .clear, radius: 0.8)
+            .frame(width: 26, height: 26).contentShape(Rectangle())
     }
 }
 

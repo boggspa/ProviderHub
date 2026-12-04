@@ -164,6 +164,8 @@ class Attachment:
 the queue is over its bound the client is detached; it reconnects for a fresh
 snapshot rather than receiving a stream with silently missing events.
 """
+    _WRITE_BATCH_BYTES = 256 * 1024
+
     def __init__(self, connection, role, client, *, limit_bytes, limit_frames):
         self.id = uuid.uuid4().hex
         self.connection, self.role, self.client = connection, role, client
@@ -223,8 +225,19 @@ snapshot rather than receiving a stream with silently missing events.
                 with self._condition:
                     while not self._frames and not self._closed: self._condition.wait()
                     if not self._frames: break
-                    data = self._frames.popleft()
-                    self._bytes -= len(data)
+                    first = self._frames.popleft()
+                    self._bytes -= len(first)
+                    if not self._frames or len(first) >= self._WRITE_BATCH_BYTES:
+                        data = first
+                    else:
+                        chunks = [first]
+                        size = len(first)
+                        while self._frames and size + len(self._frames[0]) <= self._WRITE_BATCH_BYTES:
+                            chunk = self._frames.popleft()
+                            self._bytes -= len(chunk)
+                            chunks.append(chunk)
+                            size += len(chunk)
+                        data = b"".join(chunks)
                 self.connection.sendall(data)
         except OSError:
             pass
