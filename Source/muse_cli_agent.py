@@ -105,9 +105,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -284,6 +287,17 @@ APPROVAL_GRACE_SECONDS = 20.0
 #: Length of one stdout poll window; bounds how late either check can fire.
 POLL_SECONDS = 5.0
 
+#: Faster stdout poll cadence when tailing session.jsonl for live Thinking summaries.
+REASONING_POLL_SECONDS = 0.4
+
+#: Optional override for tests so unit tests never inspect ~/.local/share/muse.
+DATA_DIR: Path | None = None
+_SESSION_READ_LIMIT = 512 * 1024
+_MAX_SESSION_THINKING_CHARS = 24_000
+_SESSION_ID_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_MAX_FS_FALLBACK_DEPTH = 6
+_MAX_FS_FALLBACK_VISITS = 2000
+
 # Indirection so tests can drive a fake clock instead of sleeping.
 _monotonic = time.monotonic
 
@@ -381,6 +395,312 @@ def _trace_approval(line: str, run_id: str, state: "_TurnState") -> None:
             and (not action or action == state.approval_wait[1]):
         state.approval_wait = None
         state.approval_since = None
+
+
+def _wants_reasoning_summaries(request: dict) -> bool:
+    if request.get("chat_reasoning_summaries") is not True:
+        return False
+    thinking = request.get("thinking")
+    if isinstance(thinking, dict) and (
+        thinking.get("type") == "disabled" or thinking.get("display") == "omitted"
+    ):
+        return False
+    return True
+
+
+def _muse_data_dir(env: dict[str, str] | None = None) -> Path:
+    if DATA_DIR is not None:
+        return Path(DATA_DIR)
+    xdg = (env or {}).get("XDG_DATA_HOME") or os.environ.get("XDG_DATA_HOME")
+    if isinstance(xdg, str) and xdg.strip():
+        return Path(xdg.strip()).expanduser() / "muse"
+    return Path("~/.local/share/muse").expanduser()
+
+
+class _MuseReasoningProjector:
+    """Project Muse session.jsonl reasoning summaries as display-only deltas.
+
+    Muse Code writes readable reasoning summaries to ``session.jsonl`` as
+    ``runtime.session`` events with ``kind`` in
+    ``("reasoning_summary_delta", "reasoning_summary_committed")``, separately
+    from exec stdout and encrypted ``reasoning_committed`` records. Only the
+    provider's readable summary text is projected; raw reasoning and ciphertext
+    are never read or emitted.
+    """
+
+    def __init__(self) -> None:
+        self.summaries: dict[tuple[str, str | None, str], dict] = {}
+        self.emitted_any = False
+        self.emitted_chars = 0
+        self.last_identity: tuple[str, str | None, str] | None = None
+        self.last_part: int | None = None
+
+    def _emit_chunk(self, text: str, *, separate: bool) -> list[dict]:
+        remaining = _MAX_SESSION_THINKING_CHARS - self.emitted_chars
+        if remaining <= 0 or not text:
+            return []
+        chunk = (("\n\n" if separate and self.emitted_any else "") + text)[:remaining]
+        if not chunk:
+            return []
+        self.emitted_chars += len(chunk)
+        self.emitted_any = True
+        return [{"type": "thinking_delta", "text": chunk,
+                 "thinking_kind": "summary", "display_only": True}]
+
+    def ingest(self, envelope: Any, *, expected_run_id: str | None = None) -> list[dict]:
+        if not isinstance(envelope, dict) or envelope.get("payload_type") != "runtime.session":
+            return []
+        stream = envelope.get("stream")
+        stream_id = stream.get("id") if isinstance(stream, dict) else None
+        if not isinstance(stream_id, str) or not stream_id:
+            return []
+        payload = envelope.get("payload")
+        if not isinstance(payload, dict):
+            return []
+        run_id = payload.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            run_id = None
+        if expected_run_id and run_id and run_id != expected_run_id:
+            return []
+        event = payload.get("event")
+        if not isinstance(event, dict):
+            return []
+        kind = event.get("kind")
+        committed = kind == "reasoning_summary_committed"
+        if not committed and kind != "reasoning_summary_delta":
+            return []
+        message_id = event.get("message_id")
+        if not isinstance(message_id, str) or not message_id:
+            return []
+        text = event.get("text")
+        if not isinstance(text, str):
+            return []
+        part = event.get("summary_index", 0)
+        if not committed and (type(part) is not int or part < 0):
+            return []
+
+        identity = (stream_id, run_id, message_id)
+        entry = self.summaries.get(identity)
+        if entry is None:
+            entry = {"parts": {}, "emitted_parts": {}, "seen": set(),
+                     "completed": False, "last_part": None}
+            self.summaries[identity] = entry
+        if entry["completed"]:
+            return []
+        env_id = envelope.get("id")
+        if isinstance(env_id, str) and env_id:
+            if env_id in entry["seen"]:
+                return []
+            entry["seen"].add(env_id)
+
+        if not committed:
+            entry["parts"][part] = entry["parts"].get(part, "") + text
+            full_part = entry["parts"][part]
+            already = entry["emitted_parts"].get(part, "")
+            if not already and not full_part.strip():
+                return []
+            delta = full_part[len(already):]
+            if not delta:
+                return []
+            entry["emitted_parts"][part] = full_part
+            entry["last_part"] = part
+            separate = self.last_identity != identity or self.last_part != part
+            events = self._emit_chunk(delta, separate=separate)
+            if events:
+                self.last_identity = identity
+                self.last_part = part
+            return events
+
+        entry["completed"] = True
+        if not text.strip():
+            return []
+        ordered = [entry["parts"][idx] for idx in sorted(entry["parts"]) if entry["parts"][idx].strip()]
+        accumulated = "\n\n".join(ordered)
+        accumulated_single = "\n".join(ordered)
+        if accumulated and (text == accumulated or text.strip() == accumulated.strip()
+                            or text.strip() == accumulated_single.strip()):
+            return []
+        if accumulated and text.startswith(accumulated):
+            suffix = text[len(accumulated):]
+            if not suffix:
+                return []
+            separate = self.last_identity != identity
+            events = self._emit_chunk(suffix, separate=separate)
+        else:
+            events = self._emit_chunk(text, separate=True)
+        if events:
+            self.last_identity = identity
+            self.last_part = entry["last_part"]
+        return events
+
+
+class _SessionReasoningWatch:
+    """Resolve and byte-offset-tail one Muse turn's durable session.jsonl."""
+
+    def __init__(self, session_id: str, data_dir: Path) -> None:
+        self.session_id = session_id
+        self.data_dir = Path(data_dir)
+        self.path: Path | None = None
+        self.offset = 0
+        self.partial = ""
+        self.last_stat: tuple[int, int, int] | None = None
+        self.next_resolve = 0.0
+        self.projector = _MuseReasoningProjector()
+
+    @staticmethod
+    def _safe_session_id(value: str | None) -> str | None:
+        if not isinstance(value, str) or not _SESSION_ID_SAFE.fullmatch(value) or ".." in value:
+            return None
+        return value
+
+    def _resolve_for_id(self, session_id: str) -> Path | None:
+        sid = self._safe_session_id(session_id)
+        if sid is None:
+            return None
+        try:
+            data_resolved = self.data_dir.resolve()
+        except OSError:
+            return None
+        sessions_root = self.data_dir / "sessions"
+        # 1. Fast UTC date-partition check (covers midnight crossings without SQLite or walking).
+        now = datetime.now(timezone.utc)
+        for offset_days in (0, -1, 1):
+            day = now + timedelta(days=offset_days)
+            candidate = sessions_root / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}" / sid / "session.jsonl"
+            try:
+                if candidate.is_file() and candidate.resolve().is_relative_to(data_resolved):
+                    return candidate
+            except OSError:
+                continue
+        # 2. Read-only session-index.db lookup (never holds a write lock against Muse WAL).
+        db_path = self.data_dir / "session-index.db"
+        if db_path.is_file():
+            for uri in (f"file:{db_path}?mode=ro&immutable=1", f"file:{db_path}?mode=ro"):
+                conn = None
+                try:
+                    conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+                    row = conn.execute(
+                        "SELECT session_log_path FROM sessions WHERE session_id = ? LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                    if row and isinstance(row[0], str) and row[0].strip():
+                        candidate = Path(row[0].strip())
+                        if candidate.is_file() and candidate.resolve().is_relative_to(data_resolved):
+                            return candidate
+                    break
+                except (sqlite3.Error, OSError):
+                    continue
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+        # 3. Depth-capped filesystem fallback matching parent dir == sid.
+        try:
+            if not sessions_root.is_dir():
+                return None
+            sessions_resolved = sessions_root.resolve()
+        except OSError:
+            return None
+        stack: list[tuple[Path, int]] = [(sessions_root, 0)]
+        visits = 0
+        while stack:
+            directory, depth = stack.pop()
+            visits += 1
+            if visits > _MAX_FS_FALLBACK_VISITS:
+                return None
+            try:
+                with os.scandir(directory) as entries:
+                    items = list(entries)
+            except OSError:
+                continue
+            for entry in items:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        entry_path = Path(entry.path)
+                        if entry.name == sid:
+                            candidate = entry_path / "session.jsonl"
+                            if candidate.is_file() and candidate.resolve().is_relative_to(sessions_resolved):
+                                return candidate
+                        if depth + 1 <= _MAX_FS_FALLBACK_DEPTH:
+                            stack.append((entry_path, depth + 1))
+                except OSError:
+                    continue
+        return None
+
+    def _resolve_path(self, state: "_TurnState") -> Path | None:
+        candidates = [self.session_id]
+        if state.session_id and state.session_id not in candidates:
+            candidates.append(state.session_id)
+        for sid in candidates:
+            found = self._resolve_for_id(sid)
+            if found is not None:
+                return found
+        return None
+
+    def _read_lines(self, path: Path, *, include_partial: bool = False, max_chunks: int = 1) -> list[str]:
+        try:
+            info = path.stat()
+        except OSError:
+            return []
+        sig = (info.st_size, info.st_mtime_ns, info.st_ino)
+        if sig == self.last_stat and self.offset >= info.st_size and not (include_partial and self.partial.strip()):
+            return []
+        if info.st_size < self.offset:
+            self.offset = 0
+            self.partial = ""
+        lines: list[str] = []
+        for _ in range(max_chunks):
+            if info.st_size <= self.offset:
+                break
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(self.offset)
+                    raw = handle.read(_SESSION_READ_LIMIT)
+                    self.offset += len(raw)
+            except OSError:
+                return lines
+            if not raw:
+                break
+            chunk = raw.decode("utf-8", "replace")
+            parts = (self.partial + chunk).split("\n")
+            self.partial = parts.pop()
+            lines.extend(parts)
+        self.last_stat = sig
+        if include_partial and self.partial.strip():
+            try:
+                json.loads(self.partial)
+            except ValueError:
+                pass
+            else:
+                lines.append(self.partial)
+                self.partial = ""
+        return lines
+
+    def poll(self, state: "_TurnState", *, force: bool = False) -> list[dict]:
+        if state.run_id is None and not force:
+            return []
+        if self.path is None:
+            if not force:
+                now = _monotonic()
+                if now < self.next_resolve:
+                    return []
+                self.next_resolve = now + 0.25
+            self.path = self._resolve_path(state)
+            if self.path is None:
+                return []
+        events: list[dict] = []
+        for line in self._read_lines(self.path, include_partial=force, max_chunks=8 if force else 1):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                envelope = json.loads(text)
+            except ValueError:
+                continue
+            events.extend(self.projector.ingest(envelope, expected_run_id=state.run_id))
+        return events
 
 
 def _validate_model(model: Any) -> str:
@@ -730,7 +1050,7 @@ def catalogue(*, capture=None, spawner=None, timeout=30) -> tuple[list[dict], li
 # argv construction
 # ---------------------------------------------------------------------------
 
-def build_argv(model, *, effort=None, system=None, stream=True) -> list[str]:
+def build_argv(model, *, effort=None, system=None, stream=True, session_log=False) -> list[str]:
     """Full argv for one ``muse exec --json`` turn. argv[0] is the bare binary.
 
     ``run_turn`` replaces argv[0] with the resolved absolute path and appends
@@ -747,7 +1067,7 @@ def build_argv(model, *, effort=None, system=None, stream=True) -> list[str]:
     validated_effort = _validate_effort(effort)
 
     argv: list[str] = [BINARY_NAMES[0], "exec", "--json"]
-    argv += list(READ_ONLY_FLAGS)
+    argv += [flag for flag in READ_ONLY_FLAGS if not (session_log and flag == "--no-session-log")]
     argv += ["--model", validated_model]
     if validated_effort:
         argv += ["--reasoning-effort", validated_effort]
@@ -830,6 +1150,7 @@ class _TurnState:
         self.emitted_text = False
         self.assistant_text: list[str] = []
         self.run_id: str | None = None
+        self.session_id: str | None = None
         self.result_text: str | None = None
         self.stop_reason: str | None = None
         self.failure: str | None = None
@@ -913,6 +1234,10 @@ def _translate(payload: Any, state: _TurnState) -> list[dict]:
     record_key = payload_type or "?"
     if len(state.record_types) < 64 or record_key in state.record_types:
         state.record_types[record_key] = state.record_types.get(record_key, 0) + 1
+    stream = payload.get("stream")
+    if (state.session_id is None and isinstance(stream, dict)
+            and stream.get("kind") == "session" and isinstance(stream.get("id"), str) and stream["id"]):
+        state.session_id = stream["id"]
     body = payload.get("payload")
     if not isinstance(body, dict):
         body = {}
@@ -1186,7 +1511,12 @@ def run_turn(request, *, spawner=None, timeout=300) -> Iterator[dict]:
         # The system prompt travels inside the prompt text (no system flag), so
         # it is folded here and not duplicated into argv.
         prompt = render_prompt(messages, system=system)
-        argv = build_argv(model, effort=effort, system=None, stream=True)
+        wants_summaries = _wants_reasoning_summaries(request)
+        argv = build_argv(model, effort=effort, system=None, stream=True,
+                          session_log=wants_summaries)
+        session_id = str(uuid.uuid4()) if wants_summaries else None
+        if session_id:
+            argv += ["--session-id", session_id]
 
         binary = _resolve_binary()
         if not binary:
@@ -1235,9 +1565,12 @@ def run_turn(request, *, spawner=None, timeout=300) -> Iterator[dict]:
         # Snapshot the trace directory BEFORE the spawn, so the child's own
         # trace file is one of the names that appear afterwards.
         trace = _TraceWatch()
+        child_env = minimal_env()
+        reasoning = (_SessionReasoningWatch(session_id, _muse_data_dir(child_env))
+                     if session_id else None)
         session = StdioSession(
             argv,
-            env=minimal_env(),
+            env=child_env,
             cwd=workspace_path,
             timeout=float(timeout),
             spawner=spawner,
@@ -1254,7 +1587,8 @@ def run_turn(request, *, spawner=None, timeout=300) -> Iterator[dict]:
             _close_raw_stdin(session)
             stall = min(STALL_SECONDS, float(timeout))
             last_output = _monotonic()
-            for kind, payload in _paced_events(session, timeout=timeout):
+            poll = REASONING_POLL_SECONDS if reasoning is not None else POLL_SECONDS
+            for kind, payload in _paced_events(session, timeout=timeout, poll=poll):
                 if kind == "deadline":
                     yield {"type": "error", "message":
                            f"the muse CLI did not finish within {timeout:.0f}s; Provider Hub stopped it"
@@ -1274,6 +1608,11 @@ def run_turn(request, *, spawner=None, timeout=300) -> Iterator[dict]:
                            + state.stderr_tail()}
                     return
                 if kind == "quiet":
+                    if reasoning is not None:
+                        drained = reasoning.poll(state)
+                        if drained:
+                            last_output = _monotonic()
+                            yield from drained
                     if _monotonic() - last_output >= stall:
                         yield {"type": "error", "message":
                                f"the muse CLI printed nothing for {stall:.0f}s; Provider Hub stopped it instead "
@@ -1285,7 +1624,15 @@ def run_turn(request, *, spawner=None, timeout=300) -> Iterator[dict]:
                 if kind == "raw":
                     state.raw_lines.append(payload)
                     continue
-                for event in _translate(payload, state):
+                translated = _translate(payload, state)
+                if reasoning is not None:
+                    force_poll = (state.stop_reason == "completed"
+                                  or any(e.get("type") == "text_delta" for e in translated))
+                    drained = reasoning.poll(state, force=force_poll)
+                    if drained:
+                        last_output = _monotonic()
+                        yield from drained
+                for event in translated:
                     yield event
                 if state.failure:
                     yield {"type": "error", "message": state.failure}

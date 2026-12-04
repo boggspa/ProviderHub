@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 
 from cli_tool_call import TRANSCRIPT_FOOTER
 from unittest import mock
@@ -19,18 +22,23 @@ import muse_cli_agent as m
 
 
 _TRACE_TMP = tempfile.TemporaryDirectory()
+_DATA_TMP = tempfile.TemporaryDirectory()
 
 
 def setUpModule():
-    # Never read the real ~/.local/share/muse trace directory from a test.
-    global _trace_patch
+    # Never read the real ~/.local/share/muse trace or session directories from a test.
+    global _trace_patch, _data_patch
     _trace_patch = mock.patch.object(m, "TRACE_DIR", m.Path(_TRACE_TMP.name))
     _trace_patch.start()
+    _data_patch = mock.patch.object(m, "DATA_DIR", m.Path(_DATA_TMP.name))
+    _data_patch.start()
 
 
 def tearDownModule():
     _trace_patch.stop()
+    _data_patch.stop()
     _TRACE_TMP.cleanup()
+    _DATA_TMP.cleanup()
 
 
 class _FakeStdin:
@@ -148,6 +156,15 @@ class BuildArgvTests(unittest.TestCase):
 
     def test_effort_optional(self):
         self.assertNotIn("--reasoning-effort", m.build_argv("m", effort=None))
+
+    def test_session_log_mode_omits_only_no_session_log(self):
+        argv = m.build_argv("muse-spark-1.3", effort="high", session_log=True)
+        self.assertNotIn("--no-session-log", argv)
+        for flag in ("--disable-shell", "--disable-write", "--disable-web-tools",
+                     "--no-foreign-personal-context"):
+            self.assertIn(flag, argv)
+        for flag in m._FORBIDDEN_FLAGS:
+            self.assertNotIn(flag, argv)
 
     def test_system_is_not_in_argv(self):
         # SYSTEM_PROMPT_TRANSPORT == "prompt": the system text must never reach
@@ -895,6 +912,172 @@ class MuseTraceApprovalTests(unittest.TestCase):
         clock = _Clock()
         events, _ = self._run(QuietSession(clock, [[_linked("run-1")]]))
         self.assertIn("stdout records: session.run.linked x1", events[0]["message"])
+
+
+def _session_env(seq, event, *, session_id="session-1", run_id="run-1", env_id=None):
+    return {
+        "schema_version": 1,
+        "id": env_id or f"{session_id}-{seq}",
+        "stream": {"kind": "session", "id": session_id},
+        "sequence": seq,
+        "recorded_at": 1786360202716949 + seq,
+        "record_type": "event",
+        "payload_type": "runtime.session",
+        "payload": {"kind": "run", "run_id": run_id, "event": {"message_id": "message-1", **event}},
+    }
+
+
+class MuseSessionReasoningTests(unittest.TestCase):
+    """Muse session.jsonl reasoning summaries stream as display-only Thinking deltas."""
+
+    def test_projector_streams_parts_dedups_and_suppresses_committed_restatement(self):
+        projector = m._MuseReasoningProjector()
+        self.assertEqual(
+            projector.ingest(_session_env(1, {"kind": "reasoning_summary_delta", "summary_index": 0, "text": "Count "}),
+                             expected_run_id="run-1"),
+            [{"type": "thinking_delta", "text": "Count ", "thinking_kind": "summary", "display_only": True}],
+        )
+        delta = _session_env(2, {"kind": "reasoning_summary_delta", "summary_index": 0, "text": "the complement."})
+        self.assertEqual(
+            projector.ingest(delta, expected_run_id="run-1"),
+            [{"type": "thinking_delta", "text": "the complement.", "thinking_kind": "summary", "display_only": True}],
+        )
+        self.assertEqual(projector.ingest(delta, expected_run_id="run-1"), [])
+        self.assertEqual(
+            projector.ingest(_session_env(3, {"kind": "reasoning_summary_delta", "summary_index": 1, "text": "Verify it."}),
+                             expected_run_id="run-1"),
+            [{"type": "thinking_delta", "text": "\n\nVerify it.", "thinking_kind": "summary", "display_only": True}],
+        )
+        self.assertEqual(
+            projector.ingest(_session_env(4, {"kind": "reasoning_summary_committed",
+                                              "text": "Count the complement.\n\nVerify it."}),
+                             expected_run_id="run-1"),
+            [],
+        )
+        self.assertEqual(
+            projector.ingest(_session_env(5, {"kind": "reasoning_summary_delta", "text": "late replay"}),
+                             expected_run_id="run-1"),
+            [],
+        )
+
+    def test_projector_recovers_missing_suffix_and_ignores_private_or_malformed_records(self):
+        projector = m._MuseReasoningProjector()
+        projector.ingest(_session_env(1, {"kind": "reasoning_summary_delta", "text": "Inspect"}), expected_run_id="run-1")
+        self.assertEqual(
+            projector.ingest(_session_env(2, {"kind": "reasoning_summary_committed", "text": "Inspect and verify."}),
+                             expected_run_id="run-1"),
+            [{"type": "thinking_delta", "text": " and verify.", "thinking_kind": "summary", "display_only": True}],
+        )
+        for bad in (
+            {"kind": "reasoning_committed", "text": "private text", "encrypted_content": "ciphertext"},
+            {"kind": "reasoning_summary_delta", "text": "bad index", "summary_index": -1},
+            {"kind": "reasoning_summary_delta", "text": "bool index", "summary_index": True},
+            {"kind": "reasoning_summary_delta", "text": "missing id", "message_id": None},
+            {"kind": "reasoning_summary_committed", "text": " \n "},
+            {"kind": "assistant_message_committed", "text": "Final answer."},
+        ):
+            self.assertEqual(projector.ingest(_session_env(9, bad, env_id=f"bad-{bad['kind']}-{bad.get('text')}"),
+                                              expected_run_id="run-1"), [])
+        # Other run_id (e.g. Muse's reminder observer) is ignored.
+        self.assertEqual(
+            projector.ingest(_session_env(10, {"kind": "reasoning_summary_committed", "message_id": "m2", "text": "Other"},
+                                          run_id="reminder"), expected_run_id="run-1"),
+            [],
+        )
+        # Encrypted fields on a valid summary never leak.
+        out = projector.ingest(_session_env(11, {"kind": "reasoning_summary_committed", "message_id": "m3",
+                                                 "text": "Visible summary.", "encrypted_content": "never-leak"}),
+                               expected_run_id="run-1")
+        self.assertEqual(out, [{"type": "thinking_delta", "text": "\n\nVisible summary.",
+                                "thinking_kind": "summary", "display_only": True}])
+        self.assertNotIn("never-leak", json.dumps(out))
+
+    def test_run_turn_tails_session_log_live_for_chat_and_keeps_no_session_log_otherwise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            clock = _Clock()
+            seen_argvs = []
+
+            class LoggedSession(QuietSession):
+                def __init__(self, argv):
+                    super().__init__(clock, [
+                        [_linked("run-1")],
+                        [],
+                        [_scoped(_delta("Answer."), "run-1"), _scoped(_terminal("completed", text="Answer."), "run-1")],
+                    ])
+                    self.argv = list(argv)
+                    self.wrote = False
+                def events(self, timeout=None):
+                    if not self.wrote and "--session-id" in self.argv:
+                        sid = self.argv[self.argv.index("--session-id") + 1]
+                        now = datetime.now(timezone.utc)
+                        log_path = data_dir / "sessions" / f"{now.year:04d}" / f"{now.month:02d}" / f"{now.day:02d}" / sid / "session.jsonl"
+                        log_path.parent.mkdir(parents=True, exist_ok=True)
+                        log_path.write_text(json.dumps(_session_env(
+                            1, {"kind": "reasoning_summary_delta", "summary_index": 0, "text": "Live Muse plan."},
+                            session_id=sid, run_id="run-1")) + "\n", encoding="utf-8")
+                        self.wrote = True
+                    yield from super().events(timeout=timeout)
+
+            def make_session(argv, **kwargs):
+                seen_argvs.append(list(argv))
+                return LoggedSession(argv)
+
+            req = {"model": "muse-spark-1.3", "messages": [{"role": "user", "content": "Hi"}],
+                   "chat_reasoning_summaries": True}
+            with mock.patch.object(m, "DATA_DIR", data_dir), \
+                    mock.patch.object(m, "_monotonic", clock), \
+                    mock.patch.object(m, "_resolve_binary", return_value="/usr/bin/muse"), \
+                    mock.patch.object(m, "StdioSession", side_effect=make_session):
+                events = list(m.run_turn(req, timeout=60))
+            self.assertNotIn("--no-session-log", seen_argvs[0])
+            self.assertIn("--session-id", seen_argvs[0])
+            self.assertEqual(events, [
+                {"type": "thinking_delta", "text": "Live Muse plan.", "thinking_kind": "summary", "display_only": True},
+                {"type": "text_delta", "text": "Answer."},
+                {"type": "message_stop", "stop_reason": "completed"},
+            ])
+
+            # Disabled / non-chat turns keep --no-session-log and omit --session-id.
+            seen_argvs.clear()
+            for extra in ({}, {"chat_reasoning_summaries": True, "thinking": {"type": "disabled"}}):
+                with mock.patch.object(m, "DATA_DIR", data_dir), \
+                        mock.patch.object(m, "_monotonic", clock), \
+                        mock.patch.object(m, "_resolve_binary", return_value="/usr/bin/muse"), \
+                        mock.patch.object(m, "StdioSession", side_effect=make_session):
+                    list(m.run_turn({"model": "muse-spark-1.3", "messages": [{"role": "user", "content": "Hi"}], **extra}, timeout=60))
+                self.assertIn("--no-session-log", seen_argvs[-1])
+                self.assertNotIn("--session-id", seen_argvs[-1])
+
+    def test_session_watch_resolves_via_sqlite_index_and_fs_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            sid = "11111111-1111-4111-8111-111111111111"
+            # Use an old date partition so the today/yesterday/tomorrow fast path misses.
+            log_path = data_dir / "sessions" / "2025" / "01" / "02" / sid / "session.jsonl"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(json.dumps(_session_env(
+                1, {"kind": "reasoning_summary_committed", "text": "Indexed summary."},
+                session_id=sid, run_id="run-1")) + "\n", encoding="utf-8")
+            # 1. SQLite index lookup.
+            db = data_dir / "session-index.db"
+            conn = sqlite3.connect(db)
+            conn.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, session_log_path TEXT)")
+            conn.execute("INSERT INTO sessions VALUES (?, ?)", (sid, str(log_path)))
+            conn.commit()
+            conn.close()
+            state = m._TurnState()
+            state.run_id = "run-1"
+            watch = m._SessionReasoningWatch(sid, data_dir)
+            self.assertEqual(watch.poll(state, force=True), [
+                {"type": "thinking_delta", "text": "Indexed summary.", "thinking_kind": "summary", "display_only": True}
+            ])
+            # 2. Filesystem fallback when session-index.db is absent.
+            db.unlink()
+            watch2 = m._SessionReasoningWatch(sid, data_dir)
+            self.assertEqual(watch2.poll(state, force=True), [
+                {"type": "thinking_delta", "text": "Indexed summary.", "thinking_kind": "summary", "display_only": True}
+            ])
 
 
 if __name__ == "__main__":

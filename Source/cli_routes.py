@@ -658,9 +658,10 @@ CLI_TURN_TIMEOUT = 1140
 
 #: CLI routes whose adapters tag their own published thinking as
 #: thinking_kind "summary" (Codex summary sections, Devin thought chunks,
-#: Grok thinking blocks). Raw reasoning and Provider Hub's own notes (tagged
+#: Grok thinking blocks, AntiGravity brain transcript thinking, Muse session
+#: reasoning summaries). Raw reasoning and Provider Hub's own notes (tagged
 #: "activity") are never published as a Thinking summary.
-SUMMARY_THINKING_PROVIDERS = frozenset({"codex", "devin-cli", "grok"})
+SUMMARY_THINKING_PROVIDERS = frozenset({"codex", "devin-cli", "grok", "antigravity", "muse"})
 
 
 def run_turn(provider_id: str, request: dict, *, parse_tool_calls: bool = False, timeout: int = CLI_TURN_TIMEOUT):
@@ -1168,6 +1169,12 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
             if kind == "thinking_delta":
                 text = event.get("text")
                 if not text:
+                    continue
+                if event.get("display_only") is True:
+                    if event.get("published_summary") is True:
+                        if not started:
+                            start_message()
+                        emit({"type": "provider_hub_reasoning_delta", "text": text})
                     continue
                 if not started:
                     start_message()

@@ -765,7 +765,7 @@ class TestRunTurnStreams(unittest.TestCase):
 
     def test_thinking_stays_separate_from_result_text(self):
         events = self._run([self._delta("", thinking_delta="Published thinking."), self._result("Answer.")])
-        self.assertEqual(events, [{"type": "thinking_delta", "text": "Published thinking."},
+        self.assertEqual(events, [{"type": "thinking_delta", "text": "Published thinking.", "thinking_kind": "summary"},
                                   {"type": "text_delta", "text": "Answer."},
                                   {"type": "message_stop", "stop_reason": "end_turn"}])
 
@@ -903,6 +903,192 @@ class TestHostHookCommand(unittest.TestCase):
             self.assertTrue((root / "blocked-0.json").exists())
             self.assertEqual(self._run(command, {"stepIdx": 1, "toolCall": {"name": "finish", "args": {}}},
                                        root.parent), {"decision": "allow"})
+
+
+class TestBrainTranscriptThinking(unittest.TestCase):
+    """Display-only projection of agy's brain transcript.jsonl planner thinking."""
+
+    def _write_transcript(self, brain_root: Path, conversation_id: str, steps: list[dict], *, trailing_newline: bool = True) -> Path:
+        path = brain_root / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = "\n".join(json.dumps(step) for step in steps) + ("\n" if trailing_newline else "")
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def _step(self, step_index: int, step_type: str = "PLANNER_RESPONSE", *, source: str = "MODEL", **extra) -> dict:
+        return {"step_index": step_index, "source": source, "type": step_type,
+                "status": "DONE", "created_at": "2026-12-04T00:00:00Z", **extra}
+
+    def _run_with_brain(self, payloads, brain_root: Path, *, request_extra=None, schema=None):
+        import agy_cli_agent as module
+        session = mock.MagicMock()
+        session.returncode = 0
+        session.__enter__.return_value = session
+        session.__exit__.return_value = False
+        session.events.side_effect = lambda **kwargs: iter(payloads)
+        request = {"model": "gemini-3.1-pro", "messages": [{"role": "user", "content": "Synthetic test"}],
+                   "chat_reasoning_summaries": True, **(request_extra or {})}
+        if schema is not None:
+            request["host_tool_schema"] = schema
+        with mock.patch.object(module, "BRAIN_ROOT", brain_root), \
+                mock.patch.object(module, "StdioSession", return_value=session), \
+                mock.patch.object(module, "_resolve_binary", return_value="/fake/agy"):
+            return list(module.run_turn(request))
+
+    def test_projects_planner_thinking_only_and_deduplicates_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            self._write_transcript(brain, "conv-1", [
+                self._step(0, "USER_INPUT", source="USER_EXPLICIT", content="Prompt"),
+                self._step(1, "PLANNER_RESPONSE", thinking="Inspect the adapter first.", content="Do not leak answer"),
+                self._step(2, "VIEW_FILE", content="File Path: `/repo/a.py`"),
+                self._step(3, "ERROR_MESSAGE", content="Tool retry noise"),
+                self._step(4, "PLANNER_RESPONSE", thinking="Inspect the adapter first."),
+                self._step(5, "PLANNER_RESPONSE", thinking="Ready to answer.", content="Final answer"),
+            ], trailing_newline=False)
+            events = self._run_with_brain([
+                {"event": "init", "init": {"conversation_id": "conv-1"}},
+                {"event": "result", "result": {"conversation_id": "conv-1", "status": "SUCCESS", "response": "Final answer"}},
+            ], brain)
+        self.assertEqual(events, [
+            {"type": "thinking_delta", "text": "Inspect the adapter first.",
+             "thinking_kind": "summary", "display_only": True},
+            {"type": "thinking_delta", "text": "\n\nReady to answer.",
+             "thinking_kind": "summary", "display_only": True},
+            {"type": "text_delta", "text": "Final answer"},
+            {"type": "message_stop", "stop_reason": "end_turn"},
+        ])
+        self.assertNotIn("Do not leak answer", json.dumps(events))
+        self.assertNotIn("Tool retry noise", json.dumps(events))
+
+    def test_disabled_or_non_chat_requests_do_not_project_brain_thinking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            self._write_transcript(brain, "conv-2", [
+                self._step(1, "PLANNER_RESPONSE", thinking="Hidden thought."),
+            ])
+            payloads = [{"event": "result", "result": {"conversation_id": "conv-2", "status": "SUCCESS", "response": "Ok"}}]
+            for extra in ({"chat_reasoning_summaries": False},
+                          {"thinking": {"type": "disabled"}},
+                          {"thinking": {"type": "adaptive", "display": "omitted"}}):
+                with self.subTest(extra=extra):
+                    events = self._run_with_brain(payloads, brain, request_extra=extra)
+                    self.assertEqual(events, [{"type": "text_delta", "text": "Ok"},
+                                              {"type": "message_stop", "stop_reason": "end_turn"}])
+
+    def test_streams_live_during_quiet_windows_from_init_conversation_id(self):
+        import agy_cli_agent as module
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            clock = [100.0]
+            path = brain / "conv-live" / ".system_generated" / "logs" / "transcript.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+
+            class PacedAgySession:
+                def __init__(self):
+                    self.returncode = 0
+                    self._eof = False
+                    self.calls = 0
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def write(self, data): pass
+                def close_stdin(self): pass
+                def events(self, timeout=None):
+                    self.calls += 1
+                    if self.calls == 1:
+                        yield {"event": "init", "init": {"conversation_id": "conv-live"}}
+                    elif self.calls == 2:
+                        path.write_text(json.dumps({"step_index": 1, "source": "MODEL",
+                            "type": "PLANNER_RESPONSE", "thinking": "Thinking live."}) + "\n", encoding="utf-8")
+                        clock[0] += float(timeout or 0.4)
+                    else:
+                        self._eof = True
+                        yield {"event": "result", "result": {"conversation_id": "conv-live",
+                            "status": "SUCCESS", "response": "Done."}}
+
+            with mock.patch.object(module, "BRAIN_ROOT", brain), \
+                    mock.patch.object(module, "_monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(module, "StdioSession", return_value=PacedAgySession()), \
+                    mock.patch.object(module, "_resolve_binary", return_value="/fake/agy"):
+                events = list(module.run_turn({"model": "gemini-3.1-pro",
+                    "messages": [{"role": "user", "content": "Hi"}], "chat_reasoning_summaries": True}))
+            self.assertEqual(events, [
+                {"type": "thinking_delta", "text": "Thinking live.", "thinking_kind": "summary", "display_only": True},
+                {"type": "text_delta", "text": "Done."},
+                {"type": "message_stop", "stop_reason": "end_turn"},
+            ])
+
+    def test_retained_followup_baselines_prior_steps_and_preserves_receipt_continuity(self):
+        import io
+        import agy_cli_agent as module
+        from codex_session_pool import SessionPool
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp)
+            transcript = self._write_transcript(brain, "conv-keep", [
+                self._step(1, "PLANNER_RESPONSE", thinking="Turn one thought."),
+            ])
+            spawned = []
+
+            class RetainedFake:
+                def __init__(self, argv, **kwargs):
+                    self.stdin = io.StringIO()
+                    self.returncode = None
+                    self.turns = 0
+                def events(self, timeout=None):
+                    self.turns += 1
+                    if self.turns == 2:
+                        with transcript.open("a", encoding="utf-8") as handle:
+                            handle.write(json.dumps({"step_index": 2, "source": "MODEL",
+                                "type": "PLANNER_RESPONSE", "thinking": "Turn two thought."}) + "\n")
+                    reply = json.dumps({"text": f"Reply {self.turns}", "tool_calls": []})
+                    yield {"event": "result", "result": {"conversation_id": "conv-keep", "status": "SUCCESS",
+                           "response": reply, "usage": {"input_tokens": 10 * self.turns,
+                           "output_tokens": 5 * self.turns, "cache_read_tokens": 0}}}
+                def close(self): self.returncode = 0
+
+            pool = SessionPool(lambda entry: entry.session.close(), capacity=4, idle_ttl=0, pending_ttl=60, label="AGY")
+            self.addCleanup(pool.close)
+            def spawn(argv, **kwargs):
+                s = RetainedFake(argv, **kwargs); spawned.append(s); return s
+
+            base_history = [{"role": "user", "content": [{"type": "text", "text": "First"}]}]
+            # Next turn's history contains ONLY the visible text (no thinking block), matching display-only chat_runtime.
+            next_history = base_history + [
+                {"role": "assistant", "content": [{"type": "text", "text": "Reply 1"}]},
+                {"role": "user", "content": [{"type": "text", "text": "Second"}]},
+            ]
+            with mock.patch.object(module, "BRAIN_ROOT", brain), \
+                    mock.patch.object(module, "StdioSession", side_effect=spawn), \
+                    mock.patch.object(module, "_streaming_supported", return_value=True), \
+                    mock.patch.object(module, "_resolve_binary", return_value=__file__):
+                first = list(module.run_turn({"model": "gemini-3.1-pro", "conversation": "chat:1",
+                    "history": base_history, "messages": [{"role": "user", "content": "First"}],
+                    "tools": [], "host_tool_schema": {"type": "object"}, "chat_reasoning_summaries": True}, pool=pool))
+                second = list(module.run_turn({"model": "gemini-3.1-pro", "conversation": "chat:1",
+                    "history": next_history, "messages": [{"role": "user", "content": "Second"}],
+                    "tools": [], "host_tool_schema": {"type": "object"}, "chat_reasoning_summaries": True}, pool=pool))
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual([e["text"] for e in first if e["type"] == "thinking_delta"], ["Turn one thought."])
+            self.assertEqual([e["text"] for e in second if e["type"] == "thinking_delta"], ["Turn two thought."])
+
+    def test_rejects_traversal_and_tags_image_inspection_as_activity(self):
+        import agy_cli_agent as module
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            watch = module._BrainTranscriptWatch(brain)
+            state = module._TurnState()
+            self.assertEqual(watch.poll("../escape", state, force=True), [])
+            self.assertEqual(watch.poll("a/b", state, force=True), [])
+            img = Path(tmp) / "img.png"
+            img.write_bytes(b"png")
+            state.image_paths = [str(img.resolve())]
+            events = module._translate({"event": "step_update", "step_update": {
+                "step_type": "tool", "state": "DONE",
+                "tool_info": {"name": "read_file", "parameters": {"Path": str(img)}}}}, state)
+            self.assertEqual(events, [{"type": "thinking_delta", "text": "Inspected attached image 1.\n",
+                                       "thinking_kind": "activity"}])
 
 
 if __name__ == '__main__':

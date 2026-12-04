@@ -43,12 +43,14 @@ the harness system text is folded into the stdin prompt by ``render_prompt``.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import atexit
 from contextlib import nullcontext
 from functools import lru_cache
@@ -94,6 +96,15 @@ IMAGE_TRANSPORT = "scoped_image_files"
 VERIFIED_IMAGE_MODELS = frozenset({"gemini-3.1-pro", "gemini-3.1-pro-low", "gemini-3.1-pro-high"})
 
 _EXTRA_BIN_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")
+
+#: Optional override for tests so unit tests never inspect ~/.gemini.
+BRAIN_ROOT: Path | None = None
+#: Poll cadence while waiting on agy stdout so brain transcript thinking streams live.
+BRAIN_POLL_SECONDS = 0.4
+_MAX_BRAIN_READ_BYTES = 1024 * 1024
+_MAX_BRAIN_THINKING_CHARS = 24_000
+_SAFE_CONVERSATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_monotonic = time.monotonic
 
 # ---------------------------------------------------------------------------
 # Safety invariants
@@ -1194,6 +1205,10 @@ class _TurnState:
         self.tool_choice = None
         self.pending_native = set()
         self.unknown_replies = 0
+        self.live_conversation_id: str | None = None
+        self.display_reasoning = False
+        self.emitted_thinking = False
+        self.streamed_thinking: list[str] = []
 
     def fallback_text(self) -> str:
         return self.result_text or ""
@@ -1246,16 +1261,218 @@ class _TurnState:
         return detail
 
 
+def _wants_reasoning_summaries(request: dict) -> bool:
+    if request.get("chat_reasoning_summaries") is not True:
+        return False
+    thinking = request.get("thinking")
+    if isinstance(thinking, dict) and (
+        thinking.get("type") == "disabled" or thinking.get("display") == "omitted"
+    ):
+        return False
+    return True
+
+
+def _brain_root(env: dict[str, str] | None = None) -> Path:
+    if BRAIN_ROOT is not None:
+        return Path(BRAIN_ROOT)
+    source = env or {}
+    configured_home = source.get("GEMINI_CLI_HOME")
+    if isinstance(configured_home, str) and configured_home.strip():
+        gemini_root = Path(configured_home.strip()).expanduser() / ".gemini"
+    else:
+        configured_root = source.get("GEMINI_HOME")
+        if isinstance(configured_root, str) and configured_root.strip():
+            gemini_root = Path(configured_root.strip()).expanduser()
+        else:
+            home = source.get("HOME")
+            base = Path(home).expanduser() if isinstance(home, str) and home.strip() else Path.home()
+            gemini_root = base / ".gemini"
+    return gemini_root / "antigravity-cli" / "brain"
+
+
+class _BrainTranscriptWatch:
+    """Live, display-only projection of agy's brain transcript.jsonl.
+
+    agy's print-mode stream omits planner reasoning on stdout, but writes each
+    PLANNER_RESPONSE step's ``thinking`` field to its per-conversation brain
+    transcript. Read-only and fail-safe: I/O errors never affect a turn.
+    """
+
+    def __init__(self, brain_root: Path) -> None:
+        self.brain_root = Path(brain_root)
+        self.conversation_id: str | None = None
+        self.max_step_index = -1
+        self.offset = 0
+        self.partial = ""
+        self.last_stat: tuple[int, int, int] | None = None
+        self.seen_thinking: set[str] = set()
+        self.emitted_chars = 0
+        self.next_poll = 0.0
+
+    def begin_turn(self, conversation_id: str | None = None) -> None:
+        self.seen_thinking.clear()
+        self.emitted_chars = 0
+        self.next_poll = 0.0
+        if conversation_id:
+            self.mark_baseline(conversation_id)
+
+    def _transcript_path(self, conversation_id: str | None) -> Path | None:
+        if not isinstance(conversation_id, str) or not _SAFE_CONVERSATION_ID.fullmatch(conversation_id):
+            return None
+        if ".." in conversation_id:
+            return None
+        path = self.brain_root / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            root_resolved = self.brain_root.resolve()
+            path_resolved = path.resolve()
+            if not path_resolved.is_relative_to(root_resolved):
+                return None
+        except OSError:
+            return None
+        return path
+
+    def _bind(self, conversation_id: str) -> None:
+        if self.conversation_id != conversation_id:
+            self.conversation_id = conversation_id
+            self.max_step_index = -1
+            self.offset = 0
+            self.partial = ""
+            self.last_stat = None
+
+    def _read_lines(self, path: Path, *, include_partial: bool = False, max_chunks: int = 1) -> list[str]:
+        try:
+            info = path.stat()
+        except OSError:
+            return []
+        sig = (info.st_size, info.st_mtime_ns, info.st_ino)
+        if sig == self.last_stat and self.offset >= info.st_size and not (include_partial and self.partial.strip()):
+            return []
+        if info.st_size < self.offset:
+            self.offset = 0
+            self.partial = ""
+        lines: list[str] = []
+        for _ in range(max_chunks):
+            if info.st_size <= self.offset:
+                break
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(self.offset)
+                    raw = handle.read(_MAX_BRAIN_READ_BYTES)
+                    self.offset += len(raw)
+            except OSError:
+                return lines
+            if not raw:
+                break
+            chunk = raw.decode("utf-8", "replace")
+            parts = (self.partial + chunk).split("\n")
+            self.partial = parts.pop()
+            lines.extend(parts)
+        self.last_stat = sig
+        if include_partial and self.partial.strip():
+            try:
+                json.loads(self.partial)
+            except ValueError:
+                pass
+            else:
+                lines.append(self.partial)
+                self.partial = ""
+        return lines
+
+    def mark_baseline(self, conversation_id: str | None) -> None:
+        if not isinstance(conversation_id, str) or not conversation_id:
+            return
+        self._bind(conversation_id)
+        path = self._transcript_path(conversation_id)
+        if path is None:
+            return
+        for line in self._read_lines(path, include_partial=True, max_chunks=16):
+            step = _parse_brain_step(line)
+            if step is not None:
+                self.max_step_index = max(self.max_step_index, step["step_index"])
+
+    def poll(self, conversation_id: str | None, state: _TurnState, *, force: bool = False) -> list[dict]:
+        if not isinstance(conversation_id, str) or not conversation_id:
+            return []
+        if not force:
+            now = _monotonic()
+            if now < self.next_poll:
+                return []
+            self.next_poll = now + BRAIN_POLL_SECONDS
+        self._bind(conversation_id)
+        path = self._transcript_path(conversation_id)
+        if path is None:
+            return []
+        events: list[dict] = []
+        stdout_thinking = "".join(state.streamed_thinking).strip()
+        for line in self._read_lines(path, include_partial=force, max_chunks=8 if force else 1):
+            step = _parse_brain_step(line)
+            if step is None or step["step_index"] <= self.max_step_index:
+                continue
+            self.max_step_index = step["step_index"]
+            if step["source"] != "MODEL" or step["type"] != "PLANNER_RESPONSE":
+                continue
+            raw_thinking = step.get("thinking")
+            if not isinstance(raw_thinking, str):
+                continue
+            thinking = raw_thinking.strip()[:_MAX_BRAIN_THINKING_CHARS]
+            if not thinking or thinking in self.seen_thinking:
+                continue
+            if stdout_thinking and (thinking == stdout_thinking or thinking in stdout_thinking):
+                self.seen_thinking.add(thinking)
+                continue
+            self.seen_thinking.add(thinking)
+            remaining = _MAX_BRAIN_THINKING_CHARS - self.emitted_chars
+            if remaining <= 0:
+                continue
+            prefix = "\n\n" if state.emitted_thinking else ""
+            chunk = (prefix + thinking)[:remaining]
+            if not chunk.strip():
+                continue
+            self.emitted_chars += len(chunk)
+            state.emitted_thinking = True
+            events.append({"type": "thinking_delta", "text": chunk,
+                           "thinking_kind": "summary", "display_only": True})
+        return events
+
+
+def _parse_brain_step(line: str) -> dict | None:
+    text = line.strip()
+    if not text:
+        return None
+    try:
+        step = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(step, dict):
+        return None
+    if type(step.get("step_index")) is not int:
+        return None
+    if not isinstance(step.get("source"), str) or not isinstance(step.get("type"), str):
+        return None
+    return step
+
+
 def _translate(payload: Any, state: _TurnState) -> list[dict]:
     """Convert one NDJSON object from agy into zero or more route events."""
     if not isinstance(payload, dict):
         return []
     kind = payload.get("event")
 
+    if kind == "init":
+        init_body = payload.get("init") if isinstance(payload.get("init"), dict) else {}
+        cid = (init_body.get("conversation_id") or init_body.get("session_id")
+               or payload.get("conversation_id") or payload.get("session_id"))
+        if isinstance(cid, str) and cid:
+            state.live_conversation_id = cid
+        return []
+
     if kind == "step_update":
         step = payload.get("step_update")
         if not isinstance(step, dict):
             return []
+        cid = step.get("conversation_id")
+        if isinstance(cid, str) and cid:
+            state.live_conversation_id = cid
         step_type = step.get("step_type")
         if step_type == "tool":
             info = step.get("tool_info") or {}
@@ -1307,7 +1524,8 @@ def _translate(payload: Any, state: _TurnState) -> list[dict]:
                     return []
                 if str(step.get("state") or "").upper() == "DONE":
                     index = state.image_paths.index(resolved) + 1
-                    return [{"type": "thinking_delta", "text": f"Inspected attached image {index}.\n"}]
+                    return [{"type": "thinking_delta", "text": f"Inspected attached image {index}.\n",
+                             "thinking_kind": "activity"}]
                 return []
             if state.structured:
                 state.failure = "agy attempted a native tool instead of returning a host tool request."
@@ -1339,7 +1557,12 @@ def _translate(payload: Any, state: _TurnState) -> list[dict]:
             events.append({"type": "text_delta", "text": text})
         thinking = step.get("thinking_delta")
         if isinstance(thinking, str) and thinking:
-            events.append({"type": "thinking_delta", "text": thinking})
+            state.streamed_thinking.append(thinking)
+            state.emitted_thinking = True
+            item = {"type": "thinking_delta", "text": thinking, "thinking_kind": "summary"}
+            if state.display_reasoning:
+                item["display_only"] = True
+            events.append(item)
         return events
 
     if kind == "result":
@@ -1347,6 +1570,8 @@ def _translate(payload: Any, state: _TurnState) -> list[dict]:
         if not isinstance(result, dict):
             return []
         state.conversation_id = result.get("conversation_id")
+        if isinstance(state.conversation_id, str) and state.conversation_id:
+            state.live_conversation_id = state.conversation_id
         state.usage = result.get("usage")
         if state.structured and state.saw_tool_step:
             state.failure = "agy ended with an unresolved native tool request; no host action was dispatched."
@@ -1467,6 +1692,27 @@ def _iter_events(session, *, timeout) -> Iterator[tuple[str, Any]]:
             yield "raw", line.strip()
 
 
+def _paced_events(session, *, timeout, poll: float | None = None) -> Iterator[tuple[str, Any]]:
+    """Poll stdout in short windows when a real session supports quiet timeouts."""
+    if poll is None or not isinstance(getattr(session, "_eof", None), bool):
+        yield from _iter_events(session, timeout=timeout)
+        return
+    deadline = _monotonic() + float(timeout)
+    while True:
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out after {timeout}s")
+        window = min(poll, remaining)
+        quiet = True
+        for item in _iter_events(session, timeout=window):
+            quiet = False
+            yield item
+        if session._eof is True:
+            return
+        if quiet:
+            yield ("quiet", None)
+
+
 def _describe(exc: BaseException, state: _TurnState | None = None,
               timeout=None) -> str:
     text = str(exc).strip() or exc.__class__.__name__
@@ -1580,9 +1826,12 @@ def _single_turn(request, *, spawner=None, timeout=300, retained=None) -> Iterat
         # stderr goes to a temp file, not a pipe: a pipe nobody drains can fill
         # and deadlock the child, and agy's diagnostics there are worth keeping.
         state.stderr_handle = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+        child_env = minimal_env(account_env)
+        state.display_reasoning = _wants_reasoning_summaries(request)
+        watch = _BrainTranscriptWatch(_brain_root(child_env)) if state.display_reasoning else None
         session = StdioSession(
             argv,
-            env=minimal_env(account_env),
+            env=child_env,
             cwd=workspace_path,
             timeout=float(timeout),
             spawner=spawner,
@@ -1590,6 +1839,7 @@ def _single_turn(request, *, spawner=None, timeout=300, retained=None) -> Iterat
         )
         if retained is not None:
             retained.session, retained.workspace, retained.state = session, workspace_path, state
+            retained.env, retained.transcript_watch = child_env, watch
     except Exception as exc:
         message = _describe(exc, state, timeout)
         if workspace_path:
@@ -1604,11 +1854,21 @@ def _single_turn(request, *, spawner=None, timeout=300, retained=None) -> Iterat
         with nullcontext(session) if retained is not None else session:
             if retained is not None: _write_frame(session, prompt)
             else: _write_prompt(session, prompt)
-            for kind, payload in _iter_events(session, timeout=timeout):
+            poll = BRAIN_POLL_SECONDS if watch is not None else None
+            for kind, payload in _paced_events(session, timeout=timeout, poll=poll):
+                if kind == "quiet":
+                    if watch is not None:
+                        yield from watch.poll(state.live_conversation_id, state)
+                    continue
                 if kind == "raw":
                     state.raw_lines.append(payload)
                     continue
-                for event in _translate(payload, state):
+                translated = _translate(payload, state)
+                if watch is not None:
+                    force_poll = (state.terminal or state.handoff_reply is not None
+                                  or any(e.get("type") == "text_delta" for e in translated))
+                    yield from watch.poll(state.live_conversation_id, state, force=force_poll)
+                for event in translated:
                     yield event
                 if state.handoff_reply is not None:
                     if not state.context_reads.complete():
@@ -1643,6 +1903,8 @@ def _single_turn(request, *, spawner=None, timeout=300, retained=None) -> Iterat
                     return
 
         if state.handoff_reply is not None:
+            if watch is not None:
+                yield from watch.poll(state.live_conversation_id, state, force=True)
             yield {"type": "text_delta", "text": state.handoff_reply}
             yield {"type": "message_stop", "stop_reason": "end_turn"}
             return
@@ -1692,6 +1954,8 @@ class _RetainedAgy:
     session = None
     workspace = None
     state = None
+    env = None
+    transcript_watch = None
     completed = False
     usage = None
     usage_seen = False
@@ -1745,11 +2009,30 @@ def _followup(request, live, messages, *, timeout):
     state.structured, state.tools, state.tool_choice = old.structured, old.tools, old.tool_choice
     state.hook_root, state.stderr_handle, state.image_paths = old.hook_root, old.stderr_handle, old.image_paths
     state.context_reads = old.context_reads
+    state.live_conversation_id = getattr(old, "conversation_id", None)
+    state.display_reasoning = _wants_reasoning_summaries(request)
+    watch = live.transcript_watch
+    if state.display_reasoning:
+        if watch is None:
+            watch = live.transcript_watch = _BrainTranscriptWatch(_brain_root(live.env))
+        watch.begin_turn(state.live_conversation_id)
+    else:
+        watch = None
     live.completed = False
     _write_frame(live.session, prompt)
-    for kind, payload in _iter_events(live.session, timeout=timeout):
+    poll = BRAIN_POLL_SECONDS if watch is not None else None
+    for kind, payload in _paced_events(live.session, timeout=timeout, poll=poll):
+        if kind == "quiet":
+            if watch is not None:
+                yield from watch.poll(state.live_conversation_id, state)
+            continue
         if kind == "raw": state.raw_lines.append(payload); continue
-        for event in _translate(payload, state): yield event
+        translated = _translate(payload, state)
+        if watch is not None:
+            force_poll = (state.terminal or state.handoff_reply is not None
+                          or any(e.get("type") == "text_delta" for e in translated))
+            yield from watch.poll(state.live_conversation_id, state, force=force_poll)
+        for event in translated: yield event
         if state.handoff_reply is not None:
             yield {"type": "text_delta", "text": state.handoff_reply}
             yield {"type": "message_stop", "stop_reason": "end_turn"}
@@ -1843,7 +2126,7 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None):
         try:
             for event in events:
                 if request.get("host_tool_schema") and event.get("type") == "text_delta": raw.append(event.get("text", ""))
-                else: receipt.observe(event)
+                elif not event.get("display_only"): receipt.observe(event)
                 if event.get("type") == "message_stop" and live.completed and getattr(live.state, "conversation_id", None):
                     if request.get("host_tool_schema"):
                         text, calls = parse_reply("".join(raw), request.get("tools"), request.get("tool_choice"))

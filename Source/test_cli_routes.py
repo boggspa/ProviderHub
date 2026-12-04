@@ -823,11 +823,79 @@ class CliThinkingSummaryTest(unittest.TestCase):
     def test_plan_requests_summaries_only_for_streamed_chat(self):
         chat = {"messages": [{"role": "user", "content": "hi"}], "stream": True,
                 "_provider_hub_surface": "chat"}
-        for provider_id, model in (("devin-cli", "devin-model"), ("grok", "grok-4.7")):
+        for provider_id, model in (("devin-cli", "devin-model"), ("grok", "grok-4.7"),
+                                   ("antigravity", "gemini-3.1-pro"), ("muse", "muse-spark-1.3")):
             plan = plan_turn(provider_id, model, chat, {}, wanted_output=1024)
             self.assertIs(plan["body"].get("chat_reasoning_summaries"), True, provider_id)
             buffered = plan_turn(provider_id, model, {**chat, "stream": False}, {}, wanted_output=1024)
             self.assertNotIn("chat_reasoning_summaries", buffered["body"], provider_id)
+            external = plan_turn(provider_id, model, {**chat, "_provider_hub_surface": "messages"}, {}, wanted_output=1024)
+            self.assertNotIn("chat_reasoning_summaries", external["body"], provider_id)
+
+    def test_antigravity_and_muse_publish_only_summary_tagged_thinking(self):
+        for provider_id in ("antigravity", "muse"):
+            events = self._marked(provider_id, [
+                {"type": "thinking_delta", "text": "Plan.", "thinking_kind": "summary", "display_only": True},
+                {"type": "thinking_delta", "text": "Inspected attached image 1.\n", "thinking_kind": "activity"},
+                {"type": "thinking_delta", "text": "raw", "thinking_kind": "reasoning"},
+                {"type": "thinking_delta", "text": "untagged"},
+                {"type": "text_delta", "text": "Answer"},
+            ])
+            flags = [event.get("published_summary") is True for event in events if event["type"] == "thinking_delta"]
+            self.assertEqual(flags, [True, False, False, False], provider_id)
+            self.assertNotIn("published_summary", events[-1])
+
+    def test_display_only_summary_emits_provider_hub_reasoning_delta_without_thinking_block(self):
+        emitted = []
+        relay_cli_turn(iter(self._marked("antigravity", [
+            {"type": "thinking_delta", "text": "Checking files.", "thinking_kind": "summary", "display_only": True},
+            {"type": "thinking_delta", "text": "untagged display", "display_only": True},
+            {"type": "text_delta", "text": "Done."},
+            {"type": "message_stop", "stop_reason": "end_turn"}])), emitted.append, model="antigravity/gemini-4-neon")
+        reasoning = [event for event in emitted if event["type"] == "provider_hub_reasoning_delta"]
+        self.assertEqual(reasoning, [{"type": "provider_hub_reasoning_delta", "text": "Checking files."}])
+        starts = [event for event in emitted if event["type"] == "content_block_start"]
+        self.assertEqual([event["content_block"]["type"] for event in starts], ["text"])
+
+    def test_antigravity_and_muse_summaries_stay_display_only_out_of_chat_history(self):
+        import chat_history
+        import chat_memory
+        import chat_runtime
+
+        for provider_id, model in (("antigravity", "gemini-4-neon"), ("muse", "muse-spark-1.3")):
+            with self.subTest(provider_id=provider_id):
+                adapter = types.SimpleNamespace(NONBLOCKING_CLOSE=True, run_turn=lambda request, **_: iter([
+                    {"type": "thinking_delta", "text": "Private summary step.",
+                     "thinking_kind": "summary", "display_only": True},
+                    {"type": "text_delta", "text": "Visible answer."},
+                    {"type": "message_stop", "stop_reason": "end_turn"},
+                ]))
+                route = f"{provider_id}/{model}"
+                payload = {"model": route, "messages": [{"role": "user", "content": "Check"}],
+                           "stream": True, "_provider_hub_surface": "chat"}
+                with patch.object(cli_routes, "adapter_for", return_value=adapter):
+                    plan = plan_turn(provider_id, model, payload, {"reasoning": True}, wanted_output=1024)
+                    wire = []
+                    relay_cli_turn(run_turn(provider_id, plan["body"]), wire.append, model=route)
+                gateway = chat_runtime.GatewayClient("/unused")
+                response = types.SimpleNamespace(status=200, getheader=lambda *_: "text/event-stream")
+                connection = types.SimpleNamespace(
+                    request=lambda *_: None, getresponse=lambda: response, close=lambda: None)
+                gateway.connect = lambda: connection
+                gateway.headers = lambda: {}
+                gateway.events = lambda _resp: iter(wire)
+                summaries = []
+                result = gateway.stream(
+                    payload, threading.Event(),
+                    lambda text, *, reasoning_summary=None: (
+                        summaries.append(reasoning_summary) if reasoning_summary is not None else None),
+                )
+                self.assertEqual(summaries, ["Private summary step."])
+                self.assertEqual(result["content"], [{"type": "text", "text": "Visible answer."}])
+                entry = {"id": "e1", "kind": "assistant", "text": "Visible answer.",
+                         "reasoningSummary": summaries[-1], "route": route}
+                self.assertNotIn("Private summary step", json.dumps(chat_history.portable_history([entry])))
+                self.assertNotIn("Private summary step", chat_memory._body(entry))
 
 
 class RegistrationTest(unittest.TestCase):
