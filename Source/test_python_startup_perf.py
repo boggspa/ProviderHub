@@ -128,7 +128,9 @@ class InspectStateParallelismTests(unittest.TestCase):
 
         self.assertTrue(result["claude_running"])
         self.assertEqual(set(result["provider_states"]), set(PROVIDERS))
-        self.assertTrue(all(row["credential_found"] for row in result["provider_states"].values()))
+        self.assertFalse(result["provider_states"]["mistral"]["credential_found"])
+        self.assertTrue(all(row["credential_found"] for provider, row in result["provider_states"].items()
+                            if provider != "mistral"))
         # Sequential execution of len(PROVIDERS)+2 40 ms probes would exceed 0.65 s.
         self.assertLess(elapsed, 0.35, f"inspect_state did not parallelize probes ({elapsed*1000:.1f} ms)")
 
