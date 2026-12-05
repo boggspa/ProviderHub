@@ -433,6 +433,7 @@ public final class RemoteConnection: CompanionTransport {
         queue.async {
             do {
                 var params: [String: Any] = ["requestId": command.requestId]
+                if let value = command.pane { params["pane"] = value }
                 if let value = command.chat { params["chat"] = value }
                 if let value = command.text { params["text"] = value }
                 if let value = command.approvalId { params["approvalId"] = value }

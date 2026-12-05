@@ -9,6 +9,7 @@ struct HeaderState: Equatable {
     var sidebarVisible = true
     var inspectorVisible = true
     var connected = false
+    var isAdditionalPane = false
 }
 
 /// Window controls and the chat title sit above the transcript on glass.
@@ -55,11 +56,17 @@ final class HeaderView: FillView {
     func update(_ next: HeaderState) {
         guard next != state else { return }
         state = next
-        railButton.setAccessibilityLabel(next.sidebarVisible ? "Hide saved chats" : "Show saved chats")
-        railButton.toolTip = (next.sidebarVisible ? "Hide saved chats" : "Show saved chats") + " (⌃⌘S)"
-        inspectorButton.setAccessibilityLabel(next.inspectorVisible ? "Hide inspector" : "Show inspector")
+        let railLabel = next.isAdditionalPane ? "Choose chat for this pane" : (next.sidebarVisible ? "Hide saved chats" : "Show saved chats")
+        let trailingLabel = next.isAdditionalPane ? "Close chat pane" : (next.inspectorVisible ? "Hide inspector" : "Show inspector")
+        railButton.symbol = next.isAdditionalPane ? "chevron.down" : "sidebar.left"
+        railButton.setAccessibilityLabel(railLabel)
+        railButton.toolTip = next.isAdditionalPane ? railLabel : railLabel + " (⌃⌘S)"
+        railButton.isEnabled = !next.isAdditionalPane || next.connected
+        inspectorButton.symbol = next.isAdditionalPane ? "xmark" : "sidebar.right"
+        inspectorButton.setAccessibilityLabel(trailingLabel)
+        inspectorButton.toolTip = trailingLabel
         inspectorButton.tint = next.inspectorVisible ? Theme.ink : Theme.secondaryInk
-        newChatButton.isHidden = next.sidebarVisible
+        newChatButton.isHidden = next.sidebarVisible || next.isAdditionalPane
         newChatButton.isEnabled = next.connected
         zoomBadge.zoom = next.zoom
         zoomBadge.isHidden = abs(next.zoom - 1) < 0.01
@@ -72,7 +79,7 @@ final class HeaderView: FillView {
         backdrop.frame = bounds
         canvas.frame = bounds
         // Without the rail, the traffic lights sit over this row's leading end.
-        var x: CGFloat = state.sidebarVisible ? 10 : 80
+        var x = leadingInset
         let y = (Self.rowHeight - 22) / 2
         railButton.frame = NSRect(x: x, y: y, width: 24, height: 22)
         x += 28
@@ -91,7 +98,8 @@ final class HeaderView: FillView {
 
     // MARK: Drawing
 
-    private var leading: CGFloat { (state.sidebarVisible ? 10 : 80) + (newChatButton.isHidden ? 28 : 56) + 2 }
+    private var leadingInset: CGFloat { state.sidebarVisible || state.isAdditionalPane ? 10 : 80 }
+    private var leading: CGFloat { leadingInset + (newChatButton.isHidden ? 28 : 56) + 2 }
     private var trailing: CGFloat { bounds.maxX - 10 - 30 - (zoomBadge.isHidden ? 0 : zoomBadge.intrinsicContentSize.width + 8) }
 
     fileprivate func drawContent() {

@@ -109,6 +109,36 @@ final class ShellTests: RemoteTestCase {
 
     // MARK: The header
 
+    func testTheChatSplitLaysOutBothDirectionsAndClosesOnlyTheSecondPane() throws {
+        let (model, transport) = make("chat")
+        model.load([Fixtures.snapshot(Fixtures.solo, busy: false, extra: ["extensionVersion": 8])])
+        let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)
+        defer { controller.window?.close() }
+        let content = try XCTUnwrap(controller.window?.contentView)
+
+        controller.showChatPane(Fixtures.team, sideBySide: true)
+        let centers = views(CenterView.self, in: content)
+        XCTAssertEqual(centers.count, 2)
+        let left = try XCTUnwrap(centers.first)
+        let second = try XCTUnwrap(centers.last)
+        XCTAssertGreaterThan(left.frame.width, 200)
+        XCTAssertGreaterThan(second.frame.width, 200)
+        XCTAssertLessThanOrEqual(left.frame.maxX, second.frame.minX)
+        let paneID = try XCTUnwrap(transport.sent.last { $0.chat == Fixtures.team }?.pane)
+
+        controller.showChatPane(Fixtures.team, sideBySide: false)
+        XCTAssertGreaterThan(left.frame.height, 250)
+        XCTAssertGreaterThan(second.frame.height, 250)
+        XCTAssertFalse(left.frame.intersects(second.frame))
+        XCTAssertEqual(model.selectedChatID, Fixtures.solo)
+
+        controller.closeChatPane(nil)
+        XCTAssertEqual(views(CenterView.self, in: content).count, 1)
+        XCTAssertEqual(transport.sent.last?.method, "pane.close")
+        XCTAssertEqual(transport.sent.last?.pane, paneID)
+        XCTAssertEqual(model.selectedChatID, Fixtures.solo)
+    }
+
     func testWorkspaceFooterAndComposerShowTheSelectedChat() {
         let (model, transport) = make("context")
         let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)

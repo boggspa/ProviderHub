@@ -15,6 +15,26 @@ public protocol RemoteEvents: AnyObject {
 extension RemoteConnection: RemoteEvents {}
 public typealias RemoteTransport = CompanionTransport & RemoteEvents
 
+private final class PaneTransport: RemoteTransport {
+    let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    weak var connection: RemoteTransport?
+    var onMessage: (([String: Any]) -> Void)?
+    var onStatus: ((String, String?) -> Void)?
+    var onState: ((String) -> Void)?
+    var onAddress: ((String?) -> Void)?
+    var onPairing: ((String) -> Void)?
+
+    init(connection: RemoteTransport) { self.connection = connection }
+    func connect(text: String) {}
+    func disconnect() { send(RemoteCommand(method: "pane.close", requestId: UUID().uuidString)) }
+    func snapshot() { send(RemoteCommand(method: "session.resume", requestId: UUID().uuidString)) }
+    func send(_ command: RemoteCommand) {
+        var command = command
+        command.pane = id
+        connection?.send(command)
+    }
+}
+
 public struct RemoteFailure: LocalizedError, Equatable {
     public let message: String
     public init(_ message: String) { self.message = message }
@@ -62,6 +82,9 @@ public final class RemoteModel {
 
     private let transport: RemoteTransport
     private let preferences: UserDefaults
+    private var panes: [String: RemoteModel] = [:]
+    private var restorePanes = false
+    private var paneAwaitingSnapshot = false
     private var drafts: [String: String] = [:]
     private var pendingDrafts: [String: (chat: String, text: String)] = [:]
     private var pendingControls: [String: (Result<RemoteValue, RemoteFailure>) -> Void] = [:]
@@ -133,7 +156,7 @@ public final class RemoteModel {
     /// The Mac is showing the code and waiting for the user to approve it.
     public var awaitingApproval: Bool { status.hasPrefix("Compare code") }
     /// Whether the Mac's per-chat state is for the chat selected here yet.
-    public var selectionBound: Bool { selectedChatID != nil && store.selectedID == selectedChatID }
+    public var selectionBound: Bool { !paneAwaitingSnapshot && selectedChatID != nil && store.selectedID == selectedChatID }
     /// The chat's own run state once the Mac has bound it to this client;
     /// until then (just after a click) the recent-list summary for that chat.
     public var runIsOpen: Bool {
@@ -145,6 +168,29 @@ public final class RemoteModel {
     public var models: [RemoteValue] { fullModelCatalogue.isEmpty ? store.controls["models"]?.rows ?? [] : fullModelCatalogue }
     public var workspaces: [RemoteValue] { store.controls["options"]?["workspaces"].rows ?? [] }
     var extensionVersion: Int { store.controls["extensionVersion"]?.int ?? 0 }
+    var canSplitChats: Bool { isConnected && extensionVersion >= 8 && !(transport is PaneTransport) }
+
+    func openPane(chat: String) -> RemoteModel? {
+        guard canSplitChats, panes.count < 3, store.chatForCode(chat) != nil else { return nil }
+        let link = PaneTransport(connection: transport)
+        let pane = RemoteModel(transport: link, preferences: preferences)
+        pane.pairingText = pairingText
+        pane.hasConnected = hasConnected
+        pane.paneAwaitingSnapshot = true
+        pane.receive(status: status, code: nil)
+        panes[link.id] = pane
+        pane.select(chat)
+        return pane
+    }
+
+    func closePane(_ pane: RemoteModel) {
+        guard let link = pane.transport as? PaneTransport, panes[link.id] === pane else { return }
+        panes.removeValue(forKey: link.id)
+        pane.disconnect()
+        pane.receive(status: "Disconnected", code: nil)
+    }
+
+    func ownsPane(_ pane: RemoteModel) -> Bool { panes.values.contains { $0 === pane } }
     public var controlSurfaceAvailable: Bool { (store.controls["version"]?.int ?? 0) >= 1 }
     /// Older messages, attachments, new chats and the Blackboard.
     public var extendedControlsAvailable: Bool { extensionVersion >= 2 }
@@ -163,7 +209,7 @@ public final class RemoteModel {
     private var draftReady: Bool {
         hasDraft && !attachmentSending && !pendingDrafts.values.contains { $0.chat == selectedChatID && $0.text == draft }
     }
-    public var canSend: Bool { isConnected && selectedChat != nil && !runIsOpen && draftReady }
+    public var canSend: Bool { isConnected && !paneAwaitingSnapshot && selectedChat != nil && !runIsOpen && draftReady }
     public var canSteer: Bool {
         isConnected && selectedChat != nil && runIsOpen && steeringAvailable && selectionBound && !store.selectedInterrupting && draftReady
     }
@@ -332,6 +378,9 @@ public final class RemoteModel {
     }
 
     private func reset() {
+        for pane in panes.values { pane.onChange = nil; pane.disconnect() }
+        panes.removeAll()
+        restorePanes = false
         store = CompanionStore()
         selectedChatID = nil
         drafts = [:]; pendingDrafts = [:]; attachmentDrafts = [:]
@@ -349,6 +398,11 @@ public final class RemoteModel {
     func receive(status next: String, code: String?) {
         guard isPaired else { return }
         status = next; confirmCode = code
+        if transport is PaneTransport, !isConnected { paneAwaitingSnapshot = true }
+        for pane in panes.values {
+            pane.receive(status: next, code: code)
+        }
+        if !panes.isEmpty && !isConnected { restorePanes = true }
         if next.hasPrefix("Disconnected") || next.hasPrefix("Command failed") {
             pendingDrafts.removeAll()
             attachmentSending = false; uploadProgress = ""; historyLoading = false
@@ -373,6 +427,12 @@ public final class RemoteModel {
     // MARK: Events from the Mac
 
     public func receive(_ message: [String: Any]) {
+        if var params = message["params"] as? [String: Any], let pane = params.removeValue(forKey: "pane") as? String {
+            var message = message
+            message["params"] = params
+            panes[pane]?.receive(message)
+            return
+        }
         do {
             try store.receive(message)
             if let tasks = store.controls["tasks"], tasks != .null, tasks != tasksPanel { tasksPanel = tasks }
@@ -401,17 +461,36 @@ public final class RemoteModel {
                 // A full snapshot restores presentation, not the server's
                 // subscription. Rebind even when both ids match so controls
                 // and live activity are admitted after a reconnect.
-                if let next { select(next) }
+                if let next, !(transport is PaneTransport) { select(next) }
                 if !optionsRequested, isConnected, extendedControlsAvailable {
                     optionsRequested = true
                     refreshOptions()
                 }
                 // The board is global: asked for once a session, then kept current by the Mac.
                 if tasksAvailable { refreshTasks() }
+                if restorePanes, isConnected {
+                    restorePanes = false
+                    if canSplitChats {
+                        for pane in panes.values {
+                            if let chat = pane.selectedChatID { pane.select(chat) }
+                        }
+                    } else {
+                        panes.removeAll()
+                    }
+                }
             } else if method == "session.delta", let event = params?["event"] as? [String: Any],
                       ["selected", "snapshot"].contains(event["event"] as? String ?? ""), let next = store.selectedID {
                 if selectedChat == nil { selectedChatID = next }
-                if next == selectedChatID { requestControls(next) }
+                if next == selectedChatID && !store.needsSnapshot {
+                    paneAwaitingSnapshot = false
+                    requestControls(next)
+                }
+            }
+            if method == "session.snapshot", transport is PaneTransport,
+               let chat = selectedChatID, store.selectedID == chat {
+                let wasAwaitingSnapshot = paneAwaitingSnapshot
+                paneAwaitingSnapshot = false
+                if wasAwaitingSnapshot { requestControls(chat) }
             }
             // The store saw a hole in the event sequence and will not guess.
             if store.needsSnapshot { transport.snapshot() }

@@ -262,7 +262,7 @@ public struct CompanionStore: Equatable {
                 value?["chat"] = event["chat"]
                 approval = try value.map { try decode(RemoteApproval.self, $0) }
             case "selected", "snapshot":
-                let next = (event["id"] ?? event["chat"]) as? String
+                let next = (event["id"] as? String) ?? (event["chat"] as? String)
                 if next != selectedID {
                     controls = controls.filter { CompanionStore.keptControls.contains($0.key) }
                     olderEntries = []; turnSummaries = []; controlRequests = [:]; controlNotices = [:]
@@ -394,6 +394,7 @@ public struct RemoteCommand: Codable, Equatable {
     public var proto: String
     public var method: String
     public var requestId: String
+    public var pane: String?
     public var chat: String?
     public var text: String?
     public var approvalId: String?

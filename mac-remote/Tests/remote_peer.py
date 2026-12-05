@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Source"))
 from chat_remote import RemoteServer  # noqa: E402
 
 CHAT = "ab" * 16
+SECOND = "cd" * 16
 tasks = queue.Queue()
 
 
@@ -25,7 +26,10 @@ def execute(command):
     if command.get("command") == "send":
         reply = {"role": "assistant", "text": "Echo: " + command["text"]}
         # The reply follows the acknowledgement, as a real turn's would.
-        tasks.put(lambda: server.publish({"event": "entry", "chat": CHAT, "entry": reply}))
+        tasks.put(lambda: server.publish({"event": "entry", "chat": command["chat"], "entry": reply}))
+    if command.get("command") == "subscribe" and command["chats"] == [SECOND]:
+        tasks.put(lambda: server.publish({"event": "snapshot", "chat": SECOND,
+                                           "entries": [{"role": "user", "text": "Split transcript"}]}))
     return None
 
 
@@ -41,7 +45,10 @@ threading.Thread(target=leave_with_the_test, daemon=True).start()
 with tempfile.TemporaryDirectory() as directory:
     server = RemoteServer(execute, Path(directory) / "state.json", "remote-wire", dispatch=tasks.put)
     server.start(["127.0.0.1", "::1"], 0)
-    server.publish({"event": "chats", "chats": [{"id": CHAT, "title": "Wire chat", "status": "Ready", "busy": False}]})
+    server.publish({"event": "chats", "chats": [
+        {"id": CHAT, "title": "Wire chat", "status": "Ready", "busy": False},
+        {"id": SECOND, "title": "Second chat", "status": "Ready", "busy": False},
+    ]})
     server.publish({"event": "snapshot", "chat": CHAT, "entries": [{"role": "user", "text": "Cross-language transcript"}]})
     print(json.dumps(server.bootstrap()), flush=True)
     reported = set()

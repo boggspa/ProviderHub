@@ -61,8 +61,24 @@ final class WireTests: XCTestCase {
         model.sendDraft()
         XCTAssertTrue(wait(until: { model.draft.isEmpty }), "the Mac never accepted the send")
         XCTAssertTrue(wait(until: { model.store.visibleEntries.contains { $0.text == "Echo: Hello from Big Sur" } }), "no reply arrived")
+
+        let second = try XCTUnwrap(model.store.chats.first { $0.title == "Second chat" })
+        let pane = try XCTUnwrap(model.openPane(chat: second.id))
+        XCTAssertTrue(wait(until: { pane.selectionBound && pane.store.visibleEntries.contains { $0.text == "Split transcript" } }, timeout: 5),
+                      "split failed to bind: \(pane.status), local \(pane.selectedChatID ?? "none"), host \(pane.store.selectedID ?? "none")")
+        XCTAssertEqual(model.selectedChat?.title, "Wire chat")
+        pane.setDraft("Hello from the split")
+        pane.sendDraft()
+        XCTAssertTrue(wait(until: { pane.draft.isEmpty && pane.store.visibleEntries.contains { $0.text == "Echo: Hello from the split" } }, timeout: 5))
+        XCTAssertFalse(model.store.visibleEntries.contains { $0.text == "Echo: Hello from the split" })
+
         model.disconnect()
         XCTAssertTrue(wait(until: { model.address == nil }), "a disconnected remote still names an address")
+        model.wake()
+        XCTAssertTrue(wait(until: { pane.isConnected && pane.selectionBound }, timeout: 5), "the split did not recover after reconnecting")
+        model.closePane(pane)
+        model.disconnect()
+        XCTAssertTrue(wait(until: { model.address == nil }))
 
         // A pairing from before the Mac listened on several addresses still
         // connects, and the Mac's snapshot teaches it the rest.

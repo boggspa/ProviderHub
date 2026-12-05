@@ -54,6 +54,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private let split = PaneSplitView()
     private let sidebar = SidebarView()
     private let center = CenterView()
+    private let chatSplit = PaneSplitView()
+    private final class AdditionalPane {
+        let model: RemoteModel
+        let center = CenterView()
+        let roster: RosterPopover
+        let schedule: SchedulePopover
+        init(model: RemoteModel, preferences: UserDefaults) {
+            self.model = model
+            roster = RosterPopover(model: model, presets: preferences)
+            schedule = SchedulePopover(model: model)
+        }
+    }
+    private var additionalPane: AdditionalPane?
+    private var focusedPane: AdditionalPane? {
+        guard let pane = additionalPane, let view = window?.firstResponder as? NSView,
+              view.isDescendant(of: pane.center) else { return nil }
+        return pane
+    }
+    private var focusedChatModel: RemoteModel { focusedPane?.model ?? model }
     private let inspector = InspectorView()
     private let pairing = PairingView()
     /// Tasks (⌘2): the Inbox and the board, in place of the chats.
@@ -123,7 +142,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         split.dividerStyle = .thin
         split.delegate = self
         split.addSubview(sidebar)
-        split.addSubview(center)
+        chatSplit.dividerStyle = .thin
+        chatSplit.addArrangedSubview(center)
+        split.addSubview(chatSplit)
         split.addSubview(inspector)
         root.addSubview(split)
         root.addSubview(tasks)
@@ -224,7 +245,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             self?.center.transcript.scrollToEnd()
         }
         composer.onStop = { [weak self] in self?.model.stop() }
-        composer.onAttach = { [weak self] in self?.attachFiles(nil) }
+        composer.onAttach = { [weak self] in
+            guard let self else { return }
+            self.attachFiles(to: self.model)
+        }
         composer.onFiles = { [weak self] in self?.model.addAttachments($0) }
         composer.onData = { [weak self] name, data in self?.model.addAttachment(name: name, data: data) }
         composer.onRemoveFile = { [weak self] in self?.model.removeAttachment($0) }
@@ -392,6 +416,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     /// with what it shows, so a refresh that changes nothing draws nothing.
     private func refresh() {
         guard let window else { return }
+        if let pane = additionalPane, !model.ownsPane(pane.model) { closeChatPane(nil) }
         let state = PairingState(model)
         // The pairing view stays up until this pairing has reached its Mac
         // once. After that a wait is a reconnect and the chats stay on screen,
@@ -435,7 +460,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         taskSheet?.update()
         teamSheet?.update()
         teamTask.update()
-        center.update(centerState(chat), header: headerState(chat))
+        center.update(centerState(chat, model: model), header: headerState(chat))
+        if let pane = additionalPane { refresh(pane) }
         let host = model.store.controls["options"]?["host"]["name"].text ?? ""
         let name = computerName ?? (host.isEmpty ? model.address ?? "Paired Mac" : host)
         center.workspaceFooter.showHost(name, canPick: model.configurable && model.store.controls["options"]?["workspaceSelection"].flag == true)
@@ -454,7 +480,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         newChatSheet?.update()
     }
 
-    private func centerState(_ chat: RemoteChat?) -> CenterState {
+    private func centerState(_ chat: RemoteChat?, model: RemoteModel) -> CenterState {
         var state = CenterState()
         state.connected = model.isConnected
         guard let chat else {
@@ -468,7 +494,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             return state
         }
         state.transcript = model.transcript
-        state.composer = composerState(chat)
+        state.composer = composerState(chat, model: model)
         state.accent = chat.providerAccent
         state.questions = model.pendingQuestions
         if let approval = model.store.approval {
@@ -487,8 +513,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         state.scheduled = state.composer.schedules ? model.scheduled : []
         // A plain reconnect is already said by the sidebar and the composer's
         // placeholder; anything with a reason (an error, a pairing step) is said here.
-        if !model.composeNotice.isEmpty || !localNotice.isEmpty {
-            state.notice = model.composeNotice.isEmpty ? localNotice : model.composeNotice
+        let notice = model === self.model ? localNotice : ""
+        if !model.composeNotice.isEmpty || !notice.isEmpty {
+            state.notice = model.composeNotice.isEmpty ? notice : model.composeNotice
             state.noticeIsFailure = true; state.noticeClosable = true
         } else if model.store.needsSnapshot {
             state.notice = "Refreshing after a missed update…"
@@ -549,7 +576,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         model.refreshGit()
     }
 
-    private func composerState(_ chat: RemoteChat) -> ComposerState {
+    private func composerState(_ chat: RemoteChat, model: RemoteModel) -> ComposerState {
         var state = ComposerState()
         let team = model.selectionBound && model.team["enabled"].flag
         state.chatID = chat.id
@@ -588,6 +615,116 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     // MARK: Panes
 
+    @objc func splitChatRight(_ sender: Any?) { showChatPanePicker(sideBySide: true) }
+    @objc func splitChatBelow(_ sender: Any?) { showChatPanePicker(sideBySide: false) }
+
+    private func showChatPanePicker(sideBySide: Bool) {
+        guard model.canSplitChats, !split.isHidden else { return }
+        let menu = NSMenu()
+        for chat in model.store.chats where chat.id != model.selectedChatID {
+            let item = NSMenuItem(title: chat.title, action: #selector(chooseChatPane(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = chat.id
+            item.tag = sideBySide ? 1 : 0
+            item.state = chat.id == additionalPane?.model.selectedChatID ? .on : .off
+            menu.addItem(item)
+        }
+        let header = additionalPane?.center.header ?? center.header
+        menu.popUp(positioning: nil, at: NSPoint(x: 10, y: header.bounds.maxY - HeaderView.rowHeight), in: header)
+    }
+
+    @objc private func chooseChatPane(_ sender: NSMenuItem) {
+        guard let chat = sender.representedObject as? String else { return }
+        showChatPane(chat, sideBySide: sender.tag == 1)
+    }
+
+    func showChatPane(_ chat: String, sideBySide: Bool) {
+        guard model.canSplitChats, chat != model.selectedChatID, model.store.chatForCode(chat) != nil else { return }
+        chatSplit.isVertical = sideBySide
+        if let pane = additionalPane {
+            pane.model.select(chat)
+        } else if let model = model.openPane(chat: chat) {
+            let pane = AdditionalPane(model: model, preferences: preferences)
+            additionalPane = pane
+            wire(pane)
+            chatSplit.addArrangedSubview(pane.center)
+            model.onChange = { [weak self] in self?.refresher.signal() }
+        } else { return }
+        arrange()
+        chatSplit.adjustSubviews()
+        let length = chatSplit.isVertical ? chatSplit.bounds.width : chatSplit.bounds.height
+        chatSplit.setPosition((length - chatSplit.dividerThickness) / 2, ofDividerAt: 0)
+        refresh()
+    }
+
+    @objc func closeChatPane(_ sender: Any?) {
+        guard let pane = additionalPane else { return }
+        additionalPane = nil
+        pane.model.onChange = nil
+        pane.roster.close()
+        pane.schedule.close()
+        model.closePane(pane.model)
+        chatSplit.removeArrangedSubview(pane.center)
+        pane.center.removeFromSuperview()
+        arrange()
+        chatSplit.adjustSubviews()
+    }
+
+    private func refresh(_ pane: AdditionalPane) {
+        let chat = pane.model.selectedChat
+        var header = headerState(chat)
+        header.isAdditionalPane = true
+        header.connected = pane.model.isConnected
+        pane.center.zoom = zoom
+        pane.center.update(centerState(chat, model: pane.model), header: header)
+        pane.roster.update()
+        pane.schedule.update()
+    }
+
+    private func wire(_ pane: AdditionalPane) {
+        let view = pane.center
+        let model = pane.model
+        view.header.onToggleSidebar = { [weak self] in self?.showChatPanePicker(sideBySide: self?.chatSplit.isVertical == true) }
+        view.header.onToggleInspector = { [weak self] in self?.closeChatPane(nil) }
+        view.header.onActualSize = { [weak self] in self?.actualSize(nil) }
+        view.transcript.onThumbnail = { [weak model] file, chat, completion in
+            model?.performControl("remote_attachment_thumbnail", ["attachment": .string(file.id)], chat: chat) { result in
+                let data = (try? result.get()).flatMap { Data(base64Encoded: $0["data"].text) }
+                completion(data.flatMap { $0.count <= 100_000 ? $0 : nil })
+            }
+        }
+        view.transcript.onImage = { [weak model] in model?.openTranscriptImage($0, chat: $1) }
+        view.transcript.onLoadOlder = { [weak model] in model?.loadOlder() }
+        view.approval.onDecide = { [weak model] in model?.decide($0) }
+        view.notice.onClose = { [weak model] in model?.clearNotices() }
+        view.activity.onJump = { [weak view] in view?.transcript.reveal(entry: $0) }
+        view.scheduled.onOpen = { [weak pane] in
+            guard let pane else { return }
+            pane.schedule.show(from: pane.center.scheduled)
+        }
+        view.scheduled.onCancel = { [weak model] item in model?.scheduledAction("schedule_cancel", item) { _ in } }
+        view.onAnswer = { [weak model, weak view] question, answers, dismiss in
+            model?.answer(question, answers: answers, dismiss: dismiss)
+            view?.drafts.clear(question.id)
+        }
+        view.onImage = { [weak model] in model?.addAttachment(name: $0, data: $1) }
+        view.onFiles = { [weak model] in model?.addAttachments($0) }
+        let composer = view.composer
+        composer.onDraft = { [weak model] in model?.setDraft($0) }
+        composer.onSend = { [weak model, weak view] in
+            model?.sendDraft()
+            view?.transcript.scrollToEnd()
+        }
+        composer.onStop = { [weak model] in model?.stop() }
+        composer.onAttach = { [weak self, weak model] in if let model { self?.attachFiles(to: model) } }
+        composer.onFiles = view.onFiles
+        composer.onData = view.onImage
+        composer.onRemoveFile = { [weak model] in model?.removeAttachment($0) }
+        composer.approvalMenu = { [weak self, weak model] in model.flatMap { self?.approvalMenu(for: $0) } }
+        composer.onRoster = { [weak pane] in pane?.roster.show(from: $0) }
+        composer.onSchedule = { [weak pane] in pane?.schedule.show(from: $0) }
+    }
+
     /// The side panes keep their widths and the middle takes what is left.
     /// When the window is too narrow for all three, the inspector stands
     /// aside until there is room again.
@@ -599,12 +736,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         var side = sidebarHidden ? 0 : min(max(sidebarWidth, Self.sidebarRange.lowerBound), Self.sidebarRange.upperBound)
         let sideDivider = sidebarHidden ? 0 : divider
         let floor = side == 0 ? 0 : Self.sidebarRange.lowerBound
-        squeezed = !inspectorHidden && total - floor - sideDivider - Self.inspectorRange.lowerBound - divider < Self.centerMinimum
+        squeezed = !inspectorHidden && total - floor - sideDivider - Self.inspectorRange.lowerBound - divider < centerMinimum
         let showsInspector = !inspectorHidden && !squeezed
         var info = showsInspector ? min(max(inspectorWidth, Self.inspectorRange.lowerBound), Self.inspectorRange.upperBound) : 0
         let infoDivider = showsInspector ? divider : 0
         // Short of room, the side panes give back what they hold above their minimums.
-        var short = Self.centerMinimum - (total - side - sideDivider - info - infoDivider)
+        var short = centerMinimum - (total - side - sideDivider - info - infoDivider)
         if short > 0, showsInspector {
             let give = min(short, info - Self.inspectorRange.lowerBound)
             info -= give; short -= give
@@ -616,9 +753,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         tasks.railWidth = sidebarHidden ? tasks.railWidth : min(max(sidebarWidth, Self.sidebarRange.lowerBound), Self.sidebarRange.upperBound)
         inspector.isHidden = !showsInspector
         sidebar.frame = NSRect(x: 0, y: 0, width: side, height: height)
-        center.frame = NSRect(x: side + sideDivider, y: 0, width: max(0, total - side - sideDivider - info - infoDivider), height: height)
+        chatSplit.frame = NSRect(x: side + sideDivider, y: 0, width: max(0, total - side - sideDivider - info - infoDivider), height: height)
         inspector.frame = NSRect(x: total - info, y: 0, width: info, height: height)
         split.needsDisplay = true
+    }
+
+    private var centerMinimum: CGFloat {
+        additionalPane != nil && chatSplit.isVertical ? 2 * Self.centerMinimum + chatSplit.dividerThickness : Self.centerMinimum
     }
 
     func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) { arrange() }
@@ -627,11 +768,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
         if dividerIndex == 0 { return Self.sidebarRange.lowerBound }
-        return max(center.frame.minX + Self.centerMinimum, splitView.bounds.width - Self.inspectorRange.upperBound - splitView.dividerThickness)
+        return max(chatSplit.frame.minX + centerMinimum, splitView.bounds.width - Self.inspectorRange.upperBound - splitView.dividerThickness)
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        if dividerIndex == 0 { return min(Self.sidebarRange.upperBound, center.frame.maxX - Self.centerMinimum - splitView.dividerThickness) }
+        if dividerIndex == 0 {
+            return max(Self.sidebarRange.lowerBound, min(Self.sidebarRange.upperBound, chatSplit.frame.maxX - centerMinimum - splitView.dividerThickness))
+        }
         return splitView.bounds.width - Self.inspectorRange.lowerBound - splitView.dividerThickness
     }
 
@@ -694,6 +837,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private func allows(_ action: Selector) -> Bool {
         let showsChats = !split.isHidden, showsTasks = !tasks.isHidden
         switch action {
+        case #selector(splitChatRight(_:)), #selector(splitChatBelow(_:)):
+            return showsChats && model.canSplitChats && model.store.chats.contains { $0.id != model.selectedChatID }
+        case #selector(closeChatPane(_:)): return showsChats && additionalPane != nil
         case #selector(toggleSidebar(_:)): return showsChats || showsTasks
         case #selector(toggleInspector(_:)): return showsChats
         case #selector(showCode(_:)), #selector(showTasks(_:)): return (showsChats || showsTasks) && model.tasksAvailable
@@ -702,14 +848,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         case #selector(zoomIn(_:)): return showsChats && zoom < Self.zooms[Self.zooms.count - 1]
         case #selector(zoomOut(_:)): return showsChats && zoom > Self.zooms[0]
         case #selector(actualSize(_:)): return showsChats && zoom != 1
-        case #selector(stopChat(_:)): return showsChats && model.isConnected && model.selectedChat != nil && model.runIsOpen
+        case #selector(stopChat(_:)): return showsChats && focusedChatModel.isConnected && focusedChatModel.selectedChat != nil && focusedChatModel.runIsOpen
         case #selector(allowOnce(_:)), #selector(deny(_:)): return approvalOnScreen
         case #selector(nextChat(_:)), #selector(previousChat(_:)): return showsChats && model.store.chats.count > 1
         case #selector(newChat(_:)):
             return showsTasks ? model.isConnected : showsChats && model.isConnected && model.extendedControlsAvailable
         case #selector(searchChats(_:)): return showsChats
-        case #selector(attachFiles(_:)): return showsChats && model.isConnected && model.extendedControlsAvailable && model.selectedChat != nil
-        case #selector(findInTranscript(_:)): return showsChats && model.selectedChat != nil
+        case #selector(attachFiles(_:)): return showsChats && focusedChatModel.isConnected && focusedChatModel.extendedControlsAvailable && focusedChatModel.selectedChat != nil
+        case #selector(findInTranscript(_:)): return showsChats && focusedChatModel.selectedChat != nil
         case #selector(showConnection(_:)), #selector(forgetMac(_:)): return model.isPaired
         default: return true
         }
@@ -728,7 +874,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         // Squeezed out by a narrow window, the inspector is asked for by widening it.
         if squeezed, !inspectorHidden, let window {
             var frame = window.frame
-            let needed = Self.sidebarRange.lowerBound + Self.inspectorRange.lowerBound + Self.centerMinimum + 2 + (frame.width - split.bounds.width)
+            let needed = Self.sidebarRange.lowerBound + Self.inspectorRange.lowerBound + centerMinimum + 2 + (frame.width - split.bounds.width)
             frame.size.width = max(frame.width, needed)
             window.setFrame(frame, display: true)
             return
@@ -752,18 +898,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         refresh()
     }
 
-    @objc func stopChat(_ sender: Any?) { model.stop() }
+    @objc func stopChat(_ sender: Any?) { focusedChatModel.stop() }
     /// ⌘Y and ⌘D, as on the Mac: answer the approval on screen.
-    @objc func allowOnce(_ sender: Any?) { if approvalOnScreen { model.decide(true) } }
-    @objc func deny(_ sender: Any?) { if approvalOnScreen { model.decide(false) } }
+    @objc func allowOnce(_ sender: Any?) { if approvalOnScreen { focusedChatModel.decide(true) } }
+    @objc func deny(_ sender: Any?) { if approvalOnScreen { focusedChatModel.decide(false) } }
     /// An approval for the chat on screen, which its card shows.
     private var approvalOnScreen: Bool {
+        let model = focusedChatModel
         guard !split.isHidden, model.isConnected, let approval = model.store.approval else { return false }
         return approval.chat == nil || approval.chat == model.selectedChatID
     }
     @objc func nextChat(_ sender: Any?) { model.selectNeighbour(1) }
     @objc func previousChat(_ sender: Any?) { model.selectNeighbour(-1) }
-    @objc func findInTranscript(_ sender: Any?) { center.transcript.performFind(sender) }
+    @objc func findInTranscript(_ sender: Any?) { (focusedPane?.center ?? center).transcript.performFind(sender) }
 
     /// ⌘N: a new chat in Code, a new task in Tasks.
     @objc func newChat(_ sender: Any?) { if tasksMode { openTask(nil) } else { openNewChat(in: nil) } }
@@ -801,14 +948,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     @objc func toggleGlass(_ sender: Any?) { Glass.preferred = !Glass.preferred }
 
     @objc func attachFiles(_ sender: Any?) {
+        attachFiles(to: focusedChatModel)
+    }
+
+    private func attachFiles(to model: RemoteModel) {
         guard let window, window.attachedSheet == nil else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.prompt = "Attach"
         panel.message = "Attach up to eight files, 8 MiB each and 20 MiB in all."
-        panel.beginSheetModal(for: window) { [weak self] response in
-            if response == .OK { self?.model.addAttachments(panel.urls) }
+        panel.beginSheetModal(for: window) { [weak model] response in
+            if response == .OK { model?.addAttachments(panel.urls) }
         }
     }
 
@@ -848,6 +999,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     @discardableResult
     private func escape() -> Bool {
+        let model = focusedChatModel
         guard let event = NSApp.currentEvent, event.type == .keyDown, event.keyCode == 53,
               !split.isHidden, model.isConnected, model.store.approval != nil else { return false }
         model.decide(false)
@@ -857,13 +1009,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     // MARK: The approval mode
 
     private func approvalMenu() -> NSMenu? {
+        approvalMenu(for: model)
+    }
+
+    private func approvalMenu(for model: RemoteModel) -> NSMenu? {
         guard model.canChooseSettings else { return nil }
         let menu = NSMenu()
         menu.autoenablesItems = false
         for mode in ["manual", "accept_edits", "yolo"] {
             let item = NSMenuItem(title: Theme.approvalLabel(mode), action: #selector(chooseApproval(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = mode
+            item.representedObject = (mode, model)
             item.state = mode == model.approvalMode ? .on : .off
             menu.addItem(item)
         }
@@ -871,7 +1027,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     }
 
     @objc private func chooseApproval(_ sender: NSMenuItem) {
-        guard let mode = sender.representedObject as? String, model.canChooseSettings else { return }
+        guard let (mode, model) = sender.representedObject as? (String, RemoteModel), model.canChooseSettings else { return }
         guard mode == "yolo" else { model.configure(["approvalMode": .string(mode)]); return }
         guard let window else { return }
         let owner = model.selectedChatID
@@ -882,9 +1038,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         alert.addButton(withTitle: "Use YOLO")
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self, self.model.selectedChatID == owner else { return }
-            self.model.configure(["approvalMode": .string("yolo")])
+        alert.beginSheetModal(for: window) { [weak model] response in
+            guard response == .alertFirstButtonReturn, let model, model.selectedChatID == owner else { return }
+            model.configure(["approvalMode": .string("yolo")])
         }
     }
 
