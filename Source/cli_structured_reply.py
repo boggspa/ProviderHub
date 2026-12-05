@@ -16,20 +16,27 @@ from cli_tool_call import (HOST_EXECUTION_NOTE, MAX_CALLS_PER_TURN,
 MAX_REPLY_BYTES = 1024 * 1024
 
 
-def reply_schema(tools, tool_choice=None):
+def reply_schema(tools, tool_choice=None, *, inline_arguments=False):
     choice = tool_choice if isinstance(tool_choice, dict) else {}
     names = [tool["name"] for tool in tools]
     if choice.get("type") == "tool":
         names = [name for name in names if name == choice.get("name")]
         if not names:
             raise ToolCallError("the requested host tool was not offered")
+    arguments_schema = (
+        {"type": "object", "additionalProperties": True,
+         "description": "An object matching the named host tool's input schema."}
+        if inline_arguments else
+        {"type": "string",
+         "description": "A JSON-encoded object matching the named host tool's input schema."}
+    )
     calls = {
         "type": "array",
         "items": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "enum": names},
-                "arguments": {"type": "string", "description": "A JSON-encoded object matching the named host tool's input schema."},
+                "arguments": arguments_schema,
             },
             "required": ["name", "arguments"],
             "additionalProperties": False,
@@ -46,10 +53,28 @@ def reply_schema(tools, tool_choice=None):
     }
 
 
-def render_manifest(tools, tool_choice=None):
+def uses_inline_arguments(schema) -> bool:
+    """Whether ``schema`` types tool call arguments as inline JSON objects."""
+    if not isinstance(schema, dict):
+        return False
+    properties = schema.get("properties")
+    calls = properties.get("tool_calls") if isinstance(properties, dict) else None
+    items = calls.get("items") if isinstance(calls, dict) else None
+    item_properties = items.get("properties") if isinstance(items, dict) else None
+    arguments = item_properties.get("arguments") if isinstance(item_properties, dict) else None
+    return isinstance(arguments, dict) and arguments.get("type") == "object"
+
+
+def render_manifest(tools, tool_choice=None, *, inline_arguments=False):
+    call_shape = (
+        'To request a host tool, add {"name": "EXACT_HOST_NAME", "arguments": {...}} to tool_calls, '
+        "where arguments is a JSON object matching the tool's input_schema."
+        if inline_arguments else
+        'To request a host tool, add {"name": "EXACT_HOST_NAME", "arguments": "JSON-encoded input object"} to tool_calls.'
+    )
     lines = [HOST_EXECUTION_NOTE, "", "Host response protocol:",
              'Return the JSON object required by the output schema: {"text": "...", "tool_calls": [...]}.',
-             'To request a host tool, add {"name": "EXACT_HOST_NAME", "arguments": "JSON-encoded input object"} to tool_calls.',
+             call_shape,
              "The text field is a brief explanation accompanying calls, or the final answer when no more work is needed.",
              "For actions, put the actual requests in tool_calls now. An intention or promise in text does not execute anything.",
              "Do not invoke the nested CLI's native tools, searches, or agents. Return the host requests as structured output and stop.",
@@ -66,7 +91,11 @@ def render_manifest(tools, tool_choice=None):
     return "\n".join(lines)
 
 
-def render_anchor():
+def render_anchor(*, inline_arguments=False):
+    if inline_arguments:
+        return ('<host_note>Use the structured response fields text and tool_calls. '
+                'Request actions through tool_calls with a host tool name and an arguments object matching its input schema; '
+                'the host executes them. Do not use native CLI tools or end with a promise to act.</host_note>')
     return ('<host_note>Use the structured response fields text and tool_calls. '
             'Request actions through tool_calls with a host tool name and JSON-encoded arguments; '
             'the host executes them. Do not use native CLI tools or end with a promise to act.</host_note>')
@@ -122,13 +151,25 @@ def parse_reply(text, tools, tool_choice=None):
         raise ToolCallError("too many tool calls in one structured reply")
     calls = []
     for item in reply["tool_calls"]:
-        if not isinstance(item, dict) or set(item) != {"name", "arguments"} \
-                or not isinstance(item["arguments"], str):
+        if not isinstance(item, dict) or set(item) != {"name", "arguments"}:
             raise ToolCallError("structured tool call must contain name and JSON-encoded arguments")
-        if len(item["arguments"].encode("utf-8")) > MAX_ENVELOPE_BYTES:
-            raise ToolCallError("structured tool arguments exceed the size limit")
+        raw_arguments = item["arguments"]
+        if isinstance(raw_arguments, dict):
+            try:
+                encoded = json.dumps(raw_arguments, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise ToolCallError("structured reply contains invalid JSON") from exc
+            if len(encoded.encode("utf-8")) > MAX_ENVELOPE_BYTES:
+                raise ToolCallError("structured tool arguments exceed the size limit")
+            parsed_arguments = raw_arguments
+        elif isinstance(raw_arguments, str):
+            if len(raw_arguments.encode("utf-8")) > MAX_ENVELOPE_BYTES:
+                raise ToolCallError("structured tool arguments exceed the size limit")
+            parsed_arguments = _decode(raw_arguments)
+        else:
+            raise ToolCallError("structured tool call must contain name and JSON-encoded arguments")
         call = validate_host_call({"id": "toolu_" + uuid.uuid4().hex[:22],
-                                   "name": item["name"], "input": _decode(item["arguments"])}, tools)
+                                   "name": item["name"], "input": parsed_arguments}, tools)
         if choice.get("type") == "tool" and call["name"] != choice.get("name"):
             raise ToolCallError("the model did not call the requested host tool")
         calls.append(call)

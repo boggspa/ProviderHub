@@ -60,7 +60,7 @@ from typing import Any, Iterable, Iterator
 from cli_session import CliSessionError, StdioSession, minimal_env, resolve_binary
 from cli_lifecycle import cleanup_after_exit
 from cli_tool_call import TOOL_RESULTS_KEY, TRANSCRIPT_HEADER, ToolCallError, transcript_footer
-from cli_structured_reply import parse_reply
+from cli_structured_reply import parse_reply, uses_inline_arguments
 from cli_images import write_images
 from agy_context import MAX_PROMPT_BYTES, ContextReads, package_prompt
 from codex_session_pool import SessionPool, digest, history_blocks
@@ -1809,10 +1809,16 @@ def _single_turn(request, *, spawner=None, timeout=300, retained=None) -> Iterat
                       "Use the host tool protocol for every computer or workspace action.\n"
             suffix += "\n".join(f"Image {index}: {path}" for index, path in enumerate(state.image_paths, 1))
         if state.structured:
+            arguments_note = (
+                "Pass each tool call's arguments directly as a JSON object matching that tool's input schema "
+                "(not a JSON-encoded string). "
+                if uses_inline_arguments(request.get("host_tool_schema")) else
+                "Only each tool call's arguments field is a JSON-encoded object. "
+            )
             suffix += ("\n\nCall native finish with its fields populated directly: text is the "
                        "answer or brief commentary, and tool_calls is the array of actual host requests "
                        "(or [] for a final answer). Do not JSON-encode the entire response object "
-                       "inside text. Only each tool call's arguments field is a JSON-encoded object. "
+                       "inside text. " + arguments_note +
                        "Do not send it with send_message: the desktop user is not an agy agent. "
                        "Native action requests are captured for the desktop; host results arrive "
                        "in the next turn. Never invent their results.\n")
@@ -2137,6 +2143,10 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None):
                     if usage: yield {"type": "usage", "usage": usage}
                 yield event
         finally: events.close()
+    except ToolCallError as exc:
+        lease.pending = None
+        yield {"type": "error", "code": "invalid_cli_tool_call",
+               "message": f"Invalid CLI host tool call: {exc}."}
     except Exception as exc:
         lease.pending = None
         yield {"type": "error", "message": _describe(exc, None, timeout)}

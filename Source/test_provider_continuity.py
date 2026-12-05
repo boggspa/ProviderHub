@@ -182,6 +182,88 @@ class AgyConversationTests(unittest.TestCase):
         self.assertIn('REAL HOST RESULT',prompt)
         self.assertNotIn('First exact request',prompt)
 
+    def test_structured_host_calls_resume_with_inline_object_arguments(self):
+        from cli_structured_reply import parse_stream, reply_schema
+        sessions=[]
+        class InlineToolSession(AgySession):
+            def events(inner,timeout=None):
+                for event in super().events(timeout=timeout):
+                    if inner.turns==1:
+                        event['result']['response']=json.dumps({'text':'Read file','tool_calls':[
+                            {'name':'exec_command','arguments':{'cmd':"grep -E 'a\\|b' f"}}]})
+                    yield event
+        def spawn(argv,**kwargs):
+            session=InlineToolSession(argv,**kwargs);sessions.append(session);return session
+        schema=reply_schema(grok_fixture._HOST_TOOLS,inline_arguments=True)
+        with patch.object(agy,'StdioSession',side_effect=spawn):
+            req={'model':'gemini-3.1-pro','conversation':'chat:inline','history':TASK,
+                 'messages':[{'role':'user','content':'First exact request'}],
+                 'tools':grok_fixture._HOST_TOOLS,'host_tool_schema':schema}
+            first=list(parse_stream(iter(agy.run_turn(req,pool=self.pool)),tools=grok_fixture._HOST_TOOLS))
+            call=next(e for e in first if e['type']=='tool_call')
+            self.assertEqual(call['input'],{'cmd':"grep -E 'a\\|b' f"})
+            history=TASK+[{'role':'assistant','content':[{'type':'text','text':'Read file'},
+                {'type':'tool_use','id':call['id'],'name':call['name'],'input':call['input']}]},
+                {'role':'user','content':[{'type':'tool_result','tool_use_id':call['id'],'content':'REAL HOST RESULT'}]}]
+            second=list(agy.run_turn({**req,'history':history},pool=self.pool))
+            self.assertEqual(second[-1]['stop_reason'],'end_turn')
+        self.assertEqual(len(sessions),1)
+        self.assertIn('REAL HOST RESULT',sessions[0].frames[1]['message']['content'])
+
+    def test_pooled_invalid_structured_json_preserves_code_and_triggers_protocol_retry(self):
+        from cli_structured_reply import reply_schema
+        sessions=[]
+        class BadThenGoodSession(AgySession):
+            def __init__(inner,argv,**kwargs):
+                super().__init__(argv,**kwargs);inner.prompt_text=''
+            def __enter__(inner): return inner
+            def __exit__(inner,*_): inner.close(); return False
+            def write(inner,text): inner.stdin.write(text)
+            def close_stdin(inner):
+                inner.prompt_text=inner.stdin.getvalue();inner.stdin.close()
+            def events(inner,timeout=None):
+                idx=len(sessions)
+                if inner.argv[inner.argv.index('--input-format')+1]!='stream-json':
+                    inner.turns+=1
+                    yield {'event':'result','result':{'conversation_id':'synthetic-agy','status':'SUCCESS',
+                        'response':json.dumps({'text':'Recovered','tool_calls':[
+                            {'name':'exec_command','arguments':{'cmd':'grep x'}}]})}}
+                    return
+                for event in super().events(timeout=timeout):
+                    if idx==1:
+                        # Simulates the double-encoded invalid \escape failure on a pooled turn.
+                        event['result']['response']=json.dumps({'text':'Running','tool_calls':[
+                            {'name':'exec_command','arguments':'{"cmd":"grep \\|x"}'}]})
+                    else:
+                        event['result']['response']=json.dumps({'text':'Recovered','tool_calls':[
+                            {'name':'exec_command','arguments':{'cmd':'grep x'}}]})
+                    yield event
+        def spawn(argv,**kwargs):
+            session=BadThenGoodSession(argv,**kwargs);sessions.append(session);return session
+        schema=reply_schema(grok_fixture._HOST_TOOLS,inline_arguments=True)
+        request={'model':'gemini-3.1-pro','conversation':'chat:retry','history':TASK,
+                 'messages':[{'role':'user','content':'First exact request'}],
+                 'tools':grok_fixture._HOST_TOOLS,'host_tool_schema':schema}
+        with patch.object(agy,'StdioSession',side_effect=spawn), \
+                patch.object(agy,'_CONVERSATIONS',self.pool):
+            # Direct adapter call preserves invalid_cli_tool_call and closes the unhealthy session.
+            direct=list(agy.run_turn(request,pool=self.pool))
+            self.assertEqual(direct[-1]['type'],'error')
+            self.assertEqual(direct[-1]['code'],'invalid_cli_tool_call')
+            self.assertFalse(any(lease.pending or lease.state=='idle' for lease in self.pool.leases))
+
+            # Through _tool_turn, the error triggers one fresh correction retry and succeeds.
+            sessions.clear()
+            events=[e for e in cli_routes._tool_turn(agy,request,timeout=10) if e['type']!='ping']
+        self.assertEqual(len(sessions),2)
+        self.assertEqual([e['type'] for e in events],['text_delta','tool_call','message_stop'])
+        self.assertEqual(events[1]['input'],{'cmd':'grep x'})
+        # Second attempt ran cold (conversation=None) so the correction note reached the model.
+        self.assertEqual(sessions[1].argv[sessions[1].argv.index('--input-format')+1],'text')
+        self.assertIn('structured reply contains invalid JSON',sessions[1].prompt_text)
+        self.pool.close()
+        self.assertTrue(sessions[0].closed)
+
     def test_cancelled_delivery_is_not_reusable_and_workspace_is_cleaned(self):
         events=agy.run_turn({'model':'gemini-3.1-pro','conversation':'cancel','history':TASK,
                             'messages':[{'role':'user','content':'First exact request'}],

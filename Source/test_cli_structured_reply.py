@@ -131,6 +131,54 @@ class StructuredReplyTests(unittest.TestCase):
         self.assertIn("do not perform that work again", correction)
         self.assertNotIn("reissue the intended call", correction)
 
+    def test_inline_object_arguments_are_validated_and_bounded(self):
+        schema = structured.reply_schema(TOOLS, inline_arguments=True)
+        self.assertTrue(structured.uses_inline_arguments(schema))
+        self.assertFalse(structured.uses_inline_arguments(structured.reply_schema(TOOLS)))
+        self.assertFalse(structured.uses_inline_arguments({"type": "object"}))
+        self.assertIn('"arguments": {...}', structured.render_manifest(TOOLS, inline_arguments=True))
+        self.assertIn("arguments object", structured.render_anchor(inline_arguments=True))
+
+        wire = json.dumps({"text": "Running grep.", "tool_calls": [
+            {"name": "read_file", "arguments": {"path": "VERIFICATION\\.md", "lines": [1, 2]}}]}) 
+        events = [e for e in self.parse([wire]) if e["type"] != "ping"]
+        self.assertEqual([e["type"] for e in events], ["text_delta", "tool_call", "message_stop"])
+        self.assertEqual(events[1]["input"], {"path": "VERIFICATION\\.md", "lines": [1, 2]})
+        self.assertEqual(events[-1]["stop_reason"], "tool_use")
+
+        for bad in (
+            json.dumps({"text": "x", "tool_calls": [{"name": "read_file", "arguments": [1]}]}),
+            json.dumps({"text": "x", "tool_calls": [{"name": "read_file", "arguments": 42}]}),
+            json.dumps({"text": "x", "tool_calls": [{"name": "read_file", "arguments": None}]}),
+            '{"text":"x","tool_calls":[{"name":"read_file","arguments":{"n":NaN}}]}',
+        ):
+            with self.subTest(bad=bad):
+                err = self.parse([bad])[-1]
+                self.assertEqual((err["type"], err.get("code")), ("error", "invalid_cli_tool_call"))
+
+        with patch.object(structured, "MAX_ENVELOPE_BYTES", 10):
+            err = self.parse([wire])[-1]
+            self.assertEqual((err["type"], err.get("code")), ("error", "invalid_cli_tool_call"))
+
+    def test_inline_schema_protocol_correction_includes_error_reason(self):
+        requests = []
+        def run(request, **kwargs):
+            requests.append(request)
+            if len(requests) == 1:
+                yield {"type": "text_delta", "text": json.dumps({"text": "", "tool_calls": []})}
+            else:
+                yield {"type": "text_delta", "text": json.dumps({"text": "Done", "tool_calls": [
+                    {"name": "read_file", "arguments": {"path": "sample.txt"}}]})}
+            yield {"type": "message_stop", "stop_reason": "end_turn"}
+        schema = structured.reply_schema(TOOLS, inline_arguments=True)
+        events = [e for e in cli_routes._tool_turn(SimpleNamespace(run_turn=run), {
+            "tools": TOOLS, "host_tool_schema": schema}, timeout=10) if e["type"] != "ping"]
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(events[-1]["stop_reason"], "tool_use")
+        correction = requests[-1]["messages"][-1]["content"]
+        self.assertIn("JSON objects matching each tool's input schema", correction)
+        self.assertIn("neither an answer nor a tool call", correction)
+
 
 class StructuredRouteTests(unittest.TestCase):
     def plan(self, provider, surface=None):
@@ -154,6 +202,15 @@ class StructuredRouteTests(unittest.TestCase):
             self.assertNotIn("host_tool_schema", plan["body"])
             self.assertNotIn(OPEN_SENTINEL, plan["body"]["system"] or "")
             self.assertEqual(plan["compatibility"]["cli_host_tools"], "use_tool")
+
+    def test_antigravity_plans_inline_object_arguments_while_muse_keeps_strings(self):
+        payload = {"messages": [{"role": "user", "content": "Read the file"}], "tools": TOOLS}
+        agy_plan = cli_routes.plan_turn("antigravity", "gemini-4-neon", payload, {}, wanted_output=512)
+        muse_plan = self.plan("muse")
+        self.assertTrue(structured.uses_inline_arguments(agy_plan["body"]["host_tool_schema"]))
+        self.assertFalse(structured.uses_inline_arguments(muse_plan["body"]["host_tool_schema"]))
+        self.assertIn('"arguments": {...}', agy_plan["body"]["system"])
+        self.assertIn("JSON-encoded input object", muse_plan["body"]["system"])
 
     def test_adapter_schema_flags_and_temporary_file_cleanup(self):
         for provider in ("muse", "grok"):

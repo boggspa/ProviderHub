@@ -505,10 +505,15 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
     # Muse/Grok retain their existing Responses handoff; their Messages
     # transport needs a schema to avoid native-tool name collisions.
     structured_tools = bool(tools) and structured_surface
+    # AntiGravity accepts inline object arguments in --json-schema, avoiding
+    # double-encoded JSON strings that break on shell escapes and long patches.
+    inline_structured_args = structured_tools and provider_id == "antigravity"
     # Native transports carry the tools themselves: codex registers them as
     # dynamic tools; an MCP or use_tool adapter writes its own tool text (and
     # falls back to this manifest itself when its native surface is missing).
-    manifest = (cli_structured_reply.render_manifest(tools, tool_choice) if structured_tools
+    manifest = (cli_structured_reply.render_manifest(tools, tool_choice,
+                                                     inline_arguments=inline_structured_args)
+                if structured_tools
                 else render_tool_manifest(tools, tool_choice)
                 if tools and not dynamic_tools and not native_surface else "")
     if manifest:
@@ -521,7 +526,8 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
         # its session inventory over the system text.
         for message in reversed(messages):
             if message["role"] == "user":
-                anchor = cli_structured_reply.render_anchor() if structured_tools else render_tool_anchor(tools)
+                anchor = (cli_structured_reply.render_anchor(inline_arguments=inline_structured_args)
+                          if structured_tools else render_tool_anchor(tools))
                 message["content"] = (message["content"] + "\n\n" + anchor) if message["content"] else anchor
                 break
     if dynamic_tools:
@@ -552,7 +558,8 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
         if surface == "chat" and request["stream"] and searches:
             request["chat_web_citations"] = True
     if structured_tools:
-        request["host_tool_schema"] = cli_structured_reply.reply_schema(tools, tool_choice)
+        request["host_tool_schema"] = cli_structured_reply.reply_schema(
+            tools, tool_choice, inline_arguments=inline_structured_args)
     if provider_id == "claude":
         # The lean host supplies its complete persona, tools and permission
         # policy. Desktop harnesses retain their existing append behaviour.
@@ -764,6 +771,7 @@ def _tool_turn(adapter, request, *, timeout):
                 if event.get("code") == "invalid_cli_tool_call" and corrections \
                         and time.monotonic() < deadline:
                     restart = "protocol"
+                    redirect_detail = event.get("message", "")
                     break
                 if event.get("code") == "vibe_runaway_output" and corrections \
                         and time.monotonic() < deadline:
@@ -823,13 +831,17 @@ def _tool_turn(adapter, request, *, timeout):
         # transcript really happened, so this must not read as "do that last
         # call again": a model told to "reissue the intended call" re-ran a
         # completed edit, which then failed on a file it had already changed.
-        convention = ("as the structured response, with text and tool_calls whose arguments are "
-                      "JSON-encoded objects. " if request.get("host_tool_schema") else
+        convention = (("as the structured response, with text and tool_calls whose arguments are "
+                       "JSON objects matching each tool's input schema. "
+                       if cli_structured_reply.uses_inline_arguments(request.get("host_tool_schema")) else
+                       "as the structured response, with text and tool_calls whose arguments are "
+                       "JSON-encoded objects. ") if request.get("host_tool_schema") else
                       "using a complete JSON object between the exact tool-call delimiters from the "
                       "tool instructions. ")
         if restart == "protocol":
             corrections -= 1
-            note = ("Your previous response was rejected for its formatting alone, and nothing in it "
+            reason = f" ({redirect_detail[:300]})" if redirect_detail else ""
+            note = (f"Your previous response was rejected for its formatting alone{reason}, and nothing in it "
                     "was executed. Every host tool result already in this conversation is real and "
                     "complete: do not perform that work again or restate its outcome as new. Continue "
                     "from those results and issue only the call that comes next - or the final answer "
@@ -861,7 +873,7 @@ def _tool_turn(adapter, request, *, timeout):
             note += (" The text you wrote before that point has already been shown to the user; "
                      "do not repeat it.")
         current = {**current, "messages": [*current.get("messages", []), {"role": "user", "content": note}]}
-        if getattr(adapter, "PROVIDER_ID", None) == "devin-cli":
+        if getattr(adapter, "PROVIDER_ID", None) in {"devin-cli", "antigravity"}:
             # The correction exists only in this render, so deliver it in a fresh prompt.
             current["conversation"] = None
 

@@ -100,6 +100,7 @@ class AgyDesktopProtocolTests(unittest.TestCase):
                         prompt = session.stdin.getvalue()
                         self.assertLessEqual(len(prompt.encode()), MAX_PROMPT_BYTES)
                         self.assertIn("fields populated directly", prompt)
+                        self.assertIn("directly as a JSON object", prompt)
                         needles = ("Read first.txt then second.txt", '"tool_use_id": "call1"', "Result one: ALPHA",
                                    "Steer: keep both actual results", '"tool_use_id": "call2"', "Result two: BETA",
                                    "Latest steer: answer in two words")
