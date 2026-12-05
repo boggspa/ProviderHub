@@ -70,6 +70,13 @@ final class ChatTasksModel: ObservableObject {
     // MARK: Events
 
     func consume(_ event: [String: Any]) {
+        // The board's menus (Assign to, Give to) and pickers live in views this
+        // model's snapshot redraws; an update that lands while one is open waits
+        // for it to close, in the order it arrived.
+        ChatInvalidationGate.shared.run(.state) { [weak self] in self?.apply(event) }
+    }
+
+    private func apply(_ event: [String: Any]) {
         switch event["event"] as? String {
         case "tasks_board":
             snapshot = Self.board(event)

@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import PDFKit
 
-struct ChatSummary: Decodable, Identifiable {
+struct ChatSummary: Decodable, Identifiable, Equatable {
     var id: String
     var title: String
     var updated: String
@@ -226,6 +226,134 @@ private struct ChatSessionState {
     }
 }
 
+/// Keeps a menu or popover the user is working from being rebuilt by activity
+/// behind it. SwiftUI rebuilds a view when its model publishes, and a menu or
+/// popover hosted by a rebuilt view is closed and its choice lost. A running
+/// turn publishes constantly, so the model hands its publications to this gate:
+///
+/// - while any menu is tracking (a Menu, a context menu, a picker), every
+///   publication waits;
+/// - while a popover is on screen, only the activity behind it waits
+///   (streamed transcript text and task churn), so a picker's own answer
+///   (a Team change, a refusal) still lands in the picker.
+///
+/// Nothing is dropped: the data is already in the model, only the "it
+/// changed" signal is held, and one signal per model goes out a moment after
+/// the menu or popover closes, so the view then draws everything at once.
+@MainActor
+final class ChatInvalidationGate {
+    static let shared = ChatInvalidationGate()
+
+    /// How much of the activity a held signal stands for. A weaker signal
+    /// is held by more things; `state` is held only by menus.
+    enum Kind: Int, Comparable {
+        /// A streamed delta to a transcript row that already exists.
+        case stream
+        /// A task or sidebar snapshot changes underneath the open control.
+        case background
+        /// Anything a menu or popover may itself be waiting on.
+        case state
+        static func < (lhs: Kind, rhs: Kind) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
+    /// A menu stuck without its end notification must not freeze the window.
+    static let menuLimit: TimeInterval = 120
+    /// Between asking a popover to show and `isShown` turning true.
+    private static let popoverGrace: TimeInterval = 0.4
+    private static let poll: TimeInterval = 0.15
+
+    private struct Held { var kind: Kind; var send: () -> Void }
+    private var held: [ObjectIdentifier: Held] = [:]
+    private var queue: [(kind: Kind, run: () -> Void)] = []
+    private let menus = NSHashTable<NSMenu>.weakObjects()
+    private var menuBegan = Date.distantPast
+    private let popovers = NSHashTable<NSPopover>.weakObjects()
+    private var popoverRequested = Date.distantPast
+    private var polling = false
+
+    private init() {
+        let center = NotificationCenter.default
+        func observe(_ name: Notification.Name, _ body: @escaping @MainActor (ChatInvalidationGate, Notification) -> Void) {
+            center.addObserver(forName: name, object: nil, queue: .main) { note in
+                MainActor.assumeIsolated { body(ChatInvalidationGate.shared, note) }
+            }
+        }
+        observe(NSMenu.didBeginTrackingNotification) { gate, note in
+            if let menu = note.object as? NSMenu { gate.menus.add(menu); gate.menuBegan = Date() }
+        }
+        observe(NSMenu.didEndTrackingNotification) { gate, note in
+            if let menu = note.object as? NSMenu { gate.menus.remove(menu) }
+            gate.flushSoon()
+        }
+        observe(NSPopover.willShowNotification) { gate, note in
+            if let popover = note.object as? NSPopover { gate.popovers.add(popover); gate.popoverRequested = Date() }
+        }
+        observe(NSPopover.didCloseNotification) { gate, note in
+            if let popover = note.object as? NSPopover { gate.popovers.remove(popover) }
+            gate.flushSoon()
+        }
+    }
+
+    var menuTracking: Bool {
+        !menus.allObjects.isEmpty && Date().timeIntervalSince(menuBegan) < Self.menuLimit
+    }
+    var popoverOpen: Bool {
+        popovers.allObjects.contains { $0.isShown }
+            || (!popovers.allObjects.isEmpty && Date().timeIntervalSince(popoverRequested) < Self.popoverGrace)
+    }
+    func holds(_ kind: Kind) -> Bool { menuTracking || (kind != .state && popoverOpen) }
+    /// Signals and work still waiting.
+    var waiting: Int { held.count + queue.count }
+
+    /// Tell `model`'s views it changed, now or once nothing holds `kind`.
+    func publish(_ model: ChatModel, kind: Kind) {
+        let id = ObjectIdentifier(model)
+        if !holds(kind) {
+            // Sending now redraws everything a held signal stood for.
+            held[id] = nil
+            model.objectWillChange.send()
+            return
+        }
+        held[id] = Held(kind: max(kind, held[id]?.kind ?? kind)) { [weak model] in model?.objectWillChange.send() }
+        flushSoon(after: Self.poll)
+    }
+
+    /// Run `work` now, or, while `kind` is held, after everything already
+    /// waiting. For events whose handler publishes through property wrappers,
+    /// which cannot be held one signal at a time.
+    func run(_ kind: Kind, _ work: @escaping () -> Void) {
+        if queue.isEmpty && !holds(kind) { work(); return }
+        queue.append((kind, work))
+        flushSoon(after: Self.poll)
+    }
+
+    /// Release whatever nothing holds any more.
+    func flush() {
+        for (id, entry) in held where !holds(entry.kind) {
+            held[id] = nil
+            entry.send()
+        }
+        while let first = queue.first, !holds(first.kind) {
+            queue.removeFirst()
+            first.run()
+        }
+        if waiting > 0 { flushSoon(after: Self.poll) }
+    }
+
+    /// A delay of 0.1s lets a chosen item's action finish before held signals go out.
+    private func flushSoon(after delay: TimeInterval = 0.1) {
+        guard !polling else { return }
+        polling = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.polling = false
+                self.flush()
+            }
+        }
+    }
+}
+
 @MainActor
 private final class ChatSessionStorage {
     var sessions: [String: ChatSessionState] = [:]
@@ -288,7 +416,18 @@ struct ChatAttention: Equatable {
 @MainActor
 final class ChatModel: ObservableObject {
     let transcriptDisclosures = ChatTranscriptDisclosures()
-    @Published var chats: [ChatSummary] = []
+    private var chatSummaries: [ChatSummary] = []
+    /// Thread summaries can change when a streamed turn completes. Hold their
+    /// view invalidation while a menu or popover is being used, just like task
+    /// list churn, so the sidebar's Split View menu stays attached.
+    var chats: [ChatSummary] {
+        get { chatSummaries }
+        set {
+            guard chatSummaries != newValue else { return }
+            chatSummaries = newValue
+            ChatInvalidationGate.shared.publish(self, kind: .background)
+        }
+    }
     @Published var selectedID: String? {
         didSet {
             for pane in paneModels.values { pane.objectWillChange.send() }
@@ -374,8 +513,22 @@ final class ChatModel: ObservableObject {
         if key == \ChatSessionState.entries { state.transcriptVersion &+= 1 }
         let rowChanged = previous.busy != state.busy || previous.active != state.active || previous.approval?.id != state.approval?.id
         let owner = paneOwner ?? self
+        // Most transcript snapshots repeat their status, usage, busy and
+        // approval fields alongside the changed transcript. Treat those as
+        // part of the stream while they leave the visible row state alone;
+        // otherwise a snapshot can redraw the window after the text delta was
+        // correctly kept local to its pane.
+        let kind: ChatInvalidationGate.Kind
+        if rowChanged { kind = .state }
+        else if key == \ChatSessionState.entries { kind = previous.entries.count == state.entries.count ? .stream : .state }
+        else if key == \ChatSessionState.turnStartedAt || key == \ChatSessionState.tokenUsage
+                    || key == \ChatSessionState.contextLimit || key == \ChatSessionState.status
+                    || key == \ChatSessionState.interrupting || key == \ChatSessionState.busy
+                    || key == \ChatSessionState.approval { kind = .stream }
+        else if key == \ChatSessionState.teamTasks { kind = .background }
+        else { kind = .state }
         // The sidebar can show a schedule for any chat, including one with no pane.
-        owner.invalidateSession(stateChatID, rowChanged: (background && rowChanged) || key == \ChatSessionState.schedule)
+        owner.invalidateSession(stateChatID, rowChanged: (background && rowChanged) || key == \ChatSessionState.schedule, kind: kind)
         if let id = stateChatID {
             sessions[id] = state
         } else { unselected = state }
@@ -591,9 +744,16 @@ final class ChatModel: ObservableObject {
         return chat == owner.selectedID || owner.observedChats.contains(chat)
     }
 
-    private func invalidateSession(_ chat: String?, rowChanged: Bool) {
-        if chat == selectedID || rowChanged { objectWillChange.send() }
-        if let chat { paneModels[chat]?.objectWillChange.send() }
+    /// A turn's streamed text changes a row the transcript pane already draws
+    /// from its own model; nothing at the window level (sidebar, pane headers,
+    /// inspector) reads it. Telling the window anyway rebuilt every menu and
+    /// popover it hosts, many times a second, for as long as a turn ran.
+    private func invalidateSession(_ chat: String?, rowChanged: Bool, kind: ChatInvalidationGate.Kind = .state) {
+        let gate = ChatInvalidationGate.shared
+        let pane = chat.flatMap { paneModels[$0] }
+        let windowReads = kind != .stream || pane == nil || chats.isEmpty
+        if rowChanged || (chat == selectedID && windowReads) { gate.publish(self, kind: rowChanged ? .state : kind) }
+        if let pane { gate.publish(pane, kind: kind) }
     }
 
     private func synchronizePaneMetadata() {
@@ -1338,7 +1498,8 @@ final class ChatModel: ObservableObject {
                 projectRequests.removeValue(forKey: request)?(event["project"] as? String, event["notice"] as? String)
             case "chats":
                 let previous = Dictionary(uniqueKeysWithValues: chats.map { ($0.id, $0.workspace) })
-                chats = (try? payload([ChatSummary].self, "chats")) ?? []
+                let listed = (try? payload([ChatSummary].self, "chats")) ?? []
+                if listed != chats { chats = listed }
                 for chat in chats where previous[chat.id] != nil && previous[chat.id] != chat.workspace {
                     withChat(chat.id) {
                         gitStatus = nil; gitChanges = nil; gitChangesLoading = false; gitOverview = ChatGitOverviewState(); branches = nil; branchesLoading = false

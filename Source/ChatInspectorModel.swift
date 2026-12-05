@@ -222,7 +222,7 @@ struct ChatProcess: Decodable, Identifiable, Equatable {
     }
 }
 
-struct ChatTeamMember: Decodable, Identifiable {
+struct ChatTeamMember: Decodable, Identifiable, Equatable {
     var id: String; var name: String; var label: String; var choice: String; var route: String
     var account: String; var effort: String; var speed: String?; var responsibility: String; var status: String
     var nextStep: String; var contributions: Int; var contributionID: String?; var usage: Int?; var context: Int?
@@ -268,7 +268,7 @@ extension ChatTeamMember {
     }
 }
 /// The target of a Team edit still waiting for its member's boundary.
-struct ChatTeamPendingChange: Decodable {
+struct ChatTeamPendingChange: Decodable, Equatable {
     var remove = false
     var name: String?; var label: String?; var choice: String?; var effort: String?; var speed: String?; var responsibility: String?
     private enum CodingKeys: String, CodingKey { case remove, name, label, choice, effort, speed, responsibility }
@@ -283,7 +283,7 @@ struct ChatTeamPendingChange: Decodable {
         responsibility = try? row.decodeIfPresent(String.self, forKey: .responsibility)
     }
 }
-struct ChatTeamExecution: Decodable {
+struct ChatTeamExecution: Decodable, Equatable {
     /// The runtime's MAX_PROCESSES (chat_execution.py).
     static let maxProcesses = 16
     var mode: String = "task"
@@ -301,10 +301,10 @@ struct ChatTeamExecution: Decodable {
          "minutes": minutes.map { $0 as Any } ?? NSNull(), "tokens": tokens.map { $0 as Any } ?? NSNull()]
     }
 }
-struct ChatTeamRunUsage: Decodable {
+struct ChatTeamRunUsage: Decodable, Equatable {
     var started: Double?; var ended: Double?; var tokens: Int?; var requests: Int?; var usageComplete: Bool?
 }
-struct ChatTeamSnapshot: Decodable {
+struct ChatTeamSnapshot: Decodable, Equatable {
     /// The runtime's MAX_MEMBERS (chat_team.py), including the chat's own model.
     static let maxMembers = 12
     var enabled: Bool; var status: String; var activeMemberID: String?; var members: [ChatTeamMember]
@@ -600,10 +600,11 @@ struct ChatTeamSnapshot: Decodable {
                           snapshot.members.allSatisfy({ !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
                         rejectTeamUpdate("missing or duplicate member IDs"); return
                     }
-                    team = snapshot
+                    // A poll that found nothing new must not redraw the Team's cards.
+                    if snapshot != team { team = snapshot }
                 } catch { rejectTeamUpdate(String(describing: error)); return }
-            } else { team = nil }
-            teamNotice = notice
+            } else if team != nil { team = nil }
+            if teamNotice != notice { teamNotice = notice }
         case "git_changes":
             if let workspace = event["workspace"] as? String, workspace != selected?.workspace { return }
             guard event["request"] as? String == changesRequest else { return }
@@ -676,8 +677,11 @@ struct ChatTeamSnapshot: Decodable {
             if snapshot != todos { todos = snapshot }
             todosNotice = event["notice"] as? String ?? ""
         case "team_tasks":
-            teamTasks = decoded(event["tasks"], as: [ChatTeamTask].self) ?? []
-            teamTasksNotice = event["notice"] as? String ?? ""
+            // An unchanged poll must not redraw the chips and close what is open on them.
+            let tasks = decoded(event["tasks"], as: [ChatTeamTask].self) ?? []
+            if tasks != teamTasks { teamTasks = tasks }
+            let tasksNotice = event["notice"] as? String ?? ""
+            if tasksNotice != teamTasksNotice { teamTasksNotice = tasksNotice }
         default: break
         }
     }
