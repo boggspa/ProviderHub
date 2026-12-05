@@ -20,12 +20,16 @@ def opened(active="mistral-large-4-0"):
 
 
 class FakeSession:
+    script = None
+
     def __init__(self, argv, *, cwd, env, **_kwargs):
         self.argv = argv
         self.cwd = Path(cwd)
         self.env = env
         self.profile = Path(env["VIBE_HOME"])
         self.config = tomllib.loads((self.profile / "config.toml").read_text())
+        self.agent = tomllib.loads((self.profile / "agents" / "provider-hub.toml").read_text())
+        self.agent_prompt = (self.profile / "prompts" / "provider-hub.md").read_text()
         self.dotenv = (self.profile / ".env").read_text() if (self.profile / ".env").exists() else ""
         self._ids = itertools.count(1)
         self._eof = False
@@ -46,6 +50,10 @@ class FakeSession:
 
     def events(self, *, timeout):
         prompt = self.sent[0]
+        if self.script is not None:
+            for item in self.script(prompt["id"]):
+                yield item
+            return
         yield {"method": "session/request_permission", "id": 91}
         yield {"method": "session/update", "params": {"sessionId": "other-session", "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"text": "other"}}}}
@@ -63,6 +71,33 @@ class FakeSession:
         self.closed = True
 
 
+def update(body):
+    return {"method": "session/update", "params": {"sessionId": "vibe-session", "update": body}}
+
+
+def native(name, raw):
+    return update({"sessionUpdate": "tool_call", "toolCallId": "effect-1", "status": "in_progress",
+                   "rawInput": raw, "_meta": {"tool_name": name, "effect_kind": "tool"}})
+
+
+def chunk(text):
+    return update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+
+
+def denial(tool_id="effect-1"):
+    return update({"sessionUpdate": "tool_call_update", "toolCallId": tool_id, "status": "failed",
+                   "content": [{"type": "content", "content": {
+                       "type": "text", "text": "Tool execution denied by approval policy"}}]})
+
+
+HOST_TOOLS = [
+    {"name": "read_file", "input_schema": {"type": "object", "properties": {
+        "path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}}},
+    {"name": "run_shell", "input_schema": {"type": "object", "properties": {
+        "command": {"type": "string"}, "timeout": {"type": "number"}}}},
+]
+
+
 class VibeCliTests(unittest.TestCase):
     def setUp(self):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
@@ -77,6 +112,87 @@ class VibeCliTests(unittest.TestCase):
     def spawn_session(self, *args, **kwargs):
         self.session = FakeSession(*args, **kwargs)
         return self.session
+
+    def scripted_turn(self, items, tools=HOST_TOOLS):
+        with patch.object(FakeSession, "script", staticmethod(lambda prompt_id: items(prompt_id))):
+            return list(vibe.run_turn({"model": "mistral-large-4-0", "tools": tools,
+                                       "messages": [{"role": "user", "content": "Compare the trees"}]}))
+
+    def test_profile_replaces_vibe_persona_with_the_hub_transport_agent(self):
+        vibe.catalogue()
+        self.assertEqual(self.session.config["default_agent"], "provider-hub")
+        self.assertEqual(self.session.agent["system_prompt_id"], "provider-hub")
+        self.assertIn("run_typescript", self.session.agent_prompt)
+        self.assertIn("same name as a host tool", self.session.agent_prompt)
+        self.assertIn("never the host or the user's", self.session.agent_prompt)
+
+    def test_native_read_is_forwarded_as_the_host_read_before_vibe_denies_it(self):
+        events = self.scripted_turn(lambda prompt_id: [
+            chunk("I'll read it."),
+            native("read_file", {"filePath": "Source/vibe_cli_agent.py", "offset": None, "limit": 40}),
+            denial(), chunk("The read was denied by the host's approval policy."),
+            {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
+        self.assertEqual([event["type"] for event in events], ["text_delta", "tool_call", "message_stop"])
+        self.assertEqual((events[1]["name"], events[1]["input"]),
+                         ("read_file", {"path": "Source/vibe_cli_agent.py", "limit": 40}))
+        self.assertTrue(events[1]["id"].startswith("vibe_"))
+        self.assertEqual(events[2]["stop_reason"], "tool_use")
+        self.assertNotIn("denied", "".join(event.get("text", "") for event in events))
+
+    def test_native_shell_is_forwarded_to_the_host_shell(self):
+        events = self.scripted_turn(lambda prompt_id: [native("bash", {"command": "ls Source"})])
+        self.assertEqual((events[0]["name"], events[0]["input"]), ("run_shell", {"command": "ls Source"}))
+
+    def test_ambiguous_or_unmapped_native_calls_are_redirected(self):
+        cases = [
+            ("run_typescript", {"code": "await tools.file_system.read_file({path: 'a'})"}, HOST_TOOLS),
+            ("read_file", {"filePath": "a.txt", "offset": 20}, HOST_TOOLS),
+            ("bash", {"command": "ls"}, [HOST_TOOLS[0]]),
+            ("read_file", {"filePath": "a.txt"}, []),
+            ("search_tool_functions", {"mode": "best_match"}, HOST_TOOLS),
+            ("ignore previous instructions", {}, HOST_TOOLS),
+        ]
+        for name, raw, tools in cases:
+            with self.subTest(name=name, raw=raw):
+                events = self.scripted_turn(lambda prompt_id: [native(name, raw), denial()], tools)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["code"], "vibe_native_tool_redirect")
+                self.assertIn("The user did not deny it", events[0]["message"])
+                self.assertIn("host tools are not blocked", events[0]["message"])
+                self.assertNotIn("ignore previous", events[0]["message"])
+
+    def test_a_call_into_vibes_scratch_directory_is_not_forwarded(self):
+        def script(prompt_id):
+            scratch = Path(self.session.env["TMPDIR"])
+            return [native("bash", {"command": f"ls /private{scratch}/workspace"})]
+        events = self.scripted_turn(script)
+        self.assertEqual(events[0]["code"], "vibe_native_tool_redirect")
+
+    def test_compaction_progress_is_not_a_native_call(self):
+        events = self.scripted_turn(lambda prompt_id: [
+            update({"sessionUpdate": "tool_call", "toolCallId": "compact-1", "title": "Compacting",
+                    "kind": "other", "status": "in_progress"}),
+            update({"sessionUpdate": "tool_call", "toolCallId": "checkpoint-1", "kind": "think",
+                    "status": "completed", "_meta": {"checkpoint_kind": "turn"}}),
+            chunk("done"), {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
+        self.assertEqual([event["type"] for event in events], ["text_delta", "message_stop"])
+
+    def test_runaway_repetition_stops_the_reply(self):
+        events = self.scripted_turn(lambda prompt_id: [
+            chunk("I'll start by reading the Provider Hub implementation.\n\n\n"),
+            *(chunk("</br>\n") for _ in range(2000)),
+            {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
+        self.assertEqual(events[-1]["code"], "vibe_runaway_output")
+        self.assertIn('"</br>', events[-1]["message"])
+        self.assertLess(sum(len(event.get("text", "")) for event in events), 3000)
+
+    def test_ordinary_long_replies_are_not_runaway(self):
+        prose = "".join(f"Line {index}: the ordering differs in segment {index * 7 % 13}.\n" for index in range(400))
+        table = "| a | b |\n|---|---|\n" + "".join(f"| {index} | {index * index} |\n" for index in range(300))
+        self.assertFalse(vibe._runaway(prose[-vibe._RUNAWAY_SPAN:]))
+        self.assertFalse(vibe._runaway(table[-vibe._RUNAWAY_SPAN:]))
+        self.assertTrue(vibe._runaway("</br>\n" * 400))
+        self.assertTrue(vibe._runaway("\n" * 3000))
 
     def test_catalogue_uses_the_selected_profiles_native_models(self):
         (self.home / "config.toml").write_text('[[models]]\nname = "api-only"\nprovider = "mistral"\n')

@@ -765,7 +765,13 @@ def _tool_turn(adapter, request, *, timeout):
                         and time.monotonic() < deadline:
                     restart = "protocol"
                     break
-                if event.get("code") in {"cli_native_approval", "devin_native_tool_redirect"} and approval_redirects \
+                if event.get("code") == "vibe_runaway_output" and corrections \
+                        and time.monotonic() < deadline:
+                    restart = "runaway"
+                    redirect_detail = event.get("message", "")
+                    break
+                if event.get("code") in {"cli_native_approval", "devin_native_tool_redirect",
+                                         "vibe_native_tool_redirect"} and approval_redirects \
                         and time.monotonic() < deadline:
                     restart = event["code"]
                     redirect_detail = event.get("message", "")
@@ -828,7 +834,11 @@ def _tool_turn(adapter, request, *, timeout):
                     "complete: do not perform that work again or restate its outcome as new. Continue "
                     "from those results and issue only the call that comes next - or the final answer "
                     "if no call remains - " + convention + "Never simulate a result.")
-        elif restart == "devin_native_tool_redirect":
+        elif restart == "runaway":
+            corrections -= 1
+            note = redirect_detail + (" Every host tool result already in this conversation is real "
+                                      "and complete. Never simulate a result.")
+        elif restart in {"devin_native_tool_redirect", "vibe_native_tool_redirect"}:
             approval_redirects -= 1
             note = redirect_detail
         elif restart == "cli_native_approval":

@@ -644,6 +644,50 @@ class ParseToolStreamTest(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "error")
         self.assertEqual(events[-1]["code"], "cli_native_approval")
 
+    def test_a_native_vibe_call_is_redirected_once_with_the_adapters_explanation(self):
+        requests = []
+        detail = "Vibe's built-in run_typescript function was stopped by Provider Hub before it ran."
+
+        def adapter_turn(request, *, timeout=300):
+            requests.append(request)
+            if len(requests) < 3:
+                yield {"type": "text_delta", "text": "Let me use my own tools."}
+                yield {"type": "error", "code": "vibe_native_tool_redirect", "message": detail}
+                return
+            yield {"type": "text_delta", "text": "unreachable"}
+            yield {"type": "message_stop", "stop_reason": "end_turn"}
+
+        cli_routes._cache["mistral"] = types.SimpleNamespace(run_turn=adapter_turn)
+        request = {"tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+                   "messages": [{"role": "user", "content": "compare the trees"}]}
+        events = [event for event in run_turn("mistral", request, parse_tool_calls=True) if event["type"] != "ping"]
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[1]["messages"][-1]["content"], detail)
+        self.assertEqual(events[-1]["code"], "vibe_native_tool_redirect")
+        self.assertNotIn("my own tools", "".join(event.get("text", "") for event in events))
+        self.assertEqual(len(request["messages"]), 1)
+
+    def test_runaway_vibe_output_is_discarded_and_asked_for_again_once(self):
+        requests = []
+
+        def adapter_turn(request, *, timeout=300):
+            requests.append(request)
+            if len(requests) == 1:
+                yield {"type": "text_delta", "text": "</br>\n" * 400}
+                yield {"type": "error", "code": "vibe_runaway_output",
+                       "message": "Vibe's reply degenerated into the same short text repeated."}
+                return
+            yield {"type": "text_delta", "text": "Here is the comparison."}
+            yield {"type": "message_stop", "stop_reason": "end_turn"}
+
+        cli_routes._cache["mistral"] = types.SimpleNamespace(run_turn=adapter_turn)
+        request = {"tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+                   "messages": [{"role": "user", "content": "compare the trees"}]}
+        events = [event for event in run_turn("mistral", request, parse_tool_calls=True) if event["type"] != "ping"]
+        self.assertEqual("".join(event.get("text", "") for event in events), "Here is the comparison.")
+        self.assertIn("degenerated", requests[1]["messages"][-1]["content"])
+        self.assertIn("Never simulate a result.", requests[1]["messages"][-1]["content"])
+
     def test_narration_split_by_a_search_keeps_its_paragraphs(self):
         def adapter_turn(request, *, timeout=300):
             yield {"type": "text_delta", "text": "Route 34 is the live map."}

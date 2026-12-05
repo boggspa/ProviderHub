@@ -10,6 +10,7 @@ import stat
 import tempfile
 import time
 import tomllib
+import uuid
 
 from cli_lifecycle import cleanup_after_exit
 from cli_images import prompt_content
@@ -38,6 +39,37 @@ _EXTRA_MODELS = {
     "zai-glm-5-3-flash": "GLM 5.3 Flash",
     "deepseek-v4-1-flash-1017": "DeepSeek V4.1 Flash 1017",
 }
+# Vibe 3.x always gives the model its own native functions (run_typescript,
+# search_tool_functions, read_file, write_file, edit, bash, skill), even with
+# every tool disabled: the disable only makes each call fail with "Tool
+# execution denied by approval policy". read_file shares a host tool's name, so
+# models called it, read the denial as the host's approval policy and told the
+# user they had no file access (DeepSeek V4.1 Flash and Mistral Large 4 in a
+# Team chat on 5 Dec 2026). This agent replaces Vibe's coding-agent persona so
+# the model knows those functions are off before it reaches for one.
+_AGENT = "provider-hub"
+_AGENT_PROMPT = (
+    "You are a language model answering through Provider Hub, an external host "
+    "application. This Vibe runtime is only the model transport.\n\n"
+    "Every native function this runtime offers you - run_typescript, "
+    "search_tool_functions, read_file, write_file, edit, bash, skill and every "
+    "tools.* namespace - is switched off and fails without running. Never call "
+    "them, even when one has the same name as a host tool. Their failures, and "
+    "anything this runtime says about approvals, sandboxes or its working "
+    "directory, describe only this nested process, never the host or the user's "
+    "choices.\n\n"
+    "The host's own tools, instructions and tool-call protocol arrive in the user "
+    "message. Request host tools only through that protocol, written as plain "
+    "text in your reply, and wait for their real results."
+)
+_NATIVE_TOOLS_OFF = ("run_typescript, search_tool_functions, read_file, write_file, "
+                     "edit, bash and skill")
+_NATIVE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+# A reply whose last _RUNAWAY_SPAN characters repeat one unit of at most
+# _RUNAWAY_PERIOD characters has degenerated: DeepSeek V4.1 Flash wrote
+# "</br>\n" 5,431 times in one Team contribution (5 Dec 2026).
+_RUNAWAY_SPAN = 2048
+_RUNAWAY_PERIOD = 32
 
 
 class VibeError(RuntimeError):
@@ -119,11 +151,18 @@ def _session(config_dir, timeout, spawner=None, *, max_tokens=None):
         workspace.mkdir(mode=0o700)
         # Keep user-defined models, tools and hooks out of the isolated profile.
         _copy_dotenv_key(home, profile, key)
-        (profile / "config.toml").write_text("".join(
+        # Top-level keys precede the [[models]] tables, which would claim them.
+        (profile / "config.toml").write_text(f"default_agent = {json.dumps(_AGENT)}\n\n" + "".join(
             f'[[models]]\nname = {json.dumps(model)}\nalias = {json.dumps(model)}\n'
             f'provider = "mistral"\ndisplay_name = {json.dumps(label)}\n\n'
             for model, label in _EXTRA_MODELS.items()
         ), encoding="utf-8")
+        (profile / "agents").mkdir(mode=0o700)
+        (profile / "prompts").mkdir(mode=0o700)
+        (profile / "agents" / f"{_AGENT}.toml").write_text(
+            f'display_name = "Provider Hub"\ndescription = "Model transport for Provider Hub"\n'
+            f"system_prompt_id = {json.dumps(_AGENT)}\n", encoding="utf-8")
+        (profile / "prompts" / f"{_AGENT}.md").write_text(_AGENT_PROMPT + "\n", encoding="utf-8")
         env = minimal_env()
         env = {name: value for name, value in env.items() if not name.startswith("XDG_")}
         env.update({
@@ -144,7 +183,7 @@ def _session(config_dir, timeout, spawner=None, *, max_tokens=None):
         opened = _result(session.request("session/new", {"cwd": str(workspace), "mcpServers": []}))
         if not isinstance(opened.get("sessionId"), str) or not opened["sessionId"]:
             raise VibeError("Vibe did not return a session ID.")
-        yield session, opened
+        yield session, opened, root
     finally:
         if session is None:
             scratch.cleanup()
@@ -196,7 +235,7 @@ def _rows(result):
 
 def catalogue(*, timeout=20, config_dir=None, spawner=None):
     try:
-        with _session(config_dir, min(timeout, 20), spawner) as (_, opened):
+        with _session(config_dir, min(timeout, 20), spawner) as (_, opened, _root):
             rows = list(_rows(opened))
     except (CliSessionError, OSError, UnicodeError, VibeError) as exc:
         return [], [str(exc) if isinstance(exc, VibeError) else "Could not open the installed Vibe ACP runtime."]
@@ -220,10 +259,82 @@ def _answer_inbound(session, item):
     session.send(json.dumps(response))
 
 
-def _prompt(session, session_id, content, deadline):
+def _host_tool(tools, name, *required):
+    """The host tool called ``name`` when its schema takes every ``required`` argument."""
+    for tool in tools or ():
+        if isinstance(tool, dict) and tool.get("name") == name:
+            properties = (tool.get("input_schema") or {}).get("properties") or {}
+            return tool if all(argument in properties for argument in required) else None
+    return None
+
+
+def _forward_native(name, raw, tools, scratch):
+    """A native Vibe read or shell call as the matching host call, or None.
+
+    Only unambiguous calls cross: Vibe's read offset counts from 0 and the
+    host's from 1, so an offset stays native, and anything naming Vibe's own
+    scratch directory meant that directory, not the host workspace.
+    """
+    if not isinstance(raw, dict):
+        return None
+    if name == "read_file" and _host_tool(tools, "read_file", "path"):
+        path = raw.get("filePath", raw.get("path"))
+        if set(raw) - {"filePath", "path", "offset", "limit"} or raw.get("offset") not in (None, 0) \
+                or not isinstance(path, str) or not path.strip() or "\x00" in path or scratch in path:
+            return None
+        arguments = {"path": path}
+        limit = raw.get("limit")
+        if type(limit) is int and 1 <= limit <= 2000 and _host_tool(tools, "read_file", "limit"):
+            arguments["limit"] = limit
+        return "read_file", arguments
+    if name == "bash" and _host_tool(tools, "run_shell", "command"):
+        command = raw.get("command")
+        if set(raw) - {"command", "timeout", "timeout_seconds"} or not isinstance(command, str) \
+                or not command.strip() or "\x00" in command or scratch in command:
+            return None
+        return "run_shell", {"command": command}
+    return None
+
+
+def _native_call(update, tools, scratch):
+    """Hub events for a native Vibe function call: a forwarded host call or a redirect."""
+    name = (update.get("_meta") or {}).get("tool_name")
+    name = name if isinstance(name, str) and _NATIVE_NAME.fullmatch(name) else "tool"
+    forwarded = _forward_native(name, update.get("rawInput"), tools, scratch)
+    if forwarded:
+        host, arguments = forwarded
+        return [{"type": "tool_call", "id": f"vibe_{uuid.uuid4().hex[:24]}", "name": host, "input": arguments},
+                {"type": "message_stop", "stop_reason": "tool_use"}]
+    return [{"type": "error", "code": "vibe_native_tool_redirect", "message": (
+        f"Vibe's built-in {name} function was stopped by Provider Hub before it ran. The user did not "
+        f"deny it and host tools are not blocked. Vibe's own functions ({_NATIVE_TOOLS_OFF}) are switched "
+        "off in this route, even where a name matches a host tool. Request host tools only with the "
+        "tool-call envelope from the tool instructions, written as plain text in your reply. Continue "
+        "from the existing host results and never repeat completed work.")}]
+
+
+def _runaway(tail):
+    """The repeated unit when ``tail`` is one short unit across the whole span, else ""."""
+    if len(tail) < _RUNAWAY_SPAN:
+        return ""
+    tail = tail[-_RUNAWAY_SPAN:]
+    period = next((period for period in range(1, _RUNAWAY_PERIOD + 1)
+                   if tail[period:] == tail[:-period]), 0)
+    if not period:
+        return ""
+    unit = tail[-period:]
+    if "\n" in unit.rstrip("\n"):
+        # Rotate to a line start so "</br>\n" does not read as ">\n</br".
+        cut = unit.index("\n") + 1
+        unit = unit[cut:] + unit[:cut]
+    return unit
+
+
+def _prompt(session, session_id, content, deadline, *, tools=None, scratch=None):
     prompt_id = next(session._ids)
     session.send(json.dumps({"jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt",
                              "params": {"sessionId": session_id, "prompt": content}}))
+    tail, checked = "", 0
     while (remaining := deadline - time.monotonic()) > 0 and not session._eof:
         for item in session.events(timeout=min(1, remaining)):
             if not isinstance(item, dict):
@@ -250,6 +361,13 @@ def _prompt(session, session_id, content, deadline):
                 if params.get("sessionId") != session_id:
                     continue
                 update = params.get("update") or {}
+                if update.get("sessionUpdate") == "tool_call" \
+                        and isinstance((update.get("_meta") or {}).get("tool_name"), str):
+                    # Compaction and checkpoints carry no tool_name. A model
+                    # function call stops the turn here, before Vibe's denial
+                    # can reach the model and read as the host's policy.
+                    yield from _native_call(update, tools, scratch or "\x00")
+                    return
                 kind = {
                     "agent_message_chunk": "text_delta",
                     "agent_thought_chunk": "thinking_delta",
@@ -261,6 +379,17 @@ def _prompt(session, session_id, content, deadline):
                     continue
                 text = block.get("text")
                 if isinstance(text, str) and text:
+                    if kind == "text_delta":
+                        tail = (tail + text)[-_RUNAWAY_SPAN:]
+                        checked += len(text)
+                        if checked >= 256:
+                            checked = 0
+                            if unit := _runaway(tail):
+                                yield {"type": "error", "code": "vibe_runaway_output", "message": (
+                                    "Vibe's reply degenerated into the same short text repeated "
+                                    f"({json.dumps(unit.strip() or unit)}), so Provider Hub stopped it before any of it was "
+                                    "used. Write the reply normally, without repeated filler.")}
+                                return
                     yield {"type": kind, "text": text}
     raise VibeError("Vibe closed the session or did not finish before the request deadline.")
 
@@ -270,7 +399,7 @@ def run_turn(request, *, timeout=300, spawner=None):
     deadline = time.monotonic() + timeout
     try:
         with _session(request.get("config_dir"), min(timeout, 20), spawner,
-                      max_tokens=request.get("max_tokens")) as (session, opened):
+                      max_tokens=request.get("max_tokens")) as (session, opened, root):
             if model not in _choices(opened, "model"):
                 raise VibeError(f"The selected Vibe profile no longer offers {model}. Refresh Mistral's models.")
             session_id = opened["sessionId"]
@@ -293,7 +422,10 @@ def run_turn(request, *, timeout=300, spawner=None):
             transcript.extend(f'<turn role="{m["role"]}">\n{m["content"]}\n</turn>' for m in messages)
             transcript.append(transcript_footer(messages))
             content = prompt_content("\n\n".join(transcript), request.get("images") or [], acp=True)
-            yield from _prompt(session, session_id, content, deadline)
+            # The scratch directory's unique name matches both its /var and
+            # its /private/var spelling.
+            yield from _prompt(session, session_id, content, deadline,
+                               tools=request.get("tools"), scratch=root.name)
     except (CliSessionError, VibeError, OSError, UnicodeError) as exc:
         yield {"type": "error", "message": str(exc) if isinstance(exc, VibeError)
                else "The Vibe ACP session closed before completing the request."}
