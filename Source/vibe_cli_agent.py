@@ -250,9 +250,17 @@ def _prompt(session, session_id, content, deadline):
                 if params.get("sessionId") != session_id:
                     continue
                 update = params.get("update") or {}
-                text = (update.get("content") or {}).get("text")
-                kind = {"agent_message_chunk": "text_delta", "agent_thought_chunk": "thinking_delta"}.get(update.get("sessionUpdate"))
-                if kind and isinstance(text, str) and text:
+                kind = {
+                    "agent_message_chunk": "text_delta",
+                    "agent_thought_chunk": "thinking_delta",
+                }.get(update.get("sessionUpdate"))
+                if kind is None:
+                    continue
+                block = update.get("content")
+                if not isinstance(block, dict):
+                    continue
+                text = block.get("text")
+                if isinstance(text, str) and text:
                     yield {"type": kind, "text": text}
     raise VibeError("Vibe closed the session or did not finish before the request deadline.")
 

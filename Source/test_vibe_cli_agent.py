@@ -50,6 +50,11 @@ class FakeSession:
         yield {"method": "session/update", "params": {"sessionId": "other-session", "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"text": "other"}}}}
         yield {"method": "session/update", "params": {"sessionId": "vibe-session", "update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "compaction", "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "Context compacted"}}]}}}
+        yield {"method": "session/update", "params": {"sessionId": "vibe-session", "update": {
+            "sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}}}}
+        yield {"method": "session/update", "params": {"sessionId": "vibe-session", "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"text": "hello"}}}}
         yield {"id": prompt["id"], "result": {"stopReason": "end_turn", "usage": {
             "inputTokens": 30, "outputTokens": 4, "cachedReadTokens": 12}}}
@@ -103,6 +108,7 @@ class VibeCliTests(unittest.TestCase):
         self.assertIn("Hello", self.session.sent[0]["params"]["prompt"][0]["text"])
         self.assertEqual(self.session.sent[1]["result"], {"outcome": {"outcome": "cancelled"}})
         self.assertEqual(events, [
+            {"type": "thinking_delta", "text": "thinking"},
             {"type": "text_delta", "text": "hello"},
             {"type": "usage", "usage": {"input_tokens": 18, "output_tokens": 4, "cache_read_input_tokens": 12}},
             {"type": "message_stop", "stop_reason": "end_turn"},
