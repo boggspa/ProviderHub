@@ -291,15 +291,14 @@ class ChatCatalogueTests(unittest.TestCase):
             key_account="unrelated-key", key_accounts=[{"id": "unrelated-key", "label": "API"}])
         before = copy.deepcopy(self.settings)
         rows = chat_choices(self.settings)
-        self.assertEqual([(r["account"], r["accountLabel"]) for r in rows], [("work", "Work"), ("", "Default")])
+        self.assertEqual([(r["account"], r["accountLabel"]) for r in rows],
+                         [("vibe:work", "Work · Vibe login"), ("vibe:", "Default · Vibe login")])
         self.assertEqual(len({r["scope"] for r in rows}), 2)
-        with patch("bridge_core.vibe_credentials", side_effect=lambda folder=None: (
-                "work-key" if folder else "default-key", "Vibe test")) as read:
-            for row, expected in zip(rows, ("work-key", "default-key")):
-                selected, connection, folder, scope = chat_connection(self.settings, "mistral", row["account"], row["scope"])
-                self.assertEqual(credentials(selected, "mistral")[0], expected)
-                self.assertEqual(folder, "/accounts/vibe-work" if row["account"] else None)
-                self.assertEqual(connection["key_account"], "unrelated-key")
+        for row, expected in zip(rows, ("/accounts/vibe-work", None)):
+            selected, connection, folder, scope = chat_connection(self.settings, "mistral", row["account"], row["scope"])
+            self.assertEqual(credentials(selected, "mistral")[0], "")
+            self.assertEqual(folder, expected)
+            self.assertEqual(connection["key_account"], "unrelated-key")
         self.assertEqual(self.settings, before)
         self.settings["providers"]["mistral"]["cli_accounts"][0]["config_dir"] = "/accounts/replaced"
         with self.assertRaisesRegex(ValueError, "connection changed"):
@@ -340,13 +339,7 @@ class ChatCatalogueTests(unittest.TestCase):
                         self.assertEqual(connection["credential_mode"], row["source"])
                         if row["source"] == installed:
                             self.assertEqual(folder, "/accounts/work" if account else None)
-                            if provider == "mistral":
-                                with patch("bridge_core.vibe_credentials", return_value=("vibe-key", "Vibe")) as read:
-                                    self.assertEqual(credentials(selected, provider)[0], "vibe-key")
-                                    if folder:
-                                        read.assert_called_once_with(folder)
-                                    else:
-                                        read.assert_called_once_with()
+                            self.assertEqual(credentials(selected, provider)[0], "")
                         else:
                             self.assertIsNone(folder)
                             with patch("bridge_core.keychain_read", return_value="api-key") as read:
@@ -367,6 +360,7 @@ class ChatCatalogueTests(unittest.TestCase):
                 startup_spec = {"id": route, "context": 200000}
                 other_spec = {"id": route, "context": 1000000}
                 settings["_model_specs"] = {route: startup_spec}
+                settings["_vibe_chat_specs"] = {"": {route: startup_spec if startup == "vibe" else other_spec}}
                 runtime = Runtime.__new__(Runtime)
                 runtime.settings = settings
                 runtime.root = Path("/mock-state")
@@ -375,6 +369,55 @@ class ChatCatalogueTests(unittest.TestCase):
                         patch("gateway.chat_source_specs", return_value={"mistral": {alternate: {route: other_spec}}}):
                     self.assertEqual(runtime.chat_route(route, {"credential_mode": startup}, settings), (route, startup_spec))
                     self.assertEqual(runtime.chat_route(route, {"credential_mode": alternate}, settings), (route, other_spec))
+
+    def test_mistral_same_model_routes_to_selected_account_without_fallback(self):
+        import tempfile
+        from pathlib import Path
+        from bridge_core import BridgeError, atomic_json, discover_provider
+        from gateway import Runtime, save_key_metadata
+
+        settings = self.settings
+        connection = settings["providers"]["mistral"]
+        connection.update(credential_mode="vibe", cli_account="work", cli_accounts=[
+            {"id": "work", "label": "Work", "config_dir": "/accounts/vibe-work"}])
+        model = "mistral-large-4-0"
+        route = "mistral/" + model
+        settings["mappings"] = {slot[0]: route for slot in SLOTS}
+
+        def native(_provider, *, config_dir):
+            return {"source": "cli", "models": [{"id": model, "vibe_alias": model,
+                    "display_name": "Vibe Large", "context": 1000000}] if config_dir else []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            atomic_json(root / "settings.json", settings)
+            with patch("bridge_core.discover_via_cli", side_effect=native), \
+                    patch("bridge_core.keychain_read", return_value="fixture-api-key"), \
+                    patch("bridge_core.discover", return_value={"source": "provider_api", "models": [
+                        {"id": model, "display_name": "API Large", "context": 200000}]}):
+                discover_provider(settings, "mistral", root)
+            runtime = Runtime(root, key="test-api-key")
+            rows = chat_choices(runtime.chat_settings())
+            self.assertEqual({(row["route"], row["account"]) for row in rows},
+                             {(route, "vibe:work"), (route, "keychain:")})
+            payload = {"model": route, "messages": [{"role": "user", "content": "Hello"}],
+                       "max_tokens": 32, "_provider_hub_surface": "chat"}
+            for row in rows:
+                plan = runtime.plan({**payload, "_provider_hub_account": row["account"],
+                                     "_provider_hub_connection": row["scope"]})
+                if row["source"] == "vibe":
+                    self.assertTrue(plan["cli"])
+                    self.assertEqual(plan["private_key"], "")
+                    self.assertEqual(plan["body"]["config_dir"], "/accounts/vibe-work")
+                    self.assertEqual(plan["usage_account"]["id"], "work")
+                else:
+                    self.assertEqual(plan["headers"]["Authorization"], "Bearer test-api-key")
+            with self.assertRaisesRegex(BridgeError, "selected Vibe account"):
+                runtime.plan({**payload, "_provider_hub_account": "vibe:"})
+            saved = save_key_metadata(root, "mistral", {})
+            self.assertEqual(saved["providers"]["mistral"]["credential_mode"], "vibe")
+            vibe_row = next(row for row in rows if row["source"] == "vibe")
+            self.assertEqual(chat_connection(saved, "mistral", "vibe:work")[3], vibe_row["scope"])
 
     def test_routes_ticked_or_found_after_gateway_start_reach_chat_but_not_desktops(self):
         # A model a catalogue refresh found and the user then ticked, both

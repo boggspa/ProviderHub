@@ -55,6 +55,7 @@ ADAPTERS = {
     "grok": ("grok_cli_agent", "grok"),
     "antigravity": ("agy_cli_agent", "agy"),
     "devin-cli": ("devin_cli_agent", "devin"),
+    "mistral": ("vibe_cli_agent", "vibe-acp"),
 }
 
 #: Effort ladders for providers whose KNOWN_MODELS are bare ids, cited from
@@ -101,7 +102,7 @@ def cli_credential_mode(settings: dict, provider_id: str) -> bool:
     if provider_id not in ADAPTERS:
         return False
     connection = (settings.get("providers") or {}).get(provider_id) or {}
-    return connection.get("credential_mode") == "cli"
+    return connection.get("credential_mode") == ("vibe" if provider_id == "mistral" else "cli")
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +175,10 @@ def _hub_row(provider_id: str, row):
         "source": "cli",
         "evidence": row.get("evidence") or f"the installed {ADAPTERS[provider_id][1]} CLI",
     }
+    if provider_id == "mistral":
+        result["vibe_alias"] = identifier
+        result["aliases"] = row.get("aliases") or [identifier]
+        result["effort_modes"] = ["none" if level == "off" else level for level in levels or []]
     # A Codex account's own card lists the speeds its plan allows (Ultrafast
     # only on eligible plans); other CLIs follow the published lists.
     native_tiers = row.get("serviceTiers") if provider_id == "codex" and isinstance(row.get("serviceTiers"), list) else None
@@ -248,10 +253,11 @@ def discover_via_cli(provider_id: str, *, timeout: int = 45, config_dir: str | N
     account = {"config_dir": config_dir} if config_dir and provider_id in CLI_ACCOUNT_PROVIDERS else {}
     warnings = []
     auth = {}
-    try:
-        auth = adapter.auth_state(**account) or {}
-    except Exception as exc:  # an auth probe must never take discovery down
-        auth = {"state": "unknown", "detail": f"auth probe failed: {exc}"}
+    if provider_id != "mistral":
+        try:
+            auth = adapter.auth_state(**account) or {}
+        except Exception as exc:  # an auth probe must never take discovery down
+            auth = {"state": "unknown", "detail": f"auth probe failed: {exc}"}
     state = auth.get("state")
     if state == "missing":
         warnings.append(f"Not signed in: {auth.get('detail', 'sign in through the CLI itself')}.")
@@ -292,11 +298,7 @@ def account_states(settings: dict, provider_id: str, *, timeout: int = 40) -> li
     """
     if provider_id not in CLI_ACCOUNT_PROVIDERS:
         raise CliRouteError(f"The {provider_id} CLI route does not support extra accounts.")
-    if provider_id == "mistral":
-        from bridge_core import vibe_auth_state
-        auth_state = vibe_auth_state
-    else:
-        auth_state = adapter_for(provider_id).auth_state
+    auth_state = adapter_for(provider_id).auth_state
     connection = (settings.get("providers") or {}).get(provider_id) or {}
     active = connection.get("cli_account")
     accounts = [{"id": None, "label": "Default", "config_dir": None}] + list(connection.get("cli_accounts") or ())

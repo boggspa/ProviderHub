@@ -1188,14 +1188,16 @@ final class BridgeModel: ObservableObject {
                 throw WorkerError(message: "Could not read saved settings before saving the key.")
             }
             var proposed = persisted
-            proposed.providers[providerID]?.credential_mode = "keychain"
+            if providerID != "mistral" { proposed.providers[providerID]?.credential_mode = "keychain" }
             proposed.providers[providerID]?.credential_revision += 1
             proposed.providers[providerID]?.key_account = settings.providers[providerID]?.key_account
             proposed.providers[providerID]?.key_accounts = settings.providers[providerID]?.key_accounts
             _ = try await command("validate", input: JSONEncoder().encode(proposed))
             // Invalidate account-scoped metadata before replacing the credential.
             // Even a subsequent settings-write failure cannot reuse the old account's list.
-            let cache = root.appendingPathComponent("catalogues/" + providerID + ".json")
+            let cacheName = providerID == "mistral" && proposed.providers[providerID]?.credential_mode != "keychain"
+                ? "mistral.keychain.json" : providerID + ".json"
+            let cache = root.appendingPathComponent("catalogues/" + cacheName)
             if FileManager.default.fileExists(atPath: cache.path) { try FileManager.default.removeItem(at: cache) }
             if providerID == "mistral" {
                 let legacy = root.appendingPathComponent("catalog.json")
@@ -1228,7 +1230,7 @@ final class BridgeModel: ObservableObject {
                 throw WorkerError(message: "The key was saved, but settings could not be refreshed. Reconnect to reload them.")
             }
             secretDraft = ""; savedSettings = saved
-            settings.providers[providerID]?.credential_mode = connection.credential_mode
+            if providerID != "mistral" { settings.providers[providerID]?.credential_mode = connection.credential_mode }
             settings.providers[providerID]?.credential_revision = connection.credential_revision
             settings.providers[providerID]?.key_account = connection.key_account
             settings.providers[providerID]?.key_accounts = connection.key_accounts

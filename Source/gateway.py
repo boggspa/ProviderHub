@@ -119,7 +119,8 @@ def save_key_metadata(root: Path, provider_id: str, value: dict, *, credential_s
     settings = load_settings(root)
     connection = settings["providers"][provider_id]
     if credential_saved:
-        connection["credential_mode"] = "keychain"
+        if provider_id != "mistral":
+            connection["credential_mode"] = "keychain"
         connection["credential_revision"] += 1
     for field in ("key_account", "key_accounts"):
         if field in value:
@@ -370,9 +371,9 @@ class Runtime:
         saved = load_settings(self.root) if stamp is not None else self.settings
         for provider_id, connection in live["providers"].items():
             current = saved["providers"][provider_id]
-            # A saved key may replace an environment/Vibe API credential too.
+            # A saved key may replace an environment API credential too.
             # An installed-CLI route keeps its process, login and protocol.
-            if connection["credential_mode"] != "cli" and current["credential_mode"] == "keychain":
+            if connection["credential_mode"] not in {"cli", "vibe"} and current["credential_mode"] == "keychain":
                 connection["credential_mode"] = "keychain"
             for field in ("credential_revision", "key_account", "key_accounts"):
                 connection.pop(field, None)
@@ -398,6 +399,13 @@ class Runtime:
         """
         provider_id = split_route(requested)[0]
         current = self.chat_settings()
+        if provider_id == "mistral" and connection["credential_mode"] == "vibe":
+            account = connection.get("cli_account") or ""
+            specs = current.get("_vibe_chat_specs") or {}
+            spec = specs.get(account, {}).get(qualify(*split_route(requested)))
+            if spec is None:
+                raise BridgeError("This model is not in the selected Vibe account's catalogue. Refresh Mistral's models or choose another model.")
+            return spec["id"], spec
         active_mode = current["providers"][provider_id]["credential_mode"]
         if (connection["credential_mode"] == active_mode
                 or connection["credential_mode"] not in {"cli", "vibe"} and active_mode not in {"cli", "vibe"}):
@@ -435,8 +443,21 @@ class Runtime:
             spec = self.settings["_model_specs"][route]
             selected_settings = self.credential_settings()
         provider_id, upstream_model = split_route(route)
+        native_directory = chat_directory
         if not is_chat:
             connection = selected_settings["providers"][provider_id]
+        native_cli = cli_routes.cli_credential_mode(selected_settings, provider_id)
+        if native_cli and not is_chat:
+            native_directory = (cli_account_dir(selected_settings, provider_id) if provider_id == "mistral"
+                                else self.cli_account_dir(provider_id))
+            if provider_id == "mistral":
+                # The desktop snapshot names the route. Resolve that route
+                # again on the live Vibe account before starting its session.
+                account = connection.get("cli_account") or ""
+                current = self.chat_settings().get("_vibe_chat_specs") or {}
+                spec = current.get(account, {}).get(route)
+                if spec is None:
+                    raise BridgeError("The active Vibe account does not offer this desktop model. Refresh Mistral's models or change the selection.")
         if provider_id == "codex" and connection.get("credential_mode") == "cli":
             spec = cli_routes.current_context_spec(provider_id, upstream_model, spec,
                 config_dir=chat_directory if is_chat else self.cli_account_dir(provider_id))
@@ -530,7 +551,7 @@ class Runtime:
             raise BridgeError("A 1M context window has not been established for this route.")
         # Translate a trailing bare assistant message to a Mistral prefill
         # prefix first, then validate the remaining role requirements.
-        if provider_id == "mistral":
+        if provider_id == "mistral" and not native_cli:
             payload = apply_mistral_prefix(payload)
             validate_mistral_roles(payload)
         # A native Claude signature is bound to its original system/messages.
@@ -544,10 +565,12 @@ class Runtime:
         rewritten = payload if provider_id == "claude" or stable_chat else rewrite_context_reminders(payload, context, estimate)
         reminders_rewritten = rewritten is not payload
         payload = rewritten
-        key = (self.key if self.key is not None else credentials(selected_settings, provider_id)[0]) if is_chat else self.provider_key(provider_id)
+        key = "" if native_cli else (
+            (self.key if self.key is not None else credentials(selected_settings, provider_id)[0])
+            if is_chat else self.provider_key(provider_id))
         scope = chat_scope if is_chat else connection_signature(provider_id, connection)
         # Bind replay to the actual credential as well as the configured revision.
-        # This covers Vibe/environment credential rotation between gateway runs.
+        # This covers API credential rotation between gateway runs.
         scope += ":" + hmac.new(self.replay_key.encode(), key.encode(), hashlib.sha256).hexdigest()
         replay_required = provider_id == "cerebras" and spec.get("reasoning_history") in {"adapter_required", "gateway_signed_replay", "gateway_signed_replay_required"}
         cerebras_repair = None
@@ -574,12 +597,15 @@ class Runtime:
                 # The provider builder repeats the window check on its own
                 # byte estimate; hand it the same learned factor.
                 request_options["estimate_factor"] = calibration_factor
-            if cli_routes.cli_credential_mode(selected_settings, provider_id):
+            if native_cli:
                 # The CLI owns this login: skip HTTP request building entirely.
                 # The adapter turns the payload into a prompt-in/text-out turn.
+                if provider_id == "mistral":
+                    upstream_model = spec.get("vibe_alias")
+                    if not upstream_model:
+                        raise BridgeError("Refresh Mistral's Vibe catalogue before using this route.")
                 plan = cli_routes.plan_turn(provider_id, upstream_model, payload, spec,
-                                            wanted_output=wanted_output,
-                                            config_dir=chat_directory if is_chat else self.cli_account_dir(provider_id))
+                                            wanted_output=wanted_output, config_dir=native_directory)
             else:
                 plan = (self.request_planner or prepare_request)(provider_id, connection, key, payload, upstream_model, spec, **request_options)
         except (ProviderError, CerebrasReplayError) as exc:
@@ -592,7 +618,7 @@ class Runtime:
         # Fixed at planning time, so the usage ledger names the account this
         # request actually ran as even if the active account changes mid-turn.
         plan["request_id"] = usage_ledger.new_request_id()
-        plan["usage_account"] = (self.usage_account(provider_id, connection, chat_directory) if is_chat
+        plan["usage_account"] = (self.usage_account(provider_id, connection, native_directory) if is_chat or provider_id == "mistral"
                                  else self.usage_account(provider_id))
         if calibration_factor < 1.0:
             plan.setdefault("compatibility", {})["estimate_calibration"] = round(calibration_factor, 3)
@@ -1145,7 +1171,8 @@ they exit or restart, so none of them can interrupt another's requests.
             if chat_specs is None:
                 chat_specs = chat_source_specs(live, self.runtime.root)
             settings = {**live, "_model_specs": projected["_model_specs"],
-                        "_chat_source_specs": chat_specs}
+                        "_chat_source_specs": chat_specs,
+                        "_vibe_chat_specs": projected.get("_vibe_chat_specs")}
             self.json_response(200, {"models": chat_choices(settings)})
         elif path == "/v1/agents/sessions":
             return self._handle_list_agent_sessions()

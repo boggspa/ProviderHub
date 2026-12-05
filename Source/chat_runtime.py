@@ -1207,8 +1207,17 @@ class ChatService:
         self.emit({"event": "ready"})
 
     def choice(self, identifier=None):
+        from_saved_chat = identifier is None and self.chat is not None
         identifier = identifier or (self.chat["route"] + "|" + self.chat["account"] if self.chat else "")
         row = next((row for row in self.models if row["id"] == identifier), None)
+        if row is None and from_saved_chat and self.chat["route"].startswith("mistral/") and ":" not in self.chat["account"]:
+            # A pre-source chat can migrate only when its original scope
+            # identifies this exact credential and account.
+            row = next((row for row in self.models if row["route"] == self.chat["route"]
+                        and row["account"].partition(":")[2] == self.chat["account"]
+                        and row["scope"] == self.chat.get("scope")), None)
+            if row is not None:
+                self.chat["account"] = row["account"]
         if row is None:
             raise ValueError("This model/account is no longer in the gateway catalogue. Refresh models and choose a new chat.")
         return row

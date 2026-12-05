@@ -20,7 +20,7 @@ from protocol import (StreamTranslator, TokenCalibration, ULTRACODE_NOTE, apply_
                       estimated_tokens, function_name, reported_input_tokens,
                       limit_image_history, mapping_options_for, model_catalog, rewrite_context_reminders, tool_id,
                       translate_request, translate_response, resolve_model, resolve_mapping_slot, stated_context, identity_note, with_identity_note, _effective_context, ultracode_active, with_ultracode_note, mask_effort_rejection)
-from hub_config import claude_routes
+from hub_config import claude_routes, connection_signature
 from catalogue import build_catalogue, read_observations, route_specs
 
 
@@ -32,6 +32,16 @@ def config():
         "context": 240000, "aliases": ["test-model"], "reasoning": True, "vision": True, "tools": True, "inference_status": "advertised",
         "effort_modes": ["none", "low", "medium", "high", "max"]}}
     return value
+
+
+def write_api_fixture(root):
+    settings = config()
+    connection = settings["providers"]["mistral"]
+    connection["credential_mode"] = "keychain"
+    atomic_json(root / "settings.json", settings)
+    atomic_json(root / "catalogues/mistral.json", {"source": "provider_api",
+                "connection_signature": connection_signature("mistral", connection),
+                "models": list(settings["_model_specs"].values())})
 
 
 def prompt(**extra):
@@ -840,8 +850,7 @@ class PlanRejectionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        atomic_json(self.root / "settings.json", config())
-        atomic_json(self.root / "catalog.json", {"schema_version": 2, "models": list(config()["_model_specs"].values())})
+        write_api_fixture(self.root)
         self.runtime = Runtime(self.root)
 
     def tearDown(self):
@@ -1089,8 +1098,7 @@ class CompactionPlanTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        atomic_json(self.root / "settings.json", config())
-        atomic_json(self.root / "catalog.json", {"schema_version": 2, "models": list(config()["_model_specs"].values())})
+        write_api_fixture(self.root)
         self.runtime = Runtime(self.root, "http://127.0.0.1:1/v1", key="TEST-SECRET-NEVER-LOG")
 
     def tearDown(self):
@@ -1262,8 +1270,7 @@ class GatewayTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        atomic_json(self.root / "settings.json", config())
-        atomic_json(self.root / "catalog.json", {"schema_version": 2, "models": list(config()["_model_specs"].values())})
+        write_api_fixture(self.root)
         MockMistral.mode = "normal"; MockMistral.requests = []
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), MockMistral)
         self.upstream.daemon_threads = True

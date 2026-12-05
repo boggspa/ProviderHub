@@ -50,12 +50,8 @@ SUBAGENT_POOL_SIZE = 5
 #: provider's credential source is switched to "cli" by hand.  There is no
 #: master flag - the per-provider choice *is* the gate.
 #:
-#: This is deliberately the "let the CLI own its credential" route rather than
-#: resolving a token ourselves.  These are rotating OAuth grants, not the
-#: long-lived API key the Vibe route resolves: a second holder of the same
-#: refresh token revokes the first, and ChatGPT's rotates on every use.  So
-#: the hub spawns the vendor's own runtime and never reads, copies, or
-#: refreshes a credential file.
+#: The hub spawns the vendor's own runtime and leaves authentication to it.
+#: Mistral's existing "vibe" setting is its own spelling for this transport.
 CLI_AUTH_PROVIDERS = frozenset({"codex", "claude", "muse", "grok", "antigravity", "devin-cli"})
 
 
@@ -69,8 +65,8 @@ def cli_auth_available(provider_id: str) -> bool:
 #: CLAUDE_CONFIG_DIR (and keys its Keychain item by that folder), Codex reads
 #: CODEX_HOME. Each extra account is only a folder path the user signed in to
 #: with the CLI itself; the hub stores the path, never a token, and the CLI
-#: keeps refreshing its own login there. Vibe uses VIBE_HOME; its saved API
-#: credential is resolved by bridge_core rather than a CLI turn adapter.
+#: keeps refreshing its own login there. Vibe resolves the selected profile's
+#: authentication inside vibe-acp.
 #: Antigravity uses an isolated subprocess HOME and its own ~/.gemini tree.
 #: Devin reads XDG_DATA_HOME, keeping credentials.toml under <folder>/devin.
 CLI_ACCOUNT_PROVIDERS = frozenset({"claude", "codex", "mistral", "antigravity", "devin-cli"})
@@ -190,7 +186,7 @@ def cli_account_dir(settings: dict, provider_id: str) -> str | None:
 #: AntiGravity has only its CLI, so there is no second source to list.
 CHAT_SOURCE_PROVIDERS = frozenset({"codex", "claude", "mistral", "muse", "grok"})
 CHAT_SOURCE_LABELS = {"cli": "Installed CLI", "keychain": "API key",
-                      "environment": "API key (environment)", "vibe": "Vibe key"}
+                      "environment": "API key (environment)", "vibe": "Vibe login"}
 
 
 def chat_extra_source(connection: dict, provider_id: str) -> str | None:
@@ -368,6 +364,13 @@ def connection_signature(provider_id: str, connection: dict) -> str:
     mode = _credential_mode(
         provider_id, connection.get("credential_mode", _default_credential_mode(provider_id)))
     revision = _credential_revision(connection.get("credential_revision", 0))
+    if provider_id == "mistral" and mode == "vibe":
+        # Version the move from HTTP key reuse to the native catalogue.
+        # API key saves and API account switches scope only the API source.
+        folder = cli_account_dir({"providers": {provider_id: connection}}, provider_id)
+        parts = [provider_id, "vibe-acp", mode, connection.get("cli_account"), folder]
+        value = json.dumps(parts, separators=(",", ":")).encode()
+        return hashlib.sha256(value).hexdigest()[:20]
     # An active extra API-key account joins the signature: a work key and a
     # personal key may not see the same models, so switching re-discovers.
     # The default slot adds nothing, so catalogues cached before accounts
@@ -375,10 +378,6 @@ def connection_signature(provider_id: str, connection: dict) -> str:
     parts = [provider_id, normalized, mode, revision]
     if connection.get("key_account") is not None:
         parts.append(connection["key_account"])
-    # Vibe supplies an API credential, so its selected home must invalidate
-    # both model discovery and the running gateway's credential cache.
-    if provider_id == "mistral" and mode == "vibe" and connection.get("cli_account") is not None:
-        parts.append([connection["cli_account"], cli_account_dir({"providers": {provider_id: connection}}, provider_id)])
     value = json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(value).hexdigest()[:20]
 
@@ -1082,7 +1081,7 @@ def project_catalogue(provider_id: str, inventory: dict, settings: dict, observa
         if fixed_tier is not None:
             item["speed_tier"] = fixed_tier
             item["fast_mode"] = False
-        if provider_id == "mistral":
+        if provider_id == "mistral" and inventory.get("source") != "cli":
             # The cached discovery snapshot is trusted verbatim downstream
             # (Hub UI, Codex projection, gateway request specs), so snapshot
             # bytes from before the per-model ladders would otherwise keep
@@ -1154,6 +1153,8 @@ def provider_label(settings: dict, provider_id: str) -> str:
     pane shows it: the listed provider name and its "Installed CLI" source.
     """
     connection = (settings.get("providers") or {}).get(provider_id) or {}
+    if provider_id == "mistral" and connection.get("credential_mode") == "vibe":
+        return "Mistral (Vibe login)"
     if connection.get("credential_mode") != "cli":
         return PROVIDERS[provider_id]["name"]
     return f"{provider_display_name(settings, provider_id)} (installed CLI)"

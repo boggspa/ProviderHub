@@ -44,7 +44,7 @@ def folder_digest(config_dir: str | None) -> str | None:
 
 
 def uses_folder_accounts(provider_id: str, mode: str | None) -> bool:
-    """Matches chat_catalogue: CLI sources, and Mistral's Vibe key, pick a folder account."""
+    """Matches chat_catalogue: CLI and Vibe logins select a profile folder."""
     return mode == "cli" or (provider_id == "mistral" and mode == "vibe")
 
 

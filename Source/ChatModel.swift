@@ -619,7 +619,16 @@ final class ChatModel: ObservableObject {
             : String(format: "%02d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60)
     }
     var selected: ChatSummary? { chats.first { $0.id == stateChatID } }
-    var selectedRoute: ChatRoute? { models.first { $0.route == selected?.route && $0.account == selected?.account } }
+    var selectedRoute: ChatRoute? {
+        guard let selected else { return nil }
+        return models.first { row in
+            guard row.route == selected.route else { return false }
+            if row.account == selected.account { return true }
+            return row.route.hasPrefix("mistral/") && !selected.account.contains(":") &&
+                row.account.split(separator: ":", omittingEmptySubsequences: false).last.map(String.init) == selected.account &&
+                row.scope == selected.scope
+        }
+    }
     var activeAccent: Color { selectedRoute?.accent ?? .secondary }
     var hasActiveWork: Bool { unselected.active || sessions.values.contains(where: \.active) }
     var hasUnsentDrafts: Bool { unselected.unsent || sessions.values.contains(where: \.unsent) }

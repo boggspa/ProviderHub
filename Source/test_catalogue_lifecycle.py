@@ -337,8 +337,9 @@ class CatalogueLifecycleTests(unittest.TestCase):
     def test_provider_label_names_the_active_credential_source(self):
         settings = settings_for()
         for provider_id, descriptor in PROVIDERS.items():
-            if settings["providers"][provider_id]["credential_mode"] != "cli":
+            if settings["providers"][provider_id]["credential_mode"] not in {"cli", "vibe"}:
                 self.assertEqual(provider_label(settings, provider_id), descriptor["name"])
+        self.assertEqual(provider_label(settings, "mistral"), "Mistral (Vibe login)")
         cli_providers = ("codex", "claude", "muse", "grok", "antigravity")
         for provider_id in cli_providers:
             settings["providers"][provider_id]["credential_mode"] = "cli"
@@ -555,7 +556,7 @@ class CatalogueLifecycleTests(unittest.TestCase):
                     gateway.main()
             activate.assert_not_called()
 
-    def test_legacy_projection_preserves_original_fetch_time(self):
+    def test_legacy_api_catalogue_does_not_supply_native_vibe_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = defaults(SLOTS, "mistral-legacy")
@@ -575,14 +576,9 @@ class CatalogueLifecycleTests(unittest.TestCase):
                     },
                 }]},
             })
-            vibe = {
-                "active_model": "mistral-legacy",
-                "active_display_name": "Mistral Legacy",
-                "configured_models": ["mistral-legacy"],
-            }
-            with patch("bridge_core.vibe_settings", return_value=vibe):
-                summary = cached_catalogue(settings, root)["providers"]["mistral"]
-            self.assertEqual(summary["fetched_at"], fetched_at)
+            catalogue = cached_catalogue(settings, root)
+            self.assertTrue(catalogue["providers"]["mistral"]["needs_refresh"])
+            self.assertEqual(catalogue["models"], [])
 
 
 if __name__ == "__main__":

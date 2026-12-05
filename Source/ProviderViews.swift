@@ -98,7 +98,7 @@ struct ProviderPage: View {
                             let modes = provider.credential_modes
                                 ?? ((provider.id == "mistral" ? ["vibe"] : []) + ["keychain", "environment"]
                                     + (cliAuthProviders.contains(provider.id) ? ["cli"] : []))
-                            if modes.contains("vibe") { Text("Vibe saved API key").tag("vibe") }
+                            if modes.contains("vibe") { Text("Vibe login").tag("vibe") }
                             if modes.contains("keychain") { Text("macOS Keychain").tag("keychain") }
                             if modes.contains("environment") { Text("Environment").tag("environment") }
                             if modes.contains("cli") { Text("Installed CLI").tag("cli") }
@@ -116,14 +116,15 @@ struct ProviderPage: View {
                             Text("Chat shows both sources side by side, each row labelled with its source; Claude Desktop and Codex keep using the source chosen above. On by default; a source that is not set up lists nothing.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
-                        if connection.credential_mode == "keychain" {
+                        if connection.credential_mode == "keychain" || provider.id == "mistral" {
                             if keyAccountProviders.contains(provider.id) { KeyAccountsSection(model: model, provider: provider.id) }
                             HStack {
                                 SecureField(provider.id == "muse" ? "Meta Model API key" : (provider.id == "devin" ? "Devin API key (cog_ / pat_ / apk_)" : "Provider API key"), text: $model.secretDraft).textFieldStyle(.roundedBorder)
                                 Button("Save key") { Task { await model.saveKey() } }.disabled(model.busy || model.secretDraft.isEmpty)
                             }
                             Text("Stored in the app’s macOS Keychain entry — never in settings or logs.").font(.caption).foregroundStyle(.secondary)
-                        } else if connection.credential_mode == "vibe" {
+                        }
+                        if connection.credential_mode == "vibe" {
                             HStack {
                                 Text(model.vibeAlias.isEmpty ? "Start Vibe and sign in, then reconnect." : "Vibe model: " + model.vibeAlias).font(.caption).foregroundStyle(.secondary)
                                 Spacer()
@@ -135,7 +136,7 @@ struct ProviderPage: View {
                             if cliAccountProviders.contains(provider.id) {
                                 CliAccountsSection(model: model, provider: provider.id)
                             }
-                        } else {
+                        } else if connection.credential_mode == "environment" {
                             Text("Reads " + (provider.credential_env ?? "the provider key") + " from the app’s launch environment; a Finder launch may not inherit shell variables.").font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -279,7 +280,7 @@ struct ProviderPage: View {
     }
     func accountDescription(_ id: String) -> String {
         switch id {
-        case "mistral": return "Vibe’s configured API key or another Mistral key"
+        case "mistral": return "Vibe sign-in or Mistral API key"
         case "kimi": return "Kimi Code subscription API key"
         case "mimo": return "MiMo Token Plan key for your account region"
         case "minimax": return "MiniMax Subscription Key (sk-cp) or pay-as-you-go API key"
@@ -415,7 +416,7 @@ struct CliAccountsSection: View {
             Text(provider == "antigravity"
                  ? "Each extra account uses a separate home folder for its Antigravity login, settings and history; the CLI keeps that login in a private file there, not in Keychain. Sign in opens the official CLI in Terminal: open its Google link and paste the code back. Check sign-in verifies model access through the CLI; verify the account email in the CLI itself. Save to select the account for new requests."
                  : provider == "mistral"
-                 ? "Each extra account uses its own VIBE_HOME folder. Sign in opens Vibe’s setup in Terminal; new folders get a separate Keychain login. The hub stores the folder path and reads Vibe’s saved API key. Check sign-in checks for a saved credential; access is verified on use. Save to use the account on the next request."
+                 ? "Each extra account uses its own VIBE_HOME folder and Keychain login. Sign in opens Vibe setup in Terminal. Check sign-in asks Vibe which models the account offers."
                  : provider == "devin-cli"
                  ? "Each extra account uses its own XDG data folder; devin keeps its login under <folder>/devin. Sign in opens Terminal on the CLI’s own browser login; the login stays in that folder and the hub only stores the path. Save to switch - the next turn uses the new account without restarting anything."
                  : "Each extra account is a folder its CLI signs in to (\(homeVariable)). Sign in opens Terminal on the CLI’s own browser login; the login stays in that folder and the hub only stores the path. Save to switch - the next turn uses the new account without restarting anything.")

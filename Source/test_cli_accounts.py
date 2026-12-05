@@ -10,6 +10,7 @@ from unittest import mock
 import claude_cli_agent
 import bridge_core
 import cli_routes
+import vibe_cli_agent
 import codex_cli_agent
 import gateway
 from bridge_core import SLOTS
@@ -103,22 +104,20 @@ class VibeAccountTests(unittest.TestCase):
         selected = self.chosen()
         self.assertEqual(selected["providers"]["mistral"]["credential_mode"], "vibe")
         self.assertEqual(cli_account_dir(selected, "mistral"), str(self.work))
-        self.assertEqual(bridge_core.credentials(settings("mistral")), ("default-environment-key", "Vibe environment"))
+        self.assertEqual(bridge_core.credentials(settings("mistral")), ("", "Vibe login"))
+        self.keychain.assert_not_called()
 
     def test_selected_home_reads_its_own_config_and_env(self):
         (self.work / "config.toml").write_text('active_model = "work-model"\n[[models]]\nname = "work-model"\nprovider = "mistral"\n')
         (self.work / ".env").write_text('MISTRAL_API_KEY="work-key"\n')
         self.assertEqual(bridge_core.vibe_settings(str(self.work))["active_model"], "work-model")
-        self.assertEqual(bridge_core.credentials(self.chosen()), ("work-key", "Vibe .env · Work"))
+        self.assertEqual(bridge_core.credentials(self.chosen()), ("", "Vibe login · Work"))
         self.keychain.assert_not_called()
 
     def test_empty_home_cannot_fall_back_to_default_credentials(self):
-        with self.assertRaises(bridge_core.BridgeError):
-            bridge_core.credentials(self.chosen())
+        with self.assertRaisesRegex(vibe_cli_agent.VibeError, "shares the default credential"):
+            vibe_cli_agent._profile(str(self.work))
         self.keychain.assert_not_called()
-        state = bridge_core.vibe_auth_state(str(self.work))
-        self.assertEqual(state["state"], "missing")
-        self.assertNotIn("default-environment-key", json.dumps(state))
 
     def test_new_home_has_a_distinct_native_keychain_account(self):
         prepared = bridge_core.prepare_vibe_account(str(self.work))
@@ -128,9 +127,8 @@ class VibeAccountTests(unittest.TestCase):
         self.assertEqual(bridge_core.prepare_vibe_account(str(self.work)), prepared)
         self.assertEqual(bridge_core.vibe_settings(str(self.work))["key_name"], prepared["key_name"])
         with mock.patch.dict(os.environ, {prepared["key_name"]: "wrong-inherited-key"}):
-            self.keychain.return_value = "work-keychain-key"
-            self.assertEqual(bridge_core.credentials(self.chosen()), ("work-keychain-key", "Vibe Keychain · Work"))
-        self.keychain.assert_called_once_with("ai.mistral.vibe", prepared["key_name"])
+            self.assertEqual(vibe_cli_agent._profile(str(self.work)), (self.work, prepared["key_name"]))
+        self.keychain.assert_not_called()
 
     def test_setup_preserves_config_and_refuses_shared_keychain_names(self):
         config = self.work / "config.toml"
@@ -152,8 +150,8 @@ class VibeAccountTests(unittest.TestCase):
         config = '[[providers]]\nname = "mistral"\napi_key_env_var = "CUSTOM_DEFAULT_KEY"\n'
         (self.default / "config.toml").write_text(config)
         (self.work / "config.toml").write_text(config)
-        with self.assertRaises(bridge_core.BridgeError):
-            bridge_core.credentials(self.chosen())
+        with self.assertRaisesRegex(vibe_cli_agent.VibeError, "shares the default credential"):
+            vibe_cli_agent._profile(str(self.work))
         self.keychain.assert_not_called()
 
     def test_opening_an_imported_home_does_not_rewrite_it(self):
@@ -165,14 +163,12 @@ class VibeAccountTests(unittest.TestCase):
         self.assertEqual(config.read_text(), original)
         self.assertEqual(list(self.work.iterdir()), [config])
 
-    def test_probes_report_each_home_without_keys_or_cli_adapter(self):
-        (self.work / ".env").write_text("MISTRAL_API_KEY=work-secret\n")
-        with mock.patch.object(cli_routes, "adapter_for", side_effect=AssertionError("Vibe uses its saved key")):
+    def test_probes_report_each_home_using_vibe_adapter(self):
+        with mock.patch.object(vibe_cli_agent, "auth_state", return_value={"state": "authenticated"}) as auth:
             states = cli_routes.account_states(self.chosen(), "mistral")
+        self.assertCountEqual(auth.call_args_list, [mock.call(), mock.call(config_dir=str(self.work))])
         self.assertEqual([(s["id"], s["state"], s["active"]) for s in states],
                          [(None, "authenticated", False), ("work", "authenticated", True)])
-        self.assertNotIn("work-secret", json.dumps(states))
-        self.assertNotIn("default-environment-key", json.dumps(states))
 
     def test_account_selection_and_folder_change_invalidate_cached_credentials(self):
         connection = self.chosen()["providers"]["mistral"]
@@ -183,8 +179,7 @@ class VibeAccountTests(unittest.TestCase):
         connection["cli_accounts"][0]["label"] = "Renamed"
         self.assertEqual(signature, connection_signature("mistral", connection))
 
-    def test_running_gateway_switches_keys_on_the_next_request(self):
-        (self.work / ".env").write_text("MISTRAL_API_KEY=work-key\n")
+    def test_running_gateway_keeps_vibe_transport_after_api_key_selection(self):
         runtime = gateway.Runtime.__new__(gateway.Runtime)
         runtime.root, runtime.lock = self.root, threading.Lock()
         runtime.settings, runtime.key, runtime.credential_cache = settings("mistral"), None, {}
@@ -194,14 +189,15 @@ class VibeAccountTests(unittest.TestCase):
             bridge_core.atomic_json(path, value)
 
         save(runtime.settings)
-        self.assertEqual(runtime.provider_key("mistral"), "default-environment-key")
+        self.assertIsNone(runtime.cli_account_dir("mistral"))
         save(self.chosen())
-        self.assertEqual(runtime.provider_key("mistral"), "work-key")
-        save(settings("mistral"))
-        self.assertEqual(runtime.provider_key("mistral"), "default-environment-key")
-        save(self.chosen(self.root / "missing"))
-        with self.assertRaises(bridge_core.BridgeError):
-            runtime.provider_key("mistral")
+        self.assertEqual(runtime.cli_account_dir("mistral"), str(self.work))
+        changed = self.chosen()
+        changed["providers"]["mistral"]["credential_mode"] = "keychain"
+        save(changed)
+        self.assertEqual(runtime.credential_settings()["providers"]["mistral"]["credential_mode"], "vibe")
+        self.assertEqual(runtime.provider_key("mistral"), "")
+        self.keychain.assert_not_called()
 
 
 class AccountStatesTests(unittest.TestCase):

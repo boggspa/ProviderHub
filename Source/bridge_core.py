@@ -20,10 +20,10 @@ import urllib.request
 import uuid
 
 from model_names import friendly_model_name, label_catalog
-from catalogue import build_catalogue, read_observations, route_specs
+from catalogue import read_observations, route_specs
 from cli_routes import cli_credential_mode, discover_via_cli, native_context_models
 from claude_accent import profile_accents
-from hub_config import (CHAT_SOURCE_LABELS, CLAUDE_TIER_MODELS, SLOTS, chat_extra_source, chat_source_settings,
+from hub_config import (CHAT_SOURCE_LABELS, CLAUDE_TIER_MODELS, SLOTS, chat_extra_source, chat_source_settings, chat_sources,
                         claude_picker_rows, claude_routes, cli_account_dir, connection_signature, key_account_label, keychain_account,
                         defaults as hub_defaults, normalize as normalize_hub_settings,
                         project_catalogue, provider_display_name, provider_presentations,
@@ -169,37 +169,6 @@ def _vibe_shared_key_names() -> set[str]:
     return names
 
 
-def vibe_credentials(config_dir: str | None = None) -> tuple[str, str]:
-    info = vibe_settings(config_dir) if config_dir else vibe_settings()
-    name = info["key_name"]
-    # An explicitly selected account must not inherit the app's default key.
-    if not config_dir and os.environ.get(name):
-        return os.environ[name], "Vibe environment"
-    env_file = Path(info["vibe_home"]) / ".env"
-    if env_file.is_file():
-        # python-dotenv is already supplied by Vibe. Never source a shell file.
-        try:
-            from dotenv import dotenv_values
-            key = dotenv_values(env_file).get(name)
-        except ImportError:
-            key = None
-            for line in env_file.read_text().splitlines():
-                key_name, sep, value = line.partition("=")
-                if sep and key_name.strip() == name:
-                    key = value.strip().strip("\"'")
-                    break
-        if key:
-            return key, "Vibe .env"
-    # Vibe keys Keychain items by api_key_env_var, not VIBE_HOME. Only a
-    # profile's explicit, distinct key name is safe to read for an extra home.
-    if not config_dir or name not in _vibe_shared_key_names():
-        for service in ("ai.mistral.vibe", "vibe"):
-            key = keychain_read(service, name)
-            if key:
-                return key, "Vibe Keychain"
-    raise BridgeError("No Vibe credential was found. Sign in through Vibe, then click Reconnect.")
-
-
 def prepare_vibe_account(config_dir: str, *, setup: bool = True) -> dict:
     """Give a new Vibe home its own native Keychain account before setup.
 
@@ -240,15 +209,6 @@ def prepare_vibe_account(config_dir: str, *, setup: bool = True) -> dict:
     return {"config_dir": str(root), "key_name": info["key_name"]}
 
 
-def vibe_auth_state(config_dir: str | None = None) -> dict:
-    """Report local credential availability without returning or logging a key."""
-    try:
-        _, source = vibe_credentials(config_dir) if config_dir else vibe_credentials()
-        return {"state": "authenticated", "detail": f"{source} credential available; access is checked on use."}
-    except BridgeError as exc:
-        return {"state": "missing", "detail": str(exc)}
-
-
 def credentials(settings: dict, provider_id="mistral") -> tuple[str, str]:
     if provider_id not in PROVIDERS:
         raise BridgeError("Unknown inference provider.")
@@ -257,7 +217,7 @@ def credentials(settings: dict, provider_id="mistral") -> tuple[str, str]:
     mode = connection["credential_mode"]
     if provider_id == "ollama":
         return "", "Local Ollama daemon"
-    if mode == "cli":
+    if cli_credential_mode(settings, provider_id):
         # No secret to resolve, and none may be.  The installed CLI owns this
         # login and refreshes it; a second holder of the same rotating refresh
         # token would revoke the first.  The label keeps the (key, source)
@@ -266,14 +226,8 @@ def credentials(settings: dict, provider_id="mistral") -> tuple[str, str]:
         active = connection.get("cli_account")
         label = next((account["label"] for account in connection.get("cli_accounts") or ()
                       if account.get("id") == active), None)
-        return "", f"{provider_display_name(settings, provider_id)} CLI login" + (f" · {label}" if label else "")
-    if provider_id == "mistral" and mode == "vibe":
-        folder = cli_account_dir(settings, provider_id)
-        key, source = vibe_credentials(folder) if folder else vibe_credentials()
-        active = connection.get("cli_account")
-        label = next((account["label"] for account in connection.get("cli_accounts") or ()
-                      if account["id"] == active), None)
-        return key, source + (f" · {label}" if label else "")
+        source = "Vibe login" if mode == "vibe" else f"{provider_display_name(settings, provider_id)} CLI login"
+        return "", source + (f" · {label}" if label else "")
     if mode == "environment":
         name = provider.get("credential_env")
         if name and os.environ.get(name):
@@ -393,29 +347,8 @@ def cached_catalogue(settings, root=None):
     for provider_id in PROVIDERS:
         path = root / "catalogues" / (provider_id + ".json")
         inventory = read_json(path)
-        imported_legacy = False
-        if (not inventory and provider_id == "mistral"
-                and settings["providers"][provider_id]["credential_mode"] == "vibe"
-                and settings["providers"][provider_id].get("credential_revision", 0) == 0
-                and cli_account_dir(settings, provider_id) is None):
-            legacy = read_json(root / "catalog.json")
-            if legacy.get("schema_version") == 2:
-                if legacy.get("raw"):
-                    try:
-                        vibe = vibe_settings(cli_account_dir(settings, "mistral"))
-                    except BridgeError:
-                        vibe = {}
-                    bare_settings = {"mappings": {slot: split_route(route)[1] for slot, route in settings["mappings"].items() if split_route(route)[0] == "mistral"}}
-                    inventory = build_catalogue(legacy["raw"], bare_settings, vibe)
-                    # Rebuilding a legacy projection must not make old metadata
-                    # appear freshly fetched on every read.
-                    inventory["fetched_at"] = legacy.get("fetched_at")
-                else:
-                    inventory = legacy
-                inventory["source"] = "imported-provider-metadata"
-                imported_legacy = True
         expected = connection_signature(provider_id, settings["providers"][provider_id])
-        if inventory and not imported_legacy and inventory.get("connection_signature") != expected:
+        if inventory and inventory.get("connection_signature") != expected:
             summaries[provider_id] = {"needs_refresh": True, "warnings": ["Connection changed; refresh this provider's catalogue."]}
             continue
         if not inventory:
@@ -432,11 +365,11 @@ def cached_catalogue(settings, root=None):
     # The second source Chat lists stays out of `models`: the desktop launchers
     # and the Providers pane follow the active source, and a route id is the
     # same on both, so merging would hand a launcher a route it cannot serve.
-    chat_sources, source_summaries = chat_source_inventories(settings, root, observations)
+    alternate_sources, source_summaries = chat_source_inventories(settings, root, observations)
     for provider_id, entry in source_summaries.items():
         summaries[provider_id]["chat_sources"] = entry
     return {"schema_version": 3, "models": models, "providers": summaries,
-            "model_count": len(models), "needs_refresh": not bool(models), "chat_sources": chat_sources}
+            "model_count": len(models), "needs_refresh": not bool(models), "chat_sources": alternate_sources}
 
 
 def _observations(root):
@@ -498,7 +431,24 @@ def attach_model_specs(settings, root=None, *, inventory=None):
                   for provider_id, sources in inventory.get("chat_sources", {}).items()}
     return {**settings, "_model_specs": specs,
             "_display_names": {identifier: entry["display_name"] for identifier, entry in specs.items()},
-            "_chat_source_specs": chat_specs}, inventory
+            "_chat_source_specs": chat_specs,
+            "_vibe_chat_specs": vibe_chat_specs(settings, root or state_root())}, inventory
+
+
+def vibe_chat_specs(settings, root):
+    connection = settings["providers"]["mistral"]
+    if "vibe" not in chat_sources(connection, "mistral"):
+        return {}
+    alternate = chat_source_settings(settings, "mistral", "vibe")
+    collection = read_json(chat_source_catalogue_path(root, "mistral", "vibe-accounts"))
+    specs = {}
+    for account in [None, *(row["id"] for row in connection.get("cli_accounts") or ())]:
+        selected = {**connection, "credential_mode": "vibe", "cli_account": account}
+        signature = connection_signature("mistral", selected)
+        inventory = collection.get(signature)
+        if inventory:
+            specs[account or ""] = route_specs({"models": project_catalogue("mistral", inventory, alternate)})
+    return specs
 
 
 def model_labels(settings: dict, entries=(), vibe=None):
@@ -784,6 +734,15 @@ def inspect_state(root: Path) -> dict:
     def probe_provider(provider_id: str) -> dict:
         try:
             _, source = credentials(settings, provider_id)
+            if provider_id == "mistral" and cli_credential_mode(settings, provider_id):
+                # Inspect runs on routine UI refreshes. Use the latest
+                # discovery here and leave live ACP probes to Check sign-in.
+                inventory = read_json(root / "catalogues/mistral.json")
+                current = inventory.get("connection_signature") == connection_signature(
+                    provider_id, settings["providers"][provider_id])
+                found = current and bool(inventory.get("models"))
+                return {"credential_found": found, "credential_source": source,
+                        "credential_error": None if found else "Refresh Mistral models or check Vibe sign-in."}
             return {"credential_found": True, "credential_source": source}
         except (BridgeError, subprocess.TimeoutExpired) as exc:
             return {"credential_found": False, "credential_source": "Setup needed", "credential_error": str(exc)}
@@ -828,7 +787,9 @@ def discover_chat_source(settings, provider_id, source, root=None):
     key = ""
     try:
         key, _ = credentials(alternate, provider_id)
-        if source == "cli":
+        if provider_id == "mistral" and source == "vibe":
+            inventory = discover_vibe_accounts(alternate, root)
+        elif cli_credential_mode(alternate, provider_id):
             inventory = discover_via_cli(provider_id, config_dir=cli_account_dir(alternate, provider_id))
         else:
             inventory = discover(provider_id, connection, key)
@@ -842,17 +803,45 @@ def discover_chat_source(settings, provider_id, source, root=None):
     return inventory
 
 
+def discover_vibe_accounts(settings, root):
+    from concurrent.futures import ThreadPoolExecutor
+
+    connection = settings["providers"]["mistral"]
+    active = connection.get("cli_account")
+    accounts = [None, *(row["id"] for row in connection.get("cli_accounts") or ())]
+
+    def probe(account):
+        selected = {**connection, "cli_account": account}
+        scoped = {**settings, "providers": {**settings["providers"], "mistral": selected}}
+        signature = connection_signature("mistral", selected)
+        inventory = discover_via_cli("mistral", config_dir=cli_account_dir(scoped, "mistral"))
+        return account, signature, inventory
+
+    with ThreadPoolExecutor(max_workers=min(4, len(accounts))) as pool:
+        results = list(pool.map(probe, accounts))
+    atomic_json(chat_source_catalogue_path(root, "mistral", "vibe-accounts"),
+                {signature: inventory for _, signature, inventory in results})
+    return next(inventory for account, _, inventory in results if account == active)
+
+
 def discover_provider(settings, provider_id, root=None):
     root = root or state_root()
     if provider_id not in PROVIDERS:
         raise BridgeError("Unknown inference provider.")
+    extra = chat_extra_source(settings["providers"][provider_id], provider_id)
     try:
         key, source = credentials(settings, provider_id)
     except BridgeError:
+        # An unconfigured primary API source must not hide signed-in Vibe
+        # accounts from Chat. Desktop still reports the primary-source error.
+        if extra == "vibe":
+            discover_chat_source(settings, provider_id, extra, root)
         if PROVIDERS[provider_id].get("capabilities", {}).get("model_discovery") != "documentation":
             raise
         key, source = "", "Public provider documentation; credential not configured"
-    if cli_credential_mode(settings, provider_id):
+    if provider_id == "mistral" and cli_credential_mode(settings, provider_id):
+        inventory = discover_vibe_accounts(settings, root)
+    elif cli_credential_mode(settings, provider_id):
         # The CLI owns this login. Its own catalogue report is the inventory:
         # no HTTP endpoint is contacted and no key is resolved for this mode.
         inventory = discover_via_cli(provider_id, config_dir=cli_account_dir(settings, provider_id))
@@ -860,11 +849,12 @@ def discover_provider(settings, provider_id, root=None):
         try:
             inventory = discover(provider_id, settings["providers"][provider_id], key)
         except ValueError as exc:
+            if extra == "vibe":
+                discover_chat_source(settings, provider_id, extra, root)
             raise BridgeError(str(exc).replace(key, "[redacted]") if key else str(exc)) from exc
     inventory["connection_signature"] = connection_signature(provider_id, settings["providers"][provider_id])
     inventory["fetched_at"] = time_now_iso()
     atomic_json(root / "catalogues" / (provider_id + ".json"), inventory)
-    extra = chat_extra_source(settings["providers"][provider_id], provider_id)
     if extra is not None:
         discover_chat_source(settings, provider_id, extra, root)
     return source

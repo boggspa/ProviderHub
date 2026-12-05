@@ -108,7 +108,8 @@ class CliRoutesTest(unittest.TestCase):
 
     def test_adapter_for_errors_and_cache(self):
         with self.assertRaises(CliRouteError):
-            cli_routes.adapter_for("mistral")
+            cli_routes.adapter_for("ollama")
+        self.assertEqual(cli_routes.adapter_for("mistral").PROVIDER_ID, "mistral")
         fake = _fake_adapter()
         cli_routes._cache["claude"] = fake
         self.assertIs(cli_routes.adapter_for("claude"), fake)

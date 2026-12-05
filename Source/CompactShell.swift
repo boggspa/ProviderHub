@@ -565,7 +565,7 @@ private struct ProviderShellPane: View {
 
     private var credentialSubtitle: String {
         switch connection?.credential_mode {
-        case "vibe": return "API key · Vibe"
+        case "vibe": return "Vibe login"
         case "cli": return "Installed CLI login"
         case "environment": return "Environment variable"
         default: return provider.id == "ollama" ? "Local daemon" : "API key"
@@ -585,7 +585,7 @@ private struct ProviderShellPane: View {
                 HStack(spacing: 8) {
                     Picker("", selection: field(\.credential_mode)) {
                         let modes = provider.credential_modes ?? ((provider.id == "mistral" ? ["vibe"] : []) + ["keychain", "environment"])
-                        if modes.contains("vibe") { Text("Vibe saved key").tag("vibe") }
+                        if modes.contains("vibe") { Text("Vibe login").tag("vibe") }
                         if modes.contains("keychain") { Text("Paste a key").tag("keychain") }
                         if modes.contains("environment") { Text("Environment").tag("environment") }
                         if modes.contains("cli") { Text("Installed CLI").tag("cli") }
@@ -598,8 +598,7 @@ private struct ProviderShellPane: View {
                     }
                     Spacer()
                 }
-                switch connection?.credential_mode {
-                case "keychain":
+                if connection?.credential_mode == "keychain" || provider.id == "mistral" {
                     if keyAccountProviders.contains(provider.id) { KeyAccountsSection(model: model, provider: provider.id).controlSize(.small) }
                     HStack(spacing: 8) {
                         SecureField(keyPlaceholder, text: $model.secretDraft)
@@ -607,14 +606,18 @@ private struct ProviderShellPane: View {
                         Button { Task { await model.saveKey() } } label: { Text("Save key").foregroundStyle(HubTheme.Control.ink) }
                             .buttonStyle(.borderedProminent).tint(HubTheme.Accent.brand).controlSize(.small).disabled(model.busy || model.secretDraft.isEmpty)
                     }
+                }
+                switch connection?.credential_mode {
                 case "vibe":
                     HStack { Text(model.vibeAlias.isEmpty ? "Start Vibe and sign in, then reconnect." : "Vibe model: " + model.vibeAlias).foregroundStyle(.secondary); Spacer(); Button("Open Vibe") { model.openVibe() }.controlSize(.small) }
                     CliAccountsSection(model: model, provider: provider.id).controlSize(.small)
                 case "cli":
                     if cliAccountProviders.contains(provider.id) { CliAccountsSection(model: model, provider: provider.id).controlSize(.small) }
                     else { Text("Sign in through the \(provider.presentation.displayProvider) CLI itself, then save.").foregroundStyle(.secondary) }
-                default:
+                case "environment":
                     Text("Reads \(provider.credential_env ?? "the provider key") from the app’s launch environment.").foregroundStyle(.secondary)
+                default:
+                    EmptyView()
                 }
                 if chatSourceProviders.contains(provider.id) { ChatSourceRow(model: model, provider: provider) }
             }

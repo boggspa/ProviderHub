@@ -441,6 +441,8 @@ class GatewayHubHTTPTests(unittest.TestCase):
         }
         with patch("bridge_core.vibe_settings", return_value=vibe):
             settings = default_settings()
+        if provider_id == "mistral":
+            settings["providers"][provider_id]["credential_mode"] = "keychain"
         route = provider_id + "/" + model_id
         settings["mappings"] = {slot[0]: route for slot in SLOTS}
         atomic_json(self.root / "settings.json", settings)

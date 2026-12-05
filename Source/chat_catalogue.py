@@ -80,15 +80,30 @@ def chat_choices(settings):
         if extra and sources.get(extra):
             extras[provider] = extra
     paired = set(extras)
+    mistral = (settings.get("providers") or {}).get("mistral") or {}
+    vibe_specs = settings.get("_vibe_chat_specs")
+    if vibe_specs is not None and mistral.get("credential_mode") != "vibe":
+        selected.extend(route for route in specs if route.startswith("mistral/"))
     rows = _rows(settings, specs, selected, native=native, paired=paired)
+    vibe_rows = []
+    for account in sorted(vibe_specs or {}, key=lambda account: account != (mistral.get("cli_account") or "")):
+        account_specs = vibe_specs[account]
+        vibe_rows.extend(_rows(settings, account_specs, list(account_specs), source="vibe", only="mistral",
+                               account_filter=account))
+    if mistral.get("credential_mode") == "vibe":
+        rows.extend(vibe_rows)
     for provider, extra in extras.items():
+        if provider == "mistral" and extra == "vibe" and vibe_specs is not None:
+            continue
         sources = settings["_chat_source_specs"][provider]
         rows.extend(_rows(settings, sources[extra], list(sources[extra]), source=extra, only=provider,
                           native=native, paired=paired))
+    if mistral.get("credential_mode") != "vibe":
+        rows.extend(vibe_rows)
     return rows
 
 
-def _rows(settings, specs, candidates, *, source=None, only=None, native=None, paired=frozenset()):
+def _rows(settings, specs, candidates, *, source=None, only=None, native=None, paired=frozenset(), account_filter=None):
     # Per-account native limits, read once per (provider, folder) per listing.
     native = {} if native is None else native
     rows, seen = [], set()
@@ -106,7 +121,10 @@ def _rows(settings, specs, candidates, *, source=None, only=None, native=None, p
         connection = (settings.get("providers") or {}).get(provider)
         if not connection or connection.get("protocol") == "agent_session":
             continue
-        labelled = provider in paired
+        if (provider == "mistral" and source is None and connection.get("credential_mode") == "vibe"
+                and settings.get("_vibe_chat_specs") is not None):
+            continue
+        labelled = provider in paired or provider == "mistral"
         if source is not None:
             connection = {**connection, "credential_mode": source}
         mode = connection.get("credential_mode")
@@ -119,14 +137,17 @@ def _rows(settings, specs, candidates, *, source=None, only=None, native=None, p
         model = spec.get("model_id") or route.split("/", 1)[-1]
         overrides = settings.get("branding_overrides") or {}
         labels = (overrides.get(provider) or {}).get("modelLabels") or {}
-        label = labels.get(model) or labels.get(route) or friendly_model_name(spec.get("canonical_id") or model)
+        label = (labels.get(model) or labels.get(route) or (spec.get("display_name") if provider == "mistral" else None)
+                 or friendly_model_name(spec.get("canonical_id") or model))
         presentation = resolve_presentation(provider, model, overrides, supplied_label=label)
         connection_presentation = resolve_presentation(provider, overrides=overrides)
         label = presentation.get("modelLabel") or spec.get("display_name") or model
-        efforts = display_effort_modes(spec)
+        efforts = list(spec.get("effort_modes") or []) if mode == "vibe" else display_effort_modes(spec)
         speeds = route_speeds(provider, spec, model)
         for account in accounts:
-            identifier = account["id"] if source is None else source + ":" + account["id"]
+            if account_filter is not None and account["id"] != account_filter:
+                continue
+            identifier = mode + ":" + account["id"] if source is not None or provider == "mistral" else account["id"]
             _, _, directory, scope = chat_connection(settings, provider, identifier)
             account_spec = spec
             account_speeds = speeds
