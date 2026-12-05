@@ -383,6 +383,11 @@ struct ChatTeamExecution {
     func tasksCommand(_ command: [String: Any]) -> Bool { true }
     func refresh() {}
 }
+@MainActor final class ChatInvalidationGate {
+    static let shared = ChatInvalidationGate()
+    enum Kind { case stream, background, state }
+    func run(_ kind: Kind, _ work: @escaping () -> Void) { work() }
+}
 '''
 
 
