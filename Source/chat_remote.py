@@ -73,6 +73,8 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_HOSTS = 8
 # Panels that belong to no chat and survive a change of selection.
 KEPT_CONTROLS = frozenset({"version", "extensionVersion", "models", "browserEnabled", "options", "tasks"})
+REMOTE_EXTENSION_VERSION = 8
+MAX_REMOTE_PANES = 3  # Additional chat panes per authenticated connection.
 
 
 class RemoteError(Exception):
@@ -623,19 +625,23 @@ def project_event(event):
 class MacBridge:
     """Authoritative Mac side. ``execute`` is ``ChatHost.handle`` or a test double."""
 
-    def __init__(self, execute, session_id, *, identity=None, auto_accept=False, retain=MAX_LOG):
+    def __init__(self, execute, session_id, *, identity=None, auto_accept=False, retain=MAX_LOG, parent=None, pane=None):
         self.execute = execute
         self.identity = identity or Ed25519PrivateKey.generate()
         self.registry = DeviceRegistry()
         self.auto_accept = auto_accept
-        self.session = Session("mac", self.identity, session_id, self._trust)
-        self.session.on_app = self._on_app
+        self.parent, self.pane = parent, pane
+        self.panes = ()
+        self.detach = None
+        self.session = parent.session if parent else Session("mac", self.identity, session_id, self._trust)
+        if parent is None:
+            self.session.on_app = self._on_app
         # Extension 5: the phone may steer a running turn with chat.steer.
         # Extension 6: scheduled messages (remote_schedule, schedule_edit,
         # schedule_cancel, schedule_send and the scheduled panel).
         # Extension 7: the Tasks board (the global tasks panel, its controls,
         # the chat-bound teamTasks panel and fromTasks transcript rows).
-        self.view = {"chats": [], "selected": None, "approval": None, "controls": {"version": 1, "extensionVersion": 7}}
+        self.view = self._empty_view()
         # The selected chat's last team_tasks rows, re-projected when its Team
         # or the board changes, since the host event carries neither.
         self._team_tasks = None
@@ -761,7 +767,15 @@ class MacBridge:
         self.registry.pair(identity)
         return True
 
+    @staticmethod
+    def _empty_view():
+        return {"chats": [], "selected": None, "approval": None,
+                "controls": {"version": 1, "extensionVersion": REMOTE_EXTENSION_VERSION}}
+
     def _emit(self, method, params):
+        if self.parent is not None:
+            self.parent._emit(method, {**params, "pane": self.pane})
+            return
         self._msg += 1
         self.session.send_app(method, params, self._msg)
 
@@ -859,6 +873,38 @@ class MacBridge:
         peer = self.peer
         if not peer or not self.registry.trusted(peer):
             raise RemoteError("device not trusted")
+        if "pane" in params:
+            pane = params.pop("pane")
+            if self.device_role != "mac-remote" or not isinstance(pane, str) or not CHAT_ID.fullmatch(pane):
+                raise RemoteError("invalid chat pane")
+            child = next((child for child in self.panes if child.pane == pane), None)
+            if method == "pane.close":
+                if child is not None:
+                    self.panes = tuple(item for item in self.panes if item is not child)
+                    if self.detach is not None:
+                        self.detach(child.client_id)
+                return
+            if child is None:
+                if (method != "chat.select" or len(self.panes) >= MAX_REMOTE_PANES
+                        or not isinstance(params.get("chat"), str) or not CHAT_ID.fullmatch(params["chat"])):
+                    self._emit("session.ack", {"pane": pane, "requestId": params.get("requestId"),
+                                               "ok": False, "error": "Chat pane unavailable"})
+                    return
+                child = MacBridge(self.execute, self.session.session_id, identity=self.identity, parent=self, pane=pane)
+                child.registry = self.registry
+                child._requests, child._decisions = self._requests, self._decisions
+                child.client_id = f"{self.client_id}:{pane}"
+                child.view["chats"] = copy.deepcopy(self.view["chats"])
+                child.view["controls"] = copy.deepcopy({key: value for key, value in self.view["controls"].items() if key in KEPT_CONTROLS})
+                self.panes = (*self.panes, child)
+                child._handle_command(peer, method, params)
+                child._emit("session.snapshot", child._snapshot())
+                return
+            child._handle_command(peer, method, params)
+            return
+        self._handle_command(peer, method, params)
+
+    def _handle_command(self, peer, method, params):
         if method == "session.resume":
             after = params.get("afterCursor")
             if type(after) is int and self.log and after >= self.log[0][0]:
@@ -896,6 +942,9 @@ class MacBridge:
         self._emit("session.ack", body)
 
     def _command(self, peer, method, params, request_id):
+        if (self.parent is not None and method not in {"chat.select", "chat.control"}
+                and params.get("chat") != self.selected_chat):
+            raise RemoteError("Select this chat before using its controls")
         if method == "chat.control":
             from chat_remote_controls import command
             try: control = command(params, request_id)
@@ -1314,13 +1363,15 @@ class RemoteServer:
         # Host event producers read this while holding chat/output locks.
         # Read an immutable membership snapshot without taking a network lock;
         # selections themselves change only on the serial command owner.
-        return {bridge.client_id: bridge.selected_chat for bridge in self._bridges if bridge.selected_chat}
+        return {pane.client_id: pane.selected_chat for bridge in self._bridges
+                for pane in (bridge, *bridge.panes) if pane.selected_chat}
 
     def replace_chat(self, old, new):
         with self.lock:
             for bridge in self.connections.values():
-                if bridge.selected_chat == old:
-                    bridge.selected_chat = new
+                for pane in (bridge, *bridge.panes):
+                    if pane.selected_chat == old:
+                        pane.selected_chat = new
             return self.selections
 
     def _flush(self, connection, bridge):
@@ -1361,7 +1412,8 @@ class RemoteServer:
         bridge.session.outbox.clear()
         bridge.pending_pairing = None
         if self.detach is not None:
-            self.detach(bridge.client_id)
+            for pane in (bridge, *bridge.panes):
+                self.detach(pane.client_id)
 
     def _listen(self, listener, session):
         while self.listener is session:
@@ -1387,6 +1439,7 @@ class RemoteServer:
                 bridge._decisions = self.bridge._decisions
                 bridge.hold_pairing = True
                 bridge.client_id = "remote:" + os.urandom(16).hex()
+                bridge.detach = self.detach
                 bridge.view = copy.deepcopy(self.bridge.view)
                 bridge.hosts = self.hosts
                 self.connections[conn] = bridge
@@ -1437,7 +1490,9 @@ class RemoteServer:
             self.bridge.publish(event, transmit=not self._refreshing)
             for connection, bridge in list(self.connections.items()):
                 try:
-                    bridge.publish(event, transmit=not self._refreshing)
+                    for pane in (bridge, *bridge.panes):
+                        if pane is bridge or pane.selected_chat:
+                            pane.publish(event, transmit=not self._refreshing)
                     if not self._refreshing:
                         self._flush(connection, bridge)
                 except Exception as exc:
@@ -1452,10 +1507,10 @@ class RemoteServer:
             self._refreshing = True
             try:
                 for bridge in (self.bridge, *self.connections.values()):
-                    bridge.view = {"chats": [], "selected": None, "approval": None,
-                                   "controls": {"version": 1, "extensionVersion": 7}}
-                    bridge._team_tasks = None
-                    bridge.log.clear()
+                    for pane in (bridge, *bridge.panes):
+                        pane.view = pane._empty_view()
+                        pane._team_tasks = None
+                        pane.log.clear()
                 refresh()
             finally:
                 self._refreshing = False
@@ -1464,7 +1519,8 @@ class RemoteServer:
                 if not bridge.established:
                     continue
                 try:
-                    bridge._emit("session.snapshot", bridge._snapshot())
+                    for pane in (bridge, *bridge.panes):
+                        pane._emit("session.snapshot", pane._snapshot())
                     self._flush(connection, bridge)
                 except Exception as exc:
                     self.error = str(exc)[:300]

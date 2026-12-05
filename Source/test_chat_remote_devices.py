@@ -340,6 +340,45 @@ class RemoteDeviceTests(unittest.TestCase):
         ipad.until(lambda: "still-connected" in ipad.phone.acks)
         self.assertTrue(ipad.phone.acks["still-connected"]["ok"])
 
+    def test_mac_remote_panes_share_one_connection_without_sharing_selection(self):
+        client = PhoneClient("providerhub-phone", role="mac-remote")
+        pane = "ef" * 16
+        messages = []
+
+        def receive(message):
+            params = message["params"]
+            if params.get("pane") == pane:
+                messages.append((message["method"], params))
+            else:
+                client._on_app(message)
+
+        client.session.on_app = receive
+        device = Device(self, client)
+        device.pair()
+        primary, secondary = self.chats
+        device.select(primary)
+        client._send("chat.select", {"pane": pane, "chat": secondary, "requestId": "split"})
+        device.flush()
+        device.until(lambda: any(method == "session.delta" and params["event"].get("id") == secondary
+                                 for method, params in messages))
+        self.assertEqual(self.server.status()["connectedCount"], 1)
+        self.assertEqual(set(self.server.selections.values()), set(self.chats))
+        for chat in self.chats:
+            self.dispatch(lambda: self.host.emit({"event": "delta", "chat": chat, "text": chat}))
+        device.until(lambda: client.selected.get("live") == primary and
+                     any(params.get("event", {}).get("text") == secondary for _, params in messages))
+        self.assertFalse(any(params.get("event", {}).get("chat") == primary for _, params in messages))
+
+        client._send("chat.stop", {"pane": pane, "chat": primary, "requestId": "wrong-chat"})
+        device.flush()
+        device.until(lambda: any(params.get("requestId") == "wrong-chat" for _, params in messages))
+        self.assertFalse(next(params["ok"] for _, params in messages if params.get("requestId") == "wrong-chat"))
+
+        client._send("pane.close", {"pane": pane})
+        device.flush()
+        self.wait_for(lambda: list(self.server.selections.values()) == [primary])
+        self.assertEqual(list(self.host.subscriptions.values()), [{primary}])
+
     def test_removed_older_companion_can_pair_again_only_after_fresh_confirmation(self):
         # No deviceName/new fields: this is the original companion wire format.
         device = Device(self)
