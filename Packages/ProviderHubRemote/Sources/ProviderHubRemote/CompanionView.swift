@@ -649,7 +649,8 @@ public struct CompanionView: View {
     }
 
     private func composer(_ chat: RemoteChat) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let git = model.selectionBound ? CompanionGitSummary(model.store.controls["git"] ?? .null) : nil
+        return VStack(alignment: .leading, spacing: 8) {
             Group {
                 if !model.composeNotice.isEmpty { Text(model.composeNotice).foregroundStyle(CompanionTheme.yolo).textSelection(.enabled) }
                 if !model.uploadProgress.isEmpty { Text(model.uploadProgress) }
@@ -664,6 +665,12 @@ public struct CompanionView: View {
             }.font(.caption).foregroundStyle(CompanionTheme.secondary).padding(.horizontal, 6)
             if model.scheduleAvailable, !model.scheduled.isEmpty {
                 CompanionScheduledLine(model: model, accent: chat.providerAccent) { scheduleOpen = true }
+            }
+            if let git {
+                CompanionGitPill(git: git) {
+                    inspectorTab = .changes
+                    inspector = true
+                }
             }
             // One card: the draft, then the tools that act on it. Nothing in
             // it comes or goes with the keyboard, so raising it moves the card
@@ -712,11 +719,7 @@ public struct CompanionView: View {
             if model.selectionBound {
                 CompanionWorkspaceFooter(hostName: hostName, computers: openComputers,
                                          chooseWorkspace: model.canPickWorkspace ? { choosingWorkspace = true } : nil,
-                                         workspace: model.configuration["workspace"].text,
-                                         git: CompanionGitSummary(model.store.controls["git"] ?? .null)) {
-                    inspectorTab = .changes
-                    inspector = true
-                }
+                                         workspace: model.configuration["workspace"].text, git: git)
             }
         }.modifier(CompanionColumn()).padding(.top, 8).padding(.bottom, 10)
         .task(id: scenePhase == .active ? model.gitRefreshKey : nil) {

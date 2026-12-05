@@ -83,15 +83,10 @@ struct CompanionWorkspaceFooter: View {
     var chooseWorkspace: (() -> Void)? = nil
     let workspace: String
     let git: CompanionGitSummary?
-    let showChanges: () -> Void
 
     var body: some View {
         if !workspace.isEmpty || git != nil {
-            ViewThatFits(in: .horizontal) {
-                HStack { place.fixedSize(); Spacer(minLength: 8); changes.fixedSize() }
-                VStack(alignment: .leading, spacing: 2) { place; changes }
-            }
-            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 6)
+            place.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 6)
         }
     }
 
@@ -110,18 +105,83 @@ struct CompanionWorkspaceFooter: View {
             if let git { Label(git.branch, systemImage: "arrow.triangle.branch") }
         }.lineLimit(1).truncationMode(.middle)
     }
+}
 
-    @ViewBuilder private var changes: some View {
-        if let git {
+struct CompanionGitPill: View {
+    let git: CompanionGitSummary
+    let showChanges: () -> Void
+
+    private var hasDiff: Bool { git.files > 0 || git.added > 0 || git.deleted > 0 }
+    private var behind: Int { git.behind ?? 0 }
+
+    var body: some View {
+        if hasDiff || git.ahead > 0 || behind > 0 {
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
             Button(action: showChanges) {
-                HStack(spacing: 4) {
-                    Text("\(git.files) \(git.files == 1 ? "file" : "files")")
-                    Text("+\(git.added)").foregroundStyle(ChatSharedPatchText.added)
-                    Text("−\(git.deleted)").foregroundStyle(ChatSharedPatchText.removed)
-                    if git.ahead > 0 { Text("↑\(git.ahead)") }
-                    if let behind = git.behind, behind > 0 { Text("↓\(behind)") }
-                }.monospacedDigit().padding(.vertical, 5)
-            }.buttonStyle(.plain).accessibilityHint("Open Changes")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { diffCounts; commitCounts }.fixedSize(horizontal: true, vertical: false)
+                    VStack(spacing: 3) { diffCounts; commitCounts }
+                }
+                .font(.caption2.weight(.semibold)).monospacedDigit()
+                .padding(.bottom, showRatio ? 5 : 0)
+                .overlay(alignment: .bottom) {
+                    if showRatio { ratioBar }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(CompanionTheme.surface, in: shape)
+                .overlay(shape.strokeBorder(CompanionTheme.composerRim, lineWidth: 0.75))
+                .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).companionHover(cornerRadius: 10)
+            .accessibilityLabel(accessibilitySummary)
+            .accessibilityHint("Open Changes")
+            .frame(maxWidth: .infinity)
         }
+    }
+
+    @ViewBuilder private var diffCounts: some View {
+        if hasDiff {
+            HStack(spacing: 7) {
+                Text(git.files == 1 ? "1 file" : "\(git.files) files").foregroundStyle(CompanionTheme.secondary)
+                Text("+\(git.added)").foregroundStyle(ChatSharedPatchText.added)
+                Text("−\(git.deleted)").foregroundStyle(ChatSharedPatchText.removed)
+            }.lineLimit(1).minimumScaleFactor(0.75)
+        }
+    }
+
+    @ViewBuilder private var commitCounts: some View {
+        if git.ahead > 0 || behind > 0 {
+            HStack(spacing: 7) {
+                if git.ahead > 0 { Text("↑ \(git.ahead)").foregroundStyle(CompanionTheme.gitAhead) }
+                if behind > 0 { Text("↓ \(behind)").foregroundStyle(CompanionTheme.manual) }
+            }.lineLimit(1).minimumScaleFactor(0.75)
+        }
+    }
+
+    private var showRatio: Bool { git.added > 0 || git.deleted > 0 }
+
+    private var ratioBar: some View {
+        GeometryReader { geometry in
+            let added = Double(git.added)
+            Rectangle().fill(ChatSharedPatchText.removed)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(ChatSharedPatchText.added)
+                        .frame(width: geometry.size.width * (added / (added + Double(git.deleted))))
+                }
+                .clipShape(Capsule())
+        }.frame(height: 2).accessibilityHidden(true)
+    }
+
+    private var accessibilitySummary: String {
+        var parts: [String] = []
+        if hasDiff {
+            parts.append(git.files == 1 ? "1 file changed" : "\(git.files) files changed")
+            parts.append("\(git.added) lines added, \(git.deleted) lines removed")
+        }
+        if git.ahead > 0 {
+            parts.append(git.upstream == nil ? "\(git.ahead) local commits, no upstream" : "\(git.ahead) commits ahead")
+        }
+        if behind > 0 { parts.append("\(behind) commits behind") }
+        return parts.joined(separator: ", ")
     }
 }

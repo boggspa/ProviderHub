@@ -22,6 +22,7 @@ enum CompanionTheme {
     static let ink = adaptive((0.11, 0.11, 0.11, 1), (0.93, 0.93, 0.93, 1))
     static let secondary = adaptive((0.11, 0.11, 0.11, 0.6), (0.93, 0.93, 0.93, 0.6))
     static let manual = adaptive((0, 0.45, 0.9, 1), (0.44, 0.71, 1, 1))
+    static let gitAhead = adaptive((0.56, 0.32, 0.02, 1), (1, 0.69, 0.30, 1))
     /// YOLO's red, which is also the red of a failure.
     static let yolo = adaptive((0.86, 0.15, 0.15, 1), (0.93, 0.35, 0.35, 1))
     static let rowRadius: CGFloat = 8
