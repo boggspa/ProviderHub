@@ -462,15 +462,15 @@ class SettingsMigrationTests(unittest.TestCase):
 
     def test_credential_generation_and_mode_invalidate_catalogue_signature(self):
         connection = defaults(SLOTS, "mistral-test")["providers"]["mistral"]
-        original = connection_signature("mistral", connection)
+        keyed = {**connection, "credential_mode": "keychain"}
+        original = connection_signature("mistral", keyed)
 
-        replaced_key = copy.deepcopy(connection)
-        replaced_key["credential_revision"] += 1
+        replaced_key = {**keyed, "credential_revision": keyed["credential_revision"] + 1}
         self.assertNotEqual(original, connection_signature("mistral", replaced_key))
 
-        changed_account_source = copy.deepcopy(connection)
-        changed_account_source["credential_mode"] = "keychain"
-        self.assertNotEqual(original, connection_signature("mistral", changed_account_source))
+        vibe = connection_signature("mistral", connection)
+        self.assertNotEqual(original, vibe)
+        self.assertEqual(vibe, connection_signature("mistral", {**replaced_key, "credential_mode": "vibe"}))
 
         for revision in (-1, True, 9_007_199_254_740_992):
             invalid = copy.deepcopy(connection)
