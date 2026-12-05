@@ -256,6 +256,62 @@ write_marker "$repo10" ".WORK-IN-PROGRESS-stale.md" "$foreign_pid" "$exp_started
 result="$(try_commit "$repo10")"
 assert_advise "decayed marker advises" "$result" "decayed"
 
+# 11. Non-prefixed derived: true runtime marker fails closed.
+repo11="$(new_repo 'derived-frontmatter-block')"
+stage_change "$repo11" Source/gateway.py
+cat > "$repo11/.WORK-IN-PROGRESS-custom-derived.md" <<EOF
+---
+derived: true
+agent: custom
+pid: 99999999
+started: $exp_started
+expires: $exp_expires
+paths:
+  - Source/gateway.py
+---
+EOF
+result="$(try_commit "$repo11")"
+assert_blocked "non-prefixed derived: true fails closed" "$result"
+
+# 12. Non-prefixed agent: taskwraith-runtime marker fails closed.
+repo12="$(new_repo 'runtime-agent-block')"
+stage_change "$repo12" Source/gateway.py
+cat > "$repo12/.WORK-IN-PROGRESS-custom-agent.md" <<EOF
+---
+agent: taskwraith-runtime
+pid: 99999999
+started: $exp_started
+expires: $exp_expires
+paths:
+  - Source/gateway.py
+---
+EOF
+result="$(try_commit "$repo12")"
+assert_blocked "non-prefixed agent: taskwraith-runtime fails closed" "$result"
+
+# 13. 20-minute lease ceiling clamps overlong lease without voiding.
+repo13a="$(new_repo 'lease-clamp-expired')"
+stage_change "$repo13a" Source/gateway.py
+old_started="$(iso_shift_minutes_ago 25)"
+far_expires="$(iso_shift_minutes 60)"
+write_marker "$repo13a" ".WORK-IN-PROGRESS-clamped-old.md" "$foreign_pid" "$old_started" "$far_expires" "Source/gateway.py"
+result="$(try_commit "$repo13a")"
+assert_not_blocked "overlong lease past started+20m decays" "$result"
+
+repo13b="$(new_repo 'lease-clamp-live')"
+stage_change "$repo13b" Source/gateway.py
+recent_started="$(iso_shift_minutes_ago 5)"
+write_marker "$repo13b" ".WORK-IN-PROGRESS-clamped-live.md" "$foreign_pid" "$recent_started" "$far_expires" "Source/gateway.py"
+result="$(try_commit "$repo13b")"
+assert_blocked "overlong lease inside started+20m still blocks" "$result"
+
+# 14. EPERM-protected live pid (PID 1) blocks, matching work_guard.py.
+repo14="$(new_repo 'eperm-pid-block')"
+stage_change "$repo14" Source/gateway.py
+write_marker "$repo14" ".WORK-IN-PROGRESS-pid1.md" "1" "$started" "$expires" "Source/gateway.py"
+result="$(try_commit "$repo14")"
+assert_blocked "EPERM live pid (PID 1) blocks" "$result"
+
 echo ""
 echo "Results: $assertions assertions, $failures failures"
 [ "$failures" -eq 0 ] && echo "ALL PASS" || echo "FAILURES"

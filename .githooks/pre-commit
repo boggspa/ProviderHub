@@ -135,11 +135,24 @@ is_own_claim() {
   return 1
 }
 
+# Check whether a PID exists, treating EPERM (another user's process, e.g. PID 1)
+# as alive so this hook agrees with scripts/work_guard.py.
+pid_is_alive() {
+  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1
+}
+
 # A marker is "derived" (runtime-projected, not adoptable, owner-id-only
-# ownership) if it declares `derived: true` OR its filename matches a
-# runtime/contribution projection pattern.
+# ownership) if it declares `derived: true`, `agent: taskwraith-runtime`,
+# `agent: taskwraith-contribution`, OR its filename matches a projection pattern.
+is_contribution_marker() {
+  is_contribution_marker_filename "$1" && return 0
+  [ "$(marker_scalar "$1" agent)" = "taskwraith-contribution" ]
+}
+
 is_derived_marker() {
   [ "$(marker_scalar "$1" derived)" = "true" ] && return 0
+  [ "$(marker_scalar "$1" agent)" = "taskwraith-runtime" ] && return 0
+  is_contribution_marker "$1" && return 0
   is_runtime_marker_filename "$1"
 }
 
@@ -330,10 +343,13 @@ now="$(date -u +%s)"
 # expires + paths but no pid. They flow through the manual path for blocking
 # (exact paths: matching, expires-based liveness) but are NOT adoptable.
 shopt -s nullglob
-for marker in .WORK-IN-PROGRESS-taskwraith-runtime-*.md .WORK-IN-PROGRESS-taskwraith-contribution-*.md SHIP-HOLD-*.md SESSION-IN-PROGRESS-*.md; do
+for marker in .WORK-IN-PROGRESS-*.md SHIP-HOLD-*.md SESSION-IN-PROGRESS-*.md; do
   [ -f "$marker" ] || continue
   derived_marker=0
-  is_runtime_marker_filename "$marker" && derived_marker=1
+  is_derived_marker "$marker" && derived_marker=1
+  case "$marker" in
+    .WORK-IN-PROGRESS-*.md) [ "$derived_marker" -eq 0 ] && continue ;;
+  esac
   m_pid="$(marker_scalar "$marker" pid)"
   [[ "$m_pid" =~ ^[0-9]+$ ]] || m_pid=""
   m_exp="$(marker_scalar "$marker" expires)"
@@ -343,7 +359,7 @@ for marker in .WORK-IN-PROGRESS-taskwraith-runtime-*.md .WORK-IN-PROGRESS-taskwr
   if [ "$derived_marker" -eq 1 ]; then
     m_lock_owner_id="$(derived_lock_owner_id "$marker")"
     m_birth_receipt_hash="$(marker_scalar "$marker" birthReceiptHash)"
-    if is_contribution_marker_filename "$marker"; then
+    if is_contribution_marker "$marker"; then
       # Contribution markers carry only lockOwnerId + expires + paths — no
       # pid, no birthReceiptHash. Valid if they have a readable owner id.
       if [ -z "$m_lock_owner_id" ]; then
@@ -380,13 +396,13 @@ for marker in .WORK-IN-PROGRESS-taskwraith-runtime-*.md .WORK-IN-PROGRESS-taskwr
   if [ "$derived_marker" -eq 0 ]; then
     # A dead manual owner is stale; an elapsed OR unreadable promise is decayed.
     if [ -n "$m_pid" ]; then
-      kill -0 "$m_pid" 2>/dev/null || continue
+      pid_is_alive "$m_pid" || continue
     fi
     exp_epoch=""
     [ -n "$m_exp" ] && exp_epoch="$(to_epoch "$m_exp")"
     if [ -z "$exp_epoch" ]; then
       printf '  note: %s has no readable expires — treating as decayed.\n' "$marker"
-      printf '        Give it a lease or delete it (AGENTS.md: Marker format).\n'
+      printf '        Give it a lease with `python3 scripts/work_claim.py` or delete it.\n'
       warn=1
       continue
     fi
@@ -401,7 +417,7 @@ for marker in .WORK-IN-PROGRESS-taskwraith-runtime-*.md .WORK-IN-PROGRESS-taskwr
       [ "$now" -le "$exp_epoch" ] && report_lease_capped "$marker"
       continue
     fi
-  elif is_contribution_marker_filename "$marker"; then
+  elif is_contribution_marker "$marker"; then
     # Contribution markers have no pid; liveness is expires-based only.
     exp_epoch=""
     [ -n "$m_exp" ] && exp_epoch="$(to_epoch "$m_exp")"
@@ -419,7 +435,7 @@ for marker in .WORK-IN-PROGRESS-taskwraith-runtime-*.md .WORK-IN-PROGRESS-taskwr
       [ "$now" -le "$exp_epoch" ] && report_lease_capped "$marker"
       continue
     fi
-  elif ! kill -0 "$m_pid" 2>/dev/null; then
+  elif ! pid_is_alive "$m_pid"; then
     # Durable authority—not the projected leader PID—owns derived cleanup.
     # A launching process can outlive main, and a child can leave descendants.
     # Keep foreign commits blocked until TaskWraith reconciles/removes the
@@ -514,7 +530,7 @@ done
 
 for marker in .WORK-IN-PROGRESS-*.md; do
   [ -f "$marker" ] || continue
-  is_runtime_marker_filename "$marker" && continue
+  is_derived_marker "$marker" && continue
   derived_marker=0
   m_pid="$(marker_scalar "$marker" pid)"
   [[ "$m_pid" =~ ^[0-9]+$ ]] || m_pid=""
@@ -529,11 +545,11 @@ for marker in .WORK-IN-PROGRESS-*.md; do
     if ! grep -qx -- '---' "$marker" 2>/dev/null; then
       printf '  note: %s has no --- frontmatter delimiters, so every\n' "$marker"
       printf '        field parses empty and it claims NOTHING. Wrap the fields in a\n'
-      printf '        --- ... --- block (AGENTS.md: Marker format).\n'
+      printf '        --- ... --- block or generate it with `python3 scripts/work_claim.py`.\n'
     elif grep -qE '^[[:space:]]*(pid|lockOwnerId):' "$marker" 2>/dev/null; then
       printf '  note: %s has an identity line the frontmatter parser\n' "$marker"
       printf '        cannot reach, so it claims NOTHING. Every field must sit inside\n'
-      printf '        the --- ... --- block (AGENTS.md: Marker format).\n'
+      printf '        the --- ... --- block (use `python3 scripts/work_claim.py`).\n'
     else
       printf '  note: %s has no pid or lockOwnerId — treating as advisory.\n' "$marker"
     fi
@@ -544,13 +560,13 @@ for marker in .WORK-IN-PROGRESS-*.md; do
   # owner-id-only claim has no process to probe, which leaves `expires` as its
   # sole decay signal.
   if [ -n "$m_pid" ]; then
-    kill -0 "$m_pid" 2>/dev/null || continue
+    pid_is_alive "$m_pid" || continue
   fi
   exp_epoch=""
   [ -n "$m_exp" ] && exp_epoch="$(to_epoch "$m_exp")"
   if [ -z "$exp_epoch" ]; then
     printf '  note: %s has no readable expires — treating as decayed.\n' "$marker"
-    printf '        Give it a lease or delete it (AGENTS.md: Marker format).\n'
+    printf '        Give it a lease with `python3 scripts/work_claim.py` or delete it.\n'
     warn=1
     continue
   fi
@@ -581,7 +597,7 @@ shopt -u nullglob
 count="${#staged_paths[@]}"
 if [ "${count:-0}" -ge 40 ]; then
   printf '  note: %s files staged. `git add -A`/`.` sweeps other sessions in —\n' "$count"
-  printf '        confirm every path is yours (AGENTS.md: stage by explicit path).\n'
+  printf '        confirm every path is yours (use `bash scripts/commit_paths.sh`).\n'
   warn=1
 fi
 
@@ -598,7 +614,7 @@ for marker in SHIP-HOLD-*.md SESSION-IN-PROGRESS-*.md .WORK-IN-PROGRESS-*.md; do
   m_pid="$(marker_scalar "$marker" pid)"
   [[ "$m_pid" =~ ^[0-9]+$ ]] || m_pid=""
   m_owner="$(marker_scalar "$marker" lockOwnerId)"
-  if is_runtime_marker_filename "$marker"; then
+  if is_derived_marker "$marker"; then
     # A durable runtime lock IS a live claim of yours — section 1 treats it as
     # authoritative against everyone else. It simply is not yours to drop by
     # hand, so it counts here without earning the personal nag.
@@ -622,7 +638,7 @@ shopt -u nullglob
 
 if [ "$own_live_claim" -eq 0 ]; then
   printf '  note: no live claim of yours covers this commit. Raise a marker before\n'
-  printf '        your next edit to a clean file (AGENTS.md: Before you write).\n'
+  printf '        your next edit to a clean file (`python3 scripts/work_claim.py`).\n'
   if [ -z "${TASKWRAITH_LOCK_OWNER_ID:-}" ]; then
     printf '        No usable TASKWRAITH_LOCK_OWNER_ID is present. That does not\n'
     printf '        prevent an external/interactive agent from claiming work: use its\n'
@@ -634,21 +650,24 @@ if [ "$own_live_claim" -eq 0 ]; then
 fi
 
 # ── 5. ADVISE: a decayed claim is still standing ────────────────────────────
-# Manual markers become adoptable on expiry or owner death (AGENTS.md:
-# "Adopting a decayed claim"). Runtime-derived and contribution markers never
+# Manual markers become adoptable on expiry or owner death. Runtime-derived
+# and contribution markers never
 # become adoptable merely because their projection expiry elapsed: durable
 # authority owns their cleanup.
 shopt -s nullglob
-for marker in .WORK-IN-PROGRESS-taskwraith-runtime-*.md .WORK-IN-PROGRESS-taskwraith-contribution-*.md SHIP-HOLD-*.md SESSION-IN-PROGRESS-*.md; do
+for marker in .WORK-IN-PROGRESS-*.md SHIP-HOLD-*.md SESSION-IN-PROGRESS-*.md; do
   [ -f "$marker" ] || continue
   derived_marker=1
-  is_runtime_marker_filename "$marker" || derived_marker=0
+  is_derived_marker "$marker" || derived_marker=0
+  case "$marker" in
+    .WORK-IN-PROGRESS-*.md) [ "$derived_marker" -eq 0 ] && continue ;;
+  esac
   m_pid="$(marker_scalar "$marker" pid)"
   [[ "$m_pid" =~ ^[0-9]+$ ]] || m_pid=""
   m_exp="$(marker_scalar "$marker" expires)"
   is_own_marker_claim "$marker" "$m_pid" && continue
   decayed=0
-  if [ -n "$m_pid" ] && ! kill -0 "$m_pid" 2>/dev/null; then
+  if [ -n "$m_pid" ] && ! pid_is_alive "$m_pid"; then
     decayed=1
   fi
   if [ "$derived_marker" -eq 0 ] && [ "$decayed" -eq 0 ] && [ -n "$m_exp" ]; then
@@ -658,21 +677,20 @@ for marker in .WORK-IN-PROGRESS-taskwraith-runtime-*.md .WORK-IN-PROGRESS-taskwr
     fi
   fi
   if [ "$decayed" -eq 1 ]; then
-    if is_runtime_marker_filename "$marker"; then
+    if [ "$derived_marker" -eq 1 ]; then
       printf '  note: %s has a dead runtime owner — reconcile it through TaskWraith\n' "$marker"
       printf '        lock recovery before removing its derived projection.\n'
     else
       printf '  note: %s may be decayed (expired or owner dead). Confirm with\n' "$marker"
       printf '        `python3 scripts/work_guard.py status` before adopting — a passed\n'
-      printf '        expires is NOT decay while the claim'\''s own files are still being written\n'
-      printf '        (AGENTS.md: Adopting a decayed claim).\n'
+      printf '        expires is NOT decay while the claim'\''s own files are still being written.\n'
     fi
     warn=1
   fi
 done
 for marker in .WORK-IN-PROGRESS-*.md; do
   [ -f "$marker" ] || continue
-  is_runtime_marker_filename "$marker" && continue
+  is_derived_marker "$marker" && continue
   derived_marker=0
   m_pid="$(marker_scalar "$marker" pid)"
   [[ "$m_pid" =~ ^[0-9]+$ ]] || m_pid=""
@@ -680,7 +698,7 @@ for marker in .WORK-IN-PROGRESS-*.md; do
   m_owner="$(marker_scalar "$marker" lockOwnerId)"
   is_own_manual_claim "$m_pid" "$m_owner" && continue
   decayed=0
-  if [ -n "$m_pid" ] && ! kill -0 "$m_pid" 2>/dev/null; then
+  if [ -n "$m_pid" ] && ! pid_is_alive "$m_pid"; then
     decayed=1
   fi
   if [ "$decayed" -eq 0 ] && [ -n "$m_exp" ]; then
@@ -692,8 +710,7 @@ for marker in .WORK-IN-PROGRESS-*.md; do
   if [ "$decayed" -eq 1 ]; then
     printf '  note: %s may be decayed (expired or owner dead). Confirm with\n' "$marker"
     printf '        `python3 scripts/work_guard.py status` before adopting — a passed\n'
-    printf '        expires is NOT decay while the claim'\''s own files are still being written\n'
-    printf '        (AGENTS.md: Adopting a decayed claim).\n'
+    printf '        expires is NOT decay while the claim'\''s own files are still being written.\n'
     warn=1
   fi
 done

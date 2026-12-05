@@ -474,6 +474,41 @@ class TestEvaluateOrphans(unittest.TestCase):
         self.assertEqual(len(result["orphans"]), 0,
                          "dirty path covered by a live claim should not be orphaned")
 
+    def test_runtime_frontmatter_signals_fail_closed_without_reserved_prefix(self):
+        now = time.time() * 1000
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        for slug, extra in (
+            ("custom-derived", "derived: true\nagent: custom"),
+            ("custom-agent", "agent: taskwraith-runtime"),
+        ):
+            marker = Path(self.repo, f".WORK-IN-PROGRESS-{slug}.md")
+            marker.write_text(
+                f"---\n{extra}\npid: 99999999\nstarted: {_iso(old)}\n"
+                f"expires: {_iso(old)}\npaths:\n  - Source/x.py\n---\n"
+            )
+            parsed = wg.parse_marker(str(self.repo), marker.name)
+            state = wg.liveness(parsed, {}, now)
+            self.assertTrue(state["live"], slug)
+            self.assertEqual(state["classification"], "runtime", slug)
+            marker.unlink()
+
+    def test_evaluate_reports_overlapping_claims_and_shared_pids(self):
+        Path(self.repo, "Source", "x.py").write_text("dirty\n")
+        now = time.time() * 1000
+        started = datetime.now(timezone.utc) - timedelta(minutes=2)
+        expires = datetime.now(timezone.utc) + timedelta(minutes=10)
+        for slug in ("peer-a", "peer-b"):
+            Path(self.repo, f".WORK-IN-PROGRESS-{slug}.md").write_text(
+                f"---\nagent: {slug}\npid: {os.getpid()}\n"
+                f"started: {_iso(started)}\nexpires: {_iso(expires)}\n"
+                f"paths:\n  - Source/x.py\n---\n"
+            )
+        result = wg.evaluate(str(self.repo), now)
+        self.assertEqual(len(result["overlaps"]), 1)
+        self.assertEqual(result["overlaps"][0]["path"], "Source/x.py")
+        self.assertEqual(len(result["sharedPids"]), 1)
+        self.assertEqual(result["sharedPids"][0]["pid"], os.getpid())
+
 
 if __name__ == "__main__":
     unittest.main()

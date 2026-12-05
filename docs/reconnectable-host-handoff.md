@@ -237,8 +237,7 @@ capability, approval and denial-receipt semantics.
 
 ## Verification and working instructions
 
-Read `AGENTS.md` and the
-[work-claim lifecycle](agent-doctrine/WORK_CLAIM_LIFECYCLE.md) before editing.
+Read [AGENTS.md](../AGENTS.md) before editing.
 Check actual Git status and live claims; use scoped claims and a private index.
 Do not edit a dirty peer-owned path or bulk-stage/stash the shared checkout.
 The local `.claude/` directory was unrelated pre-existing work and was left

@@ -527,9 +527,10 @@ def liveness(marker: dict, side: dict, now_ms: float) -> dict:
     # how the hook recognises a projection, and a runtime marker whose writer
     # omitted the field must not be demoted to manual-claim rules.
     name = marker["file"]
-    if is_contribution_marker_name(name):
+    agent_name = (marker.get("agent") or "").strip()
+    if is_contribution_marker_name(name) or agent_name == "taskwraith-contribution":
         classification = "contribution"
-    elif is_runtime_marker_name(name):
+    elif is_runtime_marker_name(name) or marker.get("derived") or agent_name == "taskwraith-runtime":
         classification = "runtime"
     else:
         classification = "manual"
@@ -714,20 +715,42 @@ def evaluate(root: str, now_ms: float) -> dict:
         entry["marker"] for entry in assessed
         if entry["state"]["live"] and marker_targets_root(root, entry["marker"])
     ]
+    overlaps = []
+    overlap_seen: set[str] = set()
     orphans = []
     for d in dirty:
         if is_marker_file(d["path"]):
             continue
-        if any(matcher(d["path"]) for m in live_markers for matcher in m["matchers"]):
+        claiming = [m["file"] for m in live_markers if any(matcher(d["path"]) for matcher in m["matchers"])]
+        if len(claiming) > 1:
+            overlaps.append({"path": d["path"], "markers": claiming})
+            overlap_seen.add(d["path"])
+        if claiming:
             continue
         age_ms = d["mtimeMs"] - now_ms if d["mtimeMs"] else None
         orphans.append({**d, "ageMs": age_ms})
+    for m in live_markers:
+        for path in m["paths"]:
+            if path in overlap_seen or "*" in path:
+                continue
+            claiming = [other["file"] for other in live_markers if any(matcher(path) for matcher in other["matchers"])]
+            if len(claiming) > 1:
+                overlaps.append({"path": path, "markers": claiming})
+                overlap_seen.add(path)
+    pid_groups: dict[int, list[str]] = {}
+    for entry in assessed:
+        m, s = entry["marker"], entry["state"]
+        if s["live"] and s.get("classification") == "manual" and m["pid"] is not None:
+            pid_groups.setdefault(m["pid"], []).append(m["file"])
+    shared_pids = [{"pid": pid, "markers": files} for pid, files in sorted(pid_groups.items()) if len(files) > 1]
     orphans.sort(key=lambda o: o["ageMs"] or 0, reverse=True)
     return {
         "markers": assessed,
         "dirty": dirty,
         "orphans": orphans,
         "aged": [o for o in orphans if (o["ageMs"] or 0) > ORPHAN_WARN_MS],
+        "overlaps": overlaps,
+        "sharedPids": shared_pids,
     }
 
 
@@ -748,6 +771,12 @@ def human_age(ms: float | None) -> str:
 def cmd_status(root: str, now_ms: float, json_out: bool, hook: bool) -> int:
     result = evaluate(root, now_ms)
     if hook:
+        if result["overlaps"]:
+            first = result["overlaps"][0]
+            print(
+                f"  note: {len(result['overlaps'])} path(s) claimed by multiple live markers, "
+                f"e.g. {first['path']} ({', '.join(first['markers'])})."
+            )
         if result["aged"]:
             oldest = result["aged"][0]
             print(
@@ -776,6 +805,8 @@ def cmd_status(root: str, now_ms: float, json_out: bool, hook: bool) -> int:
             ],
             "orphans": result["orphans"],
             "agedOrphanCount": len(result["aged"]),
+            "overlaps": result["overlaps"],
+            "sharedPids": result["sharedPids"],
         }, indent=2))
         return 0
 
@@ -808,6 +839,16 @@ def cmd_status(root: str, now_ms: float, json_out: bool, hook: bool) -> int:
         lines.append(f"  {orphan['status']}  {human_age(orphan['ageMs']):>7}  {orphan['path']}{flag}")
     if len(result["orphans"]) > 40:
         lines.append(f"  … and {len(result['orphans']) - 40} more")
+    if result["overlaps"]:
+        lines.append("")
+        lines.append(f"OVERLAPPING CLAIMS ({len(result['overlaps'])})")
+        for ov in result["overlaps"]:
+            lines.append(f"  {ov['path']}  <-  {', '.join(ov['markers'])}")
+    if result["sharedPids"]:
+        lines.append("")
+        lines.append(f"SHARED HOST PIDS ({len(result['sharedPids'])}) — hook treats co-resident claims as self-owned")
+        for sp in result["sharedPids"]:
+            lines.append(f"  pid {sp['pid']}  <-  {', '.join(sp['markers'])}")
 
     snaps = list_snapshots(root)
     lines.append("")
