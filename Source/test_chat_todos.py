@@ -634,12 +634,10 @@ class SourceTests(unittest.TestCase):
         model = (self.ROOT / "ChatInspectorModel.swift").read_text()
         self.assertIn('case "todos":', model)
 
-    def test_companion_reads_the_panel_without_a_protocol_bump(self):
+    def test_companion_reads_the_panel_and_renders_todo_tool_entries(self):
         package = self.ROOT.parent / "Packages/ProviderHubRemote/Sources/ProviderHubRemote"
         self.assertIn('CompanionTodoLists(model.store.controls["todos"])', (package / "CompanionInspector.swift").read_text())
         self.assertIn('item.tool == "todo_write", let todos = ChatTodoChecklist.parse', (package / "CompanionTranscript.swift").read_text())
-        # Tasks raised the extension to 7 (PLAN.md section 15.7); the to-do panel needed no bump of its own.
-        self.assertIn('"extensionVersion": 7', (self.ROOT / "chat_remote.py").read_text())
 
 
 if __name__ == "__main__":

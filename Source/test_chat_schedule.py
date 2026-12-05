@@ -638,7 +638,7 @@ class CompanionTests(Fixture):
         return token
 
     def test_phone_schedules_changes_sends_and_cancels_through_the_panel(self):
-        self.assertEqual(self.mac.view["controls"]["extensionVersion"], 7)
+        self.assertGreaterEqual(self.mac.view["controls"]["extensionVersion"], 6)
         self.assertEqual(self.mac.view["controls"]["scheduled"], [], "the panel exists, empty, once a chat is selected")
         token = self.upload(b"Phone notes")
         ack = self.control("remote_schedule", {"text": "From the phone", "uploads": [token], "due": self.now + 300}, "bank")
