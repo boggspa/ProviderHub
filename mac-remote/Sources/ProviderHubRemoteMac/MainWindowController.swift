@@ -561,7 +561,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         else if team { state.placeholder = model.mentionTargets.isEmpty ? "Message the Team…" : "Message the Team, or @ a member…" }
         else { state.placeholder = "Message " + chat.displayModel + "…" }
         state.approvalMode = model.approvalMode
-        state.configurable = model.configurable
+        state.configurable = model.canChooseSettings
         state.chip = model.rosterChip(chat)
         if team { for member in model.members { state.brands[member["id"].text] = model.brand(member: member) } }
         state.mentions = model.mentionTargets
@@ -857,7 +857,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     // MARK: The approval mode
 
     private func approvalMenu() -> NSMenu? {
-        guard model.configurable else { return nil }
+        guard model.canChooseSettings else { return nil }
         let menu = NSMenu()
         menu.autoenablesItems = false
         for mode in ["manual", "accept_edits", "yolo"] {
@@ -871,8 +871,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     }
 
     @objc private func chooseApproval(_ sender: NSMenuItem) {
-        guard let mode = sender.representedObject as? String, mode != model.approvalMode else { return }
-        guard mode == "yolo", let window else { model.configure(["approvalMode": .string(mode)]); return }
+        guard let mode = sender.representedObject as? String, model.canChooseSettings else { return }
+        guard mode == "yolo" else { model.configure(["approvalMode": .string(mode)]); return }
+        guard let window else { return }
         let owner = model.selectedChatID
         let alert = NSAlert()
         alert.alertStyle = .critical

@@ -11,7 +11,7 @@ final class RosterTests: RemoteTestCase {
         let picker = RosterPicker(roster: model.roster, presets: presets ?? defaults())
         _ = picker.view
         picker.update(choices: model.pickerChoices, models: model.models, roster: model.roster,
-                      disabled: model.roster.teamOn ? !model.teamEditable : !model.configurable, pending: false, notice: "")
+                      disabled: model.roster.teamOn ? !model.teamEditable : !model.canChooseSettings, pending: false, notice: "")
         return picker
     }
 
@@ -186,8 +186,8 @@ final class RosterTests: RemoteTestCase {
         XCTAssertTrue(running.members.isEmpty)
         XCTAssertEqual(running.name, "GPT 6.1 Sol")
         XCTAssertEqual(running.detail, "High")
-        XCTAssertFalse(running.opens, "a solo chat keeps the model it is using until the turn ends")
-        XCTAssertEqual(running.help, "Codex. The model can change once the chat is idle.")
+        XCTAssertTrue(running.opens, "a solo chat can choose the model for its next turn")
+        XCTAssertEqual(running.help, "Codex. Model changes apply when the chat is idle.")
 
         let (idle, _) = make("picker-solo")
         XCTAssertTrue(idle.rosterChip(idle.selectedChat!).opens)

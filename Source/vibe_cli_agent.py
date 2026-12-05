@@ -33,6 +33,11 @@ _BUNDLED = {
     "mistral-vibe-cli-latest": {"max_context_length": 262144, "supports_images": True,
                                 "thinking_levels": ["off", "high"]},
 }
+# These presets extend Vibe's built-in list in the isolated ACP profile.
+_EXTRA_MODELS = {
+    "zai-glm-5-3-flash": "GLM 5.3 Flash",
+    "deepseek-v4-1-flash-1017": "DeepSeek V4.1 Flash 1017",
+}
 
 
 class VibeError(RuntimeError):
@@ -112,9 +117,13 @@ def _session(config_dir, timeout, spawner=None, *, max_tokens=None):
         workspace = root / "workspace"
         profile.mkdir(mode=0o700)
         workspace.mkdir(mode=0o700)
-        # Local Vibe models may themselves be API models. Discover only the
-        # native catalogue, free of user-defined models and tool or hook config.
+        # Keep user-defined models, tools and hooks out of the isolated profile.
         _copy_dotenv_key(home, profile, key)
+        (profile / "config.toml").write_text("".join(
+            f'[[models]]\nname = {json.dumps(model)}\nalias = {json.dumps(model)}\n'
+            f'provider = "mistral"\ndisplay_name = {json.dumps(label)}\n\n'
+            for model, label in _EXTRA_MODELS.items()
+        ), encoding="utf-8")
         env = minimal_env()
         env = {name: value for name, value in env.items() if not name.startswith("XDG_")}
         env.update({

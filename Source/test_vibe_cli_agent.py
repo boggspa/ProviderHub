@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ class FakeSession:
         self.cwd = Path(cwd)
         self.env = env
         self.profile = Path(env["VIBE_HOME"])
+        self.config = tomllib.loads((self.profile / "config.toml").read_text())
         self.dotenv = (self.profile / ".env").read_text() if (self.profile / ".env").exists() else ""
         self._ids = itertools.count(1)
         self._eof = False
@@ -81,6 +83,9 @@ class VibeCliTests(unittest.TestCase):
         self.assertIn("clientInfo", self.session.requests[0][1])
         self.assertEqual(self.session.requests[1][1]["mcpServers"], [])
         self.assertEqual(self.session.dotenv, 'MISTRAL_API_KEY="vibe-fixture"\n')
+        self.assertEqual([(row["name"], row["provider"]) for row in self.session.config["models"]], [
+            ("zai-glm-5-3-flash", "mistral"), ("deepseek-v4-1-flash-1017", "mistral"),
+        ])
         self.assertEqual(self.session.env["VIBE_DISABLED_TOOLS"], '["*"]')
         for var in ("MISTRAL_API_KEY", "MISTRAL_TOKEN", "VIBE_MODELS"):
             self.assertNotIn(var, self.session.env)

@@ -374,8 +374,6 @@ final class ComposerView: NSView, NSTextViewDelegate {
         attach.isHidden = !next.canAttach
         attach.isEnabled = next.enabled && !next.sendingFiles
         if first || next.approvalMode != old.approvalMode || next.configurable != old.configurable {
-            // The mode can change only between turns, but it is in force during
-            // one, so then it is a label in full colour rather than a dimmed control.
             let tone = Theme.approvalColor(next.approvalMode)
             let dot = NSImage(size: NSSize(width: 6, height: 6), flipped: false) { rect in
                 tone.setFill()
@@ -384,7 +382,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
             }
             approval.show(Theme.approvalLabel(next.approvalMode), color: tone, marks: [dot], size: 11, chevron: next.configurable)
             approval.toolTip = "Manual asks for edits and commands. Accept Edits allows repository patches and asks for commands. YOLO runs tools without prompts."
-                + (next.configurable ? "" : " The mode can change when this turn ends.")
+                + " Changes made during a turn apply when the chat is idle."
             approval.setAccessibilityLabel("Approval mode: " + Theme.approvalLabel(next.approvalMode))
         }
         chip.show(next.chip)

@@ -432,9 +432,13 @@ private final class ChatTable: NSTableView {
 
     private func setHovered(_ next: Int) {
         guard next != hovered else { return }
-        (rowView(atRow: hovered, makeIfNecessary: false) as? RailRowView)?.hovered = false
+        if (0..<numberOfRows).contains(hovered) {
+            (rowView(atRow: hovered, makeIfNecessary: false) as? RailRowView)?.hovered = false
+        }
         hovered = next
-        (rowView(atRow: next, makeIfNecessary: false) as? RailRowView)?.hovered = true
+        if (0..<numberOfRows).contains(next) {
+            (rowView(atRow: next, makeIfNecessary: false) as? RailRowView)?.hovered = true
+        }
     }
 
     /// Rows are reused, so a reload must not leave a hover on whatever row took the view.

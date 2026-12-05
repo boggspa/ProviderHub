@@ -151,7 +151,7 @@ final class RosterPopover: ComposerPopover {
         }
         let roster = model.roster
         let inputs = Inputs(team: model.team, configuration: model.configuration, models: model.models, running: model.runIsOpen,
-                            disabled: roster.teamOn ? !model.teamEditable : !model.configurable,
+                            disabled: roster.teamOn ? !model.teamEditable : !model.canChooseSettings,
                             pending: sending || awaiting != nil, notice: refusal)
         guard inputs != shown else { return }
         shown = inputs

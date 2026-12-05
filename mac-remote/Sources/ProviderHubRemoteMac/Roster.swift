@@ -60,8 +60,7 @@ extension RemoteModel {
 
     /// The roster chip for the chat on screen, as the Mac's: a solo chat's
     /// model with the account where its provider has several and the effort,
-    /// then its speed; Team members have individual status dots. A solo chat's chip opens between turns, a Team's
-    /// whenever the Mac takes Team changes for it.
+    /// then its speed. Team members have individual status dots.
     func rosterChip(_ chat: RemoteChat) -> ComposerState.Chip {
         var chip = ComposerState.Chip()
         let bound = selectionBound
@@ -93,12 +92,12 @@ extension RemoteModel {
         let details = [accounts.count > 1 ? row?["accountLabel"].text ?? "" : "", effort.isEmpty ? "" : ChatSharedEffort.title(effort)].filter { !$0.isEmpty }
         chip.detail = details.joined(separator: " · ")
         chip.speed = bound ? configuration["speed"].text : ""
-        chip.opens = configurable && !models.isEmpty
+        chip.opens = canChooseSettings && !models.isEmpty
         // Who serves it: the provider, then the account where that says more.
         let identity = row.map { CompanionPickerChoice(row: $0) }.map { row in
             row.accountLabel.isEmpty || row.accountLabel == row.connectionLabel ? row.connectionLabel : row.connectionLabel + " · " + row.accountLabel
         }
-        chip.help = (identity ?? chip.name) + (runIsOpen ? ". The model can change once the chat is idle." : "")
+        chip.help = (identity ?? chip.name) + (runIsOpen ? ". Model changes apply when the chat is idle." : "")
         chip.value = ([chip.name] + details).joined(separator: ", ")
         return chip
     }
@@ -118,9 +117,7 @@ extension CompanionPickerChoice {
 /// The roster chip. A solo chat shows its model: mark, name, then the account
 /// where its provider has several and the effort, then speed and a chevron;
 /// a Team shows its seats as one row of slightly overlapping provider marks. A click opens the
-/// roster picker. A solo chat mid-turn keeps the model it is using, so its
-/// chip is a plain label until the turn ends; a working Team's chip still
-/// opens, and its edits land at each member's next safe point.
+/// roster picker. A working Team's edits land at each member's next safe point.
 final class RosterChip: NSButton {
     private(set) var chip = ComposerState.Chip()
     /// Words beside the mark; the composer drops them when its row is short.

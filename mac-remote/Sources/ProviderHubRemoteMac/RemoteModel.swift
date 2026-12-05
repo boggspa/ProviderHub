@@ -44,6 +44,7 @@ public final class RemoteModel {
     public private(set) var connectingSince: Date?
     public private(set) var selectedChatID: String?
     public private(set) var composeNotice = ""
+    private var queuedSettings: [String: [String: RemoteValue]] = [:]
     public private(set) var historyLoading = false
     public private(set) var attachmentDrafts: [String: [DraftAttachment]] = [:]
     public private(set) var attachmentSending = false
@@ -182,7 +183,10 @@ public final class RemoteModel {
     }
     /// Model, effort and approval mode change only between turns, as on the Mac.
     public var configurable: Bool {
-        isConnected && controlSurfaceAvailable && selectionBound && !runIsOpen && !configuration["busy"].flag
+        canChooseSettings && !runIsOpen && !configuration["busy"].flag
+    }
+    var canChooseSettings: Bool {
+        isConnected && controlSurfaceAvailable && selectionBound && !store.needsSnapshot
     }
 
     var liveActivities: [Activity] {
@@ -203,6 +207,7 @@ public final class RemoteModel {
     /// what the Mac said.
     public var notice: String? {
         if !composeNotice.isEmpty { return composeNotice }
+        if let chat = selectedChatID, queuedSettings[chat] != nil { return "Settings will apply when this chat is idle." }
         if store.needsSnapshot { return "Refreshing after a missed update…" }
         return isConnected ? store.notices.last : nil
     }
@@ -307,6 +312,7 @@ public final class RemoteModel {
     }
 
     public func disconnect() {
+        queuedSettings.removeAll()
         wantsConnection = false
         retry?.cancel(); retry = nil
         connectingSince = nil
@@ -416,6 +422,7 @@ public final class RemoteModel {
             }
             let event = (params?["event"] as? [String: Any])?["event"] as? String
             updateTurnClock(resumed: method == "session.snapshot" || ["selected", "snapshot"].contains(event ?? ""))
+            applyQueuedSettings()
         } catch { status = "Invalid server event" }
         changed()
     }
@@ -572,15 +579,32 @@ public final class RemoteModel {
         }
     }
 
-    /// Changes the chat's model, effort, speed or approval mode, then reads
-    /// back what the Mac settled on.
+    /// Keeps the current turn on its original settings and applies edits once idle.
     public func configure(_ values: [String: RemoteValue]) {
-        guard !configuration["busy"].flag else { fail("Stop this chat before changing its settings, as on your Mac."); return }
+        guard canChooseSettings, let owner = selectedChatID else { return }
         guard !configuration["workspace"].text.isEmpty else { fail("Refresh this chat’s Mac connection before changing settings."); return }
-        let owner = selectedChatID
         let arguments = values.merging(["expectedWorkspace": configuration["workspace"]]) { _, new in new }
+        if !configurable {
+            let prior = queuedSettings[owner] ?? [:]
+            queuedSettings[owner] = prior["expectedWorkspace"] == arguments["expectedWorkspace"]
+                ? prior.merging(arguments) { _, new in new } : arguments
+            composeNotice = ""
+            changed()
+            return
+        }
+        applySettings(arguments, chat: owner)
+    }
+
+    private func applyQueuedSettings() {
+        guard configurable, let owner = selectedChatID,
+              !configuration["workspace"].text.isEmpty,
+              let arguments = queuedSettings.removeValue(forKey: owner) else { return }
+        applySettings(arguments, chat: owner)
+    }
+
+    private func applySettings(_ arguments: [String: RemoteValue], chat owner: String) {
         performControl("configure", arguments, chat: owner) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.selectedChatID == owner else { return }
             if case .failure(let error) = result { self.fail(error.message); return }
             self.performControl("remote_inspect", chat: owner) { [weak self] result in
                 guard let self else { return }

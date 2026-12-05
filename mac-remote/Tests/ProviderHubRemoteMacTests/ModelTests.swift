@@ -146,11 +146,20 @@ final class ModelTests: XCTestCase {
 
     func testSettingsChangeBetweenTurnsAndNameTheWorkspace() {
         let (model, transport) = make("chat")
-        // During a run the Mac refuses, so this does not ask.
         let before = transport.sent.count
+        XCTAssertTrue(model.canChooseSettings)
         model.configure(["approvalMode": .string("accept_edits")])
+        model.configure(["choice": .string("claude/opus|"), "effort": .string("max")])
         XCTAssertEqual(transport.sent.count, before)
-        XCTAssertEqual(model.composeNotice, "Stop this chat before changing its settings, as on your Mac.")
+        XCTAssertEqual(model.notice, "Settings will apply when this chat is idle.")
+        deliver(model, ["event": "control", "chat": Fixtures.solo, "panel": "configuration",
+                        "value": Fixtures.panels(Fixtures.solo, busy: false)["configuration"]!, "notice": ""])
+        let queued = transport.sent.last
+        XCTAssertEqual(queued?.action, "configure")
+        XCTAssertEqual(queued?.chat, Fixtures.solo)
+        XCTAssertEqual(queued?.arguments?["choice"], .string("claude/opus|"))
+        XCTAssertEqual(queued?.arguments?["effort"], .string("max"))
+        XCTAssertEqual(queued?.arguments?["approvalMode"], .string("accept_edits"))
         openIdle(model)
         XCTAssertTrue(model.configurable)
         model.configure(["approvalMode": .string("accept_edits")])
