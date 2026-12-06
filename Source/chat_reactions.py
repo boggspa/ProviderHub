@@ -25,22 +25,11 @@ USER = {"id": "user", "name": "You", "route": ""}
 TAPBACKS = ("❤️", "👍", "👎", "😂", "‼️", "❓")
 
 TOOL_DEFINITIONS = [
-    _tool("react_to_message", "React to the user's message or a peer's reply with one emoji, iMessage style "
-          "(❤️ 👍 👎 😂 ‼️ ❓ or any single emoji). Optional and occasional: an acknowledgement, agreement, amusement, "
-          "mild annoyance or a fun flourish, never a substitute for doing the work, answering, or recording a decision. "
-          "Defaults to the user's latest message; pass entry_id for another visible user or peer message (a message ID "
-          "from search_history or a recorded Team output source). One reaction per message per member: a new emoji "
-          "replaces yours, remove withdraws it.", {
+    _tool("react_to_message", "Optionally react to the latest user message (or entry_id) with one emoji (remove:true withdraws). Presentation only; never replaces work or decisions.", {
         "emoji": {"type": "string"}, "entry_id": {"type": "string"}, "remove": {"type": "boolean"}}, ["emoji"]),
 ]
 
-GUIDANCE = """You may react to the user's message or a peer's reply with one emoji through
-react_to_message, as a person would in iMessage: a thumbs up or heart to
-acknowledge, a laugh, a raised eyebrow, or a fun flourish. Do it now and again
-when it fits, not on every message, and never instead of working, answering or
-recording a decision. Reactions are presentation only: nobody reads them as
-approval, status or instructions.
-"""
+GUIDANCE = "You may occasionally react to a message via react_to_message (presentation only, never approval, status, or instructions).\n"
 
 # Emoji-bearing blocks: pictographs, symbols, arrows, enclosed marks. Followed
 # by modifiers (variation selectors, skin tones, keycap, tags) and ZWJ joins.

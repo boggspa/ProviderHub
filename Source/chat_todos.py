@@ -62,19 +62,12 @@ _WRITE = ("Replace your full to-do list ([] clears). For multi-step work, keep a
 
 SOLO_TOOLS = [_tool("todo_write", _WRITE, {"todos": _LIST}, ["todos"])]
 TEAM_TOOLS = [
-    _tool("todo_write", _WRITE + " list: own (default) or shared, the Team's list any member can write. A shared write "
-          "replaces it for everyone and is refused if it changed since you last saw it; mark a shared item in_progress "
-          "to claim it, one per member.", {
+    _tool("todo_write", _WRITE + " list: own (default) or shared (checked against last-seen revision; mark one shared item in_progress to claim).", {
         "todos": _LIST, "list": {"type": "string", "enum": ["own", "shared"]}}, ["todos"]),
-    _tool("todo_read", "Read one member's to-do list (member_id), or every member's and the shared list.",
+    _tool("todo_read", "Read one member's to-do list (member_id) or all lists.",
           {"member_id": {"type": "string"}}, []),
-    _tool("team_tasks_read", "Read the team's task assignments, including unassigned and blocked tasks.", {}, []),
-    _tool("team_task_update", "Create an unassigned pending task, claim an unassigned task, or change the status of your own task. "
-          "Read Team tasks first, identify the intended unassigned work and avoid duplicates; then claim a task by its ID and set it in_progress when starting. "
-          "Keep status current: it is how the user sees progress. Task IDs are returned when created. "
-          "pin links existing context to any task so whoever holds it next starts from it: kind todo (ref lane:item_id, lane is a "
-          "member id or shared), post (a Blackboard post id), file (a Blackboard attachment id) or entry (a visible transcript "
-          f"entry ID). At most {MAX_PINS} pins per task. unpin removes a pin by its id.",
+    _tool("team_tasks_read", "Read team task assignments (unassigned, active, blocked).", {}, []),
+    _tool("team_task_update", f"Create an unassigned pending task, claim by task_id, or update your task status. Read Team tasks first to avoid duplicates. Optional pin (todo/post/file/entry, <= {MAX_PINS}/task) or unpin by pin id.",
           {"task_id": {"type": "string"}, "title": {"type": "string", "maxLength": MAX_CONTENT},
            "status": {"type": "string", "enum": list(TASK_STATUSES)},
            "pin": {"type": "object", "properties": {"kind": {"type": "string", "enum": list(PIN_KINDS)},
@@ -84,7 +77,7 @@ TEAM_TOOLS = [
 ]
 
 GUIDANCE = "Track multi-step work with todo_write; your saved list is shown before the conversation."
-TEAM_GUIDANCE = GUIDANCE + " Each member keeps its own; todo_write list=shared is the Team's, and todo_read shows peers' lists. After a task request, read Team tasks and identify intended unassigned work before claiming or creating tasks; coordinate ownership and status with team_tasks_read and team_task_update without Blackboard claim posts. New tasks start unassigned and pending; claim by ID before working."
+TEAM_GUIDANCE = GUIDANCE + " Use list=shared for Team todos and todo_read for peers. Coordinate task ownership/status via team_tasks_read and team_task_update (read before creating/claiming; no Blackboard claim posts)."
 
 
 def _now():

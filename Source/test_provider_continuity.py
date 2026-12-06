@@ -383,7 +383,9 @@ class TeamPromptDeliveryTests(unittest.TestCase):
         self.assertLess(len(json.dumps(shared)),8000)
 
     def test_api_reference_changes_preserve_consumed_prefix_and_user_steering(self):
-        for provider,source in [('kimi','keychain'),('mistral','vibe'),('ollama','none')]:
+        for provider,source in [('claude','keychain'),('codex','keychain'),('deepseek','keychain'),
+                                ('gemini','keychain'),('openrouter','keychain'),
+                                ('kimi','keychain'),('mistral','vibe'),('ollama','none')]:
             with self.subTest(provider=provider),tempfile.TemporaryDirectory() as directory:
                 parent,children,choice=team_fixture(Path(directory));child=children[0]
                 choice={**choice,'route':provider+'/synthetic','source':source}
