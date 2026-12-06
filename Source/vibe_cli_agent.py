@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import tempfile
 import time
@@ -307,7 +308,31 @@ def _forward_native(name, raw, tools, scratch):
                 or not command.strip() or "\x00" in command or scratch in command:
             return None
         return "run_shell", {"command": command}
+    if name == "grep" and _host_tool(tools, "run_shell", "command"):
+        return _forward_grep(raw, scratch)
     return None
+
+
+def _forward_grep(raw, scratch):
+    """Vibe's summary of a shell grep as an approximate host ``grep -rn``, or None.
+
+    Vibe 3.1.4 turns a model's ``grep``/``rg`` bash command into a search
+    summary of pattern and path, dropping flags such as -i, -F, -w and
+    --include and folding several paths into ".". The original command is
+    gone, so the host runs a plain recursive, line-numbered grep instead. The
+    next prompt shows the model that run_shell call, so it can see the
+    difference. A second redirect for the same search ended the turn before.
+    """
+    pattern, path, cap = raw.get("pattern"), raw.get("path", "."), raw.get("maxMatches")
+    if set(raw) - {"pattern", "path", "maxMatches"} \
+            or not isinstance(pattern, str) or not pattern or not isinstance(path, str) or not path.strip() \
+            or any(bad in text for text in (pattern, path) for bad in ("\x00", "\n", "\r", scratch)) \
+            or not (cap is None or type(cap) is int and cap > 0):
+        return None
+    command = f"grep -rn -e {shlex.quote(pattern)} -- {shlex.quote(path)}"
+    if cap is not None:
+        command += f" | head -n {cap}"
+    return "run_shell", {"command": command}
 
 
 def _native_call(update, tools, scratch):

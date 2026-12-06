@@ -151,6 +151,28 @@ class VibeCliTests(unittest.TestCase):
                          ("read_file", {"path": "package.json", "offset": 140, "limit": 111}))
         self.assertEqual(events[1]["stop_reason"], "tool_use")
 
+    def test_native_shell_grep_runs_as_an_approximate_host_grep(self):
+        # Live Vibe 3.1.4 shape for bash "grep -rn Scratch AGENTS.md": the command itself is gone.
+        cases = [
+            ({"pattern": "Scratch", "path": "AGENTS.md", "maxMatches": None},
+             "grep -rn -e Scratch -- AGENTS.md"),
+            ({"pattern": "it's $HOME; rm -rf /", "path": "My Dir"},
+             "grep -rn -e 'it'\"'\"'s $HOME; rm -rf /' -- 'My Dir'"),
+            ({"pattern": "-v", "maxMatches": 20}, "grep -rn -e -v -- . | head -n 20"),
+        ]
+        for raw, command in cases:
+            with self.subTest(raw=raw):
+                events = self.scripted_turn(lambda prompt_id: [native("grep", raw), denial()])
+                self.assertEqual((events[0]["name"], events[0]["input"]), ("run_shell", {"command": command}))
+                self.assertEqual(events[1]["stop_reason"], "tool_use")
+
+    def test_a_grep_into_vibes_scratch_directory_is_not_forwarded(self):
+        def script(prompt_id):
+            scratch = Path(self.session.env["TMPDIR"])
+            return [native("grep", {"pattern": "x", "path": f"{scratch}/workspace"})]
+        events = self.scripted_turn(script)
+        self.assertEqual(events[0]["code"], "vibe_native_tool_redirect")
+
     def test_ambiguous_or_unmapped_native_calls_are_redirected(self):
         cases = [
             ("run_typescript", {"code": "await tools.file_system.read_file({path: 'a'})"}, HOST_TOOLS),
@@ -161,8 +183,11 @@ class VibeCliTests(unittest.TestCase):
             ("read_file", {"filePath": "a.txt", "path": "b.txt"}, HOST_TOOLS),
             ("read_file", {"filePath": "a.txt", "offset": 20},
              [{"name": "read_file", "input_schema": {"properties": {"path": {}}}}]),
-            # A shell grep reaches the hub as Vibe's search summary, without its flags.
-            ("grep", {"pattern": "Scratch", "path": "AGENTS.md", "maxMatches": None}, HOST_TOOLS),
+            ("grep", {"pattern": "Scratch", "path": "AGENTS.md"}, [HOST_TOOLS[0]]),
+            ("grep", {"pattern": "a\nb", "path": "."}, HOST_TOOLS),
+            ("grep", {"pattern": "", "path": "."}, HOST_TOOLS),
+            ("grep", {"pattern": "x", "path": ".", "maxMatches": 0}, HOST_TOOLS),
+            ("grep", {"pattern": "x", "path": ".", "glob": "*.py"}, HOST_TOOLS),
             ("bash", {"command": "ls"}, [HOST_TOOLS[0]]),
             ("read_file", {"filePath": "a.txt"}, []),
             ("search_tool_functions", {"mode": "best_match"}, HOST_TOOLS),
