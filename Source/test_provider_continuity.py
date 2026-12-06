@@ -383,9 +383,7 @@ class TeamPromptDeliveryTests(unittest.TestCase):
         self.assertLess(len(json.dumps(shared)),8000)
 
     def test_api_reference_changes_preserve_consumed_prefix_and_user_steering(self):
-        for provider,source in [('claude','keychain'),('codex','keychain'),('deepseek','keychain'),
-                                ('gemini','keychain'),('openrouter','keychain'),
-                                ('kimi','keychain'),('mistral','vibe'),('ollama','none')]:
+        for provider,source in [('kimi','keychain'),('mistral','vibe'),('ollama','none')]:
             with self.subTest(provider=provider),tempfile.TemporaryDirectory() as directory:
                 parent,children,choice=team_fixture(Path(directory));child=children[0]
                 choice={**choice,'route':provider+'/synthetic','source':source}
@@ -439,6 +437,27 @@ class ApiCacheAuditTests(unittest.TestCase):
         translator.feed({'choices':[],'usage':{'prompt_tokens':1000,'completion_tokens':10,
                                              'prompt_tokens_details':{'cached_tokens':800}}})
         self.assertEqual(translator.usage,{'input_tokens':200,'output_tokens':10,'cache_read_input_tokens':800})
+
+    def test_stable_reference_context_stays_scoped_to_audited_api_providers(self):
+        import chat_context
+        for provider,source in [('kimi','keychain'),('mistral','vibe'),('ollama','none')]:
+            self.assertTrue(chat_context.stable_reference_context({'route':provider+'/m','source':source}),provider)
+        for provider,source in [('gemini','keychain'),('deepseek','keychain'),('openrouter','keychain'),
+                                ('claude','keychain'),('codex','keychain'),('cerebras','keychain')]:
+            self.assertFalse(chat_context.stable_reference_context({'route':provider+'/m','source':source}),provider)
+
+    def test_team_prompts_and_tools_keep_required_operational_instructions(self):
+        import chat_blackboard, chat_team, chat_todos
+        task_tool = next(t for t in chat_todos.TEAM_TOOLS if t["name"] == "team_task_update")
+        self.assertIn("lane:item_id", task_tool["description"])
+        self.assertIn("member id or shared", task_tool["description"])
+        post_tool = next(t for t in chat_blackboard.TOOL_DEFINITIONS if t["name"] == "blackboard_post")
+        self.assertIn("when full", post_tool["description"].lower())
+        self.assertIn("reusing its key", post_tool["description"].lower())
+        self.assertIn("waiting ends your contribution immediately", chat_team.GUIDANCE.lower())
+        self.assertIn("owned_paths", chat_team.GUIDANCE)
+        self.assertIn("cannot delegate further", chat_team.GUIDANCE.lower())
+        self.assertIn("tag loops", chat_team.GUIDANCE.lower())
 
 
 if __name__=='__main__':unittest.main()

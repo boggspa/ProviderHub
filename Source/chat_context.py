@@ -37,21 +37,17 @@ def native_context(choice):
             and choice.get("route", "").split("/", 1)[0] in {"claude", "codex", "grok", "devin-cli"})
 
 
-_STABLE_API_PROVIDERS = frozenset({
-    "cerebras", "claude", "codex", "deepseek", "devin", "gemini", "grok",
-    "kimi", "minimax", "mistral", "ollama", "openrouter", "qwen-token-plan",
-})
-
-
 def stable_reference_context(choice):
     """Reference placement is independent of whether a transport keeps a CLI.
 
-    API caches can reuse a stable prefix too. This is a request-shape policy,
-    not a promise of provider cache hits, billing discounts or native sessions.
+    API caches can reuse a stable prefix too. Only API transports whose
+    tool-result translation has been audited (docs/cli-latency.md) are listed
+    here; this is a request-shape policy, not a promise of provider cache hits,
+    billing discounts or native sessions.
     """
     provider = choice.get("route", "").split("/", 1)[0]
     return (native_context(choice) or provider == "antigravity" and choice.get("source") == "cli"
-            or provider in _STABLE_API_PROVIDERS
+            or provider in {"kimi", "mistral", "ollama"}
             and choice.get("source") in {"keychain", "environment", "vibe", "none"})
 
 

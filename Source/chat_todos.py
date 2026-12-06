@@ -67,7 +67,7 @@ TEAM_TOOLS = [
     _tool("todo_read", "Read one member's to-do list (member_id) or all lists.",
           {"member_id": {"type": "string"}}, []),
     _tool("team_tasks_read", "Read team task assignments (unassigned, active, blocked).", {}, []),
-    _tool("team_task_update", f"Create an unassigned pending task, claim by task_id, or update your task status. Read Team tasks first to avoid duplicates. Optional pin (todo/post/file/entry, <= {MAX_PINS}/task) or unpin by pin id.",
+    _tool("team_task_update", f"Create an unassigned pending task, claim an unassigned task by task_id, or update your own task's status (read Team tasks first to avoid duplicates). pin links context (<= {MAX_PINS}/task): kind todo (ref lane:item_id, where lane is a member id or shared), post (Blackboard post id), file (Blackboard attachment id), or entry (visible transcript entry ID). unpin removes a pin by id.",
           {"task_id": {"type": "string"}, "title": {"type": "string", "maxLength": MAX_CONTENT},
            "status": {"type": "string", "enum": list(TASK_STATUSES)},
            "pin": {"type": "object", "properties": {"kind": {"type": "string", "enum": list(PIN_KINDS)},
@@ -77,7 +77,7 @@ TEAM_TOOLS = [
 ]
 
 GUIDANCE = "Track multi-step work with todo_write; your saved list is shown before the conversation."
-TEAM_GUIDANCE = GUIDANCE + " Use list=shared for Team todos and todo_read for peers. Coordinate task ownership/status via team_tasks_read and team_task_update (read before creating/claiming; no Blackboard claim posts)."
+TEAM_GUIDANCE = GUIDANCE + " Use list=shared for Team todos and todo_read for peers. Coordinate task ownership/status via team_tasks_read and team_task_update (read before creating/claiming; new tasks start unassigned and pending, so claim by ID before working; no Blackboard claim posts)."
 
 
 def _now():
