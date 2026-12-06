@@ -22,6 +22,7 @@ import argparse
 import collections
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import hmac
 import importlib
 import json
@@ -51,13 +52,21 @@ HANDSHAKE_SECONDS = 5
 # and must reconnect for a fresh snapshot; emitters never wait for a reader.
 CLIENT_QUEUE_BYTES = 64 * 1024 * 1024
 CLIENT_QUEUE_FRAMES = 20_000
+REPLAY_MAX_FRAMES = 4_000
+REPLAY_MAX_BYTES = 8 * 1024 * 1024
+MAX_RECEIPTS = 512
+RECEIPT_TTL_SECONDS = 7 * 24 * 60 * 60
 CLOSE_GRACE = 2.0
 SOCKET_PATH_LIMIT = 103  # macOS sun_path holds 104 bytes, including the terminator.
 EXIT_RUNNING = 3
 ROLES = {"desktop", "control", "peer"}
 PEER_ADMIN_COMMANDS = {"peer_enroll", "peer_enroll_chat", "peer_revoke"}
-HOST_COMMANDS = {"host_status", "detach", "shutdown", "gateway_status", "gateway_start"} | PEER_ADMIN_COMMANDS
-CONTROL_COMMANDS = {"host_status", "detach", "shutdown"} | PEER_ADMIN_COMMANDS
+HOST_COMMANDS = {"host_status", "command_status", "detach", "shutdown", "gateway_status", "gateway_start"} | PEER_ADMIN_COMMANDS
+CONTROL_COMMANDS = {"host_status", "command_status", "detach", "shutdown"} | PEER_ADMIN_COMMANDS
+RECEIPT_COMMANDS = frozenset({
+    "send", "steer", "retry", "approve", "answer_question", "stop", "stop_all",
+    "schedule", "schedule_edit", "schedule_cancel", "schedule_send", "delete", "create",
+})
 # Modules the worker imports lazily. Loading them at start keeps a running Host
 # on the code it started with if its app bundle is replaced underneath it.
 RUNTIME_MODULES = ("chat_agents", "chat_inspector", "chat_remote", "cli_images", "claude_context")
@@ -96,6 +105,7 @@ class HostPaths:
         self.lock = self.directory / "host.lock"
         self.socket = self.directory / "host.sock"
         self.credential = self.directory / "credential"
+        self.receipts = self.directory / "receipts.json"
 
     def prepare(self):
         private_directory(self.root)
@@ -257,8 +267,150 @@ snapshot rather than receiving a stream with silently missing events.
         return {"id": self.id, "role": self.role, "client": self.client, "since": self.since}
 
 
+def _command_digest(command: dict) -> str:
+    """Stable SHA-256 over canonical command arguments (excluding transport metadata)."""
+    material = {k: v for k, v in command.items() if k not in {"commandId", "_attachment", "client"}}
+    encoded = json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class CommandReceiptLedger:
+    """Bounded, crash-consistent durable receipts for mutating Host commands.
+
+    Each command carrying a stable `commandId` is persisted as `accepted`
+    before dispatch and updated to `completed` or `rejected` afterward.
+    Any `accepted` record left over from a prior Host generation is marked
+    `uncertain` on startup and never automatically replayed.
+    """
+
+    def __init__(self, path: Path, generation: str, *, max_entries: int = MAX_RECEIPTS, ttl_seconds: float = RECEIPT_TTL_SECONDS):
+        self.path = Path(path)
+        self.generation = generation
+        self.max_entries = max(1, int(max_entries))
+        self.ttl_seconds = max(60.0, float(ttl_seconds))
+        self._records: collections.OrderedDict[str, dict] = collections.OrderedDict()
+        self._load()
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def _load(self) -> None:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return
+        except OSError:
+            return
+        try:
+            with os.fdopen(fd, encoding="utf-8") as stream:
+                raw = json.load(stream)
+        except (OSError, ValueError):
+            return
+        items = raw.get("receipts") if isinstance(raw, dict) else None
+        if not isinstance(items, list):
+            return
+        cutoff = time.time() - self.ttl_seconds
+        changed = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = item.get("commandId")
+            digest = item.get("digest")
+            status = item.get("status")
+            if not (isinstance(cid, str) and cid and isinstance(digest, str) and isinstance(status, str)):
+                continue
+            epoch = item.get("acceptedEpoch")
+            if isinstance(epoch, (int, float)) and epoch < cutoff:
+                changed = True
+                continue
+            record = dict(item)
+            if record.get("status") == "accepted" and record.get("generation") != self.generation:
+                record["status"] = "uncertain"
+                record["completedAt"] = now()
+                record["error"] = "The Chat Host restarted before confirming completion of this command."
+                changed = True
+            self._records[cid] = record
+        while len(self._records) > self.max_entries:
+            self._records.popitem(last=False)
+            changed = True
+        if changed:
+            self._save()
+
+    def _save(self) -> None:
+        payload = json.dumps({"version": 1, "receipts": list(self._records.values())},
+                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        temporary = self.path.parent / (".receipts-" + uuid.uuid4().hex)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def public(record: dict, *, duplicate: bool = False) -> dict:
+        return {
+            "commandId": record["commandId"],
+            "command": record.get("command"),
+            "status": record["status"],
+            "duplicate": duplicate,
+            "generation": record.get("generation"),
+            "acceptedAt": record.get("acceptedAt"),
+            "completedAt": record.get("completedAt"),
+            "error": record.get("error"),
+        }
+
+    def get(self, command_id: str) -> dict | None:
+        record = self._records.get(command_id)
+        return self.public(record, duplicate=False) if record is not None else None
+
+    def begin(self, command_id: str, action: str, digest: str) -> tuple[str, dict]:
+        existing = self._records.get(command_id)
+        if existing is not None:
+            if existing["digest"] != digest:
+                return "conflict", existing
+            return "duplicate", existing
+        cutoff = time.time() - self.ttl_seconds
+        while self._records:
+            oldest_key, oldest = next(iter(self._records.items()))
+            if len(self._records) >= self.max_entries or (
+                isinstance(oldest.get("acceptedEpoch"), (int, float)) and oldest["acceptedEpoch"] < cutoff
+            ):
+                self._records.pop(oldest_key)
+            else:
+                break
+        record = {
+            "commandId": command_id,
+            "command": action,
+            "digest": digest,
+            "status": "accepted",
+            "generation": self.generation,
+            "acceptedAt": now(),
+            "acceptedEpoch": time.time(),
+            "completedAt": None,
+            "error": None,
+        }
+        self._records[command_id] = record
+        self._save()
+        return "accepted", record
+
+    def finish(self, command_id: str, *, error: str | None = None) -> dict | None:
+        record = self._records.get(command_id)
+        if record is None:
+            return None
+        record["status"] = "rejected" if error else "completed"
+        record["completedAt"] = now()
+        record["error"] = error
+        self._save()
+        return record
+
+
 class PersistentHost:
-    def __init__(self, root, *, ensure_gateway=False, queue_bytes=CLIENT_QUEUE_BYTES, queue_frames=CLIENT_QUEUE_FRAMES):
+    def __init__(self, root, *, ensure_gateway=False, queue_bytes=CLIENT_QUEUE_BYTES, queue_frames=CLIENT_QUEUE_FRAMES,
+                 replay_frames=REPLAY_MAX_FRAMES, replay_bytes=REPLAY_MAX_BYTES):
         self.paths = HostPaths(root)
         self.queue_bytes, self.queue_frames = queue_bytes, queue_frames
         self.generation = uuid.uuid4().hex
@@ -267,6 +419,7 @@ class PersistentHost:
         self.credential = None
         self.owner = CommandOwner()
         self.service = None
+        self.receipts = None
         self.ensure_gateway = ensure_gateway
         self.gateway = {"state": "unknown"}
         self.attachments = {}
@@ -277,19 +430,37 @@ class PersistentHost:
         self.shutdown_reason = None
         self._lock = threading.Lock()
         self._socket_identity = None
+        self._seq = 0
+        self._replay = collections.deque()
+        self._replay_bytes = 0
+        self._replay_floor = 1
+        self._replay_max_frames = max(1, int(replay_frames))
+        self._replay_max_bytes = max(4096, int(replay_bytes))
+        self._welcome_thread = None
 
     # Delivery -----------------------------------------------------------------
 
     def emit(self, event):
-        """ChatHost's output: queued for the attached window, never waiting on it.
-
-Serialising under the delivery lock keeps the stdio worker's ordering. With
-no window attached there is nobody to deliver to: saved state and the next
-attachment's welcome snapshot are the record, not a replay of these events.
-"""
-        if self.desktop is None: return
+        """ChatHost's output: ordered by monotonic seq, retained in a bounded
+        replay ring, and queued for the attached window without waiting on it."""
+        thread_id = threading.get_ident()
         with self._lock:
-            if self.desktop is not None: self.desktop.send(frame(event))
+            if self._welcome_thread == thread_id:
+                if self.desktop is not None:
+                    self.desktop.send(frame({**event, "seq": self._seq}))
+                return
+            self._seq += 1
+            seq = self._seq
+            data = frame({**event, "seq": seq})
+            self._replay.append((seq, data))
+            self._replay_bytes += len(data)
+            while (len(self._replay) > self._replay_max_frames
+                   or (len(self._replay) > 1 and self._replay_bytes > self._replay_max_bytes)):
+                evicted_seq, evicted_data = self._replay.popleft()
+                self._replay_bytes -= len(evicted_data)
+                self._replay_floor = evicted_seq + 1
+            if self.desktop is not None:
+                self.desktop.send(data)
 
     def surface(self):
         desktop = self.desktop
@@ -416,15 +587,18 @@ attachment's welcome snapshot are the record, not a replay of these events.
         if role == "desktop" and hello["protocol"] != PROTOCOL:
             raise HostError(f"This Chat Host speaks protocol {PROTOCOL}; the client asked for {hello['protocol']}.",
                             {"reason": "protocol"})
+        resume = hello.get("resume")
+        if resume is not None and not isinstance(resume, dict):
+            resume = None
         connection.settimeout(None)
-        return role, client, principal
+        return role, client, principal, resume
 
     def _attach(self, connection):
         attachment = None
         stream = connection.makefile("rb")
         try:
             try:
-                role, client, principal = self._hello(connection, stream)
+                role, client, principal, resume = self._hello(connection, stream)
             except HostError as exc:
                 return self._refuse(connection, exc.reply.get("reason", "invalid_hello"), str(exc))
             except (OSError, ValueError):
@@ -432,6 +606,7 @@ attachment's welcome snapshot are the record, not a replay of these events.
             candidate = Attachment(connection, role, client, limit_bytes=self.queue_bytes, limit_frames=self.queue_frames)
             candidate.peer_principal = principal
             previous = None
+            resumed = False
             with self._lock:
                 if not self.closing:
                     attachment = candidate
@@ -439,16 +614,29 @@ attachment's welcome snapshot are the record, not a replay of these events.
                     if role == "desktop":
                         previous, self.desktop = self.desktop, attachment
                     attachment.start()
+                    if (role == "desktop" and isinstance(resume, dict)
+                            and resume.get("generation") == self.generation
+                            and type(resume.get("afterSeq")) is int
+                            and self._replay_floor - 1 <= resume["afterSeq"] <= self._seq):
+                        resumed = True
                     # First frame, enqueued before any broadcast can reach this client.
                     attachment.send(frame({"event": "host", "protocol": PROTOCOL, "generation": self.generation,
                                            "attachment": attachment.id, "role": role, "pid": os.getpid(),
                                            "started": self.started, "build": self.build,
+                                           "cursor": self._seq, "resumed": resumed,
                                            "superseded": previous.id if previous is not None else None}))
+                    if resumed:
+                        after_seq = resume["afterSeq"]
+                        for seq, data in self._replay:
+                            if seq > after_seq:
+                                attachment.send(data)
+                        attachment.send(frame({"event": "ready", "resumed": True,
+                                               "seq": self._seq, "generation": self.generation}))
             if attachment is None:
                 return self._refuse(connection, "closing", "The Chat Host is shutting down.")
             if previous is not None:
                 previous.close("superseded", frame({"event": "host_detached", "reason": "superseded", "by": attachment.id}))
-            if role == "desktop":
+            if role == "desktop" and not resumed:
                 self._on_owner(self._welcome)
             self._read(attachment, stream)
         finally:
@@ -462,7 +650,11 @@ attachment's welcome snapshot are the record, not a replay of these events.
 
     def _welcome(self):
         if self.service is None or self.service.closing: return
-        self.service.welcome()
+        self._welcome_thread = threading.get_ident()
+        try:
+            self.service.welcome()
+        finally:
+            self._welcome_thread = None
 
     def _read(self, attachment, stream):
         try:
@@ -551,6 +743,15 @@ attachment's welcome snapshot are the record, not a replay of these events.
         if action == "host_status":
             origin.send(frame(self.status()))
             return True
+        if action == "command_status":
+            ids = []
+            if isinstance(command.get("commandId"), str) and command["commandId"]:
+                ids.append(command["commandId"])
+            if isinstance(command.get("commandIds"), list):
+                ids.extend(cid for cid in command["commandIds"][:64] if isinstance(cid, str) and cid)
+            receipts = {cid: (self.receipts.get(cid) if self.receipts is not None else None) for cid in ids}
+            origin.send(frame({"event": "command_status", "request": command.get("request"), "receipts": receipts}))
+            return True
         if action == "shutdown":
             if command.get("ifIdle") is True and not self.idle():
                 raise HostError("The Chat Host still has active work. Stop it first, or keep the Host running.")
@@ -566,6 +767,32 @@ attachment's welcome snapshot are the record, not a replay of these events.
             command["client"] = origin.id
         elif action == "native_result":
             command["_attachment"] = origin.id
+        command_id = command.pop("commandId", None)
+        if command_id is not None and self.receipts is not None and action in RECEIPT_COMMANDS:
+            if not isinstance(command_id, str) or not command_id.strip() or len(command_id) > 128:
+                raise HostError("commandId must be a non-empty string up to 128 characters.")
+            digest = _command_digest(command)
+            state, record = self.receipts.begin(command_id, action, digest)
+            if state == "conflict":
+                message = "Duplicate commandId with different arguments."
+                origin.send(frame({"event": "command_receipt", **self.receipts.public(record, duplicate=True),
+                                   "status": "conflict", "message": message}))
+                raise HostError(message)
+            if state == "duplicate":
+                origin.send(frame({"event": "command_receipt", **self.receipts.public(record, duplicate=True)}))
+                return True
+            origin.send(frame({"event": "command_receipt", **self.receipts.public(record, duplicate=False)}))
+            try:
+                self.service.handle(command)
+            except Exception as exc:
+                done = self.receipts.finish(command_id, error=str(exc))
+                if done is not None:
+                    origin.send(frame({"event": "command_receipt", **self.receipts.public(done, duplicate=False)}))
+                raise
+            done = self.receipts.finish(command_id)
+            if done is not None:
+                origin.send(frame({"event": "command_receipt", **self.receipts.public(done, duplicate=False)}))
+            return True
         return False
 
     def _peer_chat_notice(self, endpoint, enabled):
@@ -607,8 +834,12 @@ attachment's welcome snapshot are the record, not a replay of these events.
         with self._lock:
             attachments = [attachment.public() for attachment in self.attachments.values() if not attachment.closed]
             overflows = self.overflows
+            cursor = self._seq
+            replay_floor = self._replay_floor
         return {"event": "host_status", "protocol": PROTOCOL, "generation": self.generation, "pid": os.getpid(),
                 "started": self.started, "build": self.build, "attachments": attachments, "overflows": overflows,
+                "cursor": cursor, "replayFloor": replay_floor,
+                "receipts": len(self.receipts) if self.receipts is not None else 0,
                 **self.activity(), "gateway": dict(self.gateway)}
 
     # Lifetime -----------------------------------------------------------------
@@ -632,6 +863,7 @@ attachment's welcome snapshot are the record, not a replay of these events.
         accept = None
         try:
             self.credential = write_credential(self.paths)
+            self.receipts = CommandReceiptLedger(self.paths.receipts, self.generation)
             if self.ensure_gateway: self._ensure_gateway()
             root = self.paths.root
             self.service = ChatHost(ChatStore(root), GatewayClient(root), self.emit,
@@ -720,10 +952,10 @@ class StdioPeerSocket(PersistentHost):
         self.accept_thread.start()
 
     def _hello(self, connection, stream):
-        role, client, principal = super()._hello(connection, stream)
+        role, client, principal, resume = super()._hello(connection, stream)
         if role == "desktop":
             raise HostError("This Chat worker's UI is owned by its stdio pipe; only peers and local enrollment may attach.", {"reason": "peer_only"})
-        return role, client, principal
+        return role, client, principal, resume
 
     def intercept(self, command, origin):
         if origin is not None and origin.role == "control" and command.get("command") not in PEER_ADMIN_COMMANDS | {"host_status", "detach"}:
@@ -796,7 +1028,7 @@ class HostConnection:
         self.connection.close()
 
 
-def connect(root, *, role="desktop", client="", credential=None, protocol=PROTOCOL, timeout=5):
+def connect(root, *, role="desktop", client="", credential=None, protocol=PROTOCOL, timeout=5, resume=None):
     paths = HostPaths(root)
     credential = read_credential(paths) if credential is None else credential
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -805,7 +1037,10 @@ def connect(root, *, role="desktop", client="", credential=None, protocol=PROTOC
         connection.connect(str(paths.socket))
         connection.settimeout(None)
         session = HostConnection(connection)
-        session.send({"hello": {"protocol": protocol, "role": role, "client": client, "credential": credential}})
+        hello = {"protocol": protocol, "role": role, "client": client, "credential": credential}
+        if isinstance(resume, dict):
+            hello["resume"] = resume
+        session.send({"hello": hello})
         reply = session.read(timeout)
         if not isinstance(reply, dict) or reply.get("event") != "host":
             raise HostRefused(reply)
@@ -871,6 +1106,8 @@ def main(argv=None):
     serve.add_argument("--detach", action="store_true", help="Leave the launcher's session and process group.")
     serve.add_argument("--client-queue-bytes", type=int, default=CLIENT_QUEUE_BYTES)
     serve.add_argument("--client-queue-frames", type=int, default=CLIENT_QUEUE_FRAMES)
+    serve.add_argument("--replay-frames", type=int, default=REPLAY_MAX_FRAMES)
+    serve.add_argument("--replay-bytes", type=int, default=REPLAY_MAX_BYTES)
     commands.add_parser("status")
     stop = commands.add_parser("stop")
     stop.add_argument("--if-idle", action="store_true")
@@ -889,7 +1126,9 @@ def main(argv=None):
                 os.dup2(devnull, 1); os.close(devnull)
         host = PersistentHost(root, ensure_gateway=arguments.ensure_gateway,
                               queue_bytes=max(1, arguments.client_queue_bytes),
-                              queue_frames=max(1, arguments.client_queue_frames))
+                              queue_frames=max(1, arguments.client_queue_frames),
+                              replay_frames=max(1, arguments.replay_frames),
+                              replay_bytes=max(4096, arguments.replay_bytes))
         return host.serve(announce)
     try:
         session = connect(root, role="control", client="chat_host " + arguments.action)

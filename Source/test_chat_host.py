@@ -636,6 +636,150 @@ class HostProcessTests(unittest.TestCase):
         finally:
             recipient.close()
 
+    def test_cursor_resume_replays_missed_events_and_falls_back_to_welcome_on_gap(self):
+        self.gateway = ScriptedGateway(self.root)
+        self.start()
+        session, events = self.attach()
+        chat = self.chat(events)["id"]
+        gen = session.host["generation"]
+        self.assertFalse(session.host["resumed"])
+
+        gate = threading.Event()
+        self.gateway.reply("Part one ", "part two.", gate=gate)
+        session.send({"command": "send", "chat": chat, "id": chat, "text": "Stream across detach", "request": "r1"})
+        first_delta = session.until(lambda ev: ev.get("event") == "delta" and ev.get("text") == "Part one ")
+        saved_seq = first_delta["seq"]
+        self.assertIsInstance(saved_seq, int)
+        session.close()
+        self.detached()
+
+        # Finish streaming while detached so missed events accumulate in the replay ring.
+        gate.set()
+        wait_for(lambda: not self.control()["activeChats"], message="detached stream to complete")
+
+        # Reconnect with cursor inside replay window -> replays missed events without welcome snapshot.
+        resumed = chat_host.connect(self.root, client="resumer", resume={"generation": gen, "afterSeq": saved_seq})
+        self.addCleanup(resumed.close)
+        self.assertTrue(resumed.host["resumed"])
+        replayed = []
+        while True:
+            ev = resumed.read(10)
+            replayed.append(ev)
+            if ev.get("event") == "ready":
+                break
+        self.assertTrue(replayed[-1].get("resumed"))
+        # Welcome-only events (catalogue/plugins) must not be resent on cursor resume.
+        self.assertNotIn("catalogue", [ev.get("event") for ev in replayed])
+        self.assertNotIn("plugins", [ev.get("event") for ev in replayed])
+        self.assertTrue(any(ev.get("event") == "delta" and ev.get("text") == "part two." for ev in replayed))
+        seqs = [ev["seq"] for ev in replayed[:-1] if isinstance(ev.get("seq"), int)]
+        self.assertTrue(all(seq > saved_seq for seq in seqs))
+        self.assertEqual(seqs, sorted(seqs))
+        resumed.close()
+        self.detached()
+
+        # Reconnect with a stale/wrong generation falls back to authoritative welcome snapshot.
+        fallback = chat_host.connect(self.root, client="stale-gen", resume={"generation": "dead-gen", "afterSeq": 0})
+        self.addCleanup(fallback.close)
+        self.assertFalse(fallback.host["resumed"])
+        welcome_events = []
+        while True:
+            ev = fallback.read(10)
+            welcome_events.append(ev)
+            if ev.get("event") == "ready":
+                break
+        self.assertIn("catalogue", [ev.get("event") for ev in welcome_events])
+        self.assertIn("selected", [ev.get("event") for ev in welcome_events])
+
+    def test_cursor_resume_falls_back_to_welcome_when_replay_window_evicts_cursor(self):
+        self.gateway = ScriptedGateway(self.root)
+        self.start("--replay-frames", "2")
+        session, events = self.attach()
+        chat = self.chat(events)["id"]
+        gen = session.host["generation"]
+        saved_seq = session.host["cursor"]
+        session.close()
+        self.detached()
+
+        # Emit more than 2 live events via a second attachment so saved_seq falls behind replayFloor.
+        other, _ = self.attach()
+        self.gateway.reply("one ", "two ", "three ", "four.")
+        other.send({"command": "send", "chat": chat, "id": chat, "text": "Overflow ring", "request": "r1"})
+        wait_for(lambda: not self.control()["activeChats"], message="overflow stream to finish")
+        other.close()
+        self.detached()
+
+        gap_client = chat_host.connect(self.root, client="behind", resume={"generation": gen, "afterSeq": saved_seq})
+        self.addCleanup(gap_client.close)
+        self.assertFalse(gap_client.host["resumed"])
+        evs = []
+        while True:
+            ev = gap_client.read(10)
+            evs.append(ev)
+            if ev.get("event") == "ready":
+                break
+        self.assertIn("selected", [ev.get("event") for ev in evs])
+
+    def test_durable_command_receipts_deduplicate_detect_conflicts_and_query_status(self):
+        self.gateway = ScriptedGateway(self.root)
+        self.start()
+        session, events = self.attach()
+        chat = self.chat(events)["id"]
+
+        self.gateway.reply("Done once.")
+        cmd = {"command": "send", "commandId": "cid-send-1", "chat": chat, "id": chat,
+               "text": "Run exactly once", "request": "r1"}
+        session.send(cmd)
+        accepted = session.until(lambda ev: ev.get("event") == "command_receipt" and ev.get("status") == "accepted")
+        self.assertEqual(accepted["commandId"], "cid-send-1")
+        self.assertFalse(accepted["duplicate"])
+        completed = session.until(lambda ev: ev.get("event") == "command_receipt" and ev.get("status") == "completed")
+        self.assertFalse(completed["duplicate"])
+        wait_for(lambda: not self.control()["activeChats"], message="first send to finish")
+        self.assertEqual(len(self.gateway.requests), 1)
+
+        # Replaying the exact same commandId + arguments returns stored receipt without re-executing.
+        session.send(dict(cmd))
+        dup = session.until(lambda ev: ev.get("event") == "command_receipt" and ev.get("commandId") == "cid-send-1")
+        self.assertTrue(dup["duplicate"])
+        self.assertEqual(dup["status"], "completed")
+        self.assertEqual(len(self.gateway.requests), 1)
+
+        # Reusing the same commandId with different arguments is explicitly rejected as conflict.
+        session.send({**cmd, "text": "Different payload"})
+        conflict = session.until(lambda ev: ev.get("event") == "command_receipt" and ev.get("status") == "conflict")
+        self.assertTrue(conflict["duplicate"])
+        self.assertEqual(len(self.gateway.requests), 1)
+
+        # Querying receipt status over control or desktop socket returns persisted receipts.
+        session.send({"command": "command_status", "request": "q1", "commandIds": ["cid-send-1", "cid-missing"]})
+        status = session.until(lambda ev: ev.get("event") == "command_status" and ev.get("request") == "q1")
+        self.assertEqual(status["receipts"]["cid-send-1"]["status"], "completed")
+        self.assertIsNone(status["receipts"]["cid-missing"])
+
+    def test_receipt_ledger_marks_unconfirmed_accepted_commands_uncertain_after_restart_and_survives_corrupt_file(self):
+        host_dir = self.root / "host"
+        host_dir.mkdir(parents=True, exist_ok=True)
+        receipts_path = host_dir / "receipts.json"
+
+        # 1. Crash between accepted and completed -> new generation marks it uncertain, never replays.
+        prior = chat_host.CommandReceiptLedger(receipts_path, "gen-old")
+        state, _ = prior.begin("cid-in-flight", "send", "abc123")
+        self.assertEqual(state, "accepted")
+
+        restarted = chat_host.CommandReceiptLedger(receipts_path, "gen-new")
+        rec = restarted.get("cid-in-flight")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["status"], "uncertain")
+        dup_state, dup_rec = restarted.begin("cid-in-flight", "send", "abc123")
+        self.assertEqual(dup_state, "duplicate")
+        self.assertEqual(dup_rec["status"], "uncertain")
+
+        # 2. Truncated/corrupt durable file never crashes Host startup.
+        receipts_path.write_text("{corrupt truncated json", encoding="utf-8")
+        recovered = chat_host.CommandReceiptLedger(receipts_path, "gen-3")
+        self.assertEqual(len(recovered), 0)
+
 
 class NativeSurfaceTests(unittest.TestCase):
     def actions(self):

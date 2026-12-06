@@ -930,6 +930,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         """Run one command. `scheduled` is the due time of a message the
         scheduler is delivering, and `tasks` the board tasks a message the
         Tasks board's feeder posts carries; no wire command can carry either."""
+        command.pop("commandId", None)
         action = command.get("command")
         if "_scheduled" in command:
             raise ValueError("Only Chat's scheduler can deliver a scheduled message.")

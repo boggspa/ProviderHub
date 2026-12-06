@@ -661,6 +661,9 @@ final class ChatModel: ObservableObject {
     private var intentionalDetach = false
     private(set) var hostGeneration: String?
     private(set) var hostPID: Int?
+    private(set) var lastHostSeq: Int?
+    private(set) var lastHostResumed = false
+    private var resumeHostCursor: (generation: String, afterSeq: Int)?
     private var input: ChatOutboundWriter?
     private var output: Pipe?
     private var framer = ChatLineFramer()
@@ -917,12 +920,15 @@ final class ChatModel: ObservableObject {
             if usePersistentHost {
                 let clientName = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
                     ?? "Provider Hub"
+                let resume = resumeHostCursor
+                resumeHostCursor = nil
                 let pair = try await ChatHostSocket.connectOrLaunch(
                     python: python,
                     script: hostScript.path,
                     stateDir: stateDir,
                     environment: childEnv,
-                    clientName: "Provider Hub \(clientName)"
+                    clientName: "Provider Hub \(clientName)",
+                    resume: resume
                 )
                 guard connectionToken == token else {
                     try? pair.readHandle.close()
@@ -1223,7 +1229,7 @@ final class ChatModel: ObservableObject {
         // Every chip the composer drew is the routing record; the worker
         // refuses chips drawn from a roster it no longer has.
         let mentions = ChatMentions.resolve(text, members: mentionTargets).map(\.wire)
-        if !write(["command": command, "id": selectedID, "chat": selectedID, "request": request, "text": text,
+        if !write(["command": command, "commandId": request, "id": selectedID, "chat": selectedID, "request": request, "text": text,
                    "attachments": files.map(\.request), "mentions": mentions]) {
             restorePendingSend(); setBusy(false); interrupting = false
         } else if thenStartFresh, command == "send" {
@@ -1450,14 +1456,14 @@ final class ChatModel: ObservableObject {
         guard let request = target ?? approval, let owner = request.chat ?? stateChatID else { return }
         withChat(owner) {
             guard approval?.id == request.id else { return }
-            if write(["command": "approve", "id": request.id, "chat": owner, "allow": allow]) {
+            if write(["command": "approve", "commandId": "approve:" + request.id, "id": request.id, "chat": owner, "allow": allow]) {
                 approval = nil; status = allow ? "Working…" : "Denied"
             }
         }
     }
     func answerQuestion(_ question: ChatQuestionRecord, answers: [String: [String]], dismiss: Bool = false) {
         guard let owner = stateChatID, connected else { return }
-        write(["command": "answer_question", "chat": owner, "question_id": question.id,
+        write(["command": "answer_question", "commandId": "answer:" + question.id, "chat": owner, "question_id": question.id,
                "answers": answers, "dismiss": dismiss])
     }
     /// Shelves a running helper: it keeps working in the background and this
@@ -1627,14 +1633,31 @@ final class ChatModel: ObservableObject {
                 preparedFields = [:]; eventLine = Data()
                 if ["ready", "catalogue", "chats", "plugins", "remote", "tasks_board"].contains(event["event"] as? String ?? "") { synchronizePaneMetadata() }
             }
+            if let seq = event["seq"] as? Int {
+                lastHostSeq = max(lastHostSeq ?? seq, seq)
+            }
             switch event["event"] as? String {
             case "host":
+                let resumed = event["resumed"] as? Bool ?? false
+                lastHostResumed = resumed
                 hostGeneration = event["generation"] as? String
                 hostPID = event["pid"] as? Int
+                if !resumed, let cursor = event["cursor"] as? Int {
+                    lastHostSeq = cursor
+                }
+            case "command_receipt":
+                let status = event["status"] as? String ?? ""
+                if status == "conflict" || status == "uncertain",
+                   let message = (event["message"] as? String) ?? (event["error"] as? String), !message.isEmpty {
+                    notice = message
+                }
             case "host_detached":
                 let reason = event["reason"] as? String ?? "detached"
+                let savedGen = hostGeneration
+                let savedSeq = lastHostSeq
                 closeActiveConnection(terminateProcess: false)
                 if reason == "overflow" {
+                    if let savedGen, let savedSeq { resumeHostCursor = (savedGen, savedSeq) }
                     disconnected("Reconnecting to Chat…")
                     Task { await self.start() }
                 } else if reason == "superseded" {
@@ -2268,17 +2291,20 @@ private enum ChatHostSocket {
         }
     }
 
-    static func tryAttach(socketPath: String, credentialURL: URL, clientName: String) -> (readHandle: FileHandle, writeHandle: FileHandle)? {
+    static func tryAttach(socketPath: String, credentialURL: URL, clientName: String,
+                          resume: (generation: String, afterSeq: Int)? = nil) -> (readHandle: FileHandle, writeHandle: FileHandle)? {
         guard let credential = try? readCredential(at: credentialURL), !credential.isEmpty,
               let fd = connectUnix(socketPath: socketPath) else { return nil }
-        let helloObj: [String: Any] = [
-            "hello": [
-                "protocol": 1,
-                "role": "desktop",
-                "client": String(clientName.prefix(128)),
-                "credential": credential,
-            ]
+        var hello: [String: Any] = [
+            "protocol": 1,
+            "role": "desktop",
+            "client": String(clientName.prefix(128)),
+            "credential": credential,
         ]
+        if let resume {
+            hello["resume"] = ["generation": resume.generation, "afterSeq": resume.afterSeq]
+        }
+        let helloObj: [String: Any] = ["hello": hello]
         guard let payload = try? JSONSerialization.data(withJSONObject: helloObj),
               writeAll(fd: fd, data: payload + Data([10])) else {
             Darwin.close(fd)
@@ -2321,13 +2347,14 @@ private enum ChatHostSocket {
         return ["ready": false, "reason": "error", "message": "The Chat Host exited before reporting readiness."]
     }
 
-    static func connectOrLaunch(python: String, script: String, stateDir: String, environment: [String: String], clientName: String) async throws -> (readHandle: FileHandle, writeHandle: FileHandle, launched: Bool) {
+    static func connectOrLaunch(python: String, script: String, stateDir: String, environment: [String: String], clientName: String,
+                                resume: (generation: String, afterSeq: Int)? = nil) async throws -> (readHandle: FileHandle, writeHandle: FileHandle, launched: Bool) {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let hostDir = (stateDir as NSString).appendingPathComponent("host")
                 let sockPath = (hostDir as NSString).appendingPathComponent("host.sock")
                 let credURL = URL(fileURLWithPath: (hostDir as NSString).appendingPathComponent("credential"))
-                if let pair = tryAttach(socketPath: sockPath, credentialURL: credURL, clientName: clientName) {
+                if let pair = tryAttach(socketPath: sockPath, credentialURL: credURL, clientName: clientName, resume: resume) {
                     continuation.resume(returning: (pair.readHandle, pair.writeHandle, false))
                     return
                 }
@@ -2342,7 +2369,7 @@ private enum ChatHostSocket {
                     }
                     let deadline = Date().addingTimeInterval(10)
                     while Date() < deadline {
-                        if let pair = tryAttach(socketPath: sockPath, credentialURL: credURL, clientName: clientName) {
+                        if let pair = tryAttach(socketPath: sockPath, credentialURL: credURL, clientName: clientName, resume: resume) {
                             continuation.resume(returning: (pair.readHandle, pair.writeHandle, ready))
                             return
                         }
