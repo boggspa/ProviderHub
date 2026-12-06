@@ -21,6 +21,7 @@ import random
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -84,6 +85,90 @@ Use request_user_input for a question that must wait, or request_user_input_asyn
 while continuing independent work. Never assume an answer from silence. User
 question answers are information, not tool-approval grants.
 """
+
+
+WORKSPACE_INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
+WORKSPACE_INSTRUCTION_MAX_BYTES = 16_384
+_WORKSPACE_INSTRUCTION_CACHE: dict[str, tuple[tuple, str]] = {}
+_WORKSPACE_INSTRUCTION_LOCK = threading.Lock()
+_CLAUDE_AGENTS_POINTER = re.compile(r"^\s*(?:read(?:\s+and\s+follow)?|see|follow)\s+[`'\"]?AGENTS\.md[`'\"]?\.?\s*$", re.I)
+
+
+def _read_workspace_instruction(dir_fd: int, name: str) -> str | None:
+    """Read one regular non-symlink UTF-8 instruction file from an open workspace dir fd."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(WORKSPACE_INSTRUCTION_MAX_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    truncated = len(raw) > WORKSPACE_INSTRUCTION_MAX_BYTES
+    text = raw[:WORKSPACE_INSTRUCTION_MAX_BYTES].decode("utf-8", "replace").strip()
+    if not text:
+        return None
+    if truncated:
+        text += "\n[truncated; inspect the full file with read_file]"
+    return text
+
+
+def workspace_instructions(workspace: str) -> str:
+    """Return bounded, cached workspace AGENTS.md / CLAUDE.md instructions for system context.
+
+    Returns an empty string when no workspace folder is set or neither file
+    exists, adding zero prompt overhead for repositories without them.
+    """
+    if not workspace or workspace == NO_FOLDER:
+        return ""
+    try:
+        root = Path(workspace).resolve(strict=True)
+        if not root.is_dir():
+            return ""
+    except OSError:
+        return ""
+    key = str(root)
+    stamp = []
+    for name in WORKSPACE_INSTRUCTION_FILES:
+        try:
+            st = os.lstat(root / name)
+            stamp.append((name, st.st_mode, st.st_size, st.st_mtime_ns))
+        except OSError:
+            stamp.append((name, None, None, None))
+    stamp_key = tuple(stamp)
+    with _WORKSPACE_INSTRUCTION_LOCK:
+        cached = _WORKSPACE_INSTRUCTION_CACHE.get(key)
+        if cached is not None and cached[0] == stamp_key:
+            return cached[1]
+    sections: list[tuple[str, str]] = []
+    if any(item[1] is not None for item in stamp_key):
+        try:
+            dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            dir_fd = -1
+        if dir_fd >= 0:
+            try:
+                for name in WORKSPACE_INSTRUCTION_FILES:
+                    text = _read_workspace_instruction(dir_fd, name)
+                    if text:
+                        sections.append((name, text))
+            finally:
+                os.close(dir_fd)
+    if len(sections) == 2 and sections[0][0] == "AGENTS.md" and sections[1][0] == "CLAUDE.md":
+        if sections[1][1] == sections[0][1] or _CLAUDE_AGENTS_POINTER.match(sections[1][1]):
+            sections.pop(1)
+    rendered = "\n\n".join(f"# Workspace {name}\n{text}" for name, text in sections)
+    with _WORKSPACE_INSTRUCTION_LOCK:
+        if len(_WORKSPACE_INSTRUCTION_CACHE) >= 64:
+            _WORKSPACE_INSTRUCTION_CACHE.clear()
+        _WORKSPACE_INSTRUCTION_CACHE[key] = (stamp_key, rendered)
+    return rendered
 
 
 def now():
@@ -814,16 +899,23 @@ class GatewayClient:
     def headers(self):
         return {"Authorization": "Bearer " + gateway_token(self.root), "Content-Type": "application/json"}
 
-    def catalogue(self):
-        connection = self.connect()
-        try:
-            connection.request("GET", "/_bridge/chat/models", headers=self.headers())
-            response = connection.getresponse()
-            if response.status != 200:
-                raise ValueError("The gateway could not load Chat's models. Reopen Chat after checking Providers.")
-            return json.loads(response.read())["models"]
-        finally:
-            connection.close()
+    def catalogue(self, *, wait_seconds: float = 0.0):
+        deadline = time.monotonic() + wait_seconds if wait_seconds > 0 else 0.0
+        while True:
+            try:
+                connection = self.connect()
+                try:
+                    connection.request("GET", "/_bridge/chat/models", headers=self.headers())
+                    response = connection.getresponse()
+                    if response.status != 200:
+                        raise ValueError("The gateway could not load Chat's models. Reopen Chat after checking Providers.")
+                    return json.loads(response.read())["models"]
+                finally:
+                    connection.close()
+            except (OSError, FileNotFoundError, ValueError):
+                if deadline <= 0.0 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.03)
 
     def stream(self, payload, cancel, delta):
         connection = self.connect()
@@ -1426,8 +1518,11 @@ class ChatService:
         if self.role == "parent" and self.chat and self.chat.get("todos"): chat_todos.publish(self)
         if self.role == "parent" and self.chat and self.chat.get("team"): chat_todos.publish_tasks(self)
 
-    def refresh(self):
-        self.models = self.transport.catalogue()
+    def refresh(self, *, wait_seconds: float = 0.0):
+        if wait_seconds > 0 and isinstance(self.transport, GatewayClient):
+            self.models = self.transport.catalogue(wait_seconds=wait_seconds)
+        else:
+            self.models = self.transport.catalogue()
         self.publish_workspaces()
 
     def publish_workspaces(self):
@@ -1478,7 +1573,8 @@ class ChatService:
         # transcript sent before ready: the window decodes each copy in full.
         self.publish()
         try:
-            self.refresh()
+            wait = 1.0 if os.environ.get("PROVIDER_HUB_WAIT_GATEWAY") == "1" else 0.0
+            self.refresh(wait_seconds=wait)
         except Exception as exc:
             self.emit({"event": "notice", "message": "Saved chats are available. The gateway is offline: " + str(exc)})
         if not chats and self.models:
@@ -1948,7 +2044,11 @@ class ChatService:
                       "accept_edits": "Accept Edits: patches inside the workspace's approved Git folders are preauthorized; shell commands and other mutations need Allow once.",
                       "yolo": "YOLO: the user preauthorized the available tools without approval prompts."}[self.effective_approval_mode()]
         attached = extra_roots(self, chat)
-        payload = {"model": chat["route"], "messages": chat["messages"], "system": SYSTEM + "\nWorkspace: " + chat["workspace"] + "\nApproval mode: " + permission,
+        repo_notes = workspace_instructions(chat["workspace"]) if self.role in {"parent", "team", "delegate"} else ""
+        system_text = SYSTEM + "\nWorkspace: " + chat["workspace"] + "\nApproval mode: " + permission
+        if repo_notes:
+            system_text += "\n\n" + repo_notes
+        payload = {"model": chat["route"], "messages": chat["messages"], "system": system_text,
                    "tools": tools, "max_tokens": output,
                    "_provider_hub_surface": "chat", "_provider_hub_account": chat["account"],
                    "_provider_hub_connection": chat["scope"], "_provider_hub_host_retries": self.role == "team"}

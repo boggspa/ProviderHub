@@ -88,6 +88,31 @@ struct ChatParsedEvent {
             }
         }
         print("Fragmented reader and ordered controls passed")
+
+        // Rapid consecutive deltas with contiguous offsets coalesce at 30 Hz,
+        // emit the first word immediately, and flush strictly before any non-delta event.
+        let deltaReader = ChatEventReader()
+        var deltaEvents: [(String, String)] = []
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            var burst = Data()
+            var off = 0
+            for i in 0..<20 {
+                let piece = "w\(i) "
+                burst.append(Data("{\"event\":\"delta\",\"chat\":\"c1\",\"id\":\"e1\",\"text\":\"\(piece)\",\"offset\":\(off)}\n".utf8))
+                off += piece.unicodeScalars.count
+            }
+            burst.append(Data("{\"event\":\"state\",\"chat\":\"c1\",\"busy\":false}\n".utf8))
+            deltaReader.consume(burst) { parsed in
+                let kind = parsed.event["event"] as! String
+                deltaEvents.append((kind, parsed.event["text"] as? String ?? ""))
+                if kind == "state" { done.resume() }
+            }
+        }
+        precondition(deltaEvents.count == 2 && deltaEvents[0].0 == "delta" && deltaEvents[1].0 == "state",
+                     "contiguous delta burst must coalesce ahead of following state event: \(deltaEvents)")
+        precondition(deltaEvents[0].1 == (0..<20).map { "w\($0) " }.joined(),
+                     "coalesced delta lost or reordered text")
+        print("Delta coalescing and strict FIFO order passed")
     }
 }
 '''

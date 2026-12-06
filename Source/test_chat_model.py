@@ -1728,6 +1728,35 @@ import Combine
         switchCmds.removeAll()
         switchModel.select("T9")
         check(switchCmds.last?["knownTranscript"] as? String == "tok-9", "recent unpinned chats within the 8-chat cap remain cached")
+
+        // Typing isolation: setTypedDraft only publishes on empty <-> non-empty boundaries,
+        // and early-launch draft typed before initial selected arrives is preserved.
+        let earlyModel = ChatModel(sendCommand: { _ in true }, preferences: preferences)
+        earlyModel.setTypedDraft("typed before connect")
+        try earlyModel.consume(try JSONSerialization.data(withJSONObject: [
+            "event": "selected", "id": "EARLY1", "transcriptToken": "tok-early", "entries": [[String: Any]]()
+        ]) + Data([10]))
+        check(earlyModel.selectedID == "EARLY1" && earlyModel.draft == "typed before connect",
+              "early-launch draft must survive initial chat selection")
+        let earlyPane = earlyModel.paneModel(for: "EARLY1")
+        var earlyRootFires = 0, earlyPaneFires = 0
+        let earlyC1 = earlyModel.objectWillChange.sink { _ in earlyRootFires += 1 }
+        let earlyC2 = earlyPane.objectWillChange.sink { _ in earlyPaneFires += 1 }
+        defer { _ = (earlyC1, earlyC2) }
+        earlyPane.setTypedDraft("typed before connect!")
+        earlyPane.setTypedDraft("typed before connect!!")
+        check(earlyRootFires == 0 && earlyPaneFires == 0,
+              "middle keystrokes in non-empty draft must not invalidate root or pane views")
+        earlyPane.setTypedDraft("")
+        check(earlyRootFires == 1 && earlyPaneFires == 1,
+              "clearing draft to empty must notify both pane and root unsent-draft state")
+
+        // Pure text deltas stamp lastDeltaEntryID / lastDeltaVersion for O(1) outline cache updates.
+        try switchModel.consume(try JSONSerialization.data(withJSONObject: [
+            "event": "delta", "chat": "T10", "id": "en-10", "text": " tail", "offset": 7
+        ]) + Data([10]))
+        check(switchModel.lastDeltaEntryID == "en-10" && switchModel.lastDeltaVersion == switchModel.transcriptVersion,
+              "delta must stamp lastDeltaEntryID and matching lastDeltaVersion")
         print("ChatModel state transitions passed")
     }
 }

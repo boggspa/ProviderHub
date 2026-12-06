@@ -110,9 +110,11 @@ private struct ChatTranscriptFindBar: View {
 private final class ChatTranscriptOutlineCache: ObservableObject {
     struct Entry {
         var version: UInt64
+        var entryCount: Int
         var busy: Bool
         var live: Set<String>
         var segments: [ChatTranscriptSegment<ChatEntry>]
+        var liveSpeakers: Set<String>
         var hasMemberNames: Bool
     }
     private var entries: [String: Entry] = [:]
@@ -124,19 +126,78 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
         return cached.hasMemberNames
     }
 
-    func resolve(chatID: String?, entries items: [ChatEntry], version: UInt64, busy: Bool,
-                 live: Set<String>) -> (segments: [ChatTranscriptSegment<ChatEntry>], hasMemberNames: Bool) {
-        let key = chatID ?? ""
-        if let cached = entries[key], cached.version == version, cached.busy == busy, cached.live == live {
-            if let index = order.firstIndex(of: key), index != order.count - 1 {
-                order.remove(at: index); order.append(key)
+    private static func computeLiveSpeakers(in segments: [ChatTranscriptSegment<ChatEntry>], live: Set<String>) -> Set<String> {
+        guard !live.isEmpty else { return [] }
+        var speakers: Set<String> = []
+        var currentSpeaker: String?
+        for segment in segments {
+            switch segment.content {
+            case .speaker: currentSpeaker = segment.id
+            case .entry(let entry):
+                if live.contains(entry.id), let currentSpeaker { speakers.insert(currentSpeaker) }
+            case .fold(let rows):
+                if rows.contains(where: { live.contains($0.id) }), let currentSpeaker { speakers.insert(currentSpeaker) }
+            case .changes: currentSpeaker = nil
             }
-            return (cached.segments, cached.hasMemberNames)
+        }
+        return speakers
+    }
+
+    private static func structurallyEquivalentForTextDelta(_ old: ChatEntry, _ updated: ChatEntry) -> Bool {
+        old.id == updated.id
+            && old.kind == updated.kind
+            && old.route == updated.route
+            && old.memberID == updated.memberID
+            && old.memberName == updated.memberName
+            && old.tool == updated.tool
+            && old.recorded == updated.recorded
+            && old.isError == updated.isError
+            && old.changedFiles == updated.changedFiles
+            && old.hasAttachments == updated.hasAttachments
+            && old.reasoningSummary == updated.reasoningSummary
+            && old.detail == updated.detail
+            && old.summary == updated.summary
+            && (old.reactions?.count ?? 0) == (updated.reactions?.count ?? 0)
+            && old.text.isEmpty == updated.text.isEmpty
+    }
+
+    func resolve(chatID: String?, entries items: [ChatEntry], version: UInt64, busy: Bool,
+                 live: Set<String>, deltaEntryID: String? = nil, deltaVersion: UInt64 = 0)
+        -> (segments: [ChatTranscriptSegment<ChatEntry>], liveSpeakers: Set<String>, hasMemberNames: Bool) {
+        let key = chatID ?? ""
+        if var cached = entries[key], cached.busy == busy, cached.live == live {
+            if cached.version == version {
+                if let index = order.firstIndex(of: key), index != order.count - 1 {
+                    order.remove(at: index); order.append(key)
+                }
+                return (cached.segments, cached.liveSpeakers, cached.hasMemberNames)
+            }
+            // Fast path: a pure streaming text delta on an already-outlined live entry
+            // updates that single tail segment in O(1) instead of re-outlining thousands of rows.
+            if !key.isEmpty, deltaVersion == version, cached.entryCount == items.count,
+               let deltaID = deltaEntryID,
+               let itemIndex = items.lastIndex(where: { $0.id == deltaID }),
+               let segIndex = cached.segments.lastIndex(where: {
+                   if case .entry(let e) = $0.content { return e.id == deltaID }
+                   return false
+               }),
+               case .entry(let existing) = cached.segments[segIndex].content,
+               Self.structurallyEquivalentForTextDelta(existing, items[itemIndex]) {
+                let seg = cached.segments[segIndex]
+                cached.segments[segIndex] = ChatTranscriptSegment(content: .entry(items[itemIndex]),
+                                                                  spacing: seg.spacing,
+                                                                  previousSpeaker: seg.previousSpeaker)
+                cached.version = version
+                entries[key] = cached
+                return (cached.segments, cached.liveSpeakers, cached.hasMemberNames)
+            }
         }
         let segments = ChatTranscriptSegment<ChatEntry>.outline(items, open: busy) { live.contains($0.id) }
+        let liveSpeakers = Self.computeLiveSpeakers(in: segments, live: live)
         let hasMemberNames = items.contains { $0.memberName?.isEmpty == false }
         if !key.isEmpty {
-            entries[key] = Entry(version: version, busy: busy, live: live, segments: segments, hasMemberNames: hasMemberNames)
+            entries[key] = Entry(version: version, entryCount: items.count, busy: busy, live: live,
+                                 segments: segments, liveSpeakers: liveSpeakers, hasMemberNames: hasMemberNames)
             order.removeAll { $0 == key }
             order.append(key)
             while order.count > Self.limit {
@@ -144,7 +205,7 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
                 entries.removeValue(forKey: oldest)
             }
         }
-        return (segments, hasMemberNames)
+        return (segments, liveSpeakers, hasMemberNames)
     }
 }
 
@@ -296,28 +357,19 @@ struct ChatTranscript: View {
     private func outline(_ liveEntryIDs: Set<String>? = nil) -> [ChatTranscriptSegment<ChatEntry>] {
         let live = liveEntryIDs ?? model.streamingEntryIDs()
         return outlineCache.resolve(chatID: model.stateChatID, entries: model.entries,
-                                    version: model.transcriptVersion, busy: model.busy, live: live).segments
+                                    version: model.transcriptVersion, busy: model.busy, live: live,
+                                    deltaEntryID: model.lastDeltaEntryID, deltaVersion: model.lastDeltaVersion).segments
     }
 
     private func content() -> some View {
         let liveEntryIDs = model.streamingEntryIDs()
         let resolved = outlineCache.resolve(chatID: model.stateChatID, entries: model.entries,
-                                            version: model.transcriptVersion, busy: model.busy, live: liveEntryIDs)
+                                            version: model.transcriptVersion, busy: model.busy, live: liveEntryIDs,
+                                            deltaEntryID: model.lastDeltaEntryID, deltaVersion: model.lastDeltaVersion)
         let segments = resolved.segments
         // Streaming belongs to a member's current section, which can sit
         // above sections opened by peers. Do not assume the bottom row is live.
-        var liveSpeakers: Set<String> = []
-        var currentSpeaker: String?
-        for segment in segments {
-            switch segment.content {
-            case .speaker: currentSpeaker = segment.id
-            case .entry(let entry):
-                if liveEntryIDs.contains(entry.id), let currentSpeaker { liveSpeakers.insert(currentSpeaker) }
-            case .fold(let entries):
-                if entries.contains(where: { liveEntryIDs.contains($0.id) }), let currentSpeaker { liveSpeakers.insert(currentSpeaker) }
-            case .changes: currentSpeaker = nil
-            }
-        }
+        var liveSpeakers = resolved.liveSpeakers
         if model.team?.enabled != true, model.busy, let speaker = segments.last(where: \.isSpeaker) {
             liveSpeakers.insert(speaker.id)
         }

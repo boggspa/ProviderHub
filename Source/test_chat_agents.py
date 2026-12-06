@@ -737,4 +737,17 @@ class AgentTests(unittest.TestCase):
         self.assertIn("Side folder missing", self.events[-1]["notice"])
 
 
+    def test_delegate_schema_is_cache_stable_and_reports_valid_choices_on_error(self):
+        from chat_agents import delegate_definition
+        small = delegate_definition([{"id": "claude/opus|", "supportsTools": True}])
+        large = delegate_definition([{"id": f"provider/model-{i}|", "supportsTools": True} for i in range(100)])
+        self.assertEqual(small, large)
+        self.assertNotIn("enum", small["input_schema"]["properties"]["choice"])
+        parent = self.service([], [[]])
+        with self.assertRaises(ValueError) as ctx:
+            validate_delegate(parent, {"task": "Inspect", "choice": "missing/route|"})
+        self.assertIn("Enabled tool-capable choices:", str(ctx.exception))
+        self.assertIn(parent.models[0]["id"], str(ctx.exception))
+
+
 if __name__ == "__main__": unittest.main()

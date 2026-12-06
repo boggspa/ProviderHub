@@ -33,10 +33,14 @@ class MemoryStore:
         return []
 
 
-def delegate_definition(models):
+def delegate_definition(models=None):
+    # Omit the full model-catalogue enum from the schema so adding/removing a
+    # route never mutates the tool prefix and busts provider prompt caches.
+    # validate_delegate still validates explicit choices and reports valid IDs
+    # just-in-time on error.
     task = {"type": "object", "additionalProperties": False, "properties": {
         "task": {"type": "string", "description": "Self-contained task for this helper."},
-        "choice": {"type": "string", "enum": [row["id"] for row in models if row["supportsTools"]]},
+        "choice": {"type": "string", "description": "Optional enabled model/account choice ID. Omit to inherit the parent route."},
         "effort": {"type": "string"},
         "background": {"type": "boolean", "description": "Run this helper in the background. The parent continues immediately and collects the result later with delegate_status."}}, "required": ["task"]}
     return {"name": "delegate", "description": "Use task for one serial helper with inherited tools/approvals, OR tasks for 2–3 parallel READ-ONLY helpers (local tools: read_file/search_files only). Native web search follows Chat settings and each helper's model capabilities. Never mix the two forms. By default all helpers must finish before the parent continues; set background:true to let the parent continue while the helpers run and read them later with delegate_status. No child delegation or queued messages. Each defaults to the parent's exact model/account; choice can select another enabled route. At most four helpers total per turn.",
@@ -134,7 +138,15 @@ def validate_delegate(parent, args):
         raise ValueError("Provide a self-contained task of at most 100,000 characters.")
     if "choice" in args and (not isinstance(args["choice"], str) or not args["choice"]):
         raise ValueError("Use an exact enabled model/account choice ID.")
-    choice = parent.choice(args.get("choice"))
+    try:
+        choice = parent.choice(args.get("choice"))
+    except ValueError as exc:
+        if "choice" in args:
+            valid = [row["id"] for row in getattr(parent, "models", ()) if row.get("supportsTools")]
+            if valid:
+                listed = ", ".join(valid[:24]) + (f" (+{len(valid) - 24} more)" if len(valid) > 24 else "")
+                raise ValueError(f"{exc} Enabled tool-capable choices: {listed}") from None
+        raise
     if not choice["supportsTools"]:
         raise ValueError("Choose an enabled tool-capable model.")
     effort = args.get("effort", parent.chat["effort"] if choice["id"] == parent.choice()["id"] else "")

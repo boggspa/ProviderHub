@@ -36,9 +36,10 @@ class _FakeStdin:
 class FakeSession:
     """Minimal stand-in for cli_session.StdioSession."""
 
-    def __init__(self, argv, env=None, timeout=None, spawner=None, stderr=None):
+    def __init__(self, argv, env=None, cwd=None, timeout=None, spawner=None, stderr=None):
         self.argv = list(argv)
         self.env = env
+        self.cwd = cwd
         self.timeout = timeout
         self.spawner = spawner
         self.stderr = stderr

@@ -845,7 +845,8 @@ private struct ChatComposer: View {
                     ChatAttachmentStrip(attachments: model.attachments, remove: model.removeAttachment)
                         .padding(.horizontal, 4)
                 }
-                ComposerTextView(text: $model.draft, height: $height, placeholder: placeholder, enabled: editable,
+                ComposerTextView(text: Binding(get: { model.draft }, set: { model.setTypedDraft($0) }),
+                                 height: $height, placeholder: placeholder, enabled: editable,
                                  onSend: { model.send() }, onSendFresh: { model.send(thenStartFresh: true) },
                                  onPasteFiles: { urls in
                     guard editable else { return false }
@@ -916,14 +917,16 @@ private struct ChatComposer: View {
     private var rim: Color { focused ? Semantic.composerRimFocused : Semantic.composerRim }
 
     private var targeted: Bool { editable && (cardDropTargeted || editorDropTargeted) }
-    private var editable: Bool { model.connected && model.selectedID != nil }
+    private var editable: Bool {
+        (model.connected && model.selectedID != nil) || (!model.connected && model.connectionError.isEmpty)
+    }
     private var hasDraft: Bool {
         !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.attachments.isEmpty
     }
 
     private var placeholder: String {
-        guard model.selectedID != nil else { return "Start a new chat to begin" }
         guard model.connected else { return model.connectionError.isEmpty ? "Connecting…" : "Chat disconnected" }
+        guard model.selectedID != nil else { return "Start a new chat to begin" }
         if model.team?.enabled == true { return "Message the Team, or @ a member…" }
         guard let route = model.selectedRoute else { return "Choose a model below" }
         return "Message " + route.label + "…"

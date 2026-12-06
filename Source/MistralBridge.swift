@@ -157,6 +157,11 @@ final class BridgeModel: ObservableObject {
         return Task.detached(priority: .userInitiated) { Self.scrubWorkerCaches(helper: path) }
     }()
     var pollTimer: Timer?
+    private var pollIntervalCurrent: TimeInterval = 0
+    private var idleStatusSynced = false
+    private var checkedClaudeMetaOnce = false
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var deferredCatalogueRefreshTask: Task<Void, Never>?
     private var polling = false
     var checkingStatus = false
     var finishingSession = false
@@ -173,10 +178,65 @@ final class BridgeModel: ObservableObject {
         helper = Bundle.main.resourceURL!.appendingPathComponent("worker/gateway.py")
         python = Self.findPython()
         runtimeFound = python != nil
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        installWorkspaceObservers()
+        reschedulePollTimer()
+        Task { await reconnect(recover: true) }
+    }
+
+    nonisolated private static let managedDesktopBundleIDs: Set<String> = [
+        "com.anthropic.claudefordesktop",
+        "com.openai.codex",
+        "ai.mistral.lechat.desktop",
+        "com.google.antigravity",
+    ]
+
+    private func installWorkspaceObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+        ]
+        workspaceObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                guard let bundleID, Self.managedDesktopBundleIDs.contains(bundleID) else { return }
+                Task { @MainActor in
+                    self?.idleStatusSynced = false
+                    await self?.poll()
+                }
+            }
+        }
+    }
+
+    /// True while active requests, Chat work, or owned desktop sessions require 2-second tracking.
+    var needsFastPoll: Bool {
+        activeRequests > 0 || busy || chatWorking || chatHasActiveWork || finishingSession
+            || profileActive || recoveryNeeded
+            || codexProfileActive || codexRecoveryNeeded
+            || vibeProfileActive || vibeRecoveryNeeded
+            || antigravityProfileActive || antigravityRecoveryNeeded
+    }
+
+    func reschedulePollTimer() {
+        guard !shuttingDown else {
+            pollTimer?.invalidate(); pollTimer = nil; pollIntervalCurrent = 0
+            return
+        }
+        let target: TimeInterval = needsFastPoll ? 2.0 : 15.0
+        guard pollTimer == nil || pollIntervalCurrent != target else { return }
+        pollTimer?.invalidate()
+        pollIntervalCurrent = target
+        let timer = Timer.scheduledTimer(withTimeInterval: target, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.poll() }
         }
-        Task { await reconnect(recover: true) }
+        timer.tolerance = target >= 10 ? 2.0 : 0.25
+        pollTimer = timer
+    }
+
+    /// Wake fast polling when Chat work, gateway state, or desktop launches transition.
+    func noteActivityChange() {
+        idleStatusSynced = false
+        reschedulePollTimer()
     }
 
     var running: Bool { gatewayState == "Ready" }
@@ -541,9 +601,14 @@ final class BridgeModel: ObservableObject {
                 hasObservedOwnedClaude = true
                 tell("Reconnected the gateway for Claude’s existing Provider Hub session.")
             } else if !recover { tell("Provider settings reloaded. Updating model catalogues…") }
-            beginCatalogueRefresh()
+            if recover {
+                scheduleColdCatalogueRefresh()
+            } else {
+                beginCatalogueRefresh()
+            }
         } catch { tell(error.localizedDescription, error: true) }
-        loadActivity()
+        _ = loadActivity()
+        reschedulePollTimer()
     }
 
     func applyCatalogueDiagnostics(_ result: [String: Any]) {
@@ -563,7 +628,19 @@ final class BridgeModel: ObservableObject {
         }
     }
 
+    private func scheduleColdCatalogueRefresh(delay seconds: TimeInterval = 4.0) {
+        deferredCatalogueRefreshTask?.cancel()
+        deferredCatalogueRefreshTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard let self, !self.shuttingDown, self.catalogueRefreshTask == nil else { return }
+            self.deferredCatalogueRefreshTask = nil
+            self.beginCatalogueRefresh()
+        }
+    }
+
     func beginCatalogueRefresh(userInitiated: Bool = false) {
+        deferredCatalogueRefreshTask?.cancel()
+        deferredCatalogueRefreshTask = nil
         guard catalogueRefreshTask == nil, runtimeFound, !shuttingDown else { return }
         catalogueRefreshing = true
         catalogueNotice = "Updating provider models…"
@@ -584,6 +661,8 @@ final class BridgeModel: ObservableObject {
     }
 
     func waitForCatalogueRefresh() async {
+        deferredCatalogueRefreshTask?.cancel()
+        deferredCatalogueRefreshTask = nil
         if let task = catalogueRefreshTask { await task.value }
     }
 
@@ -1012,12 +1091,15 @@ final class BridgeModel: ObservableObject {
 
     func poll() async {
         guard !shuttingDown, !polling else { return }
-        polling = true; defer { polling = false }
+        polling = true; defer { polling = false; reschedulePollTimer() }
         refreshDesktopState()
-        let metaPath = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/Claude-3p/configLibrary/_meta.json")
-        if let data = try? Data(contentsOf: metaPath), let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let active = meta["appliedId"] as? String == hubProfileID
-            if profileActive != active { profileActive = active }
+        if claudeRunning || profileActive || recoveryNeeded || !checkedClaudeMetaOnce {
+            checkedClaudeMetaOnce = true
+            let metaPath = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/Claude-3p/configLibrary/_meta.json")
+            if let data = try? Data(contentsOf: metaPath), let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let active = meta["appliedId"] as? String == hubProfileID
+                if profileActive != active { profileActive = active }
+            }
         }
         if profileActive && claudeRunning { hasObservedOwnedClaude = true }
         let launchFailed = profileActive && !claudeRunning && !hasObservedOwnedClaude && Date().timeIntervalSince(lastLaunchTime) > 20
@@ -1035,8 +1117,11 @@ final class BridgeModel: ObservableObject {
         await pollCodexRecovery()
         await pollVibeRecovery()
         await pollAntigravityRecovery()
-        if running && !checkingStatus { await refreshStatus() }
-        loadActivity()
+        let activityChanged = loadActivity()
+        if running && !checkingStatus && (needsFastPoll || activityChanged || !idleStatusSynced) {
+            await refreshStatus()
+            idleStatusSynced = !needsFastPoll && activeRequests == 0
+        }
     }
 
     func refreshStatus() async {
@@ -1064,16 +1149,17 @@ final class BridgeModel: ObservableObject {
     // and then only the tail: the activity list shows just the newest rows.
     private var activityFileStamp: (size: Int, mtime: Date)?
 
-    func loadActivity() {
+    @discardableResult
+    func loadActivity() -> Bool {
         let url = root.appendingPathComponent("activity.jsonl")
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-              let size = values.fileSize, let mtime = values.contentModificationDate else { return }
-        if let stamp = activityFileStamp, stamp.size == size, stamp.mtime == mtime { return }
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+              let size = values.fileSize, let mtime = values.contentModificationDate else { return false }
+        if let stamp = activityFileStamp, stamp.size == size, stamp.mtime == mtime { return false }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         let window = 64 * 1024
         try? handle.seek(toOffset: size > window ? UInt64(size - window) : 0)
-        guard let data = try? handle.readToEnd(), let text = String(data: data, encoding: .utf8) else { return }
+        guard let data = try? handle.readToEnd(), let text = String(data: data, encoding: .utf8) else { return false }
         activityFileStamp = (size, mtime)
         let entries = text.split(separator: "\n").suffix(30).reversed().compactMap { line -> ActivityEntry? in
             guard let raw = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return nil }
@@ -1083,6 +1169,7 @@ final class BridgeModel: ObservableObject {
         }
         // Avoid replacing row identities on every timer tick.
         if entries.count != activity.count || entries.first?.time != activity.first?.time || entries.first?.event != activity.first?.event { activity = entries }
+        return true
     }
 
     // MARK: - Devin agent sessions
@@ -1678,6 +1765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let mirrorActivity: (Bool) -> Void = { [weak self] working in
             self?.model.chatWorking = working
             self?.model.chatHasActiveWork = working
+            self?.model.noteActivityChange()
         }
         chatModel.onActivity = mirrorActivity
         chatModel.onSurfaceChange = { [weak self] in
@@ -1685,6 +1773,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             // Re-read on surface change so a session switch that leaves
             // active work behind still flips the slot.
             self.model.chatHasActiveWork = self.chatModel.hasActiveWork
+            self.model.noteActivityChange()
             self.applyWindowStyle()
         }
         // A chat is seen only while the window shows Code in front of the
@@ -1707,6 +1796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         model.onGatewayStarted = { [weak self] in
             guard let self else { return }
+            self.model.noteActivityChange()
             Task { @MainActor in
                 await self.chatModel.start()
                 self.chatModel.autoStartRemoteIfConfigured()

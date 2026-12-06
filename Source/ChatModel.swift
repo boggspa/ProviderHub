@@ -178,6 +178,8 @@ private struct ChatSessionState {
     var entries: [ChatEntry] = []
     var transcriptToken: String?
     var transcriptVersion: UInt64 = 0
+    var lastDeltaEntryID: String?
+    var lastDeltaVersion: UInt64 = 0
     var draft = ""
     var attachments: [ChatAttachment] = []
     var busy = false
@@ -548,8 +550,50 @@ final class ChatModel: ObservableObject {
     }
     /// A scalar scroll invalidation signal, independent of history/text size.
     var transcriptVersion: UInt64 { value(\.transcriptVersion) }
+    /// The entry mutated by the latest pure text delta, for O(1) outline updates.
+    var lastDeltaEntryID: String? { value(\.lastDeltaEntryID) }
+    var lastDeltaVersion: UInt64 { value(\.lastDeltaVersion) }
     var entries: [ChatEntry] { get { value(\.entries) } set { update(\.entries, newValue) } }
-    var draft: String { get { value(\.draft) } set { update(\.draft, newValue) } }
+    var draft: String {
+        get { value(\.draft) }
+        set { setDraft(newValue, fromEditor: false) }
+    }
+
+    /// Updates the composer draft while the user types in AppKit's NSTextView.
+    /// Only empty <-> non-empty transitions affect SwiftUI controls (Send/Interrupt/
+    /// Schedule/unsent-draft gates), so middle keystrokes avoid rebuilding the
+    /// transcript or window view trees.
+    func setTypedDraft(_ newValue: String) {
+        setDraft(newValue, fromEditor: true)
+    }
+
+    private func setDraft(_ newValue: String, fromEditor: Bool) {
+        let previous = stateChatID.map { sessions[$0] ?? ChatSessionState() } ?? unselected
+        guard previous.draft != newValue else { return }
+        let wasEmpty = previous.draft.isEmpty
+        let isEmpty = newValue.isEmpty
+        let wasTrimEmpty = previous.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isTrimEmpty = newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let boundaryChanged = (wasEmpty != isEmpty) || (wasTrimEmpty != isTrimEmpty)
+        let owner = paneOwner ?? self
+        let pane = stateChatID.flatMap { owner.paneModels[$0] }
+        if !fromEditor || boundaryChanged {
+            let gate = ChatInvalidationGate.shared
+            if wasTrimEmpty != isTrimEmpty || pane == nil {
+                gate.publish(owner, kind: .state)
+            }
+            if let pane {
+                gate.publish(pane, kind: .state)
+            }
+        }
+        var state = previous
+        state.draft = newValue
+        if let id = stateChatID {
+            sessions[id] = state
+        } else {
+            unselected = state
+        }
+    }
     var attachments: [ChatAttachment] { get { value(\.attachments) } set { update(\.attachments, newValue) } }
     var busy: Bool { get { value(\.busy) } set { update(\.busy, newValue, background: true) } }
     var interrupting: Bool { get { value(\.interrupting) } set { update(\.interrupting, newValue) } }
@@ -824,8 +868,13 @@ final class ChatModel: ObservableObject {
             connectionFailed("A supported Python runtime is needed."); return
         }
         do {
-            do { try await bridge.startGateway() }
-            catch { notice = "Saved chats remain available. " + error.localizedDescription }
+            // Launch the gateway concurrently with the Chat worker so cold start
+            // overlaps Python boot and saved-chat loading with loopback bind.
+            let gatewayStart = Task { @MainActor [weak self, weak bridge] in
+                do { try await bridge?.startGateway() }
+                catch { self?.notice = "Saved chats remain available. " + error.localizedDescription }
+            }
+            _ = gatewayStart
             if let previous = process {
                 if previous.isRunning, !retryingFailure, input?.accepting == true { refresh(); return }
                 startupTimeout?.cancel(); startupTimeout = nil
@@ -843,7 +892,9 @@ final class ChatModel: ObservableObject {
             let child = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
             child.executableURL = URL(fileURLWithPath: python)
             child.arguments = [bridge.helper.deletingLastPathComponent().appendingPathComponent("chat_runtime.py").path]
-            child.environment = bridge.workerEnvironment
+            var childEnv = bridge.workerEnvironment
+            childEnv["PROVIDER_HUB_WAIT_GATEWAY"] = "1"
+            child.environment = childEnv
             child.standardInput = stdin; child.standardOutput = stdout; child.standardError = stderr
             let reader = ChatEventReader()
             let diagnostics = ChatWorkerDiagnostics()
@@ -1548,8 +1599,25 @@ final class ChatModel: ObservableObject {
             case "selected":
                 let id = event["id"] as? String
                 if let pendingSelection, id != pendingSelection { return }
+                let wasUnselected = selectedID == nil
                 pendingSelection = nil; pendingSelectionRequest = nil
                 selectedID = id; applySnapshot(event)
+                // Preserve anything typed or attached during cold startup before
+                // the initial chat selection arrived from the worker.
+                if wasUnselected, let id {
+                    if !storage.unselected.draft.isEmpty, (storage.sessions[id]?.draft.isEmpty ?? true) {
+                        var state = storage.sessions[id] ?? ChatSessionState()
+                        state.draft = storage.unselected.draft
+                        storage.sessions[id] = state
+                        storage.unselected.draft = ""
+                    }
+                    if !storage.unselected.attachments.isEmpty, (storage.sessions[id]?.attachments.isEmpty ?? true) {
+                        var state = storage.sessions[id] ?? ChatSessionState()
+                        state.attachments = storage.unselected.attachments
+                        storage.sessions[id] = state
+                        storage.unselected.attachments = []
+                    }
+                }
                 trimTranscriptCache()
                 if let pending = pendingSearchJump, pending.chat == id {
                     pendingSearchJump = nil
@@ -1611,12 +1679,10 @@ final class ChatModel: ObservableObject {
                 if let id = stateChatID { storage.sessions[id]?.entries = [] }
                 return
             }
-            if let index = entries.firstIndex(where: { $0.id == entry.id }) { entries[index] = entry } else { entries.append(entry) }
+            if let index = entries.lastIndex(where: { $0.id == entry.id }) { entries[index] = entry } else { entries.append(entry) }
         case "delta":
-            guard isObserved(stateChatID), let id = event["id"] as? String,
-                  let index = entries.firstIndex(where: { $0.id == id }) else { return }
-            if let chatID = stateChatID { storage.sessions[chatID]?.transcriptToken = nil }
-            entries[index].text = streamedText(entries[index].text, event: event, baseOffset: entries[index].textOffset ?? 0)
+            guard isObserved(stateChatID), let id = event["id"] as? String else { return }
+            applyDelta(id: id, event: event)
         case "approval":
             let previous = approval?.id
             approval = decodeApproval(event["approval"])
@@ -1664,6 +1730,21 @@ final class ChatModel: ObservableObject {
         case "git_overview", "git_pull_requests": consumeGitOverview(event)
         default: consumeInspector(event)
         }
+    }
+
+    private func applyDelta(id: String, event: [String: Any]) {
+        guard let chatID = stateChatID, var state = sessions[chatID],
+              let index = state.entries.lastIndex(where: { $0.id == id }) else { return }
+        let updated = streamedText(state.entries[index].text, event: event, baseOffset: state.entries[index].textOffset ?? 0)
+        guard updated != state.entries[index].text else { return }
+        state.transcriptToken = nil
+        state.entries[index].text = updated
+        state.transcriptVersion &+= 1
+        state.lastDeltaEntryID = id
+        state.lastDeltaVersion = state.transcriptVersion
+        let owner = paneOwner ?? self
+        owner.invalidateSession(chatID, rowChanged: false, kind: .stream)
+        sessions[chatID] = state
     }
 
     /// Offset is the start of the chunk in Python Unicode code points. A
@@ -1811,20 +1892,103 @@ struct ChatLineFramer {
 
 /// Each worker owns a serial reader. FIFO dispatch onto the main queue keeps
 /// snapshots, stream offsets and inspector request acknowledgements ordered.
+/// Consecutive text deltas for the same live entry are coalesced to display
+/// cadence (30 Hz) after an immediate first-word flush, while any non-delta
+/// event flushes pending deltas ahead of itself to preserve strict order.
 final class ChatEventReader {
     private let queue = DispatchQueue(label: "ProviderHub.chat.events", qos: .userInitiated)
     private var framer = ChatLineFramer()
+    private var pendingDeltas: [ChatParsedEvent] = []
+    private var flushWork: DispatchWorkItem?
+    private var lastDeltaFlush: TimeInterval = 0
+    private var deltaApply: (@MainActor (ChatParsedEvent) -> Void)?
+    private static let deltaInterval: TimeInterval = 1.0 / 30.0
+
+    private static func mergedDelta(_ prior: ChatParsedEvent, _ next: ChatParsedEvent) -> ChatParsedEvent? {
+        guard (prior.event["chat"] as? String) == (next.event["chat"] as? String),
+              (prior.event["id"] as? String) == (next.event["id"] as? String),
+              let priorText = prior.event["text"] as? String,
+              let nextText = next.event["text"] as? String else { return nil }
+        let priorOffset = prior.event["offset"] as? Int
+        let nextOffset = next.event["offset"] as? Int
+        if let pOff = priorOffset, let nOff = nextOffset {
+            guard pOff + priorText.unicodeScalars.count == nOff else { return nil }
+        } else if priorOffset != nil || nextOffset != nil {
+            return nil
+        }
+        var merged = prior.event
+        merged["text"] = priorText + nextText
+        guard let data = try? JSONSerialization.data(withJSONObject: merged) else { return nil }
+        return ChatParsedEvent(line: data)
+    }
+
+    private func enqueueDelta(_ parsed: ChatParsedEvent) {
+        if let last = pendingDeltas.last, let combined = Self.mergedDelta(last, parsed) {
+            pendingDeltas[pendingDeltas.count - 1] = combined
+        } else {
+            pendingDeltas.append(parsed)
+        }
+    }
+
+    private func dispatchToMain(_ events: [ChatParsedEvent], apply: @escaping @MainActor (ChatParsedEvent) -> Void) {
+        guard !events.isEmpty else { return }
+        DispatchQueue.main.async {
+            for parsed in events { apply(parsed) }
+        }
+    }
+
+    private func flushPendingDeltas() {
+        flushWork?.cancel(); flushWork = nil
+        guard !pendingDeltas.isEmpty, let apply = deltaApply else { pendingDeltas.removeAll(); return }
+        let flushed = pendingDeltas
+        pendingDeltas.removeAll(keepingCapacity: true)
+        lastDeltaFlush = ProcessInfo.processInfo.systemUptime
+        dispatchToMain(flushed, apply: apply)
+    }
+
     func consume(_ data: Data, apply: @escaping @MainActor (ChatParsedEvent) -> Void) {
         queue.async {
+            self.deltaApply = apply
             let batch = self.framer.lines(appending: data).compactMap(ChatParsedEvent.init(line:))
             guard !batch.isEmpty else { return }
-            DispatchQueue.main.async {
-                for parsed in batch { apply(parsed) }
+            var immediate: [ChatParsedEvent] = []
+            for parsed in batch {
+                if parsed.event["event"] as? String == "delta" {
+                    self.enqueueDelta(parsed)
+                } else {
+                    if !self.pendingDeltas.isEmpty {
+                        immediate.append(contentsOf: self.pendingDeltas)
+                        self.pendingDeltas.removeAll(keepingCapacity: true)
+                        self.lastDeltaFlush = ProcessInfo.processInfo.systemUptime
+                    }
+                    immediate.append(parsed)
+                }
+            }
+            if !immediate.isEmpty {
+                if self.pendingDeltas.isEmpty {
+                    self.flushWork?.cancel(); self.flushWork = nil
+                }
+                self.dispatchToMain(immediate, apply: apply)
+            }
+            if !self.pendingDeltas.isEmpty {
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsed = now - self.lastDeltaFlush
+                if elapsed >= Self.deltaInterval {
+                    self.flushPendingDeltas()
+                } else if self.flushWork == nil {
+                    let remaining = max(0.001, Self.deltaInterval - elapsed)
+                    let work = DispatchWorkItem { [weak self] in self?.flushPendingDeltas() }
+                    self.flushWork = work
+                    self.queue.asyncAfter(deadline: .now() + remaining, execute: work)
+                }
             }
         }
     }
     func finish(_ completion: @escaping @MainActor () -> Void) {
-        queue.async { DispatchQueue.main.async { completion() } }
+        queue.async {
+            self.flushPendingDeltas()
+            DispatchQueue.main.async { completion() }
+        }
     }
 }
 

@@ -754,4 +754,31 @@ class ChatGatewayIntegrationTests(unittest.TestCase):
             harness.tearDown()
 
 
+class WorkspaceInstructionsTests(unittest.TestCase):
+    def test_workspace_instructions_load_deduplicate_and_refuse_symlinks(self):
+        from chat_runtime import workspace_instructions
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Empty repo adds zero prompt overhead.
+            self.assertEqual(workspace_instructions(str(root)), "")
+            (root / "AGENTS.md").write_text("Follow repo rules.\n")
+            (root / "CLAUDE.md").write_text("Read and follow AGENTS.md.\n")
+            text = workspace_instructions(str(root))
+            self.assertIn("# Workspace AGENTS.md\nFollow repo rules.", text)
+            self.assertNotIn("CLAUDE.md", text)
+            # Distinct CLAUDE.md is included alongside AGENTS.md.
+            (root / "CLAUDE.md").write_text("Prefer focused diffs.\n")
+            both = workspace_instructions(str(root))
+            self.assertIn("Follow repo rules.", both)
+            self.assertIn("# Workspace CLAUDE.md\nPrefer focused diffs.", both)
+            # Symlinked instruction files are refused.
+            secret = Path(directory) / "outside.txt"
+            secret.write_text("SECRET_OUTSIDE")
+            (root / "CLAUDE.md").unlink()
+            (root / "CLAUDE.md").symlink_to(secret)
+            safe = workspace_instructions(str(root))
+            self.assertNotIn("SECRET_OUTSIDE", safe)
+            self.assertIn("Follow repo rules.", safe)
+
+
 if __name__ == "__main__": unittest.main()

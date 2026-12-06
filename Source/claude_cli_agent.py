@@ -1463,6 +1463,7 @@ def _attempt_turn(plan, mode, state, *, spawner, timeout):
         session = StdioSession(
             argv,
             env=minimal_env(_turn_env(plan, live=False, mcp=mode == "mcp")),
+            cwd=workspace or tempfile.gettempdir(),
             timeout=float(timeout),
             spawner=spawner,
             stderr=state.stderr_handle,
@@ -1642,7 +1643,8 @@ def _spawn_live(plan, state, *, spawner, timeout) -> live_session.LiveSession:
         if plan["conversation"]:
             argv[1:1] = ["--replay-user-messages"]
         state.stderr_handle = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
-        session = StdioSession(argv, env=minimal_env(_turn_env(plan, live=True)), timeout=float(timeout),
+        session = StdioSession(argv, env=minimal_env(_turn_env(plan, live=True)),
+                               cwd=workspace, timeout=float(timeout),
                                spawner=spawner, stderr=state.stderr_handle)
     except BaseException:
         if bridge is not None:
