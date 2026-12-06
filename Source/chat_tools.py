@@ -6,6 +6,7 @@ Background shells (chat_processes.py) keep running after the call returns.
 """
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import difflib
 import math
@@ -24,6 +25,18 @@ import uuid
 MAX_OUTPUT = 40_000
 MAX_FILE = 2_000_000
 MAX_SCAN = 5_000
+_SHELL_EXTRA_ENV = threading.local()
+
+
+@contextlib.contextmanager
+def shell_env_overrides(overrides):
+    """Apply thread-local environment overrides to foreground _shell calls."""
+    previous = getattr(_SHELL_EXTRA_ENV, "overrides", None)
+    _SHELL_EXTRA_ENV.overrides = {**(previous or {}), **overrides}
+    try:
+        yield
+    finally:
+        _SHELL_EXTRA_ENV.overrides = previous
 MACOS_PACKAGE_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 PATCH_BEGIN = "*** Begin Patch"
 PATCH_END = "*** End Patch"
@@ -568,6 +581,9 @@ class ChatToolRunner:
 
     def _shell(self, args):
         env = _environment()
+        overrides = getattr(_SHELL_EXTRA_ENV, "overrides", None)
+        if overrides:
+            env.update(overrides)
         timeout = shell_timeout(args.get("timeout", 60))
         self._cancel()
         process = subprocess.Popen(["/bin/sh", "-c", args["command"]], cwd=self.workspace,

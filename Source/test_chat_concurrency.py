@@ -910,24 +910,41 @@ class ConcurrentChatTests(unittest.TestCase):
         # Classifier safety: read-only inspections pass; redirects, subshells, writes, and unknown commands fail.
         for safe in (
             "git status",
+            "git --no-optional-locks status",
             "git diff --stat | head -n 40",
             "git log -n 5 --oneline && rg def Source/",
             "git branch --show-current",
             "git branch -a",
             "git tag --list",
             "git stash list",
+            "git config --get user.name",
             "find Source -maxdepth 2 -name '*.py'",
             "LC_ALL=C ls -la Source | wc -l",
+            "sort Source/chat_sessions.py | uniq -c",
+            "uniq -i Source/chat_sessions.py",
+            "uniq -",
+            "tree -L 2 Source",
+            "file Source/chat_sessions.py",
+            "rg 'foo$'",
         ):
             self.assertTrue(_is_readonly_shell_command(safe), f"expected read-only: {safe}")
         for unsafe in (
             "", None, "pytest", "python3 -m unittest", "rm -f foo",
-            "echo hi > out.txt", "git status > status.txt",
+            "echo hi > out.txt", "echo hi 2>err.txt", "echo hi |& cat",
+            "git status > status.txt",
             "git status; rm -rf .", "echo $(whoami)", "echo `id`",
+            "uniq $ARGS", "tree $FLAGS", "echo \"$HOME\"",
+            "uniq in.txt out.txt", "uniq -c in.txt out.txt",
+            "uniq - out.txt", "uniq -- in.txt out.txt", "uniq -f 1 in.txt",
+            "tree -o out.txt", "tree -ao out.txt", "tree --output=out.txt",
+            "file -C", "file --compile",
             "git checkout -b new", "git branch new-branch", "git branch -D old",
             "git commit -m hi", "git -c core.fsmonitor=evil status",
-            "git diff --output=patch.diff", "find . -delete", "find . -exec rm {} +",
-            "sort -o out.txt in.txt", "fd -x rm", "rg --pre=evil foo",
+            "git diff --output=patch.diff", "git grep -O foo",
+            "git config --show-origin user.name evil",
+            "find . -delete", "find . -exec rm {} +",
+            "sort -o out.txt in.txt", "sort -uo out.txt in.txt",
+            "fd -x rm", "fd -Hx rm", "rg --pre=evil foo",
             "./ls", "/tmp/ls", "sleep 1 &",
         ):
             self.assertFalse(_is_readonly_shell_command(unsafe), f"expected writer-locked: {unsafe!r}")
@@ -984,6 +1001,46 @@ class ConcurrentChatTests(unittest.TestCase):
         writer_release.set()
         t_write.join(2); t_write2.join(2)
         self.assertTrue(second_writer_entered.is_set())
+
+    def test_readonly_shell_bypass_sets_git_optional_locks_zero(self):
+        import os
+        from unittest import mock
+        import chat_tools
+
+        workspace = self.root / "gitrepo"
+        workspace.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=workspace, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=workspace, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=workspace, check=True)
+        tracked = workspace / "a.txt"
+        tracked.write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "a.txt"], cwd=workspace, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=workspace, check=True)
+        # Touch mtime so git status would normally try to refresh the index via .git/index.lock.
+        os.utime(tracked, (time.time() + 5, time.time() + 5))
+        index_lock = workspace / ".git" / "index.lock"
+        index_lock.write_text("held by peer commit", encoding="utf-8")
+
+        self.host.runner_type = chat_tools.ChatToolRunner
+        runner = self.host.runner(str(workspace), cancel_event=threading.Event())
+        seen_envs = []
+        real_popen = chat_tools.subprocess.Popen
+
+        def spy_popen(*args, **kwargs):
+            if args and isinstance(args[0], list) and args[0][:2] == ["/bin/sh", "-c"]:
+                seen_envs.append((args[0][2], dict(kwargs.get("env") or {})))
+            return real_popen(*args, **kwargs)
+
+        with mock.patch.object(chat_tools.subprocess, "Popen", side_effect=spy_popen):
+            ro_result = runner.execute("run_shell", {"command": "git status --short"})
+            rw_result = runner.execute("run_shell", {"command": "python3 -c 'print(1)'"})
+
+        self.assertFalse(ro_result["is_error"], ro_result)
+        self.assertFalse(rw_result["is_error"], rw_result)
+        self.assertTrue(index_lock.exists(), "read-only git status must not disturb a peer index.lock")
+        self.assertEqual(len(seen_envs), 2)
+        self.assertEqual(seen_envs[0][1].get("GIT_OPTIONAL_LOCKS"), "0")
+        self.assertNotEqual(seen_envs[1][1].get("GIT_OPTIONAL_LOCKS"), "0")
 
 
 if __name__ == "__main__": unittest.main()

@@ -21,7 +21,7 @@ import chat_execution
 import chat_schedule
 import chat_tasks
 from chat_team import live_editable as live_team_edit
-from chat_tools import ChatToolRunner
+from chat_tools import ChatToolRunner, shell_env_overrides
 from chat_workspaces import ChatWorkspaces
 
 MAX_ACTIVE_CHATS = 16
@@ -150,10 +150,10 @@ class SessionTransport:
 _SAFE_ENV_VARS = frozenset({"LC_ALL", "LANG", "PAGER", "GIT_PAGER", "NO_COLOR", "CLICOLOR", "COLUMNS", "TERM"})
 _SAFE_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"})
 _READONLY_SIMPLE_COMMANDS = frozenset({
-    "ls", "cat", "head", "tail", "wc", "stat", "file", "pwd", "which", "dirname",
+    "ls", "cat", "head", "tail", "wc", "stat", "pwd", "which", "dirname",
     "basename", "realpath", "readlink", "uname", "id", "whoami", "true", "false",
-    "echo", "printf", "grep", "egrep", "fgrep", "ag", "tree", "diff", "cmp",
-    "comm", "uniq", "cut", "tr", "nl", "md5", "shasum", "sha256sum", "cksum",
+    "echo", "printf", "grep", "egrep", "fgrep", "ag", "diff", "cmp",
+    "comm", "cut", "tr", "nl", "md5", "shasum", "sha256sum", "cksum",
     "du", "df", "jq",
 })
 _READONLY_GIT_SUBCOMMANDS = frozenset({
@@ -177,11 +177,83 @@ _GIT_TAG_MUTATING = frozenset({"-a", "-s", "-u", "-d", "-f", "-m", "-F", "--anno
 _GIT_CONFIG_MUTATING = frozenset({"--add", "--replace-all", "--unset", "--unset-all", "--remove-section", "--rename-section", "-e", "--edit"})
 
 
+def _has_unquoted_dollar(command: str) -> bool:
+    """Return True if an unescaped '$' appears outside single quotes.
+
+    Prevents shell variable expansion (e.g. `uniq $ARGS` or `tree $FLAGS`) from
+    turning a token-checked command into a file-writing invocation at runtime,
+    while still allowing single-quoted regex anchors like `rg 'foo$'`.
+    """
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in command:
+        if escaped:
+            escaped = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if in_double:
+            if ch == '"':
+                in_double = False
+            elif ch == "$":
+                return True
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "$":
+            return True
+    return False
+
+
+def _has_forbidden_flag(args: list[str], *, short_chars: str = "", long_names: tuple[str, ...] = ()) -> bool:
+    """Check flags before `--`, including clustered short options like `-ao`."""
+    for tok in args:
+        if tok == "--":
+            break
+        if tok.startswith("--"):
+            for name in long_names:
+                if tok == name or tok.startswith(name + "="):
+                    return True
+        elif tok.startswith("-") and len(tok) > 1:
+            if short_chars and any(ch in tok[1:] for ch in short_chars):
+                return True
+    return False
+
+
+def _is_readonly_uniq(args: list[str]) -> bool:
+    """`uniq [opts] [input [output]]` writes its second positional argument.
+
+    Allow only when at most one non-option token (including `-` for stdin and
+    any token after `--`) is present; option arguments like `-f 1 in` count
+    conservatively as extra non-option tokens and fall back to the writer lock.
+    """
+    positional = 0
+    after_double_dash = False
+    for tok in args:
+        if after_double_dash:
+            positional += 1
+        elif tok == "--":
+            after_double_dash = True
+        elif tok == "-" or not tok.startswith("-"):
+            positional += 1
+        if positional > 1:
+            return False
+    return True
+
+
 def _is_readonly_git(args: list[str]) -> bool:
     idx = 0
     while idx < len(args):
         tok = args[idx]
-        if tok in {"-P", "--no-pager", "--literal-pathspecs"}:
+        if tok in {"-P", "--no-pager", "--literal-pathspecs", "--no-optional-locks"}:
             idx += 1
         elif tok in {"-C", "--git-dir", "--work-tree"}:
             idx += 2
@@ -196,7 +268,9 @@ def _is_readonly_git(args: list[str]) -> bool:
         return False
     sub = args[idx]
     rest = args[idx + 1:]
-    if any(tok == "--output" or tok.startswith("--output=") or tok == "--ext-diff" for tok in rest):
+    if _has_forbidden_flag(rest, long_names=("--output", "--ext-diff", "--open-files-in-pager")):
+        return False
+    if sub == "grep" and _has_forbidden_flag(rest, short_chars="O"):
         return False
     if sub in _READONLY_GIT_SUBCOMMANDS:
         return True
@@ -217,7 +291,7 @@ def _is_readonly_git(args: list[str]) -> bool:
     if sub == "config":
         if any(tok in _GIT_CONFIG_MUTATING for tok in rest):
             return False
-        return any(tok in {"--get", "--get-all", "--list", "-l", "--show-origin"} for tok in rest)
+        return any(tok in {"--get", "--get-all", "--get-regexp", "--list", "-l"} for tok in rest)
     return False
 
 
@@ -240,14 +314,20 @@ def _is_readonly_segment(tokens: list[str]) -> bool:
         cmd = raw_cmd
     if cmd in _READONLY_SIMPLE_COMMANDS:
         return True
+    if cmd == "uniq":
+        return _is_readonly_uniq(args)
+    if cmd == "tree":
+        return not _has_forbidden_flag(args, short_chars="o", long_names=("--output",))
+    if cmd == "file":
+        return not _has_forbidden_flag(args, short_chars="C", long_names=("--compile",))
     if cmd == "sort":
-        return not any(tok == "-o" or tok == "--output" or tok.startswith(("-o", "--output=")) for tok in args)
+        return not _has_forbidden_flag(args, short_chars="o", long_names=("--output",))
     if cmd == "find":
         return not any(tok in _FIND_MUTATING_FLAGS for tok in args)
     if cmd == "rg":
-        return not any(tok in {"--pre", "--pre-glob"} or tok.startswith(("--pre=", "--pre-glob=")) for tok in args)
+        return not _has_forbidden_flag(args, long_names=("--pre", "--pre-glob"))
     if cmd == "fd":
-        return not any(tok in {"-x", "-X", "--exec", "--exec-batch"} or tok.startswith(("-x", "-X", "--exec")) for tok in args)
+        return not _has_forbidden_flag(args, short_chars="xX", long_names=("--exec", "--exec-batch"))
     if cmd == "git":
         return _is_readonly_git(args)
     return False
@@ -258,12 +338,14 @@ def _is_readonly_shell_command(command) -> bool:
 
     Used by WorkspaceRunner to let parallel agents inspect git state and
     workspace files without stalling behind the exclusive checkout writer lock.
-    Anything ambiguous, redirected, subshell-expanded, or unrecognized returns
-    False and falls back to the exclusive writer gate.
+    Anything ambiguous, redirected, variable-expanded, subshell-expanded, or
+    unrecognized returns False and falls back to the exclusive writer gate.
     """
     if not isinstance(command, str) or not command.strip():
         return False
     if any(needle in command for needle in ("\n", "\r", "`", "$(")):
+        return False
+    if _has_unquoted_dollar(command):
         return False
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
@@ -281,7 +363,7 @@ def _is_readonly_shell_command(command) -> bool:
                 return False
             segments.append(current)
             current = []
-        elif tok in _FORBIDDEN_SHELL_TOKENS or (len(tok) > 1 and tok[0] in "><&;()"):
+        elif tok in _FORBIDDEN_SHELL_TOKENS or (len(tok) > 1 and tok[0] in "><&;()|"):
             return False
         else:
             current.append(tok)
@@ -336,7 +418,10 @@ class WorkspaceRunner:
             if self.host.workspace_busy(self.workspace, branch_only=True, project=self.project):
                 raise ValueError("Wait for this checkout's branch operation to finish.")
             chat_execution.guard(getattr(self.cancel, "owner", None))
-            return self.runner.execute(name, args)
+            # Prevent read-only git commands (e.g. `git status`) from taking
+            # `.git/index.lock` while a peer holds the checkout writer lock.
+            with shell_env_overrides({"GIT_OPTIONAL_LOCKS": "0"}):
+                return self.runner.execute(name, args)
         keys = sorted(self.host.workspace_keys(self.workspace, self.folders, project=self.project), key=str)
         with self.host._metadata:
             locks = [self.host._writers.setdefault(key, ResourceGate(1)) for key in keys]
