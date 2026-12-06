@@ -1797,7 +1797,34 @@ import Combine
         check(pageModel.paneModel(for: "PG1").jumpRequest?.id == "p0",
               "history_page with target must raise jumpRequest on the pane")
 
-        // Real persistent chat_host.py Unix-socket cold launch, detach, instant warm reattach, and shutdown.
+        // PR 2 Swift client qualification: commandId stamping and command_receipt conflict/uncertain notices.
+        pageCmds.removeAll()
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: [
+            "event": "catalogue",
+            "models": [route]
+        ]) + Data([10]))
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: [
+            "event": "selected", "id": "PG1", "route": "ollama/test", "entries": [[String: Any]]()
+        ]) + Data([10]))
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: ["event": "ready"]) + Data([10]))
+        pageModel.draft = "Verify durable commandId"
+        pageModel.send()
+        check(pageCmds.last?["command"] as? String == "send" &&
+              (pageCmds.last?["commandId"] as? String)?.isEmpty == false &&
+              pageCmds.last?["commandId"] as? String == pageCmds.last?["request"] as? String,
+              "send must stamp a stable commandId matching request")
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: [
+            "event": "command_receipt", "commandId": "c-conflict", "command": "send",
+            "status": "conflict", "duplicate": true, "message": "Duplicate commandId with different arguments."
+        ]) + Data([10]))
+        check(pageModel.notice.contains("Duplicate commandId"), "conflict receipt must surface notice")
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: [
+            "event": "command_receipt", "commandId": "c-uncertain", "command": "send",
+            "status": "uncertain", "duplicate": true, "error": "Host restarted before confirming completion."
+        ]) + Data([10]))
+        check(pageModel.notice.contains("Host restarted"), "uncertain receipt must surface notice")
+
+        // Real persistent chat_host.py Unix-socket cold launch, detach, instant warm reattach, overflow cursor resume, and shutdown.
         if CommandLine.arguments.count >= 3 {
             let pyPath = CommandLine.arguments[1]
             let srcDir = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -1826,7 +1853,8 @@ import Combine
                   "first client must attach to persistent chat_host.py")
             let firstGen = firstClient.hostGeneration
             let firstPID = firstClient.hostPID
-            check(firstGen != nil && firstPID != nil, "host handshake must populate generation and pid")
+            check(firstGen != nil && firstPID != nil && firstClient.lastHostSeq != nil,
+                  "host handshake must populate generation, pid, and cursor seq")
 
             // Detach must leave the persistent Host running.
             firstClient.detach()
@@ -1847,7 +1875,19 @@ import Combine
                   "second client must reattach to running persistent host")
             check(secondClient.hostGeneration == firstGen && secondClient.hostPID == firstPID,
                   "reattach must connect to the exact same persistent Host instance")
+            check(!secondClient.lastHostResumed, "fresh client attach must perform full welcome, not cursor resume")
             print(String(format: "Persistent ChatHost warm reattach passed in %.1f ms (pid=%d)", reattachMs, firstPID ?? -1))
+
+            // Simulate an overflow detach on secondClient -> must auto-reconnect with hello.resume and set lastHostResumed = true.
+            secondClient.consume(Data(#"{"event":"host_detached","reason":"overflow"}"#.utf8) + Data([10]))
+            waitTicks = 0
+            while (!secondClient.connected || !secondClient.lastHostResumed) && waitTicks < 150 {
+                try await Task.sleep(nanoseconds: 20_000_000)
+                waitTicks += 1
+            }
+            check(secondClient.connected && secondClient.lastHostResumed && secondClient.hostGeneration == firstGen,
+                  "overflow detach must auto-reconnect via hello.resume on the same Host generation")
+            print("Persistent ChatHost Swift overflow cursor resume passed")
 
             // Explicit shutdown stops the persistent Host cleanly so no background daemon leaks.
             secondClient.shutdown()

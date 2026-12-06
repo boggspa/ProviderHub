@@ -70,23 +70,27 @@ also restart the gateway under the hub's desktop sessions. Now:
 
 ### Revised sequence
 
-1. **Lifetime and connection** (this branch): done on the Python side as
-   above. It still needs the macOS CI run.
-2. **Authoritative reconnect and receipts**: unchanged from below.
-3. **Swift attach**: `ChatModel` connects to the Host over the socket
-   (connect-or-launch as in `chat_host.ensure`). App quit sends `detach`, not
-   `shutdown`. `BridgeModel.startGateway`/`stopGateway` become
-   `gateway_service ensure`/`stop`. At launch the app attaches to an
-   already-running gateway (check its build in `/_bridge/health`) instead of
-   failing on the held lock. Updates use the control role:
-   `shutdown {"ifIdle": true}` or defer. The quit gate stops treating Chat
-   runs as a reason to block quitting.
-4. **Harness isolation**: run the Chat window as its own process (a second
-   executable in the bundle) that attaches to the Host. The hub UI stays
-   responsive when Chat's main thread is stuck. The hub can offer
-   "Restart Chat window", and the newest window supersedes a frozen one.
-   Desktop sessions, the gateway and Chat runs are untouched.
-5. **Recovery and lifecycle qualification**: the former PR 3 below.
+1. **Lifetime and connection** (done & verified on macOS): `chat_host.py`,
+   `gateway_service.py`, `test_chat_host.py`, `test_gateway_service.py`.
+2. **Authoritative reconnect and receipts** (done & verified on macOS):
+   monotonic `seq` cursor + bounded replay ring (`--replay-frames` /
+   `--replay-bytes`), `hello.resume` replay with automatic `welcome()` fallback
+   on gap/generation mismatch, durable atomic `CommandReceiptLedger`
+   (`host/receipts.json`) with `command_receipt` / `command_status`, conflict
+   rejection, and restart `uncertain` recovery.
+3. **Swift attach** (done & verified on macOS): `ChatModel` connects to or
+   launches detached `chat_host.py` over `<state>/host/host.sock` via
+   `ChatHostSocket`, tracks `lastHostSeq` for `hello.resume` on overflow,
+   stamps stable `commandId` on `send`/`steer`/`approve`/`answer_question`, and
+   sends `detach` on normal app quit while leaving active runs alive.
+   `BridgeModel` fast-probes a live detached gateway over loopback HTTP and
+   falls back to `gateway_service.py ensure`/`stop`; app updates retire idle
+   daemons with `--if-idle`.
+4. **Harness isolation** (next): run the Chat window as its own process (a
+   second executable in the bundle) that attaches to the Host so the hub UI
+   stays responsive even if Chat's main thread stalls.
+5. **Recovery and lifecycle qualification**: expand fault-injection and update
+   lifecycle coverage across host crash/relaunch and competing clients.
 
 ## Objective and limits
 

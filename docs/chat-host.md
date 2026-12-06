@@ -1,9 +1,13 @@
 # Persistent Chat Host — lifecycle and transport contract
 
-Status: protocol 1, Python side implemented and tested on Linux
+Status: protocol 1, Python Host + gateway service + ordered replay cursor +
+durable command receipts + macOS Swift attach implemented and tested on macOS
 ([chat_host.py](../Source/chat_host.py),
-[gateway_service.py](../Source/gateway_service.py)). The Mac app still runs the
-stdio worker; the Swift attach path is the next step (see
+[gateway_service.py](../Source/gateway_service.py),
+[ChatModel.swift](../Source/ChatModel.swift),
+[MistralBridge.swift](../Source/MistralBridge.swift)). The stdio worker remains
+available as an automatic fallback when the socket path exceeds 103 bytes or
+`PROVIDER_HUB_STDIO_WORKER=1` is set (see
 [the handoff](reconnectable-host-handoff.md)).
 
 ## What lives how long
@@ -40,6 +44,7 @@ mode `0700`, and not a symbolic link.
 | `host.lock` | `flock` held for the Host's whole life. This is ownership. A PID is never evidence of ownership. |
 | `host.sock` | `AF_UNIX` stream socket, mode `0600`. Removed at orderly shutdown. A stale socket is replaced only by the process holding the lock; any other file at that path stops startup. |
 | `credential` | 32 random bytes (hex), mode `0600`, rewritten at every Host start and removed at shutdown. |
+| `receipts.json` | Bounded durable command receipt ledger (512 entries, 7-day TTL), mode `0600`, written atomically with `fsync`. Any `accepted` record left from a prior Host generation is marked `uncertain` on startup and never auto-replayed. |
 
 The socket path must fit in 103 bytes (the macOS `sun_path` limit); a longer
 state root fails startup with a clear message.
@@ -138,7 +143,8 @@ are answered to the asking attachment as
 | Command | Effect |
 | --- | --- |
 | `detach` | Ends only this attachment (`host_detached` / `detached`). |
-| `host_status` | Replies `host_status`: generation, pid, build, attachments, `overflows`, `activeChats`, `pendingApprovals`, `pendingQuestions`, running `processes`, last known `gateway`. |
+| `host_status` | Replies `host_status`: generation, pid, build, attachments, `overflows`, `cursor`, `replayFloor`, `receipts`, `activeChats`, `pendingApprovals`, `pendingQuestions`, running `processes`, last known `gateway`. |
+| `command_status` | desktop or control: takes `commandId` or `commandIds` (up to 64) and replies `{"event": "command_status", "request", "receipts": {id: record|null}}`. |
 | `shutdown` | Explicit stop: Stop every run, end background processes, close attachments with `host_detached` / `shutdown`, remove the socket and credential, release the lock. `{"ifIdle": true}` refuses while any chat, approval, question or process is active. |
 | `gateway_status` | desktop only: replies `{"event": "gateway", "state": "ready"|"stopped", "pid", "active"}`. |
 | `gateway_start` | desktop only: ensures a gateway is serving, then refreshes the model catalogue. |
@@ -187,19 +193,27 @@ handshake on it; the address that last worked is dialled first.
   counted in `overflows`; it must reconnect for a fresh snapshot rather than
   continue with silently missing events. An unexplained end of stream means
   the same thing.
-- With no desktop attached, chat events are not retained: saved state and the
-  next attachment's welcome are the record.
-- After a desktop handshake, the Host republishes current state on the serial
-  owner: `catalogue`, `chats`, `selected` (the current view with its busy state
-  and pending approval), `plugins`, `remote`, then `ready`. The attachment is
-  registered before this snapshot is built, so a concurrent update may arrive
-  twice (offsets make streamed text idempotent) but not be lost between them.
+- Live events emitted by `PersistentHost` carry a strictly monotonic `seq`
+  and are retained in a bounded in-memory replay ring (default 4,000 frames /
+  8 MiB, `--replay-frames`, `--replay-bytes`).
+- A reconnecting desktop may include `"resume": {"generation": ..., "afterSeq": ...}`
+  in `hello`. When the generation matches and `afterSeq` is still within the
+  replay window (`replayFloor - 1 <= afterSeq <= cursor`), the `host` reply
+  sets `"resumed": true` and the Host immediately replays every event with
+  `seq > afterSeq` followed by `{"event": "ready", "resumed": true}` without
+  sending a redundant `welcome()` snapshot. On a generation mismatch or evicted
+  cursor (`"resumed": false`), the Host sends an authoritative `welcome()`
+  snapshot instead.
+- Mutating commands (`send`, `steer`, `retry`, `approve`, `answer_question`,
+  `stop`, `stop_all`, `schedule*`, `create`, `delete`) may carry a stable
+  `commandId` (1–128 chars). The Host persists `accepted` in `receipts.json`
+  before dispatch and `completed` or `rejected` afterward, emitting
+  `command_receipt` frames. Replaying the same `commandId` with identical
+  arguments returns the stored receipt (`duplicate: true`) without re-executing;
+  reusing the same `commandId` with different arguments is rejected with
+  `status: "conflict"`.
 - Pending approvals and question cards are untouched by detach. They wait for
   an answer from whichever window attaches next.
-
-This is PR 1 of the reconnect work. A cursor-consistent snapshot with an
-ordered replay window and durable command receipts (so a reconnecting client
-can ask whether its send, approval or answer was accepted) is PR 2.
 
 ## Tasks board
 
@@ -386,17 +400,17 @@ the model profile of an already-open target desktop app remains guarded.
 ## Verification
 
 `Source/test_chat_host.py` runs real Host processes against a scripted loopback
-Messages endpoint: a killed window process while a run streams and a background
-process runs; detach and reconnect around a pending question and a pending
-approval; a reader that stops reading under a deliberately small frame bound;
-duplicate launches, wrong credentials and protocols, malformed and oversized
-hellos, superseding windows, the stdio worker exclusion; stale and unexpected
-socket files and a symlinked Host directory; and the gateway outliving a
-killed, restarted and shut-down Host. `Source/test_gateway_service.py` covers
-the shared detached gateway, the authenticated stop and the idle refusal.
-`Source/test_chat_schedule.py` drives scheduled messages with an injected
-clock: idle, busy, solo and Team delivery, restart and overdue start,
-ordering, waiting and failure, the four commands and their limits, a forged
-delivery, attachments, and the companion actions and panel.
-They were run on Linux for this change; the repository's CI runs the
-Python suite on macOS. The Swift side is not part of this change.
+Messages endpoint on macOS: a killed window process while a run streams and a
+background process runs; detach and reconnect around a pending question and a
+pending approval; ordered cursor replay across detached streaming and fallback
+to `welcome()` on replay-ring eviction; durable `commandId` receipts
+(deduplication, argument-conflict rejection, `command_status`, restart
+`uncertain` recovery, and corrupt-file resilience); a reader that stops reading
+under a deliberately small frame bound; duplicate launches, wrong credentials
+and protocols, malformed and oversized hellos, superseding windows, the stdio
+worker exclusion; stale and unexpected socket files and a symlinked Host
+directory; and the gateway outliving a killed, restarted and shut-down Host.
+`Source/test_chat_model.py` exercises real Swift `ChatHostSocket` cold launch,
+detach, and warm reattach against `chat_host.py`. `Source/test_gateway_service.py`
+covers the shared detached gateway, the authenticated stop and the idle refusal.
+`Source/test_chat_schedule.py` drives scheduled messages with an injected clock.
