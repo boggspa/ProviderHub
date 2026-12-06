@@ -347,7 +347,8 @@ def tool_gate(service, name):
 def approve(parent, child, summary, detail=None):
     with parent.team_approvals.enter(child.cancel):
         allowed = parent.approved("Team · " + child.team_member["name"] + ": " + summary,
-                                  detail, member=child.team_member)
+                                  detail, member=child.team_member,
+                                  check=getattr(child, "_current_approval_check", None))
         return allowed and not child.cancel.is_set()
 
 

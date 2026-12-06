@@ -27,6 +27,15 @@ final class RosterTests: XCTestCase {
                        .model(choice: "sol|", effort: "", speed: ""))
         XCTAssertEqual(ChatRoster.commitTitle(one, roster: ChatRosterState(seats: one)), "Use model")
 
+        let workingSolo = ChatRosterState(seats: one, teamOn: false, working: true)
+        XCTAssertFalse(ChatRoster.isBlocked(one, roster: workingSolo), "a working solo chat can change its own model mid-turn")
+        XCTAssertEqual(ChatRoster.status(problem: nil, blocked: false, refusal: "", roster: workingSolo).text,
+                       "Working: changes apply immediately or after the current action.")
+        let two = [seat("Sol"), seat("Opus", "opus|")]
+        XCTAssertTrue(ChatRoster.isBlocked(two, roster: workingSolo), "a working solo chat cannot turn into a Team mid-turn")
+        XCTAssertEqual(ChatRoster.status(problem: nil, blocked: true, refusal: "", roster: workingSolo).text,
+                       "Stop this chat first to start a Team.")
+
         var board = working; board.board = true
         XCTAssertFalse(ChatRoster.isBlocked(one, roster: board))
         XCTAssertEqual(ChatRoster.request(one, selected: one[0].id, run: ChatRosterRun(), roster: board),
@@ -129,9 +138,34 @@ final class RosterTests: XCTestCase {
         snapshot(enabled: false, busy: false)
         roster = model.roster
         XCTAssertFalse(roster.teamOn)
+        XCTAssertFalse(roster.working)
         XCTAssertEqual(roster.seats.map(\.choice), ["sol|"], "a Team that is off leaves the chat on its own model")
         XCTAssertEqual(roster.seats[0].speed, "fast")
         XCTAssertEqual(roster.stored.count, 2, "and is offered back")
+
+        // Working solo chat keeps model/permission controls editable and reflects staged pendingChange.
+        model.receiveRemote(["method": "session.snapshot", "params": ["cursor": 2,
+            "chats": [["id": "a", "title": "Notes", "status": "Working…", "busy": true, "pendingApproval": false]],
+            "selected": ["id": "a", "entries": [], "busy": true],
+            "controls": ["version": 1, "extensionVersion": 6,
+                "models": [["id": "sol|", "label": "GPT 6.1 Sol", "supportsTools": true], ["id": "opus|", "label": "Opus 5.5", "supportsTools": true]],
+                "configuration": ["choice": "sol|", "effort": "high", "speed": "fast", "workspace": "/w", "busy": true, "runBusy": true,
+                                  "pendingChange": ["choice": "opus|", "route": "claude/opus", "account": "", "label": "Opus 5.5", "effort": "max", "speed": ""]],
+                "team": ["enabled": false, "status": "ready", "members": []]]]])
+        XCTAssertTrue(model.canEditSettings)
+        XCTAssertTrue(model.roster.working)
+        XCTAssertEqual(model.roster.seats.first?.choice, "opus|")
+        XCTAssertEqual(model.roster.seats.first?.effort, "max")
+        model.configure(["approvalMode": .string("yolo")])
+        for _ in 0..<50 where transport.sent.last?.action != "configure" { await Task.yield() }
+        let liveMode = try XCTUnwrap(transport.sent.last)
+        XCTAssertEqual(liveMode.action, "configure")
+        XCTAssertEqual(liveMode.arguments?["approvalMode"], .string("yolo"))
+        model.receiveRemote(["method": "session.ack", "params": ["requestId": liveMode.requestId, "ok": true, "result": [String: Any]()]])
+        for _ in 0..<50 where transport.sent.last?.action != "remote_inspect" { await Task.yield() }
+        let liveInspect = try XCTUnwrap(transport.sent.last)
+        model.receiveRemote(["method": "session.ack", "params": ["requestId": liveInspect.requestId, "ok": true, "result": [String: Any]()]])
+        snapshot(enabled: false, busy: false)
 
         model.commitRoster(.team(enabled: true, seats: roster.stored, run: roster.run))
         let team = try XCTUnwrap(transport.sent.last)

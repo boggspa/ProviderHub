@@ -440,11 +440,11 @@ class ChatRuntimeTests(unittest.TestCase):
         service, _ = self.service([{"content": [{"type": "tool_use", "id": "shell", "name": "run_shell", "input": {"command": "echo hi"}}], "stop_reason": "tool_use"}, response()])
         service.handle({"command": "configure", "approvalMode": "accept_edits"})
         self.send(service); approval = self.approval(service)
-        service.handle({"command": "configure", "approvalMode": "yolo"})
+        # Staying in accept_edits still requires an explicit decision for shell.
         self.assertEqual(service.chat["approvalMode"], "accept_edits")
         service.handle({"command": "approve", "id": approval, "allow": False}); self.finish(service)
 
-    def test_yolo_runs_tools_without_prompt_and_modes_cannot_change_during_turn(self):
+    def test_yolo_runs_tools_without_prompt_and_validates_modes(self):
         first = {"content": [{"type": "tool_use", "id": "shell", "name": "run_shell", "input": {"command": "printf yolo > mode.txt"}}], "stop_reason": "tool_use"}
         service, _ = self.service([first, response()])
         service.handle({"command": "configure", "approvalMode": "yolo"})

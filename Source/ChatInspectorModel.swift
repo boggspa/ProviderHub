@@ -329,6 +329,10 @@ struct ChatTeamSnapshot: Decodable, Equatable {
     var canEditTeam: Bool {
         canConfigureTeam || connected && selectedID != nil && busy && !interrupting && !branchBusy && teamRequest == nil && team?.enabled == true
     }
+    /// The composer's roster picker stays open mid-turn for both Teams and solo chats.
+    var canEditRoster: Bool {
+        connected && selectedID != nil && !interrupting && !branchBusy && teamRequest == nil
+    }
     /// Members an `@Name` tag can address, with their accents; none outside a Team.
     var mentionTargets: [ChatMentionTarget] {
         guard let team, team.enabled else { return [] }

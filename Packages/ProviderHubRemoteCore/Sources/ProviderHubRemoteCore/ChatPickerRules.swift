@@ -179,7 +179,8 @@ public struct ChatRosterState {
     /// while it has two or more seats.
     public var stored: [ChatRosterSeat]
     public var teamOn: Bool
-    /// The Team is working: edits land at each member's next safe point.
+    /// The chat or Team is working: solo changes apply immediately or after
+    /// the current action; Team edits land at each member's next safe point.
     public var working: Bool
     public var run: ChatRosterRun
     /// The chat is a Team on the Tasks board (or is about to be made one).
@@ -260,10 +261,13 @@ public enum ChatRoster {
     /// or any roster of a Team on the Tasks board.
     public static func isTeam(_ seats: [ChatRosterSeat], roster: ChatRosterState) -> Bool { seats.count > 1 || roster.teamOn || roster.board }
 
-    /// A working Team cannot drop to one model mid-step. A board Team never
-    /// drops to one model: its last seat stays a one-seat Team.
+    /// A working Team cannot drop to one model mid-step, and a working solo
+    /// chat cannot start a Team mid-turn. A board Team never drops to one
+    /// model: its last seat stays a one-seat Team.
     public static func isBlocked(_ seats: [ChatRosterSeat], roster: ChatRosterState) -> Bool {
-        roster.working && roster.teamOn && seats.count == 1 && !roster.board
+        if roster.working && roster.teamOn && seats.count == 1 && !roster.board { return true }
+        if roster.working && !roster.teamOn && seats.count > 1 { return true }
+        return false
     }
 
     /// What the one button sends: one seat and no Team is the chat's own
@@ -287,9 +291,12 @@ public enum ChatRoster {
     /// (`refusal`, empty otherwise), the working Team's note, or plain news.
     public static func status(problem: String?, blocked: Bool, refusal: String, roster: ChatRosterState) -> (text: String, warning: Bool) {
         if let problem { return (problem, true) }
-        if blocked { return ("Stop the Team first to go back to one model.", true) }
+        if blocked {
+            return (roster.teamOn ? "Stop the Team first to go back to one model." : "Stop this chat first to start a Team.", true)
+        }
         if !refusal.isEmpty { return (refusal, true) }
         if roster.working && roster.teamOn { return ("The Team is working: changes land at each member's next safe point.", false) }
+        if roster.working { return ("Working: changes apply immediately or after the current action.", false) }
         return ("Enabled in Provider Hub", false)
     }
 

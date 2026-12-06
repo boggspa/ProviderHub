@@ -20,6 +20,17 @@ struct ChatSummary: Decodable, Identifiable, Equatable {
     /// none are, and no due time while every one has failed (chat_schedule.py).
     var scheduledCount: Int?
     var scheduledNext: Double?
+    /// A mid-turn solo model switch waiting for the running tool to finish.
+    var pendingChange: ChatPendingSoloChange? = nil
+}
+
+struct ChatPendingSoloChange: Decodable, Equatable {
+    var choice: String
+    var route: String
+    var account: String
+    var label: String
+    var effort: String
+    var speed: String
 }
 
 struct ChatRoute: Decodable, Identifiable {
@@ -796,6 +807,8 @@ final class ChatModel: ObservableObject {
     func needsApproval(_ chatID: String) -> Bool { sessions[chatID]?.approval != nil }
     func isActive(_ chatID: String) -> Bool { sessions[chatID]?.active == true }
     var approvalMode: String { selected?.approvalMode ?? "manual" }
+    /// Permissions can be adjusted mid-turn and take effect immediately or before the next tool action.
+    var canEditApprovalMode: Bool { connected && stateChatID != nil && !interrupting && !branchBusy }
     var canSend: Bool { connected && !busy && !branchBusy && teamRequest == nil && selectedRoute != nil && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
     var canInterrupt: Bool { connected && busy && !interrupting && pendingSend == nil && selectedRoute != nil && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
     func accent(for route: String) -> Color { models.first { $0.route == route }?.accent ?? .secondary }
@@ -1164,11 +1177,11 @@ final class ChatModel: ObservableObject {
         self.pendingSchedule = nil
     }
     func setRoute(_ choiceID: String) {
-        guard !busy, teamRequest == nil, team?.enabled != true, let choice = models.first(where: { $0.id == choiceID }) else { return }
+        guard !interrupting, !branchBusy, teamRequest == nil, team?.enabled != true, let choice = models.first(where: { $0.id == choiceID }) else { return }
         configure(["choice": choice.id])
     }
     func setSelection(_ choiceID: String, effort: String, speed: String? = nil) {
-        guard !busy, teamRequest == nil, team?.enabled != true, let choice = models.first(where: { $0.id == choiceID }) else { return }
+        guard !interrupting, !branchBusy, teamRequest == nil, team?.enabled != true, let choice = models.first(where: { $0.id == choiceID }) else { return }
         var fields: [String: Any] = ["choice": choice.id, "effort": effort]
         if let speed { fields["speed"] = speed }
         configure(fields)
@@ -1179,7 +1192,7 @@ final class ChatModel: ObservableObject {
         write(command)
     }
     func setEffort(_ effort: String, speed: String? = nil) {
-        guard !busy, teamRequest == nil, team?.enabled != true else { return }
+        guard !interrupting, !branchBusy, teamRequest == nil, team?.enabled != true else { return }
         var fields: [String: Any] = ["effort": effort]
         if let speed { fields["speed"] = speed }
         configure(fields)
@@ -1191,7 +1204,7 @@ final class ChatModel: ObservableObject {
                 notice = "The chat's workspace changed. Choose its approval mode again."
                 return
             }
-            if !busy {
+            if !interrupting && !branchBusy {
                 var fields: [String: Any] = ["approvalMode": mode]
                 if let workspace { fields["expectedWorkspace"] = workspace }
                 configure(fields)
@@ -1500,6 +1513,13 @@ final class ChatModel: ObservableObject {
                 let previous = Dictionary(uniqueKeysWithValues: chats.map { ($0.id, $0.workspace) })
                 let listed = (try? payload([ChatSummary].self, "chats")) ?? []
                 if listed != chats { chats = listed }
+                var contextTargets = observedChats
+                if let selectedID { contextTargets.insert(selectedID) }
+                for id in contextTargets {
+                    withChat(id) {
+                        if let limit = selectedRoute?.context, contextLimit != limit { contextLimit = limit }
+                    }
+                }
                 for chat in chats where previous[chat.id] != nil && previous[chat.id] != chat.workspace {
                     withChat(chat.id) {
                         gitStatus = nil; gitChanges = nil; gitChangesLoading = false; gitOverview = ChatGitOverviewState(); branches = nil; branchesLoading = false
@@ -1598,7 +1618,8 @@ final class ChatModel: ObservableObject {
             entries[index].text = streamedText(entries[index].text, event: event, baseOffset: entries[index].textOffset ?? 0)
         case "approval":
             let previous = approval?.id
-            approval = decodeApproval(event["approval"]); status = "Needs approval"
+            approval = decodeApproval(event["approval"])
+            if approval != nil { status = "Needs approval" }
             approvalArrived(since: previous)
         case "state":
             let wasBusy = busy, previous = approval?.id
@@ -1608,7 +1629,7 @@ final class ChatModel: ObservableObject {
                 storage.sessions[id]?.entries = []
             }
             interrupting = event["interrupting"] as? Bool ?? (busy && interrupting)
-            tokenUsage = event["usage"] as? Int ?? tokenUsage
+            if event.keys.contains("usage") { tokenUsage = event["usage"] as? Int }
             if event.keys.contains("approval") { approval = decodeApproval(event["approval"]) }
             if !busy || (event["interrupting"] as? Bool == true) { approval = nil }
             approvalArrived(since: previous)

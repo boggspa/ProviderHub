@@ -23,7 +23,6 @@ extension CompanionModel {
         }
     }
     public func configure(_ values: [String: RemoteValue]) {
-        guard !configuration["busy"].flag else { composeNotice = "Stop this chat before changing its settings, as on your Mac."; return }
         guard !configuration["workspace"].text.isEmpty else { composeNotice = "Refresh this chat’s Mac connection before changing settings."; return }
         let owner = selectedChatID
         let arguments = values.merging(["expectedWorkspace": configuration["workspace"]]) { _, new in new }

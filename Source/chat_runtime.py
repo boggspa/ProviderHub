@@ -446,6 +446,30 @@ def workspace_owner(service, chat):
     return source if isinstance(source, dict) and source.get("workspace") == chat["workspace"] else chat
 
 
+class _LiveConfigChanged(Exception):
+    """The user changed this solo chat's model, effort, or speed mid-turn."""
+
+
+SOLO_NOT_STARTED = (
+    "Not executed: the user changed this chat's model before this action started. "
+    "Nothing ran; inspect current files before repeating it."
+)
+
+
+def live_configure_allowed(service, command):
+    """Whether `configure` may run while this chat has active work."""
+    if not service.chat or service._steering or service._branch_working:
+        return False
+    if "workspace" in command:
+        return False
+    keys = {"approvalMode", "choice", "effort", "speed"} & set(command)
+    if not keys:
+        return False
+    if chat_team.enabled(service.chat) and (keys - {"approvalMode"}):
+        return False
+    return True
+
+
 def extra_roots(service, chat):
     source = workspace_owner(service, chat)
     attached = service.workspaces.secondaries(chat["workspace"], source.get("projectID"))
@@ -1070,6 +1094,12 @@ class ChatService:
         self.approval = None
         self.approval_event = threading.Event()
         self.approval_allowed = False
+        self._pending_approval_check = None
+        self._current_approval_check = None
+        self._live_lock = threading.Lock()
+        self._live_phase = None
+        self._stream_cancel = None
+        self._pending_config = None
         self._mutex = threading.RLock()
         self.team_parent = None
         self.team_member = None
@@ -1108,9 +1138,261 @@ class ChatService:
 
     def summaries(self):
         keys = ("id", "title", "updated", "route", "account", "workspace", "effort", "approvalMode", "scope")
-        return [{**{key: chat[key] for key in keys}, "workspace": self.workspaces.display_path(chat["workspace"]),
-                 **{key: chat[key] for key in ("speed", "projectID") if chat.get(key)}}
-                for chat in self.store.headers()]
+        pending = self.pending_solo_change()
+        active_id = self.chat["id"] if self.chat else None
+        rows = []
+        for chat in self.store.headers():
+            row = {**{key: chat[key] for key in keys}, "workspace": self.workspaces.display_path(chat["workspace"]),
+                   **{key: chat[key] for key in ("speed", "projectID") if chat.get(key)}}
+            if pending and chat["id"] == active_id:
+                row["pendingChange"] = pending
+            rows.append(row)
+        return rows
+
+    def _on_cancel(self):
+        with self._live_lock:
+            cancel = self._stream_cancel
+        if cancel is not None:
+            cancel.set()
+
+    def effective_approval_mode(self):
+        chat = self.chat or {}
+        mode = workspace_owner(self, chat).get("approvalMode", chat.get("approvalMode", "manual"))
+        return mode if mode in APPROVAL_MODES else "manual"
+
+    def _propagate_approval_mode(self, mode):
+        if self.child and self.child.chat:
+            self.child.chat["approvalMode"] = mode
+        for lane in list(self.lanes):
+            if lane.chat:
+                lane.chat["approvalMode"] = mode
+        for member in list(self.team_children.values()):
+            if member.chat:
+                member.chat["approvalMode"] = mode
+        for record in getattr(self, "background_helpers", {}).values():
+            helper = record.get("child")
+            if helper and helper.chat:
+                helper.chat["approvalMode"] = mode
+
+    def _recheck_pending_approval(self, new_mode):
+        with self._mutex:
+            pending = self.approval
+            check = self._pending_approval_check
+            if pending is None or self.approval_event.is_set() or check is None:
+                return
+            approval_id = pending.get("id")
+        try:
+            if check(new_mode):
+                return
+        except Exception:
+            return
+        with self._mutex:
+            if (self.approval is None or self.approval.get("id") != approval_id
+                    or self.approval_event.is_set() or self.chat is None
+                    or self.chat.get("approvalMode", "manual") != new_mode):
+                return
+            self.approval_allowed = True
+            self.approval_event.set()
+            self.approval = None
+            self._pending_approval_check = None
+            self.emit({"event": "approval", "approval": None})
+
+    def pending_solo_change(self):
+        with self._live_lock:
+            pending = self._pending_config
+            if not pending or not pending.get("model_changed"):
+                return None
+            choice = pending["choice"]
+            return {
+                "choice": choice["id"],
+                "route": choice["route"],
+                "account": choice["account"],
+                "label": choice["label"],
+                "effort": pending["effort"],
+                "speed": pending["speed"],
+            }
+
+    def _has_pending_config(self):
+        with self._live_lock:
+            return self._pending_config is not None
+
+    def _has_pending_model_switch(self):
+        with self._live_lock:
+            return bool(self._pending_config and self._pending_config.get("model_changed"))
+
+    def _apply_model_switch(self, choice, effort, speed, *, mid_turn=False, preserve_status=False, exclude_entry_ids=()):
+        """Archive exact provider history and switch this chat to `choice` using portable records."""
+        entries = [item for item in self.chat["entries"]
+                   if item.get("id") not in exclude_entry_ids and item.get("recorded") is not False]
+        vision = choice.get("vision") is not False
+        claude = choice["route"].split("/", 1)[0] == "claude"
+        if claude:
+            messages = [{"role": "user", "content": [
+                {"type": "text", "text": item["text"] or "Please review the attached files."},
+                *attachment_content(item.get("attachments"), vision=vision)], "_provider_hub_user_instruction": True}
+                for item in entries if item.get("kind") == "user"]
+            if mid_turn:
+                last_user = next((i for i in range(len(entries) - 1, -1, -1) if entries[i].get("kind") == "user"), None)
+                turn_tail = entries[last_user + 1:] if last_user is not None else entries
+                note_parts = []
+                if turn_tail:
+                    carried = portable_history(turn_tail, vision=vision,
+                                               reason="The user switched this chat to you mid-turn.")
+                    for msg in carried:
+                        role_prefix = "[Earlier partial assistant output]\n" if msg["role"] == "assistant" else ""
+                        for block in msg["content"]:
+                            if block.get("type") == "text" and block.get("text"):
+                                note_parts.append({"type": "text", "text": role_prefix + block["text"]})
+                            elif block.get("type") == "image":
+                                note_parts.append(block)
+                note_parts.append({"type": "text", "text":
+                    "The user switched this chat to you mid-turn. Continue working on the latest user request "
+                    "from the recorded progress above without repeating completed actions."})
+                if messages:
+                    messages[-1]["content"].extend(note_parts)
+                else:
+                    messages.append({"role": "user", "content": note_parts, "_provider_hub_user_instruction": True})
+        else:
+            reason = ("The user switched this chat's model mid-turn."
+                      if mid_turn else "The user switched models in this chat.")
+            messages = portable_history(entries, vision=vision, reason=reason)
+            if mid_turn:
+                continuation = {"type": "text", "text":
+                    "The user switched this chat to you mid-turn. Continue working on the latest user request "
+                    "from the recorded progress above without repeating completed actions."}
+                if messages and messages[-1]["role"] == "user":
+                    messages[-1]["content"].append(continuation)
+                else:
+                    messages.append({"role": "user", "content": [continuation]})
+        archive = {key: copy.deepcopy(self.chat[key]) for key in ("route", "account", "scope", "effort", "messages")}
+        archive["ended"] = now()
+        self.chat.setdefault("archives", []).append(archive)
+        self.chat.update(route=choice["route"], account=choice["account"], scope=choice["scope"],
+                         effort=effort, speed=speed, messages=messages)
+        if not speed:
+            self.chat.pop("speed", None)
+        if not mid_turn and not preserve_status:
+            self.chat["status"] = "ready"
+        self.chat["usage"] = None
+        self.context_projection.reset()
+        summary = ("Earlier user messages carried over. Replies and tool results are available in chat history." if claude else
+                   "Conversation and tool results carried over; earlier provider reasoning kept in the saved log.")
+        self.add(entry("notice", "Switched to " + choice["label"] + ". " + summary, choice["route"]))
+
+    def _apply_pending_solo_config(self, *, mid_turn=True, preserve_status=False, exclude_entry_ids=()):
+        with self._mutex:
+            with self._live_lock:
+                pending = self._pending_config
+                self._pending_config = None
+            if not pending or not pending.get("model_changed") or not self.chat:
+                return False
+            choice = pending["choice"]
+            try:
+                choice = self.choice(choice["id"])
+            except ValueError:
+                self.add(entry("notice", f"Could not switch to {choice['label']}: that model is no longer enabled.",
+                               self.chat["route"]))
+                self.save()
+                self.emit({"event": "chats", "chats": self.summaries()})
+                return False
+            self._apply_model_switch(choice, pending["effort"], pending["speed"],
+                                     mid_turn=mid_turn, preserve_status=preserve_status,
+                                     exclude_entry_ids=exclude_entry_ids)
+            self.save()
+            self.emit({"event": "chats", "chats": self.summaries()})
+            if mid_turn:
+                self.emit({"event": "state", "busy": True, "interrupting": False, "status": "Thinking…", "usage": None})
+        return True
+
+    def _skip_remaining_for_model_switch(self, results, calls):
+        if not self._has_pending_model_switch():
+            return False
+        recorded = {block.get("tool_use_id") for block in results["content"]}
+        results["content"].extend({"type": "tool_result", "tool_use_id": call["id"], "is_error": True,
+                                   "content": [{"type": "text", "text": SOLO_NOT_STARTED}]}
+                                  for call in calls if call["id"] not in recorded)
+        return True
+
+    def _configure_live(self, command):
+        """Apply permissions immediately and apply or stage solo model, effort, or speed mid-turn."""
+        with self._mutex:
+            if not self.chat:
+                raise ValueError("Choose a chat.")
+            if "expectedWorkspace" in command:
+                project = self.chat.get("projectID")
+                current = self.chat["workspace"]
+                expected = (project,) if project else (current, self.workspaces.display_path(current))
+                if command["expectedWorkspace"] not in expected:
+                    raise ValueError("This chat's workspace changed. Choose its approval mode again.")
+            if chat_team.enabled(self.chat) and ("choice" in command or "effort" in command or "speed" in command):
+                raise ValueError("Choose each member's model and effort in Team.")
+            with self._live_lock:
+                staged = dict(self._pending_config) if self._pending_config else None
+            base_route = staged["choice"]["route"] if staged else self.chat["route"]
+            base_account = staged["choice"]["account"] if staged else self.chat["account"]
+            base_effort = staged["effort"] if staged else self.chat["effort"]
+            base_speed = staged["speed"] if staged else self.chat.get("speed", "")
+            has_model_fields = any(key in command for key in ("choice", "effort", "speed"))
+            choice = None
+            effort = base_effort
+            speed = base_speed
+            if has_model_fields:
+                choice = self.choice(command.get("choice") or (base_route + "|" + base_account))
+                effort = command.get("effort", base_effort if choice["route"] == base_route else "")
+                if effort and effort not in choice["efforts"]:
+                    raise ValueError("Choose a supported reasoning level.")
+                kept = base_speed if choice["route"] == base_route else ""
+                speed = self.check_speed(choice, command["speed"]) if "speed" in command else (
+                    kept if kept in {option.get("id") for option in choice.get("speeds") or []} else "")
+            mode_changed = False
+            new_mode = self.chat.get("approvalMode", "manual")
+            if "approvalMode" in command:
+                new_mode = command["approvalMode"]
+                if new_mode not in APPROVAL_MODES:
+                    raise ValueError("Choose Manual, Accept Edits, or YOLO.")
+                if new_mode != self.chat.get("approvalMode", "manual"):
+                    self.chat["approvalMode"] = new_mode
+                    self._propagate_approval_mode(new_mode)
+                    mode_changed = True
+            chat_mutated = mode_changed
+            summary_changed = mode_changed
+            cancel_request = False
+            if has_model_fields:
+                same_model = (choice["route"] == self.chat["route"]
+                              and choice["account"] == self.chat["account"]
+                              and choice["scope"] == self.chat.get("scope"))
+                with self._live_lock:
+                    if same_model:
+                        had_staged_model = bool(self._pending_config and self._pending_config.get("model_changed"))
+                        if had_staged_model:
+                            self._pending_config = None
+                            summary_changed = True
+                        if effort != self.chat["effort"] or speed != (self.chat.get("speed") or ""):
+                            self.chat["effort"] = effort
+                            if speed:
+                                self.chat["speed"] = speed
+                            else:
+                                self.chat.pop("speed", None)
+                            chat_mutated = True
+                            summary_changed = True
+                            if self._live_phase == "model":
+                                self._pending_config = {"choice": choice, "effort": effort, "speed": speed, "model_changed": False}
+                                cancel_request = True
+                    else:
+                        self._pending_config = {"choice": choice, "effort": effort, "speed": speed, "model_changed": True}
+                        summary_changed = True
+                        if self._live_phase == "model":
+                            cancel_request = True
+                    if cancel_request and self._stream_cancel is not None:
+                        self._stream_cancel.set()
+            if chat_mutated:
+                self.save()
+            if summary_changed:
+                self.emit({"event": "chats", "chats": self.summaries()})
+        if cancel_request:
+            self.transport.cancel()
+        if mode_changed:
+            self._recheck_pending_approval(new_mode)
 
     def publish(self, *, known_transcript=None):
         with self._mutex: self._publish(known_transcript=known_transcript)
@@ -1459,6 +1741,9 @@ class ChatService:
                 self.approval_event.set()
             return
         if self.busy:
+            if action == "configure" and live_configure_allowed(self, command):
+                self._configure_live(command)
+                return
             self.emit({"event": "notice", "message": "Stop the current turn before changing chats or settings."}); return
         if action == "refresh":
             self.refresh(); self.publish()
@@ -1534,32 +1819,25 @@ class ChatService:
                 if effort and effort not in choice["efforts"]:
                     raise ValueError("Choose a supported reasoning level.")
                 # CLI adapters already restart native reasoning when effort changes.
+                previous_mode = self.chat.get("approvalMode", "manual")
                 self.chat["speed"] = speed
-                self.chat["effort"] = effort; self.chat["approvalMode"] = mode; self.save(); self.publish()
+                self.chat["effort"] = effort; self.chat["approvalMode"] = mode
+                if mode != previous_mode:
+                    self._propagate_approval_mode(mode)
+                self.save(); self.publish()
+                if mode != previous_mode:
+                    self._recheck_pending_approval(mode)
             elif self.chat and "choice" in command and folder == self.chat["workspace"] and project == self.chat.get("projectID"):
                 if effort and effort not in choice["efforts"]:
                     raise ValueError("Choose a supported reasoning level.")
-                # Archive the exact provider context, then begin a fresh native
-                # session using only portable transcript data. Never splice an
-                # earlier provider's encrypted/signed trace into a new route.
-                vision = choice.get("vision") is not False
-                claude = choice["route"].split("/", 1)[0] == "claude"
-                if claude:
-                    messages = [{"role": "user", "content": [
-                        {"type": "text", "text": item["text"] or "Please review the attached files."},
-                        *attachment_content(item.get("attachments"), vision=vision)], "_provider_hub_user_instruction": True}
-                        for item in self.chat["entries"] if item.get("kind") == "user"]
-                else:
-                    messages = portable_history(self.chat["entries"], vision=vision)
-                archive = {key: copy.deepcopy(self.chat[key]) for key in ("route", "account", "scope", "effort", "messages")}
-                archive["ended"] = now()
-                self.chat.setdefault("archives", []).append(archive)
-                self.chat.update(route=choice["route"], account=choice["account"], scope=choice["scope"],
-                                 effort=effort, speed=speed, messages=messages, status="ready")
-                summary = ("Earlier user messages carried over. Replies and tool results are available in chat history." if claude else
-                           "Conversation and tool results carried over; earlier provider reasoning kept in the saved log.")
-                self.add(entry("notice", "Switched to " + choice["label"] + ". " + summary, choice["route"]))
+                previous_mode = self.chat.get("approvalMode", "manual")
+                self.chat["approvalMode"] = mode
+                if mode != previous_mode:
+                    self._propagate_approval_mode(mode)
+                self._apply_model_switch(choice, effort, speed, mid_turn=False)
                 self.save(); self.publish()
+                if mode != previous_mode:
+                    self._recheck_pending_approval(mode)
             else:
                 self.create(choice["id"], project or folder, effort)
         elif action == "attach_workspace":
@@ -1668,7 +1946,7 @@ class ChatService:
             output = min(output, max(1, context // 4))
         permission = {"manual": "Manual: patches and shell commands need the user's Allow once.",
                       "accept_edits": "Accept Edits: patches inside the workspace's approved Git folders are preauthorized; shell commands and other mutations need Allow once.",
-                      "yolo": "YOLO: the user preauthorized the available tools without approval prompts."}[chat.get("approvalMode", "manual")]
+                      "yolo": "YOLO: the user preauthorized the available tools without approval prompts."}[self.effective_approval_mode()]
         attached = extra_roots(self, chat)
         payload = {"model": chat["route"], "messages": chat["messages"], "system": SYSTEM + "\nWorkspace: " + chat["workspace"] + "\nApproval mode: " + permission,
                    "tools": tools, "max_tokens": output,
@@ -1816,21 +2094,28 @@ class ChatService:
                                    if "_provider_hub_user_instruction" in message else message for message in payload["messages"]]
         return payload
 
-    def approved(self, summary, detail=None, *, member=None):
+    def approved(self, summary, detail=None, *, member=None, check=None):
         with self.approval_gate.enter(self.cancel):
-            return self._approved(summary, detail, member=member)
+            return self._approved(summary, detail, member=member, check=check)
 
-    def _approved(self, summary, detail=None, *, member=None):
+    def _approved(self, summary, detail=None, *, member=None, check=None):
+        if check is None:
+            check = self._current_approval_check
+        if check is not None and not check(self.effective_approval_mode()):
+            return True
         with self._mutex:
             if self.cancel.is_set() or self.closing: return False
             if member and member.get("pendingChange"): return False
+            if check is not None and self.effective_approval_mode() == "yolo": return True
             self.approval_allowed = False; self.approval_event.clear()
             self.approval = {"id": uuid.uuid4().hex, "summary": summary, "workspace": self.chat["workspace"], "detail": detail}
+            self._pending_approval_check = check
             if member: self.approval.update(memberID=member["id"], memberName=member["name"])
             self.emit({"event": "approval", "approval": self.approval})
         self.approval_event.wait()
         with self._mutex:
             allowed = self.approval_allowed and not self.cancel.is_set(); self.approval = None
+            self._pending_approval_check = None
         return allowed
 
     def attachment_root(self):
@@ -1874,18 +2159,40 @@ class ChatService:
                 return delta(text)
 
             timed_delta.reasoning_finished = finish_summary
+            if self.role == "parent":
+                with self._live_lock:
+                    if self.cancel.is_set(): raise InterruptedError("Stopped")
+                    if self._pending_config is not None:
+                        raise _LiveConfigChanged()
+                    stream_cancel = chat_processes.OwnerEvent(self)
+                    if self.cancel.is_set(): stream_cancel.set()
+                    self._stream_cancel = stream_cancel
+                    self._live_phase = "model"
+            else:
+                stream_cancel = self.cancel
             try:
                 chat_execution.guard(self)
                 try:
-                    message = self.transport.stream(payload, self.cancel, timed_delta)
+                    message = self.transport.stream(payload, stream_cancel, timed_delta)
                 finally:
                     finish_summary()
+                    if self.role == "parent":
+                        with self._live_lock:
+                            self._live_phase = None
+                            self._stream_cancel = None
                 if not any(block.get("type") in {"tool_use", "image"} or block.get("type") == "text" and block.get("text", "").strip()
                            for block in message["content"]):
                     raise empty_response_error(message.get("stop_reason"))
                 return message
             except Exception as exc:
-                if self.cancel.is_set() or isinstance(exc, InterruptedError): raise InterruptedError("Stopped") from exc
+                if self.role == "parent":
+                    with self._live_lock:
+                        self._live_phase = None
+                        self._stream_cancel = None
+                if self.cancel.is_set(): raise InterruptedError("Stopped") from exc
+                if self.role == "parent" and (self._has_pending_config() or stream_cancel.is_set()):
+                    raise _LiveConfigChanged() from None
+                if isinstance(exc, InterruptedError): raise InterruptedError("Stopped") from exc
                 if isinstance(exc, chat_execution.RunLimitReached): raise
                 failure = exc if isinstance(exc, ModelRequestError) else ModelRequestError(str(exc), code=type(exc).__name__)
                 attempts.append({"attempt": index + 1, "at": stamp, "elapsed": round(time.monotonic() - started, 3),
@@ -1910,7 +2217,27 @@ class ChatService:
                     self.emit({"event": "entry", "chat": self.chat["id"], "entry": current})
                 self.emit({"event": "state", "busy": True, "status": "Retrying with a correction…" if attempts[-1].get("correction")
                            else f"Retrying ({index - corrections + 2}/{limit})…"})
-                if self.cancel.wait(delay): raise InterruptedError("Stopped")
+                if self.role == "parent":
+                    with self._live_lock:
+                        if self.cancel.is_set(): raise InterruptedError("Stopped")
+                        if self._pending_config is not None:
+                            raise _LiveConfigChanged()
+                        retry_cancel = chat_processes.OwnerEvent(self)
+                        if self.cancel.is_set(): retry_cancel.set()
+                        self._stream_cancel = retry_cancel
+                        self._live_phase = "model"
+                    try:
+                        if retry_cancel.wait(delay):
+                            if self.cancel.is_set(): raise InterruptedError("Stopped")
+                            if self._has_pending_config() or retry_cancel.is_set():
+                                raise _LiveConfigChanged()
+                            raise InterruptedError("Stopped")
+                    finally:
+                        with self._live_lock:
+                            self._live_phase = None
+                            self._stream_cancel = None
+                elif self.cancel.wait(delay):
+                    raise InterruptedError("Stopped")
 
     def run(self):
         if self.role == "parent":
@@ -1939,8 +2266,13 @@ class ChatService:
             project_folders = self.workspaces.secondaries(chat["workspace"], project) if project else ()
             runner = self.runner_type(chat["workspace"], cancel_event=self.cancel, **({"roots": roots} if roots else {}))
             import itertools
+            reused_entry = None
             for round_index in itertools.count():
                 if self.cancel.is_set(): raise InterruptedError("Stopped")
+                if self.role == "parent" and self._apply_pending_solo_config(mid_turn=True):
+                    choice = self.choice()
+                    grok_chat = choice.get("source") == "cli" and chat["route"].split("/", 1)[0] == "grok"
+                    codex_chat = chat["route"].startswith("codex/")
                 if chat_execution.task(self):
                     if round_index and round_index % self.max_rounds == 0:
                         if not chat_execution.checkpoint(self): break
@@ -1954,7 +2286,11 @@ class ChatService:
                 if self.role == "team": chat_team.boundary(self)
                 if self.role == "team": chat_team.consume_update(self, choice)
                 self.emit({"event": "state", "busy": True, "interrupting": False, "status": "Thinking…"})
-                current = self.add(entry("assistant", route=chat["route"], recorded=False))
+                if reused_entry is not None:
+                    current = reused_entry
+                    reused_entry = None
+                else:
+                    current = self.add(entry("assistant", route=chat["route"], recorded=False))
                 chat_questions.consume(self)
                 def delta(text, *, reasoning_summary=None):
                     with self._mutex:
@@ -1969,8 +2305,26 @@ class ChatService:
                             offset = len(current["text"])
                             current["text"] += text
                             self.emit({"event": "delta", "chat": chat["id"], "id": current["id"], "text": text, "offset": offset})
-                with chat_team.model_request(self):
-                    message = self.request_round(chat_team.round_payload(self, choice, round_index), current, delta)
+                try:
+                    with chat_team.model_request(self):
+                        message = self.request_round(chat_team.round_payload(self, choice, round_index), current, delta)
+                except _LiveConfigChanged:
+                    if self.cancel.is_set(): raise InterruptedError("Stopped")
+                    if self._has_pending_model_switch():
+                        if current is not None:
+                            current["recorded"] = True
+                            self.emit({"event": "entry", "chat": chat["id"], "entry": current})
+                            current = None
+                    else:
+                        with self._mutex:
+                            if current is not None:
+                                current.update(text="", recorded=False)
+                                current.pop("reasoningSummary", None)
+                                current.pop("reasoningSeconds", None)
+                                self.emit({"event": "entry", "chat": chat["id"], "entry": current})
+                                reused_entry = current
+                                current = None
+                    continue
                 content = message["content"]
                 current["text"] = "".join(block.get("text", "") for block in content if block.get("type") == "text")
                 annotations = message.get("web_citations", ())
@@ -2029,10 +2383,19 @@ class ChatService:
                             break
                     chat["status"] = "ready"
                     break
+                if self.role == "parent" and self._has_pending_model_switch():
+                    results = {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": call["id"], "is_error": True,
+                         "content": [{"type": "text", "text": SOLO_NOT_STARTED}]} for call in calls]}
+                    chat["messages"].append(results)
+                    current = None
+                    continue
                 results = {"role": "user", "content": []}
                 chat["messages"].append(results)
                 for position, call in enumerate(calls):
                     chat_team.skip_remaining(self, results, calls[position:])
+                    if self.role == "parent" and self._skip_remaining_for_model_switch(results, calls[position:]):
+                        break
                     if self.cancel.is_set(): raise InterruptedError("Stopped")
                     name, arguments = call.get("name"), call.get("input")
                     # Provider call IDs belong to that provider context and may
@@ -2089,8 +2452,18 @@ class ChatService:
                                 arguments = description.get("_browser_arguments", arguments)
                             else:
                                 description = runner.describe(name, arguments)
-                            must_ask = description["requires_approval"] and needs_approval(chat.get("approvalMode", "manual"), name, arguments, chat["workspace"], project_folders)
-                            allowed = not must_ask or self.approved(description["summary"], description.get("detail", arguments.get("patch")))
+                            mode = self.effective_approval_mode()
+                            must_ask = description["requires_approval"] and needs_approval(mode, name, arguments, chat["workspace"], project_folders)
+                            if must_ask:
+                                still_needed = (lambda current_mode, n=name, a=arguments, w=chat["workspace"], pf=project_folders:
+                                                needs_approval(current_mode, n, a, w, pf))
+                                self._current_approval_check = still_needed
+                                try:
+                                    allowed = self.approved(description["summary"], description.get("detail", arguments.get("patch")))
+                                finally:
+                                    self._current_approval_check = None
+                            else:
+                                allowed = True
                             chat_team.start_tool(self, results, calls[position:])
                             if self.cancel.is_set(): raise InterruptedError("Stopped")
                             if allowed:
@@ -2099,41 +2472,49 @@ class ChatService:
                                 self.add(entry("tool", route=chat["route"], tool=name, summary=description["summary"], detail="Running…", id=display_id, recorded=False))
                                 # Pending tool + working status are durable before execution.
                                 self.save()
-                                if name == "delegate":
-                                    from chat_agents import delegate
-                                    result = delegate(self, arguments, call["id"])
-                                elif name == "delegate_status" and self.role in {"parent", "team"}:
-                                    from chat_agents import delegate_status
-                                    result = delegate_status(self, arguments)
-                                elif name == "team_status" and self.role == "team":
-                                    result = chat_team.decide(self, arguments)
-                                elif name in chat_memory.MEMORY_TOOLS:
-                                    result = chat_team.memory_tool(self, name, arguments)
-                                elif name in chat_blackboard.TOOLS:
-                                    result = chat_blackboard.execute(self, name, arguments)
-                                elif name in chat_reactions.TOOLS:
-                                    result = chat_reactions.execute(self, name, arguments)
-                                elif name in chat_todos.TOOLS:
-                                    result = chat_todos.execute(self, name, arguments)
-                                elif name in chat_questions.TOOLS:
-                                    result = chat_questions.execute(self, name, arguments)
-                                elif name in PEER_TOOLS:
-                                    result = self.peers.execute(self, name, arguments)
-                                elif self.capabilities and self.capabilities.handles(name):
-                                    result = self.capabilities.execute(self, name, arguments)
-                                elif name == "attach_image":
-                                    files = current.get("attachments", [])
-                                    if len(files) >= MAX_FILES:
-                                        raise ValueError("Attach at most eight images per reply.")
-                                    result = runner.execute(name, arguments, attachment_root=self.attachment_root(),
-                                        remaining_bytes=MAX_TOTAL_BYTES - sum(file["size"] for file in files))
-                                    if file := result.pop("reply_attachment", None):
-                                        with self._mutex:
-                                            current.setdefault("attachments", []).append(file)
-                                            chat["_transcriptToken"] = uuid.uuid4().hex
-                                            self.emit({"event": "entry", "chat": chat["id"], "entry": current})
-                                else:
-                                    result = runner.execute(name, arguments)
+                                if self.role == "parent":
+                                    with self._live_lock:
+                                        self._live_phase = "tool"
+                                try:
+                                    if name == "delegate":
+                                        from chat_agents import delegate
+                                        result = delegate(self, arguments, call["id"])
+                                    elif name == "delegate_status" and self.role in {"parent", "team"}:
+                                        from chat_agents import delegate_status
+                                        result = delegate_status(self, arguments)
+                                    elif name == "team_status" and self.role == "team":
+                                        result = chat_team.decide(self, arguments)
+                                    elif name in chat_memory.MEMORY_TOOLS:
+                                        result = chat_team.memory_tool(self, name, arguments)
+                                    elif name in chat_blackboard.TOOLS:
+                                        result = chat_blackboard.execute(self, name, arguments)
+                                    elif name in chat_reactions.TOOLS:
+                                        result = chat_reactions.execute(self, name, arguments)
+                                    elif name in chat_todos.TOOLS:
+                                        result = chat_todos.execute(self, name, arguments)
+                                    elif name in chat_questions.TOOLS:
+                                        result = chat_questions.execute(self, name, arguments)
+                                    elif name in PEER_TOOLS:
+                                        result = self.peers.execute(self, name, arguments)
+                                    elif self.capabilities and self.capabilities.handles(name):
+                                        result = self.capabilities.execute(self, name, arguments)
+                                    elif name == "attach_image":
+                                        files = current.get("attachments", [])
+                                        if len(files) >= MAX_FILES:
+                                            raise ValueError("Attach at most eight images per reply.")
+                                        result = runner.execute(name, arguments, attachment_root=self.attachment_root(),
+                                            remaining_bytes=MAX_TOTAL_BYTES - sum(file["size"] for file in files))
+                                        if file := result.pop("reply_attachment", None):
+                                            with self._mutex:
+                                                current.setdefault("attachments", []).append(file)
+                                                chat["_transcriptToken"] = uuid.uuid4().hex
+                                                self.emit({"event": "entry", "chat": chat["id"], "entry": current})
+                                    else:
+                                        result = runner.execute(name, arguments)
+                                finally:
+                                    if self.role == "parent":
+                                        with self._live_lock:
+                                            self._live_phase = None
                             else:
                                 result = {"content": [{"type": "text", "text": "The user denied this action. It was not executed."}],
                                           "is_error": True, "summary": description["summary"], "changed_files": []}
@@ -2223,8 +2604,21 @@ class ChatService:
         finally:
             # Approval requests own their slot until settled. A background
             # helper may still be waiting when this model finishes its turn.
+            if self.role == "parent":
+                with self._live_lock:
+                    self._live_phase = None
+                    self._stream_cancel = None
             if self.cancel.is_set() and hasattr(chat_questions.owner(self), "questions"):
                 chat_questions.registry(self).cancel(self)
+            if self.role == "parent":
+                try:
+                    exclude = set()
+                    pending_update = chat.get("pending_update")
+                    if isinstance(pending_update, dict) and isinstance(pending_update.get("entry"), dict):
+                        exclude.add(pending_update["entry"].get("id"))
+                    self._apply_pending_solo_config(mid_turn=False, preserve_status=True, exclude_entry_ids=exclude)
+                except Exception:
+                    pass
             try:
                 self.save(); self.publish()
             except Exception:

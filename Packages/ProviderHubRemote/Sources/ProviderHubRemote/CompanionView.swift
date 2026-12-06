@@ -193,10 +193,13 @@ public final class CompanionModel: ObservableObject {
         let configured = selectionBound ? configuration["approvalMode"].text : ""
         return configured.isEmpty ? selectedChat?.approvalMode ?? "manual" : configured
     }
-    /// The run-time settings (model, effort, approval mode) can change only
-    /// between turns, as on the Mac.
+    /// Workspace selection stays idle-only; model, effort, speed, and approval
+    /// mode can change mid-turn on hosts that support live solo edits.
     public var configurable: Bool {
         isConnected && controlSurfaceAvailable && selectionBound && !runIsOpen && !configuration["busy"].flag
+    }
+    public var canEditSettings: Bool {
+        isConnected && controlSurfaceAvailable && selectionBound && !store.selectedInterrupting
     }
 
     public func connect() {
@@ -819,10 +822,10 @@ public struct CompanionView: View {
     }
 
     /// The approval mode in its state colour, as the Mac's composer shows it.
-    /// It can change only between turns, but it is in force during one, so
-    /// then it is a label in full colour rather than a dimmed control.
+    /// It stays adjustable during a turn and falls back to a plain label while
+    /// disconnected or interrupting.
     @ViewBuilder private func approvalMenu(named: Bool) -> some View {
-        let mode = model.approvalMode, configurable = model.configurable
+        let mode = model.approvalMode, configurable = model.canEditSettings
         let label = HStack(spacing: 5) {
             Circle().fill(CompanionTheme.approvalColor(mode)).frame(width: 6, height: 6)
             if named { Text(CompanionTheme.approvalLabel(mode)).font(.footnote.weight(.medium)) }

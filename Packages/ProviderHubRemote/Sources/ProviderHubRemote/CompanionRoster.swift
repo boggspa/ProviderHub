@@ -34,10 +34,8 @@ extension CompanionModel {
 /// The roster chip. A solo chat shows its model's mark, then as much of its
 /// name and effort (and the account, where its provider has several) as the
 /// row has room for, then speed and a chevron; a Team shows its seats as one
-/// row of marks. A tap opens the roster sheet. A solo chat mid-turn keeps the
-/// model it is using, so its chip is a plain label until the turn ends; a
-/// working Team's chip still opens, and its edits land at each member's next
-/// safe point.
+/// row of marks. A tap opens the roster sheet. Working Teams and working solo
+/// chats both stay adjustable mid-turn.
 struct CompanionRosterChip: View {
     @ObservedObject var model: CompanionModel
     /// How much of a solo model's name and effort the composer's row can show.
@@ -60,17 +58,22 @@ struct CompanionRosterChip: View {
         let context = model.composerContext
         let seats = context?.isTeam == true ? context?.seats ?? [] : []
         let chat = model.selectedChat
-        let choice = model.selectionBound ? model.configuration["choice"].text : ""
+        let pending = model.selectionBound ? model.configuration["pendingChange"] : .null
+        let hasPending = !pending["choice"].text.isEmpty
+        let choice = model.selectionBound ? (hasPending ? pending["choice"].text : model.configuration["choice"].text) : ""
         let row = model.models.first { $0["id"].text == choice }
         let solo = context?.seats.first
-        let route = solo?.route ?? chat?.route ?? ""
+        let route = hasPending ? pending["route"].text : (solo?.route ?? chat?.route ?? "")
         let brand = composerBrand(route: route, label: chat?.displayModel ?? "Assistant")
-        let name = row?["label"].text ?? chat?.displayModel ?? "Model"
-        let effort = model.configuration["effort"].text, speed = model.configuration["speed"].text
+        let name = row?["label"].text ?? (hasPending ? pending["label"].text : chat?.displayModel ?? "Model")
+        let effort = hasPending ? pending["effort"].text : model.configuration["effort"].text
+        let speed = hasPending ? pending["speed"].text : model.configuration["speed"].text
         let accounts = Set(model.models.filter { $0["provider"] == row?["provider"] }.map { $0["accountLabel"].text })
-        let details = [accounts.count > 1 ? row?["accountLabel"].text : nil, effort.isEmpty ? nil : ChatSharedEffort.title(effort)]
+        let details = [accounts.count > 1 ? row?["accountLabel"].text : nil,
+                       effort.isEmpty ? nil : ChatSharedEffort.title(effort),
+                       hasPending ? "Switching…" : nil]
             .compactMap { $0 }.filter { !$0.isEmpty }
-        let opens = seats.isEmpty ? model.configurable : model.isConnected && model.controlSurfaceAvailable && model.selectionBound
+        let opens = seats.isEmpty ? model.canEditSettings : model.isConnected && model.controlSurfaceAvailable && model.selectionBound
         let face = HStack(spacing: 5) {
             if seats.isEmpty {
                 if let solo, solo.status != .idle {
@@ -121,7 +124,7 @@ struct CompanionRosterSheet: View {
         let teamOn = model.team["enabled"].flag
         NavigationStack {
             ChatSharedRosterPicker(choices: model.models.map(CompanionPickerChoice.init), roster: model.roster,
-                                   disabled: teamOn ? !(model.isConnected && model.controlSurfaceAvailable && model.selectionBound) : !model.configurable,
+                                   disabled: teamOn ? !(model.isConnected && model.controlSurfaceAvailable && model.selectionBound) : !model.canEditSettings,
                                    critical: CompanionTheme.yolo, refresh: { Task { @MainActor in await model.refreshRemoteOptions() } },
                                    commit: commit) { row, connection, size in
                 CompanionProviderMark(presentation: connection ? row.connectionPresentation : row.presentation, size: size)

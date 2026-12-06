@@ -20,14 +20,19 @@ extension ChatModel {
                                   defaultName: ChatRoster.isDefault(name, label: models.first { $0.id == choice }?.label ?? member.label))
         }
         let on = team?.enabled == true && !members.isEmpty
-        let solo = ChatRosterSeat(name: selectedRoute?.label ?? "", choice: selectedRoute?.id ?? "",
-                                  effort: selected?.effort ?? "", speed: selected?.speed ?? "")
+        let pending = selected?.pendingChange
+        let pendingRoute = pending.flatMap { change in models.first { $0.id == change.choice } }
+        let soloChoice = pending?.choice ?? selectedRoute?.id ?? ""
+        let soloLabel = pendingRoute?.label ?? pending?.label ?? selectedRoute?.label ?? ""
+        let solo = ChatRosterSeat(name: soloLabel, choice: soloChoice,
+                                  effort: pending?.effort ?? selected?.effort ?? "",
+                                  speed: pending?.speed ?? selected?.speed ?? "")
         // A Team saved before run settings existed keeps one contribution each.
         let execution = team.map { $0.execution ?? ChatTeamExecution(mode: "contribution") } ?? ChatTeamExecution()
         // A chat on the Tasks board stays a Team at one seat, so its task
         // board survives; every other chat keeps one seat as a solo chat.
         return ChatRosterState(seats: on ? members : [solo], stored: on ? [] : members, teamOn: on,
-                               working: on && (busy || team?.status == "working"), run: ChatRosterRun(execution),
+                               working: busy || (on && team?.status == "working"), run: ChatRosterRun(execution),
                                board: isOnBoard(stateChatID))
     }
 
@@ -38,8 +43,9 @@ extension ChatModel {
         switch commit {
         case let .model(choice, effort, speed):
             guard let route = models.first(where: { $0.id == choice }) else { return }
+            let pending = selected?.pendingChange
             // The same model and account keep their context; only the effort and speed change.
-            if route.id == selectedRoute?.id && route.scope == selected?.scope { setEffort(effort, speed: speed) }
+            if pending == nil && route.id == selectedRoute?.id && route.scope == selected?.scope { setEffort(effort, speed: speed) }
             else { setSelection(route.id, effort: effort, speed: speed) }
         case let .team(enabled, seats, run):
             configureTeam(enabled: enabled, members: seats.map { seat in
@@ -67,9 +73,9 @@ extension ChatRosterRun {
 /// The roster chip. A solo chat shows its model: mark, name and effort (and
 /// the account where its provider has several) while the labelled toolbar
 /// fits, then speed and a chevron. A Team shows a compact roster selector.
-/// A click opens the roster picker. A solo chat mid-turn keeps the model it is
-/// using, so its chip is a plain label until the turn ends; a working Team's
-/// chip still opens, and its edits land at each member's next safe point.
+/// A click opens the roster picker. Both working Teams and working solo chats
+/// stay adjustable mid-turn: solo changes take effect immediately or after the
+/// current action, and Team edits land at each member's next safe point.
 struct ChatRosterChip: View {
     @ObservedObject var model: ChatModel
     var labels: Bool
@@ -79,12 +85,17 @@ struct ChatRosterChip: View {
     var body: some View {
         let members = model.team?.enabled == true ? model.team?.members ?? [] : []
         let route = model.selectedRoute
-        let name = route?.label ?? "Choose model"
+        let pending = members.isEmpty ? model.selected?.pendingChange : nil
+        let displayRoute = pending.flatMap { change in model.models.first { $0.id == change.choice } } ?? route
+        let name = displayRoute?.label ?? pending?.label ?? "Choose model"
+        let effort = pending?.effort ?? model.selected?.effort ?? ""
+        let speed = pending?.speed ?? model.selected?.speed ?? ""
         // The account only where the provider has several; then the effort.
-        let details = [route.flatMap { model.hasSeveralAccounts($0.provider) && !$0.accountLabel.isEmpty ? $0.accountLabel : nil },
-                       model.selected.flatMap { $0.effort.isEmpty ? nil : ChatSharedEffort.title($0.effort) }].compactMap { $0 }
-        let identity = route.map { ($0.presentation?.displayProvider ?? $0.provider) + " · " + $0.accountLabel } ?? "Choose a model"
-        let locked = members.isEmpty && (model.busy || model.branchBusy)
+        let details = [displayRoute.flatMap { model.hasSeveralAccounts($0.provider) && !$0.accountLabel.isEmpty ? $0.accountLabel : nil },
+                       effort.isEmpty ? nil : ChatSharedEffort.title(effort),
+                       pending != nil ? "Switching…" : nil].compactMap { $0 }
+        let identity = displayRoute.map { ($0.presentation?.displayProvider ?? $0.provider) + " · " + $0.accountLabel } ?? "Choose a model"
+        let locked = members.isEmpty && (model.interrupting || model.branchBusy)
         let names = members.map(\.name).joined(separator: ", ")
         let activeIDs = Set(model.team?.activeMemberIDs ?? [])
         let teamValue = "\(members.count) members: " + members.map { member in
@@ -95,10 +106,10 @@ struct ChatRosterChip: View {
         let face = chatToolbarPill {
             if members.isEmpty {
                 let status = ChatRosterMark(status: model.status, active: model.busy)
-                if status == .idle { mark(route?.presentation) }
+                if status == .idle { mark(displayRoute?.presentation) }
                 else {
-                    ChatRosterStatusIcon(status: status, accent: route?.accent ?? Semantic.secondaryInk, size: markSize) {
-                        mark(route?.presentation)
+                    ChatRosterStatusIcon(status: status, accent: displayRoute?.accent ?? Semantic.secondaryInk, size: markSize) {
+                        mark(displayRoute?.presentation)
                     }
                 }
                 if labels {
@@ -107,8 +118,8 @@ struct ChatRosterChip: View {
                         Text(details.joined(separator: " · ")).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
                     }
                 }
-                if let speed = model.selected?.speed, !speed.isEmpty {
-                    ChatSpeedGlyph(speed: speed).foregroundStyle(route?.accent ?? Semantic.secondaryInk)
+                if !speed.isEmpty {
+                    ChatSpeedGlyph(speed: speed).foregroundStyle(displayRoute?.accent ?? Semantic.secondaryInk)
                         .accessibilityLabel(speed == "ultrafast" ? "Ultrafast" : "Fast")
                 }
             } else {
@@ -128,8 +139,10 @@ struct ChatRosterChip: View {
         if locked {
             face.accessibilityElement(children: .ignore)
                 .accessibilityLabel("Model: " + modelValue)
-                .help(identity + ". The model can change once the chat is idle.")
+                .help(identity + ". Available once the current action settles.")
         } else {
+            let soloHelp = pending.map { "Switching to \($0.label) after the current action." }
+                ?? (model.busy ? identity + ". Changes apply immediately or after the current action." : identity)
             Button { showing = true; model.refresh() } label: { face }
                 .buttonStyle(.plain).modifier(ChatHoverFill())
                 .layoutPriority(members.isEmpty ? 0 : 1)
@@ -137,7 +150,7 @@ struct ChatRosterChip: View {
                 .onChange(of: model.selectedID) { _, _ in showing = false }
                 .accessibilityLabel(members.isEmpty ? "Model" : "Team")
                 .accessibilityValue(members.isEmpty ? modelValue : teamValue)
-                .help(members.isEmpty ? identity : "Team: " + names)
+                .help(members.isEmpty ? soloHelp : "Team: " + names)
         }
     }
 
@@ -162,7 +175,7 @@ struct ChatRosterPicker: View {
     @State private var sent: String?
 
     var body: some View {
-        ChatSharedRosterPicker(choices: model.models, roster: model.roster, disabled: !model.canEditTeam,
+        ChatSharedRosterPicker(choices: model.models, roster: model.roster, disabled: !model.canEditRoster,
                                pending: model.teamRequest != nil, notice: model.teamNotice, critical: Semantic.contextCritical,
                                refresh: model.refresh, commit: commit) { row, connection, size in
             row.pickerMark(connection: connection, size: size)

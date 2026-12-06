@@ -285,14 +285,20 @@ def _request_approval(owner, summary, detail, member=None, helper=None):
 
 def _await_approval(owner, summary, detail, member=None, helper=None):
     """Hold the owner's single approval slot until the user answers."""
+    check = (getattr(helper, "_current_approval_check", None) if helper is not None
+             else getattr(owner, "_current_approval_check", None))
+    if check is not None and not check(owner.effective_approval_mode()):
+        return True
     with owner._mutex:
         if owner.cancel.is_set() or owner.closing: return False
+        if check is not None and owner.effective_approval_mode() == "yolo": return True
         owner.approval_allowed = False
         owner.approval_event.clear()
         approval = {"id": uuid.uuid4().hex, "summary": summary,
                     "workspace": owner.chat["workspace"], "detail": detail}
         if member: approval.update(memberID=member["id"], memberName=member["name"])
         owner.approval = approval
+        owner._pending_approval_check = check
         owner.emit({"event": "approval", "approval": approval})
     while not owner.approval_event.wait(SHELF_POLL):
         stopped = owner.cancel.is_set() or (helper is not None and helper.cancel.is_set())
@@ -300,6 +306,7 @@ def _await_approval(owner, summary, detail, member=None, helper=None):
             with owner._mutex:
                 if owner.approval and owner.approval.get("id") == approval["id"]:
                     owner.approval = None
+                    owner._pending_approval_check = None
                     cleared = True
                 else:
                     cleared = False
@@ -311,6 +318,7 @@ def _await_approval(owner, summary, detail, member=None, helper=None):
         allowed = owner.approval_allowed and not owner.cancel.is_set()
         if owner.approval and owner.approval.get("id") == approval["id"]:
             owner.approval = None
+            owner._pending_approval_check = None
     return allowed
 
 

@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from chat_runtime import ChatService, GatewayClient, workspace_owner
+from chat_runtime import ChatService, GatewayClient, live_configure_allowed, workspace_owner
 from chat_processes import ProcessRegistry
 import chat_execution
 import chat_schedule
@@ -474,6 +474,9 @@ class ChatHost:
             row["busy"] = bool(service and service.busy)
             row["active"] = bool(service and self.active(service))
             row["pendingApproval"] = bool(service and service.approval)
+            pending = service.pending_solo_change() if service else None
+            if pending:
+                row["pendingChange"] = pending
             choice = next((item for item in self.models if item.get("route") == row.get("route")
                            and item.get("account") == row.get("account")), None)
             if choice:
@@ -509,13 +512,15 @@ class ChatHost:
     def publish_remote_configuration(self, service):
         chat = service.chat
         if chat:
+            pending = service.pending_solo_change()
             self.emit({"event": "remote_configuration", "chat": chat["id"],
                        "choice": chat["route"] + "|" + chat.get("account", ""),
                        "effort": chat.get("effort", ""), "speed": chat.get("speed", ""),
                        "approvalMode": chat.get("approvalMode", "manual"),
                        "workspace": self.workspaces.display_path(chat["workspace"]), "busy": self.active(service),
                        "runBusy": service.busy, "interrupting": self.state(service)["interrupting"],
-                       "status": self.state(service)["status"], "usage": chat.get("usage")})
+                       "status": self.state(service)["status"], "usage": chat.get("usage"),
+                       **({"pendingChange": pending} if pending else {})})
 
     def publish_remote_activity(self, service):
         if not self.remote or (service.chat or {}).get("id") not in self.remote.selections.values(): return
@@ -547,6 +552,8 @@ class ChatHost:
         if kind == "chats":
             if self._replacing is not None or self._creating is service: return
             self.publish_summaries()
+            if service.chat and self.remote is not None and service.chat["id"] in self.remote.selections.values():
+                self.publish_remote_configuration(service)
             return
         identifier = event.get("chat") or (service.chat["id"] if service.chat else None)
         with self._output:
@@ -1077,7 +1084,8 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                        "notice": "Stop the other chats using this checkout before changing branches or worktrees."})
             return
         if action in {"delete", "rename", "configure", "configure_team"} and self.active(service) and not (
-                action == "configure_team" and live_team_edit(service)):
+                action == "configure_team" and live_team_edit(service)
+                or action == "configure" and live_configure_allowed(service, command)):
             raise ValueError("Stop this chat and its Side Chat before changing it.")
         if action == "rename":
             title = command.get("title")
@@ -1102,7 +1110,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             command = {**command, "members": restored}
         if action in {"send", "retry", "team_resume"}: service.display_status = "Connecting…"
         if action == "stop": service.display_status = "Stopping…"
-        self._replacing = (service, old_id) if action == "configure" else None
+        self._replacing = (service, old_id) if action == "configure" and not service.busy else None
         try:
             service.handle({**command, **({"id": identifier} if action != "approve" else {}),
                             **({"_scheduled": scheduled} if scheduled is not None else {}),
@@ -1116,6 +1124,8 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                         self.subscriptions[client] = {selected}
                     self.publish_remote_configuration(service)
                     service.publish()
+            elif action == "configure":
+                self.publish_remote_configuration(service)
             self.publish_summaries()
         finally: self._replacing = None
 

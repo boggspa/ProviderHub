@@ -56,6 +56,14 @@ class OwnerEvent(threading.Event):
     def owner(self):
         return self._owner()
 
+    def set(self):
+        super().set()
+        owner = self._owner()
+        if owner is not None and getattr(owner, "cancel", None) is self:
+            notify = getattr(owner, "_on_cancel", None)
+            if notify is not None:
+                notify()
+
 
 def scope(service):
     """Return the owning chat id and the display owner for a conversation."""

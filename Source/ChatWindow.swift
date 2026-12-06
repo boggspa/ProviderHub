@@ -982,26 +982,27 @@ private struct ChatComposer: View {
     }
 
     /// A plain-styled menu, so the label keeps its dot and colour: AppKit's
-    /// borderless menu flattens both to label grey. While a turn runs the mode
-    /// cannot change, but it is still in force, so it shows as a plain label
-    /// in full colour rather than a dimmed control. What is running belongs
-    /// to the activity strip above the composer, never to a status word here.
+    /// borderless menu flattens both to label grey. Approval mode stays
+    /// adjustable during a turn and takes effect immediately or before the
+    /// next tool action. Only while disconnecting, interrupting, or changing
+    /// branches does it show as a plain label in full colour.
     @ViewBuilder private func approvalModeMenu(_ labels: Bool) -> some View {
         let modes = [("manual", "Manual"), ("accept_edits", "Accept Edits"), ("yolo", "YOLO")]
         let title = modes.first { $0.0 == model.approvalMode }?.1 ?? "Manual"
         let accent = ChatApprovalAccent.color(model.approvalMode)
         let help = "Manual asks for edits and commands. Accept Edits allows repository patches and asks for commands. YOLO runs tools without prompts."
+        let editable = model.canEditApprovalMode
         let label = chatToolbarPill {
             Circle().fill(accent).frame(width: 6, height: 6)
             if labels { Text(title).font(HubTheme.Typography.detail).foregroundStyle(accent) }
-            if !model.busy {
+            if editable {
                 Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(accent.opacity(0.7))
             }
         }
-        if model.busy, model.selectedID != nil {
+        if !editable, model.selectedID != nil {
             label.fixedSize()
                 .accessibilityElement(children: .ignore).accessibilityLabel("Approval mode: " + title)
-                .help(help + " The mode can change when this turn ends.")
+                .help(help + " Available once the current action settles.")
         } else {
             Menu {
                 ForEach(modes, id: \.0) { mode in
@@ -1013,7 +1014,7 @@ private struct ChatComposer: View {
             } label: { label }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .modifier(ChatHoverFill())
-            .disabled(model.selectedID == nil)
+            .disabled(!editable)
             .accessibilityLabel("Approval mode: " + title)
             .help(help)
         }

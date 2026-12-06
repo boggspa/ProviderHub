@@ -977,7 +977,15 @@ import Combine
         try focus("A", rows:[userA, replyA])
         check(parallel.draft.isEmpty && parallel.attachments.isEmpty, "background acknowledgement duplicated accepted input")
         parallel.setApprovalMode("yolo", chat:"B")
-        check(parallelCommands.last?["command"] as? String != "configure", "captured approval owner ignored B busy guard")
+        check(parallelCommands.last?["command"] as? String == "configure" &&
+              parallelCommands.last?["chat"] as? String == "B" &&
+              parallelCommands.last?["approvalMode"] as? String == "yolo",
+              "mid-turn approval change did not target busy B")
+        try event(["event":"state", "chat":"B", "busy":true, "interrupting":true, "status":"Stopping…"])
+        let beforeInterruptingMode = parallelCommands.count
+        parallel.setApprovalMode("manual", chat:"B")
+        check(parallelCommands.count == beforeInterruptingMode, "interrupting B allowed approval mode change")
+        try event(["event":"state", "chat":"B", "busy":true, "interrupting":false, "status":"Working"])
         parallel.setApprovalMode("accept_edits", chat:"A")
         check(parallelCommands.last?["chat"] as? String == "A", "approval configuration lacks owner")
         parallel.draft = "A rejected input"; parallel.addAttachments([attachmentURL]); parallel.send()
@@ -988,6 +996,46 @@ import Combine
         try focus("A", rows:[userA, replyA])
         check(parallel.draft == "A rejected input" && parallel.attachments.count == 1, "background rejection lost input/attachment")
         try focus("B", busy:true, rows:[userB, replyB])
+        // Solo mid-turn model, effort, speed, and approval controls stay unlocked while busy (and lock while interrupting).
+        do {
+            var otherRoute = route
+            otherRoute["id"] = "ollama/other|"; otherRoute["route"] = "ollama/other"; otherRoute["label"] = "Other"; otherRoute["context"] = 256000
+            try event(["event":"catalogue", "models":[route, otherRoute], "folders":["/tmp"]])
+            check(parallel.busy && parallel.canEditApprovalMode && parallel.canEditRoster,
+                  "working solo chat locked permissions or roster picker")
+            parallel.setSelection("ollama/other|", effort: "high", speed: "fast")
+            check(parallelCommands.last?["command"] as? String == "configure" &&
+                  parallelCommands.last?["chat"] as? String == "B" &&
+                  parallelCommands.last?["choice"] as? String == "ollama/other|" &&
+                  parallelCommands.last?["effort"] as? String == "high" &&
+                  parallelCommands.last?["speed"] as? String == "fast",
+                  "working solo chat could not change model/effort/speed mid-turn")
+            var stagedB = summary("B")
+            stagedB["pendingChange"] = ["choice":"ollama/other|", "route":"ollama/other", "account":"",
+                                        "label":"Other", "effort":"high", "speed":"fast"]
+            try event(["event":"chats", "chats":[summary("A"), stagedB]])
+            check(parallel.selected?.pendingChange?.choice == "ollama/other|" &&
+                  parallel.selected?.pendingChange?.label == "Other",
+                  "pending mid-turn solo model switch did not decode")
+            var switchedB = summary("B")
+            switchedB["route"] = "ollama/other"; switchedB["effort"] = "high"
+            try event(["event":"chats", "chats":[summary("A"), switchedB]])
+            check(parallel.selected?.pendingChange == nil && parallel.contextLimit == 256000,
+                  "landed mid-turn switch did not clear pendingChange or update contextLimit")
+            try event(["event":"state", "chat":"B", "busy":true, "status":"Thinking…", "usage":NSNull()])
+            check(parallel.tokenUsage == nil, "explicit null usage on model switch kept stale tokenUsage")
+            try event(["event":"approval", "chat":"B", "approval":NSNull()])
+            check(parallel.approval == nil && parallel.status == "Thinking…",
+                  "clearing an auto-approved prompt overwrote status with Needs approval")
+            try event(["event":"state", "chat":"B", "busy":true, "interrupting":true, "status":"Stopping…"])
+            let beforeInterruptingRoute = parallelCommands.count
+            parallel.setRoute("ollama/test|"); parallel.setEffort("low")
+            check(!parallel.canEditApprovalMode && !parallel.canEditRoster && parallelCommands.count == beforeInterruptingRoute,
+                  "interrupting solo chat allowed mid-turn configuration")
+            try event(["event":"state", "chat":"B", "busy":true, "interrupting":false, "status":"Working"])
+            try event(["event":"chats", "chats":[summary("A"), summary("B")]])
+            try event(["event":"catalogue", "models":[route], "folders":["/tmp"]])
+        }
         parallel.stop()
         check(parallelCommands.last?["chat"] as? String == "B" && parallelCommands.last?["command"] as? String == "stop", "stop lacks selected owner")
         try event(["event":"error", "message":"Unscoped catalogue error"])

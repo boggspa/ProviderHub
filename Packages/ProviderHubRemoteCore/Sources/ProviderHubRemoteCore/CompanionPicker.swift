@@ -46,9 +46,13 @@ public enum CompanionRoster {
                                   defaultName: ChatRoster.isDefault(name, label: models.first { $0["id"].text == choice }?["label"].text ?? member["label"].text))
         }
         let on = team["enabled"].flag && !seats.isEmpty
-        let choice = configuration["choice"].text
-        let solo = ChatRosterSeat(name: models.first { $0["id"].text == choice }?["label"].text ?? "", choice: choice,
-                                  effort: configuration["effort"].text, speed: configuration["speed"].text)
+        let pending = configuration["pendingChange"]
+        let hasPending = !pending["choice"].text.isEmpty
+        let choice = hasPending ? pending["choice"].text : configuration["choice"].text
+        let soloEffort = hasPending ? pending["effort"].text : configuration["effort"].text
+        let soloSpeed = hasPending ? pending["speed"].text : configuration["speed"].text
+        let soloLabel = models.first { $0["id"].text == choice }?["label"].text ?? (hasPending ? pending["label"].text : "")
+        let solo = ChatRosterSeat(name: soloLabel, choice: choice, effort: soloEffort, speed: soloSpeed)
         let execution = team["execution"]
         // A Team saved before run settings existed keeps one contribution each.
         var run = ChatRosterRun(mode: execution["mode"].text.isEmpty ? (team == .null ? "task" : "contribution") : execution["mode"].text,
@@ -57,7 +61,7 @@ public enum CompanionRoster {
         if let context = execution["contextTokens"].optionalInt { run.contextTokens = context }
         if let processes = execution["processes"].optionalInt { run.processes = processes }
         return ChatRosterState(seats: on ? seats : [solo], stored: on ? [] : seats, teamOn: on,
-                               working: on && (runIsOpen || team["status"].text == "working"), run: run)
+                               working: runIsOpen || (on && team["status"].text == "working"), run: run)
     }
 
     /// A Team commit's seats as `configure_team` takes them. A seat already
