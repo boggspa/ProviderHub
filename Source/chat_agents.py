@@ -16,12 +16,10 @@ DELEGATE_FIELDS = {"task", "choice", "effort", "background"}
 # Codex models reach for helpers unprompted; other families (Claude, Gemini,
 # Mistral) treat an undescribed tool as opt-in and almost never call it. So the
 # offer is spelled out wherever delegate is in the tool list.
-GUIDANCE = ("You can delegate without being asked when the work splits cleanly: 2-3 independent read-only "
-            "investigations (different areas of the code, separate files to compare, a diff reviewed from "
-            "several angles) as parallel tasks, or one self-contained subtask as a serial helper, which keeps "
-            "this conversation's context small. Give each helper the paths, constraints and result you need, "
-            "because it cannot see this conversation. Use background:true when you have independent work to do "
-            "meanwhile. Do not delegate a single quick lookup or work that depends on context only you hold.")
+GUIDANCE = ("Delegate unprompted when work splits cleanly: 2-3 independent read-only investigations "
+            "as parallel tasks, or one self-contained subtask as a serial helper. Give each helper "
+            "the paths, constraints and expected output (it cannot see this chat). Use background:true "
+            "when you have independent work meanwhile; skip delegation for quick lookups.")
 
 
 class MemoryStore:
@@ -39,11 +37,11 @@ def delegate_definition(models=None):
     # validate_delegate still validates explicit choices and reports valid IDs
     # just-in-time on error.
     task = {"type": "object", "additionalProperties": False, "properties": {
-        "task": {"type": "string", "description": "Self-contained task for this helper."},
-        "choice": {"type": "string", "description": "Optional enabled model/account choice ID. Omit to inherit the parent route."},
+        "task": {"type": "string", "description": "Self-contained helper task."},
+        "choice": {"type": "string", "description": "Optional enabled route ID; omit to inherit."},
         "effort": {"type": "string"},
-        "background": {"type": "boolean", "description": "Run this helper in the background. The parent continues immediately and collects the result later with delegate_status."}}, "required": ["task"]}
-    return {"name": "delegate", "description": "Use task for one serial helper with inherited tools/approvals, OR tasks for 2–3 parallel READ-ONLY helpers (local tools: read_file/search_files only). Native web search follows Chat settings and each helper's model capabilities. Never mix the two forms. By default all helpers must finish before the parent continues; set background:true to let the parent continue while the helpers run and read them later with delegate_status. No child delegation or queued messages. Each defaults to the parent's exact model/account; choice can select another enabled route. At most four helpers total per turn.",
+        "background": {"type": "boolean", "description": "Run in background; collect via delegate_status."}}, "required": ["task"]}
+    return {"name": "delegate", "description": "Run one serial helper via task (inherits tools/approvals) OR 2–3 parallel read-only helpers via tasks (read_file/search_files only); never mix forms. Set background:true to continue immediately and read results with delegate_status. Optional choice selects another enabled route. Max 4 helpers/turn.",
             "input_schema": {"type": "object", "additionalProperties": False,
                 "properties": {**task["properties"], "tasks": {"type": "array", "minItems": 2, "maxItems": 3, "items": task}}}}
 
@@ -51,11 +49,11 @@ def delegate_definition(models=None):
 def delegate_status_definition():
     """The tool a conversation uses to collect shelved helper results."""
     return {"name": "delegate_status",
-            "description": "Read the status and recorded output of background helpers started with background:true. Without agent_id, list every background helper this chat knows. wait_seconds waits up to that many seconds for them to finish; it never waits longer.",
+            "description": "Read status and output of background helpers (omit agent_id to list all; wait_seconds waits up to 120s).",
             "input_schema": {"type": "object", "additionalProperties": False, "properties": {
-                "agent_id": {"type": "string", "description": "One background helper ID. Omit to list them all."},
+                "agent_id": {"type": "string", "description": "Helper ID; omit to list all."},
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": BACKGROUND_WAIT_LIMIT,
-                                 "description": "Wait up to this many seconds for the helpers to finish."}}}}
+                                 "description": "Max seconds to wait for completion."}}}}
 
 
 def root_owner(service):

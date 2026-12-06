@@ -12,12 +12,9 @@ _EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg",
                "image/webp": ".webp", "image/gif": ".gif"}
 
 IMAGE_COORDINATE_NOTE = (
-    "Attached images are labelled with their original pixel dimensions. Follow "
-    "the coordinate units required by each host tool. For a tool requesting "
-    "pixel coordinates, use the original image width and height, not a 0-1000 "
-    "coordinate scale. Convert a normalized estimate using x * width / 1000 "
-    "and y * height / 1000 before calling a pixel-coordinate tool. Inspect the "
-    "returned screenshot to verify each action and correct a missed target."
+    "Attached images carry their original pixel dimensions. For pixel-coordinate "
+    "tools, convert 0-1000 estimates with x * width / 1000 and y * height / 1000; "
+    "verify actions from returned screenshots."
 )
 
 

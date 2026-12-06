@@ -17,9 +17,9 @@ QUESTION = {"type": "object", "properties": {
     "required": ["id", "question"], "additionalProperties": False}
 PROPERTIES = {"questions": {"type": "array", "minItems": 1, "maxItems": 4, "items": QUESTION}}
 TOOL_DEFINITIONS = [
-    _tool("request_user_input", "Ask the user 1–4 short questions in transcript cards and wait for their answers. Only this agent waits; other work can continue. Options are optional and free text is always available. Dismissal is not consent. Never use a question to grant tool permissions.", PROPERTIES, ["questions"]),
-    _tool("request_user_input_async", "Show question cards and return a request_id immediately. Continue independent work. Answers arrive at a model boundary; use wait_for_user_input when dependent work must wait. Do not infer an answer from elapsed time.", PROPERTIES, ["questions"]),
-    _tool("wait_for_user_input", "Wait for an earlier question from this agent. A timeout returns pending and leaves the card open. Stop cancels the wait. Repeated reads return the recorded answer.", {
+    _tool("request_user_input", "Ask the user 1–4 short questions in cards and wait for answers (free text always allowed; dismissal is not consent; never grants tool permissions).", PROPERTIES, ["questions"]),
+    _tool("request_user_input_async", "Show 1–4 question cards and return request_id immediately while continuing independent work. Never infer answers from silence.", PROPERTIES, ["questions"]),
+    _tool("wait_for_user_input", "Wait for answers to an earlier request_id (timeout returns pending; Stop cancels).", {
         "request_id": {"type": "string"}, "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 60000}}, ["request_id"]),
 ]
 TOOLS = {item["name"] for item in TOOL_DEFINITIONS}

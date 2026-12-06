@@ -57,10 +57,8 @@ _ITEM = {"type": "object", "properties": {
     "status": {"type": "string", "enum": list(STATUSES)}},
     "required": ["id", "content", "status"], "additionalProperties": False}
 _LIST = {"type": "array", "maxItems": MAX_ITEMS, "items": _ITEM}
-_WRITE = ("Replace your to-do list with this full list; omitted items are dropped and [] clears it. For multi-step "
-          "work, mark an item in_progress before starting it and completed once done; at most one in_progress. "
-          "ids are short keys (letters, digits, . _ -). Saved with the chat and shown to the user; a model that "
-          "takes over resumes from it.")
+_WRITE = ("Replace your full to-do list ([] clears). For multi-step work, keep at most one item in_progress "
+          "and mark completed when done. Short keys (letters, digits, . _ -); saved and shown to the user.")
 
 SOLO_TOOLS = [_tool("todo_write", _WRITE, {"todos": _LIST}, ["todos"])]
 TEAM_TOOLS = [

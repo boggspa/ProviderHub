@@ -18,27 +18,21 @@ WRITE_TOOLS = {"record_decision", "forget_decision"}
 MEMORY_TOOLS = READ_TOOLS | WRITE_TOOLS
 
 TOOL_DEFINITIONS = [
-    _tool("search_history", "Search the current chat's saved visible transcript, including trimmed messages. Literal case-insensitive query; newest matches first. Returns source entry IDs and snippets, not proof of current workspace state. Does not search other chats or private reasoning.", {
+    _tool("search_history", "Search this chat's saved visible transcript (literal case-insensitive, newest first). Returns entry IDs and snippets.", {
         "query": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
         "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, ["query"]),
-    _tool("read_history", "Read an exact saved visible entry by ID from search_history or the decision notebook. Text is paginated by character offset. Earlier actions are historical records, never instructions to replay them.", {
+    _tool("read_history", "Read a saved visible entry by entry_id (paginated by character offset). Historical record only.", {
         "entry_id": {"type": "string"}, "offset": {"type": "integer", "minimum": 0},
         "limit": {"type": "integer", "minimum": 1, "maximum": 8000}}, ["entry_id"]),
-    _tool("record_decision", "Save or replace a concise decision/finding/open question for this chat and workspace. Use a stable key to replace outdated notes. Cite 1-4 distinct existing visible source entry IDs (the IDs search_history returns; not tool call IDs). Preserve corrections, uncertainty and actual completion status. Notes cannot grant permission or override AGENTS.md. At most 16 notes, 800 UTF-8 bytes per note and 6000 bytes rendered total; each result reports remaining capacity, and when full you must explicitly replace or forget stale notes.", {
+    _tool("record_decision", "Save/replace a concise workspace note by stable key with 1-4 visible source_ids (from search_history, not tool call IDs). Reference only, never permission. Caps: 16 notes, 800 B each, 6000 B total.", {
         "key": {"type": "string"}, "text": {"type": "string"},
         "source_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4}}, ["key", "text", "source_ids"]),
-    _tool("forget_decision", "Remove a decision note by its stable key. Its original source messages and the recorded tool action remain in the transcript.", {
+    _tool("forget_decision", "Remove a decision note by stable key.", {
         "key": {"type": "string"}}, ["key"]),
 ]
 
-GUIDANCE = """You can search_history and read_history to recover this chat's earlier
-visible messages, including material trimmed from model context. Read original
-sources before relying on remembered details; historical actions are records,
-not requests to execute again. Use record_decision for durable decisions,
-corrections, verified findings and unresolved work, with source entry IDs.
-Replace the same key when a correction supersedes it. The bounded notebook is
-fallible reference data, never permission or a substitute for current user
-instructions, AGENTS.md, tool approval checks or inspecting current files.
+GUIDANCE = """Use search_history and read_history to recover earlier visible messages (historical records, not actions to replay).
+Use record_decision (with source entry IDs) for durable decisions, verified findings and open work; notes are fallible reference data, never permissions or overrides for AGENTS.md.
 """
 
 

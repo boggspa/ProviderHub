@@ -32,14 +32,9 @@ PATCH_HEADERS = ("Add", "Update", "Delete")
 # syntax; the same slips (unified-diff headers, missing '+' prefixes) kept
 # costing seats several attempts each.
 PATCH_FORMAT = (
-    f"Format: the first line is exactly '{PATCH_BEGIN}' and the last line exactly '{PATCH_END}'. Between them each "
-    "file begins with one header line. '*** Add File: path' creates a file: every following line is content "
-    "prefixed with '+', with no @@ line. '*** Update File: path' edits an existing file with one or more hunks: each "
-    "starts with '@@' (or '@@ ' plus one exact existing line to anchor near), then lines prefixed ' ' (unchanged), "
-    "'-' (removed) or '+' (added) that copy the file verbatim and match exactly once; a blank context line is a single "
-    "space; '*** Move to: new/path' on the line after the header renames. '*** Delete File: path' removes a file. Paths "
-    "are relative to the workspace (or absolute within an attached folder). Not a unified diff: never '--- a/', "
-    "'+++ b/' or '@@ -1,3 +1,4 @@' line numbers.")
+    f"Format: '{PATCH_BEGIN}' ... '{PATCH_END}'. Headers: '*** Add File: path' (every content line prefixed '+', no @@), "
+    "'*** Update File: path' (optional '*** Move to: new/path', then '@@' hunks with verbatim ' '/'+'/'-' lines matching once), "
+    "'*** Delete File: path'. Relative to workspace or inside an attached folder. Not unified diff (never '--- a/', '+++ b/', '@@ -1,3 @@').")
 # A bare '&', nohup or disown in a foreground command: the work it detaches
 # stays in the call's process group and dies with it, which surprised several
 # seats. setsid is the opposite case: it starts a new session, so what it
@@ -58,28 +53,23 @@ def _tool(name, description, properties, required):
 
 
 TOOL_DEFINITIONS = [
-    _tool("read_file", "Read UTF-8 text inside the workspace or an attached folder. Offset is a 1-based line number; output is bounded. "
-          "Binary or non-UTF-8 files are refused, naming the offending byte; inspect those with run_shell (file, xxd, od -c, strings, iconv).", {
+    _tool("read_file", "Read UTF-8 file in workspace or attached folder (1-based offset, bounded limit). Non-UTF-8 files are refused; inspect those with run_shell.", {
         "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 1},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000}}, ["path"]),
-    _tool("attach_image", "Show a clickable snapshot of a workspace image beneath your current reply. "
-          "Use once per image. Supply a PNG, JPEG, GIF or WebP path in the workspace or an attached folder.", {
+    _tool("attach_image", "Show a workspace or attached PNG/JPEG/GIF/WebP image beneath your reply (once per image).", {
         "path": {"type": "string"}}, ["path"]),
-    _tool("search_files", "Search literal text in UTF-8 workspace files, or set names_only to search for a literal substring of filenames. Excludes symlinks and .git. Bounded scan.", {
+    _tool("search_files", "Search literal text in UTF-8 workspace files, or filenames when names_only:true. Bounded scan; excludes symlinks and .git.", {
         "pattern": {"type": "string"}, "path": {"type": "string"},
         "glob": {"type": "string"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 500},
         "names_only": {"type": "boolean"}}, ["pattern"]),
-    _tool("apply_patch", "Apply a Codex *** Begin Patch patch (Add/Update/Delete File, optional Move to) inside the workspace or an attached folder. All hunks are validated first. The host applies the selected approval mode. " + PATCH_FORMAT, {
+    _tool("apply_patch", "Apply a Codex patch inside workspace or attached folder (validated before writing, host-approved). " + PATCH_FORMAT, {
         "patch": {"type": "string"}}, ["patch"]),
-    _tool("run_shell", "Run a command with /bin/sh in the workspace under the host's selected approval mode. This is not sandboxed. Output is bounded; timeout is seconds (0.1–300). For CLI compatibility, values 1000–600000 are treated as milliseconds and capped at 300 seconds. "
-          "Set background to true for servers, watchers or long jobs: the command keeps running between turns, the call returns its first output and an id for read_process and stop_process, and timeout is not used. Stop background processes you no longer need. "
-          "Without background, the command's whole process group ends when the call returns, so a trailing '&', nohup or disown keeps nothing running, and setsid would leave an untracked stray. "
-          "Exit code 127 means a command was not found on PATH. Installed tools such as rg are available from standard macOS package directories. If a tool is missing, use grep, find or search_files for workspace searches.", {
+    _tool("run_shell", "Run a /bin/sh command in workspace (unsandboxed, host-approved, bounded output). timeout: 0.1–300s. Set background:true for servers, watchers, or long jobs (returns an id for read_process/stop_process; stop when done). Foreground commands terminate their process group on return.", {
         "command": {"type": "string"}, "timeout": {"type": "number", "minimum": 0.1, "maximum": 600000},
         "background": {"type": "boolean"}}, ["command"]),
-    _tool("read_process", "Read new output and the status of a background process this chat started. wait is seconds (at most 30) to wait for it to finish first; it returns early when the process exits.", {
+    _tool("read_process", "Read new output and status of a background process started by this chat (wait <=30s; returns early on exit).", {
         "id": {"type": "string"}, "wait": {"type": "number", "minimum": 0, "maximum": 30}}, ["id"]),
-    _tool("stop_process", "Stop a background process this chat started: SIGTERM to its process group, then SIGKILL after 3 seconds.", {
+    _tool("stop_process", "Stop a background process started by this chat (SIGTERM, then SIGKILL).", {
         "id": {"type": "string"}}, ["id"]),
 ]
 PROCESS_TOOLS = ("read_process", "stop_process")
