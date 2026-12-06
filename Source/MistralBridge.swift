@@ -866,7 +866,12 @@ final class BridgeModel: ObservableObject {
                     await self.workerPreparation.value
                     guard self.gatewayState == "Starting" else { return }
                     do {
-                        let reply = try await Self.runGatewayService(python: python, script: serviceScript.path, action: "ensure", environment: env)
+                        let reply: [String: Any]
+                        if let live = await Self.probeRunningGateway(environment: env) {
+                            reply = live
+                        } else {
+                            reply = try await Self.runGatewayService(python: python, script: serviceScript.path, action: "ensure", environment: env)
+                        }
                         guard self.gatewayState == "Starting" else { return }
                         if reply["ok"] as? Bool == true {
                             self.gatewayDetached = true
@@ -903,6 +908,36 @@ final class BridgeModel: ObservableObject {
                 launchGateway(process, python: python)
             }
         }
+    }
+
+    nonisolated private static func probeRunningGateway(environment: [String: String]) async -> [String: Any]? {
+        guard let stateDir = environment["MISTRAL_BRIDGE_STATE_DIR"], !stateDir.isEmpty else { return nil }
+        let tokenPath = (stateDir as NSString).appendingPathComponent("gateway-token")
+        let fd = Darwin.open(tokenPath, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        var buf = [UInt8](repeating: 0, count: 256)
+        let n = Darwin.read(fd, &buf, buf.count)
+        Darwin.close(fd)
+        guard n > 0 else { return nil }
+        let token = String(decoding: buf[0..<n], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token.count >= 32 else { return nil }
+        var port = Int(environment["MISTRAL_BRIDGE_DEFAULT_PORT"] ?? "") ?? 11436
+        let settingsPath = (stateDir as NSString).appendingPathComponent("settings.json")
+        if let raw = try? Data(contentsOf: URL(fileURLWithPath: settingsPath)),
+           let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+           let savedPort = obj["port"] as? Int, savedPort > 0 {
+            port = savedPort
+        }
+        guard let url = URL(string: "http://127.0.0.1:\(port)/_bridge/status") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 0.8
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              var status = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              status["running"] as? Bool == true else { return nil }
+        status["ok"] = true
+        return status
     }
 
     nonisolated private static func runGatewayService(python: String, script: String, action: String, extra: [String] = [], environment: [String: String]) async throws -> [String: Any] {
@@ -1908,6 +1943,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self.chatModel.autoStartRemoteIfConfigured()
             }
         }
+        tabs = HubWindowTabs()
+        // Overlap persistent ChatHost socket attach and detached gateway probe with
+        // AppKit/SwiftUI window setup when launching directly into Code or Tasks.
+        if tabs.current == .code || tabs.current == .tasks {
+            chatOpen = true
+            Task { @MainActor in await self.chatModel.start() }
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "point.3.connected.trianglepath.dotted", accessibilityDescription: hubName)
         statusItem.button?.image?.isTemplate = true
@@ -1923,7 +1965,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.delegate = self
         content = HubWindowContent()
         window.contentView = content
-        tabs = HubWindowTabs()
         tabs.onSelect = { [weak self] tab in
             guard let self else { return }
             self.applyTab()

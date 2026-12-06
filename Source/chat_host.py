@@ -631,9 +631,6 @@ attachment's welcome snapshot are the record, not a replay of these events.
     def _serve(self, announce, install_signals):
         accept = None
         try:
-            for name in RUNTIME_MODULES:
-                try: importlib.import_module(name)
-                except ImportError: pass
             self.credential = write_credential(self.paths)
             if self.ensure_gateway: self._ensure_gateway()
             root = self.paths.root
@@ -654,6 +651,15 @@ attachment's welcome snapshot are the record, not a replay of these events.
                 signal.signal(signal.SIGHUP, signal.SIG_IGN)
             announce({"ready": True, "protocol": PROTOCOL, "generation": self.generation, "pid": os.getpid(),
                       "socket": str(self.paths.socket), "build": self.build})
+            # Preload lazy worker modules after announcing readiness so cold startup
+            # does not wait ~350 ms for optional imports while still pinning modules
+            # in memory before any app update can replace the bundle.
+            def preload_runtime():
+                for name in RUNTIME_MODULES:
+                    if self.closing: break
+                    try: importlib.import_module(name)
+                    except ImportError: pass
+            threading.Thread(target=preload_runtime, daemon=True, name="chat-host-preload").start()
             self.owner.run(self.service, intercept=self.intercept, refuse=self.refuse)
             return 0
         except Exception as exc:
