@@ -521,7 +521,7 @@ final class BridgeModel: ObservableObject {
                     try process.run()
                     if let input { try stdin.fileHandleForWriting.write(contentsOf: input) }
                     try stdin.fileHandleForWriting.close()
-                    let timeout: Double = ["refresh-all", "prepare-launch", "discover", "activate", "codex-prepare", "codex-activate", "cli-accounts"].contains(command) ? 120 : 45
+                    let timeout: Double = ["refresh-all", "refresh-stale", "prepare-launch", "discover", "activate", "codex-prepare", "codex-activate", "cli-accounts"].contains(command) ? 120 : 45
                     DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                         if process.isRunning { process.terminate() }
                     }
@@ -620,9 +620,12 @@ final class BridgeModel: ObservableObject {
             else if let warning = (state["warning"] as? [String: Any])?["message"] as? String { providerRefreshIssues[identifier] = warning }
         }
         let count = (lifecycle["refreshed_provider_ids"] as? [String])?.count ?? 0
+        let cachedCount = (lifecycle["cached_provider_ids"] as? [String])?.count ?? 0
         let failures = (lifecycle["errors"] as? [[String: Any]])?.count ?? 0
         if lifecycle["mode"] as? String == "prepare_launch", lifecycle["ready"] as? Bool == true {
             catalogueNotice = "Selected models are ready for Claude"
+        } else if failures == 0 && count == 0 {
+            catalogueNotice = cachedCount > 0 ? "Provider catalogues are up to date" : ""
         } else {
             catalogueNotice = failures == 0 ? "Updated \(count) provider catalogues" : "Updated \(count) providers · \(failures) need attention"
         }
@@ -634,24 +637,27 @@ final class BridgeModel: ObservableObject {
             do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
             guard let self, !self.shuttingDown, self.catalogueRefreshTask == nil else { return }
             self.deferredCatalogueRefreshTask = nil
-            self.beginCatalogueRefresh()
+            self.beginCatalogueRefresh(userInitiated: false, startup: true)
         }
     }
 
-    func beginCatalogueRefresh(userInitiated: Bool = false) {
+    func beginCatalogueRefresh(userInitiated: Bool = false, startup: Bool = false) {
         deferredCatalogueRefreshTask?.cancel()
         deferredCatalogueRefreshTask = nil
         guard catalogueRefreshTask == nil, runtimeFound, !shuttingDown else { return }
         catalogueRefreshing = true
-        catalogueNotice = "Updating provider models…"
+        if !startup { catalogueNotice = "Updating provider models…" }
         catalogueRefreshTask = Task { [weak self] in
             guard let self else { return }
             defer { self.catalogueRefreshing = false; self.catalogueRefreshTask = nil }
             do {
-                let result = try await self.command("refresh-all")
+                let result = try await self.command(startup ? "refresh-stale" : "refresh-all")
                 self.readCatalogue(result, modelsKey: "models")
                 self.applyCatalogueDiagnostics(result)
-                if let info = try? await self.command("inspect") { self.readCatalogue(info, modelsKey: "catalog") }
+                let refreshedCount = ((result["catalogue_lifecycle"] as? [String: Any])?["refreshed_provider_ids"] as? [String])?.count ?? 0
+                if !startup || refreshedCount > 0 {
+                    if let info = try? await self.command("inspect") { self.readCatalogue(info, modelsKey: "catalog") }
+                }
                 if userInitiated { self.tell(self.catalogueNotice + ". Each provider card shows any refresh issue.") }
             } catch {
                 self.catalogueNotice = "Could not refresh models; saved catalogues remain available."

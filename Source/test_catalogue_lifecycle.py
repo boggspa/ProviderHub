@@ -580,6 +580,79 @@ class CatalogueLifecycleTests(unittest.TestCase):
             self.assertTrue(catalogue["providers"]["mistral"]["needs_refresh"])
             self.assertEqual(catalogue["models"], [])
 
+    def test_stale_only_skips_fresh_caches_and_uncached_passive_cli_providers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = defaults(SLOTS, "mistral-test")
+            # Fresh deepseek cache -> must be returned as "current" without discovery.
+            write_catalogue(root, settings, "deepseek", [model("deepseek-chat")], fetched_at=NOW)
+            # Stale cerebras cache -> must be refreshed.
+            write_catalogue(
+                root, settings, "cerebras", [model("llama-old")],
+                fetched_at=NOW - timedelta(days=2),
+            )
+            # Explicitly switched claude to CLI (non-default mode) with no cache -> must refresh.
+            settings["providers"]["claude"]["credential_mode"] = "cli"
+            # Passive zero-key defaults (antigravity, mistral/vibe, ollama) have no cache and
+            # settings.json has not been saved -> must be deferred on cold startup.
+            called = []
+
+            def discover(current, provider_id, target):
+                called.append(provider_id)
+                write_catalogue(target, current, provider_id, [model(f"{provider_id}-m")], fetched_at=NOW)
+                return "Mock login"
+
+            result = refresh_all(
+                settings, root,
+                provider_ids=["deepseek", "cerebras", "claude", "antigravity", "mistral", "ollama"],
+                now=NOW,
+                credentials_fn=credentials_ok,
+                discover_fn=discover,
+                stale_only=True,
+            )
+
+            self.assertEqual(sorted(called), ["cerebras", "claude"])
+            self.assertEqual(result["providers"]["deepseek"]["status"], "current")
+            self.assertEqual(result["cached_provider_ids"], ["deepseek"])
+            self.assertEqual(result["refreshed_provider_ids"], ["cerebras", "claude"])
+            for passive in ("antigravity", "mistral", "ollama"):
+                self.assertEqual(result["providers"][passive]["status"], "skipped_unconfigured")
+
+            # Once a passive provider has a stale cache file or is explicitly selected in saved
+            # settings.json, stale_only refreshes it; manual refresh_all (stale_only=False) always refreshes it.
+            write_catalogue(
+                root, settings, "antigravity", [model("agy-old")],
+                fetched_at=NOW - timedelta(days=2),
+            )
+            settings["antigravity_model"] = "antigravity/agy-old"
+            atomic_json(root / "settings.json", settings)
+            called.clear()
+            second = refresh_all(
+                settings, root,
+                provider_ids=["deepseek", "antigravity", "ollama"],
+                now=NOW,
+                credentials_fn=credentials_ok,
+                discover_fn=discover,
+                stale_only=True,
+            )
+            self.assertEqual(called, ["antigravity"])
+            self.assertEqual(second["providers"]["antigravity"]["status"], "refreshed")
+            self.assertEqual(second["providers"]["deepseek"]["status"], "current")
+            self.assertEqual(second["providers"]["ollama"]["status"], "skipped_unconfigured")
+
+            # Manual refresh_all (stale_only=False) refreshes everything, including fresh and passive.
+            called.clear()
+            manual = refresh_all(
+                settings, root,
+                provider_ids=["deepseek", "ollama"],
+                now=NOW,
+                credentials_fn=credentials_ok,
+                discover_fn=discover,
+                stale_only=False,
+            )
+            self.assertEqual(sorted(called), ["deepseek", "ollama"])
+            self.assertEqual(manual["refreshed_provider_ids"], ["deepseek", "ollama"])
+
 
 if __name__ == "__main__":
     unittest.main()

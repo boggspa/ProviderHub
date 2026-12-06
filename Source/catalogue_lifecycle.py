@@ -62,7 +62,8 @@ class CataloguePreparationError(Exception):
 def _dependencies():
     from bridge_core import credentials, discover_provider, read_json
     from catalogue import route_specs
-    from hub_config import (claude_routes, connection_signature, project_catalogue,
+    from hub_config import (_default_credential_mode, claude_routes,
+                            connection_signature, project_catalogue,
                             provider_label, split_route)
     from providers import PROVIDERS
     return {
@@ -74,6 +75,7 @@ def _dependencies():
         "project_catalogue": project_catalogue,
         "split_route": split_route,
         "claude_routes": claude_routes,
+        "default_credential_mode": _default_credential_mode,
         "provider_label": provider_label,
         "providers": PROVIDERS,
     }
@@ -400,6 +402,66 @@ def _credential_check(credentials_fn, settings: dict, provider: dict) -> str | N
         return None
 
 
+_PASSIVE_DEFAULT_MODES = frozenset({"cli", "vibe", "none"})
+
+
+def _referenced_providers(settings: dict) -> set[str]:
+    """Providers explicitly named in routes, curated catalogues, or accounts."""
+    deps = _dependencies()
+    split_route = deps["split_route"]
+    providers = set(_selected(settings))
+    route_candidates = [
+        settings.get("codex_model"),
+        settings.get("vibe_model"),
+        settings.get("antigravity_model"),
+        settings.get("codex_subagent_route"),
+    ]
+    for key in ("codex_catalogue", "vibe_catalogue", "antigravity_catalogue"):
+        items = settings.get(key)
+        if isinstance(items, list):
+            route_candidates.extend(items)
+    for route in route_candidates:
+        if isinstance(route, str) and "/" in route:
+            try:
+                provider_id, _ = split_route(route)
+            except Exception:
+                continue
+            providers.add(provider_id)
+    for provider_id, connection in (settings.get("providers") or {}).items():
+        if not isinstance(connection, dict):
+            continue
+        if (connection.get("cli_accounts") or connection.get("key_accounts")
+                or (connection.get("credential_revision") or 0) > 0):
+            providers.add(provider_id)
+    return providers
+
+
+def _is_passive_startup_provider(
+    settings: dict,
+    provider_id: str,
+    state: dict,
+    *,
+    settings_saved: bool,
+    referenced: set[str],
+    default_mode_fn,
+) -> bool:
+    """Whether an uncached default-enabled local CLI/daemon provider should wait
+    for explicit selection or refresh instead of spawning heavy probes at startup."""
+    connection = (settings.get("providers") or {}).get(provider_id) or {}
+    mode = connection.get("credential_mode")
+    default_mode = default_mode_fn(provider_id)
+    if mode != default_mode or mode not in _PASSIVE_DEFAULT_MODES:
+        return False
+    if state.get("exists"):
+        return False
+    if settings_saved and provider_id in referenced:
+        return False
+    if (connection.get("cli_accounts") or connection.get("key_accounts")
+            or (connection.get("credential_revision") or 0) > 0):
+        return False
+    return True
+
+
 def refresh_all(
     settings: dict,
     root: Path,
@@ -409,8 +471,16 @@ def refresh_all(
     credentials_fn=None,
     discover_fn=None,
     max_workers: int = MAX_PARALLEL_REFRESHES,
+    stale_only: bool = False,
 ) -> dict:
-    """Refresh configured providers independently for native app startup."""
+    """Refresh configured providers independently for native app startup.
+
+    When ``stale_only`` is true (automatic cold-launch startup refresh),
+    providers with a valid cache within ``FRESH_SECONDS`` are returned as
+    ``current`` without spawning discovery workers, and uncached passive
+    zero-key local providers (installed CLIs / local daemons not yet selected
+    or previously discovered) are deferred until explicitly refreshed or used.
+    """
     deps = _dependencies()
     current = _now(now)
     isolate_real_discovery = (
@@ -421,14 +491,16 @@ def refresh_all(
     discover_fn = discover_fn or deps["discover_provider"]
     identifiers = sorted(deps["providers"] if provider_ids is None else provider_ids)
 
-    def refresh_one(provider_id: str) -> dict:
+    def refresh_one(provider_id: str, prechecked_source: str | None = None) -> dict:
         provider = _base_provider_result(settings, provider_id)
-        source = _credential_check(credentials_fn, settings, provider)
+        source = prechecked_source
         if source is None:
-            # Missing credentials are normal for an unselected account on app
-            # startup; retain the reason without reporting a global failure.
-            provider.pop("error", None)
-            return provider
+            source = _credential_check(credentials_fn, settings, provider)
+            if source is None:
+                # Missing credentials are normal for an unselected account on app
+                # startup; retain the reason without reporting a global failure.
+                provider.pop("error", None)
+                return provider
         provider["credential_source"] = source
         try:
             discover_fn(settings, provider_id, root)
@@ -455,12 +527,71 @@ def refresh_all(
             provider.update(status="refreshed", cache_available=True)
         return provider
 
-    items = [(provider_id, (provider_id,)) for provider_id in identifiers]
-    provider_results = (
-        _isolated_results(items, refresh_one, BATCH_TIMEOUT_SECONDS)
-        if isolate_real_discovery else
-        _threaded_results(items, refresh_one, max_workers)
-    )
+    provider_results: dict[str, dict] = {}
+    if stale_only:
+        settings_saved = (Path(root) / "settings.json").exists()
+        referenced = _referenced_providers(settings) if settings_saved else set()
+        default_mode_fn = deps["default_credential_mode"]
+        pending_ids: list[str] = []
+        for provider_id in identifiers:
+            state = _cache_state(settings, root, provider_id, current)
+            if (state["signature_valid"]
+                    and state["age_seconds"] is not None
+                    and state["age_seconds"] <= FRESH_SECONDS):
+                provider = _base_provider_result(settings, provider_id)
+                provider.update(_state_fields(state))
+                provider.update(status="current", cache_available=True)
+                provider_results[provider_id] = provider
+                continue
+            if _is_passive_startup_provider(
+                settings, provider_id, state,
+                settings_saved=settings_saved,
+                referenced=referenced,
+                default_mode_fn=default_mode_fn,
+            ):
+                provider = _base_provider_result(settings, provider_id)
+                provider.update(_state_fields(state))
+                provider.update(
+                    status="skipped_unconfigured",
+                    skip_reason="Deferred until provider is selected or refreshed.",
+                    cache_available=False,
+                )
+                provider_results[provider_id] = provider
+                continue
+            pending_ids.append(provider_id)
+
+        items = []
+        if pending_ids:
+            def check_creds(provider_id: str):
+                provider = _base_provider_result(settings, provider_id)
+                source = _credential_check(credentials_fn, settings, provider)
+                if source is None:
+                    provider.pop("error", None)
+                return provider, source
+
+            cred_checks = _threaded_results(
+                [(pid, (pid,)) for pid in pending_ids], check_creds, max_workers,
+            )
+            for pid in pending_ids:
+                checked = cred_checks[pid]
+                if isinstance(checked, dict) and checked.get("_worker_error"):
+                    items.append((pid, (pid, None)))
+                    continue
+                provider, source = checked
+                if source is None:
+                    provider_results[pid] = provider
+                else:
+                    items.append((pid, (pid, source)))
+    else:
+        items = [(provider_id, (provider_id, None)) for provider_id in identifiers]
+
+    if items:
+        worker_results = (
+            _isolated_results(items, refresh_one, BATCH_TIMEOUT_SECONDS)
+            if isolate_real_discovery else
+            _threaded_results(items, refresh_one, max_workers)
+        )
+        provider_results.update(worker_results)
     for provider_id, value in list(provider_results.items()):
         marker = value.get("_worker_timeout") or value.get("_worker_error")
         if not marker:

@@ -1912,7 +1912,7 @@ def catalogue_command_result(settings, root, lifecycle):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["inspect", "validate", "save", "save-key-metadata", "save-key-accounts", "discover", "refresh-all", "prepare-launch", "activate", "restore", "serve", "codex-status", "codex-projects", "codex-prepare", "codex-activate", "codex-restore", "codex-accent", "vibe-accent", "antigravity-accent", "vibe-status", "vibe-prepare", "vibe-activate", "vibe-restore", "antigravity-status", "antigravity-prepare", "antigravity-activate", "antigravity-register", "antigravity-restore", "cli-accounts", "prepare-vibe-account", "prepare-antigravity-account", "key-accounts"])
+    parser.add_argument("command", choices=["inspect", "validate", "save", "save-key-metadata", "save-key-accounts", "discover", "refresh-all", "refresh-stale", "prepare-launch", "activate", "restore", "serve", "codex-status", "codex-projects", "codex-prepare", "codex-activate", "codex-restore", "codex-accent", "vibe-accent", "antigravity-accent", "vibe-status", "vibe-prepare", "vibe-activate", "vibe-restore", "antigravity-status", "antigravity-prepare", "antigravity-activate", "antigravity-register", "antigravity-restore", "cli-accounts", "prepare-vibe-account", "prepare-antigravity-account", "key-accounts"])
     parser.add_argument("--provider", choices=list(PROVIDERS), default="mistral")
     parser.add_argument("--parent-pipe", action="store_true")
     parser.add_argument("--detach", action="store_true", help="serve: run as a detached service, stopped only on request")
@@ -2148,10 +2148,14 @@ def main():
         result = {"models": inventory["models"], "credential_source": source, "friendly_names": model_labels(settings, inventory["models"]),
                   "codex_models": codex_choices(settings, inventory),
                   "catalog_summary": {k: v for k, v in inventory.items() if k not in CATALOGUE_DETAIL_KEYS}}
-    elif args.command in {"refresh-all", "prepare-launch"}:
+    elif args.command in {"refresh-all", "refresh-stale", "prepare-launch"}:
         settings = load_settings(root)
-        lifecycle = (refresh_all(settings, root) if args.command == "refresh-all"
-                     else prepare_launch(settings, root))
+        if args.command == "refresh-all":
+            lifecycle = refresh_all(settings, root)
+        elif args.command == "refresh-stale":
+            lifecycle = refresh_all(settings, root, stale_only=True)
+        else:
+            lifecycle = prepare_launch(settings, root)
         omissions = []
         if args.command == "prepare-launch":
             require_launchable(lifecycle)
