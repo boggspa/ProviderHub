@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import threading
 import time
@@ -146,6 +147,150 @@ class SessionTransport:
             self.host._requests.release()
 
 
+_SAFE_ENV_VARS = frozenset({"LC_ALL", "LANG", "PAGER", "GIT_PAGER", "NO_COLOR", "CLICOLOR", "COLUMNS", "TERM"})
+_SAFE_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"})
+_READONLY_SIMPLE_COMMANDS = frozenset({
+    "ls", "cat", "head", "tail", "wc", "stat", "file", "pwd", "which", "dirname",
+    "basename", "realpath", "readlink", "uname", "id", "whoami", "true", "false",
+    "echo", "printf", "grep", "egrep", "fgrep", "ag", "tree", "diff", "cmp",
+    "comm", "uniq", "cut", "tr", "nl", "md5", "shasum", "sha256sum", "cksum",
+    "du", "df", "jq",
+})
+_READONLY_GIT_SUBCOMMANDS = frozenset({
+    "status", "diff", "log", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
+    "describe", "shortlog", "blame", "annotate", "grep", "cat-file", "merge-base",
+    "name-rev", "check-ignore", "count-objects", "for-each-ref", "show-ref",
+    "diff-index", "diff-files", "diff-tree", "verify-commit", "verify-tag",
+})
+_FORBIDDEN_SHELL_TOKENS = frozenset({";", "&", ">", ">>", "<", "<<", "<>", ">&", "<&", "(", ")"})
+_FIND_MUTATING_FLAGS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"})
+_GIT_BRANCH_MUTATING = frozenset({
+    "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--delete", "--move", "--copy",
+    "--force", "--set-upstream", "--set-upstream-to", "--unset-upstream",
+    "--edit-description", "--create-reflog", "--track", "--no-track",
+})
+_GIT_BRANCH_LIST_FLAGS = frozenset({
+    "-l", "--list", "-a", "--all", "-r", "--remotes", "--show-current",
+    "--contains", "--no-contains", "--merged", "--no-merged",
+})
+_GIT_TAG_MUTATING = frozenset({"-a", "-s", "-u", "-d", "-f", "-m", "-F", "--annotate", "--sign", "--delete", "--force", "--message", "--file"})
+_GIT_CONFIG_MUTATING = frozenset({"--add", "--replace-all", "--unset", "--unset-all", "--remove-section", "--rename-section", "-e", "--edit"})
+
+
+def _is_readonly_git(args: list[str]) -> bool:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in {"-P", "--no-pager", "--literal-pathspecs"}:
+            idx += 1
+        elif tok in {"-C", "--git-dir", "--work-tree"}:
+            idx += 2
+        elif tok.startswith(("--git-dir=", "--work-tree=")):
+            idx += 1
+        elif tok.startswith("-"):
+            # Reject -c / --config-env or any unknown global flag.
+            return False
+        else:
+            break
+    if idx >= len(args):
+        return False
+    sub = args[idx]
+    rest = args[idx + 1:]
+    if any(tok == "--output" or tok.startswith("--output=") or tok == "--ext-diff" for tok in rest):
+        return False
+    if sub in _READONLY_GIT_SUBCOMMANDS:
+        return True
+    if sub == "branch":
+        if any(tok in _GIT_BRANCH_MUTATING or tok.startswith("--set-upstream-to=") for tok in rest):
+            return False
+        return (not rest
+                or any(tok in _GIT_BRANCH_LIST_FLAGS for tok in rest)
+                or all(tok.startswith("-") for tok in rest))
+    if sub == "tag":
+        if any(tok in _GIT_TAG_MUTATING for tok in rest):
+            return False
+        return not rest or any(tok in {"-l", "--list"} for tok in rest)
+    if sub == "stash":
+        return bool(rest) and rest[0] in {"list", "show"}
+    if sub == "remote":
+        return not rest or rest[0] in {"-v", "--verbose", "show", "get-url"}
+    if sub == "config":
+        if any(tok in _GIT_CONFIG_MUTATING for tok in rest):
+            return False
+        return any(tok in {"--get", "--get-all", "--list", "-l", "--show-origin"} for tok in rest)
+    return False
+
+
+def _is_readonly_segment(tokens: list[str]) -> bool:
+    idx = 0
+    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+        name, _ = tokens[idx].split("=", 1)
+        if name not in _SAFE_ENV_VARS:
+            return False
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    raw_cmd = tokens[idx]
+    args = tokens[idx + 1:]
+    if "/" in raw_cmd:
+        if str(Path(raw_cmd).parent) not in _SAFE_BIN_DIRS:
+            return False
+        cmd = Path(raw_cmd).name
+    else:
+        cmd = raw_cmd
+    if cmd in _READONLY_SIMPLE_COMMANDS:
+        return True
+    if cmd == "sort":
+        return not any(tok == "-o" or tok == "--output" or tok.startswith(("-o", "--output=")) for tok in args)
+    if cmd == "find":
+        return not any(tok in _FIND_MUTATING_FLAGS for tok in args)
+    if cmd == "rg":
+        return not any(tok in {"--pre", "--pre-glob"} or tok.startswith(("--pre=", "--pre-glob=")) for tok in args)
+    if cmd == "fd":
+        return not any(tok in {"-x", "-X", "--exec", "--exec-batch"} or tok.startswith(("-x", "-X", "--exec")) for tok in args)
+    if cmd == "git":
+        return _is_readonly_git(args)
+    return False
+
+
+def _is_readonly_shell_command(command) -> bool:
+    """Return True only when a /bin/sh command is provably read-only.
+
+    Used by WorkspaceRunner to let parallel agents inspect git state and
+    workspace files without stalling behind the exclusive checkout writer lock.
+    Anything ambiguous, redirected, subshell-expanded, or unrecognized returns
+    False and falls back to the exclusive writer gate.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if any(needle in command for needle in ("\n", "\r", "`", "$(")):
+        return False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in {"|", "&&", "||"}:
+            if not current:
+                return False
+            segments.append(current)
+            current = []
+        elif tok in _FORBIDDEN_SHELL_TOKENS or (len(tok) > 1 and tok[0] in "><&;()"):
+            return False
+        else:
+            current.append(tok)
+    if not current:
+        return False
+    segments.append(current)
+    return all(_is_readonly_segment(seg) for seg in segments)
+
+
 class WorkspaceRunner:
     def __init__(self, host, workspace, cancel_event, roots=()):
         self.host, self.cancel = host, cancel_event
@@ -184,6 +329,14 @@ class WorkspaceRunner:
     def execute(self, name, args):
         self.refresh_roots()
         if name not in {"apply_patch", "run_shell"}: return self.runner.execute(name, args)
+        if (name == "run_shell" and isinstance(args, dict)
+                and not args.get("background")
+                and _is_readonly_shell_command(args.get("command"))):
+            if self.cancel.is_set() or self.host.closing: raise InterruptedError("Stopped")
+            if self.host.workspace_busy(self.workspace, branch_only=True, project=self.project):
+                raise ValueError("Wait for this checkout's branch operation to finish.")
+            chat_execution.guard(getattr(self.cancel, "owner", None))
+            return self.runner.execute(name, args)
         keys = sorted(self.host.workspace_keys(self.workspace, self.folders, project=self.project), key=str)
         with self.host._metadata:
             locks = [self.host._writers.setdefault(key, ResourceGate(1)) for key in keys]

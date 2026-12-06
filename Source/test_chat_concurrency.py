@@ -905,5 +905,85 @@ class ConcurrentChatTests(unittest.TestCase):
         release.set()
         self.wait(lambda: not self.host.session(first).busy)
 
+    def test_readonly_shell_commands_bypass_writer_lock_while_mutating_commands_serialize(self):
+        from chat_sessions import _is_readonly_shell_command
+        # Classifier safety: read-only inspections pass; redirects, subshells, writes, and unknown commands fail.
+        for safe in (
+            "git status",
+            "git diff --stat | head -n 40",
+            "git log -n 5 --oneline && rg def Source/",
+            "git branch --show-current",
+            "git branch -a",
+            "git tag --list",
+            "git stash list",
+            "find Source -maxdepth 2 -name '*.py'",
+            "LC_ALL=C ls -la Source | wc -l",
+        ):
+            self.assertTrue(_is_readonly_shell_command(safe), f"expected read-only: {safe}")
+        for unsafe in (
+            "", None, "pytest", "python3 -m unittest", "rm -f foo",
+            "echo hi > out.txt", "git status > status.txt",
+            "git status; rm -rf .", "echo $(whoami)", "echo `id`",
+            "git checkout -b new", "git branch new-branch", "git branch -D old",
+            "git commit -m hi", "git -c core.fsmonitor=evil status",
+            "git diff --output=patch.diff", "find . -delete", "find . -exec rm {} +",
+            "sort -o out.txt in.txt", "fd -x rm", "rg --pre=evil foo",
+            "./ls", "/tmp/ls", "sleep 1 &",
+        ):
+            self.assertFalse(_is_readonly_shell_command(unsafe), f"expected writer-locked: {unsafe!r}")
+
+        workspace = self.root / "repo"
+        workspace.mkdir()
+        writer_entered = threading.Event()
+        writer_release = threading.Event()
+        reader_done = threading.Event()
+        second_writer_entered = threading.Event()
+        self.addCleanup(writer_release.set)
+
+        class Runner:
+            def __init__(self, ws, cancel_event): self.workspace = Path(ws)
+            def execute(self, name, args):
+                cmd = args.get("command", "")
+                if cmd == "pytest":
+                    writer_entered.set(); writer_release.wait(3)
+                elif cmd == "git status && rg foo":
+                    reader_done.set()
+                elif name == "apply_patch":
+                    second_writer_entered.set()
+                return {"is_error": False}
+
+        self.host.runner_type = Runner
+        w1 = self.host.runner(str(workspace), cancel_event=threading.Event())
+        r1 = self.host.runner(str(workspace), cancel_event=threading.Event())
+        w2 = self.host.runner(str(workspace), cancel_event=threading.Event())
+
+        t_write = threading.Thread(target=w1.execute, args=("run_shell", {"command": "pytest"}))
+        t_write.start()
+        self.assertTrue(writer_entered.wait(2))
+
+        # Read-only shell inspection completes immediately without blocking on the active pytest writer.
+        t_read = threading.Thread(target=r1.execute, args=("run_shell", {"command": "git status && rg foo"}))
+        t_read.start()
+        self.assertTrue(reader_done.wait(2))
+        t_read.join(2)
+
+        # Mutating apply_patch still blocks until the writer releases the checkout gate.
+        t_write2 = threading.Thread(target=w2.execute, args=("apply_patch", {"patch": "..."}))
+        t_write2.start()
+        self.assertFalse(second_writer_entered.wait(.05))
+
+        # Branch operations still block read-only shell commands.
+        cid = self.create("repo")
+        self.host.session(cid)._branch_working = True
+        try:
+            with self.assertRaisesRegex(ValueError, "branch operation"):
+                r1.execute("run_shell", {"command": "git status"})
+        finally:
+            self.host.session(cid)._branch_working = False
+
+        writer_release.set()
+        t_write.join(2); t_write2.join(2)
+        self.assertTrue(second_writer_entered.is_set())
+
 
 if __name__ == "__main__": unittest.main()
