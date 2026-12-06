@@ -100,13 +100,24 @@ struct Composer: View {
         func tinted(_ location: Int) -> Bool { text.textStorage?.attribute(.chatCodeChip, at: location, effectiveRange: nil) != nil }
 
         let initialHeight = draft.measuredHeight
+        // An empty draft fits its frame: no scroller, nothing to scroll.
+        let scroller = text.enclosingScrollView
+        func fits() -> Bool { text.frame.height <= (scroller?.contentView.bounds.height ?? 0) + 0.5 }
+        check(scroller?.hasVerticalScroller == false && fits() && initialHeight >= 24,
+              "an empty draft showed a scroller or outgrew its frame: \(text.frame.height), measured \(initialHeight)")
+        draft.text = "one short line"; settle()
+        check(scroller?.hasVerticalScroller == false && fits() && draft.measuredHeight == initialHeight,
+              "a one-line draft showed a scroller")
         draft.text = String(repeating: "A line of a long prompt.\n", count: 40); settle()
         let cappedHeight = draft.measuredHeight
+        check(scroller?.hasVerticalScroller == true, "a draft past the ceiling had no scroller")
         draft.text = String(repeating: "A line of a long prompt.\n", count: 4096); settle()
         check(cappedHeight > initialHeight && draft.measuredHeight == cappedHeight && text.string == draft.text,
               "A large draft lost text or grew beyond the editor ceiling")
         draft.text = "short"; settle()
         check(draft.measuredHeight < cappedHeight, "The editor stayed tall after a large draft was replaced")
+        check(scroller?.hasVerticalScroller == false && scroller?.contentView.bounds.origin.y == 0,
+              "a short draft kept the long draft's scroller or scroll offset")
 
         // Finder supplies both a file URL and text. Over the editor that
         // must deliver the original file only once, even over selected text.

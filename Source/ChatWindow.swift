@@ -829,7 +829,7 @@ private struct ChatComposer: View {
     @Environment(\.chatHues) private var hues
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: ChatModel
-    @State private var height: CGFloat = 22
+    @State private var height: CGFloat = 24
     @State private var focused = false
     @State private var cardDropTargeted = false
     @State private var editorDropTargeted = false

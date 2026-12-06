@@ -43,6 +43,9 @@ struct ComposerTextView: NSViewRepresentable {
     @Binding var height: CGFloat
     var placeholder: String
     var enabled: Bool
+    /// The tallest frame the caller gives the editor, when it caps the frame
+    /// below the ten-line ceiling. The scroller appears only past it.
+    var maxHeight: CGFloat? = nil
     var onSend: () -> Void
     /// ⌘Return. Nil means ⌘Return sends like Return.
     var onSendFresh: (() -> Void)? = nil
@@ -58,7 +61,9 @@ struct ComposerTextView: NSViewRepresentable {
     /// The text view took or gave up the keyboard, for the composer's rim.
     var onFocus: ((Bool) -> Void)? = nil
 
-    private static let minHeight: CGFloat = 22
+    /// One line of the default 14 pt editor font with its insets fits with a
+    /// point to spare, so an empty or one-line draft never overflows.
+    private static let minHeight: CGFloat = 24
     private static let maxLines: CGFloat = 10
 
     final class SendTextView: NSTextView {
@@ -322,7 +327,11 @@ struct ComposerTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
         scroll.drawsBackground = false; scroll.borderType = .noBorder
-        scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
+        // No scroller until the draft outgrows the ceiling; measure turns it on.
+        scroll.hasVerticalScroller = false; scroll.autohidesScrollers = true
+        scroll.verticalScrollElasticity = .none
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsetsZero
         let view = SendTextView(usingTextLayoutManager: false)
         // The transcript's layout manager, so a tag's chip draws here as it will there.
         view.textContainer?.replaceLayoutManager(ChatLayoutManager())
@@ -411,13 +420,27 @@ struct ComposerTextView: NSViewRepresentable {
         // twice the size, where ten lines of large print would leave the
         // transcript no room.
         let lines = min(Self.maxLines, (Self.maxLines * 2 / max(CGFloat(textStyle.zoom), 1)).rounded(.down))
-        let ceiling = (layout.defaultLineHeight(for: view.font ?? textStyle.editorFont) * lines).rounded(.up) + view.textContainerInset.height
+        var ceiling = (layout.defaultLineHeight(for: view.font ?? textStyle.editorFont) * lines).rounded(.up) + view.textContainerInset.height
+        if let maxHeight { ceiling = min(ceiling, maxHeight) }
         // Text below the height cap cannot change this frame. The editor still
         // owns the full document and lays out the rest as the reader scrolls.
         let visible = CGRect(x: 0, y: 0, width: container.size.width, height: ceiling)
         layout.ensureLayout(forBoundingRect: visible, in: container)
         let used = layout.usedRect(for: container).height + view.textContainerInset.height * 2
-        let next = min(max(used.rounded(.up), Self.minHeight), ceiling)
+        // A scroller (and the rubber band that flashes one) only for a draft
+        // past the ceiling: a short draft, or none, fits the frame exactly and
+        // has nothing to scroll, whatever the reader's scroll-bar preference.
+        let overflows = used > ceiling + 0.5
+        if let scroll = view.enclosingScrollView, scroll.hasVerticalScroller != overflows {
+            scroll.hasVerticalScroller = overflows
+            scroll.verticalScrollElasticity = overflows ? .automatic : .none
+            if !overflows, scroll.contentView.bounds.origin.y != 0 {
+                scroll.contentView.scroll(to: .zero)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
+        // A point of slack below the ceiling absorbs fractional line heights.
+        let next = min(max((used + 1).rounded(.up), Self.minHeight), ceiling)
         guard abs(next - height) > 0.5 else { return }
         DispatchQueue.main.async { height = next }
     }

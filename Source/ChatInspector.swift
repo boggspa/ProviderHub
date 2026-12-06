@@ -289,7 +289,7 @@ private struct ChatSidePane: View {
     @State private var showingModels = false
     @State private var choiceID: String?
     @State private var effort: String?
-    @State private var height: CGFloat = 22
+    @State private var height: CGFloat = 24
     private var route: ChatRoute? {
         if let side = model.sideChat { return model.models.first { $0.route == side.route && $0.account == side.account } }
         return choiceID.flatMap { id in model.models.first { $0.id == id } } ?? model.selectedRoute ?? model.models.first
@@ -327,7 +327,8 @@ private struct ChatSidePane: View {
                 }
                 HStack(alignment: .bottom, spacing: 5) {
                     ComposerTextView(text: $model.sideDraft, height: $height, placeholder: "Ask a side question…",
-                                     enabled: model.connected && model.pendingSideText == nil && !model.branchBusy) { model.sendSide() }
+                                     enabled: model.connected && model.pendingSideText == nil && !model.branchBusy,
+                                     maxHeight: 120) { model.sendSide() }
                         .frame(height: min(height, 120)).accessibilityLabel("Side Chat message")
                     if side.busy {
                         if !model.sideDraft.isEmpty { sideSendButton("arrow.uturn.forward", label: "Interrupt Side Chat and send update") }
