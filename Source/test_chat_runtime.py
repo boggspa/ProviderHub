@@ -781,4 +781,65 @@ class WorkspaceInstructionsTests(unittest.TestCase):
             self.assertIn("Follow repo rules.", safe)
 
 
+class TailFirstPagingTests(unittest.TestCase):
+    def test_select_and_history_page_slice_tail_and_fetch_older_on_demand(self):
+        from chat_sessions import ChatHost
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = ChatStore(root, lock=False)
+            entries = [{"id": f"e{i}", "kind": "user" if i % 2 == 0 else "assistant",
+                        "text": f"Row {i}", "route": "ollama/test", "isError": False, "changedFiles": []}
+                       for i in range(600)]
+            cid = "c" * 32
+            store.save({"id": cid, "title": "Paged", "updated": "2026-12-06T12:00:00Z",
+                        "route": "ollama/test", "account": "", "scope": "", "effort": "",
+                        "approvalMode": "manual", "status": "ready", "workspace": str(root),
+                        "entries": entries, "messages": [], "archives": []})
+            events = []
+            host = ChatHost(store, FakeTransport([]), events.append, child_factory=lambda: FakeTransport([]))
+            host.headers = {h["id"]: h for h in store.headers()}
+
+            # Unpaged select stays backward compatible (all 600 entries).
+            host.handle({"command": "select", "id": cid})
+            unpaged = [e for e in events if e.get("event") == "selected"][-1]
+            self.assertEqual(len(unpaged["entries"]), 600)
+            self.assertNotIn("hasEarlier", unpaged)
+
+            # Paged select returns only the tail 100 entries with hasEarlier=True.
+            events.clear()
+            host.handle({"command": "select", "id": cid, "pageLimit": 100})
+            paged = [e for e in events if e.get("event") == "selected"][-1]
+            self.assertEqual(len(paged["entries"]), 100)
+            self.assertEqual(paged["entries"][0]["id"], "e500")
+            self.assertEqual(paged["entries"][-1]["id"], "e599")
+            self.assertTrue(paged["hasEarlier"])
+            self.assertEqual(paged["totalEntries"], 600)
+
+            # history_page fetches the preceding 150 entries before e500.
+            events.clear()
+            host.handle({"command": "history_page", "id": cid, "before": "e500", "limit": 150})
+            page = [e for e in events if e.get("event") == "history_page"][-1]
+            self.assertEqual(len(page["entries"]), 150)
+            self.assertEqual(page["entries"][0]["id"], "e350")
+            self.assertEqual(page["entries"][-1]["id"], "e499")
+            self.assertTrue(page["hasEarlier"])
+
+            # history_page with target jumps back to include target + 25 context rows.
+            events.clear()
+            host.handle({"command": "history_page", "id": cid, "before": "e350", "target": "e100"})
+            jumped = [e for e in events if e.get("event") == "history_page"][-1]
+            self.assertEqual(jumped["target"], "e100")
+            self.assertEqual(jumped["entries"][0]["id"], "e75")
+            self.assertEqual(jumped["entries"][-1]["id"], "e349")
+            self.assertTrue(jumped["hasEarlier"])
+
+            # history_page with all=True loads down to index 0 with hasEarlier=False.
+            events.clear()
+            host.handle({"command": "history_page", "id": cid, "before": "e75", "all": True})
+            rest = [e for e in events if e.get("event") == "history_page"][-1]
+            self.assertEqual(len(rest["entries"]), 75)
+            self.assertEqual(rest["entries"][0]["id"], "e0")
+            self.assertFalse(rest["hasEarlier"])
+
+
 if __name__ == "__main__": unittest.main()

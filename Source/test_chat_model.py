@@ -1757,6 +1757,45 @@ import Combine
         ]) + Data([10]))
         check(switchModel.lastDeltaEntryID == "en-10" && switchModel.lastDeltaVersion == switchModel.transcriptVersion,
               "delta must stamp lastDeltaEntryID and matching lastDeltaVersion")
+
+        // Tail-first history paging: select includes pageLimit, snapshot records hasEarlier,
+        // and history_page prepends older entries without duplicates while firing jumpRequest on target.
+        var pageCmds: [[String: Any]] = []
+        let pageModel = ChatModel(sendCommand: { pageCmds.append($0); return true }, preferences: preferences)
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: ["event": "chats", "chats": [summary("PG1")]]) + Data([10]))
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: ["event": "ready"]) + Data([10]))
+        pageModel.select("PG1")
+        check((pageCmds.last?["pageLimit"] as? Int) == ChatModel.initialPageLimit,
+              "select must send initialPageLimit")
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: [
+            "event": "selected", "id": "PG1", "transcriptToken": "tok-pg",
+            "hasEarlier": true, "totalEntries": 4,
+            "entries": [
+                ["id": "p2", "kind": "user", "text": "Two", "route": "ollama/test", "isError": false, "changedFiles": [String]()],
+                ["id": "p3", "kind": "assistant", "text": "Three", "route": "ollama/test", "isError": false, "changedFiles": [String]()]
+            ]
+        ]) + Data([10]))
+        check(pageModel.hasEarlierEntries && pageModel.totalEntriesCount == 4 && pageModel.entries.map(\.id) == ["p2", "p3"],
+              "selected snapshot must preserve paging state")
+        pageCmds.removeAll()
+        pageModel.loadEarlierEntries(target: "p0")
+        check(pageCmds.last?["command"] as? String == "history_page" &&
+              pageCmds.last?["before"] as? String == "p2" &&
+              pageCmds.last?["target"] as? String == "p0",
+              "loadEarlierEntries(target:) must emit history_page with cursor and target")
+        try pageModel.consume(try JSONSerialization.data(withJSONObject: [
+            "event": "history_page", "chat": "PG1", "before": "p2", "target": "p0",
+            "hasEarlier": false, "totalEntries": 4,
+            "entries": [
+                ["id": "p0", "kind": "user", "text": "Zero", "route": "ollama/test", "isError": false, "changedFiles": [String]()],
+                ["id": "p1", "kind": "assistant", "text": "One", "route": "ollama/test", "isError": false, "changedFiles": [String]()],
+                ["id": "p2", "kind": "user", "text": "Two", "route": "ollama/test", "isError": false, "changedFiles": [String]()]
+            ]
+        ]) + Data([10]))
+        check(!pageModel.hasEarlierEntries && pageModel.entries.map(\.id) == ["p0", "p1", "p2", "p3"],
+              "history_page must prepend older entries and deduplicate overlapping IDs")
+        check(pageModel.paneModel(for: "PG1").jumpRequest?.id == "p0",
+              "history_page with target must raise jumpRequest on the pane")
         print("ChatModel state transitions passed")
     }
 }

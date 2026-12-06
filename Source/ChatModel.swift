@@ -180,6 +180,9 @@ private struct ChatSessionState {
     var transcriptVersion: UInt64 = 0
     var lastDeltaEntryID: String?
     var lastDeltaVersion: UInt64 = 0
+    var hasEarlierEntries = false
+    var loadingEarlierEntries = false
+    var totalEntriesCount = 0
     var draft = ""
     var attachments: [ChatAttachment] = []
     var busy = false
@@ -553,6 +556,10 @@ final class ChatModel: ObservableObject {
     /// The entry mutated by the latest pure text delta, for O(1) outline updates.
     var lastDeltaEntryID: String? { value(\.lastDeltaEntryID) }
     var lastDeltaVersion: UInt64 { value(\.lastDeltaVersion) }
+    var hasEarlierEntries: Bool { value(\.hasEarlierEntries) }
+    var loadingEarlierEntries: Bool { value(\.loadingEarlierEntries) }
+    var totalEntriesCount: Int { value(\.totalEntriesCount) }
+    static let initialPageLimit = 250
     var entries: [ChatEntry] { get { value(\.entries) } set { update(\.entries, newValue) } }
     var draft: String {
         get { value(\.draft) }
@@ -746,7 +753,7 @@ final class ChatModel: ObservableObject {
                 if let selectedID, needed.contains(selectedID), !(sessions[selectedID]?.entries.isEmpty ?? true) {
                     alreadyLoaded.insert(selectedID)
                 }
-                var command: [String: Any] = ["command": "subscribe", "client": "desktop", "chats": needed.sorted()]
+                var command: [String: Any] = ["command": "subscribe", "client": "desktop", "chats": needed.sorted(), "pageLimit": Self.initialPageLimit]
                 if !alreadyLoaded.isEmpty { command["known"] = alreadyLoaded.sorted() }
                 write(command)
             }
@@ -894,6 +901,7 @@ final class ChatModel: ObservableObject {
             child.arguments = [bridge.helper.deletingLastPathComponent().appendingPathComponent("chat_runtime.py").path]
             var childEnv = bridge.workerEnvironment
             childEnv["PROVIDER_HUB_WAIT_GATEWAY"] = "1"
+            childEnv["PROVIDER_HUB_PAGE_LIMIT"] = "\(Self.initialPageLimit)"
             child.environment = childEnv
             child.standardInput = stdin; child.standardOutput = stdout; child.standardError = stderr
             let reader = ChatEventReader()
@@ -1052,12 +1060,34 @@ final class ChatModel: ObservableObject {
         pendingSelection = id
         let request = UUID().uuidString
         pendingSelectionRequest = request
-        var command: [String: Any] = ["command": "select", "id": id, "chat": id, "request": request]
+        var command: [String: Any] = ["command": "select", "id": id, "chat": id, "request": request, "pageLimit": Self.initialPageLimit]
         if let cached = sessions[id], !cached.entries.isEmpty, let token = cached.transcriptToken {
             command["knownTranscript"] = token
         }
         if !write(command) {
             pendingSelection = nil; pendingSelectionRequest = nil
+        }
+    }
+
+    /// Requests an older slice of transcript entries from the worker ahead of the
+    /// earliest currently loaded row. `target` fetches back through that entry so
+    /// a jump lands in one round-trip; `all` loads every remaining older row (Cmd+F).
+    func loadEarlierEntries(all: Bool = false, target: String? = nil) {
+        guard connected, let id = stateChatID, hasEarlierEntries else { return }
+        if !all && target == nil && loadingEarlierEntries { return }
+        if var state = sessions[id] {
+            state.loadingEarlierEntries = true
+            sessions[id] = state
+        }
+        var command: [String: Any] = ["command": "history_page", "id": id, "chat": id, "limit": Self.initialPageLimit]
+        if let firstID = entries.first?.id { command["before"] = firstID }
+        if all { command["all"] = true }
+        if let target { command["target"] = target }
+        if !write(command) {
+            if var state = sessions[id] {
+                state.loadingEarlierEntries = false
+                sessions[id] = state
+            }
         }
     }
     func searchTranscripts(_ query: String) {
@@ -1515,7 +1545,7 @@ final class ChatModel: ObservableObject {
                 let needed = (observedChats.count == 1 && observedChats.first == selectedID) ? Set<String>() : observedChats
                 desktopSubscribed = needed
                 if !needed.isEmpty {
-                    var command: [String: Any] = ["command": "subscribe", "client": "desktop", "chats": needed.sorted()]
+                    var command: [String: Any] = ["command": "subscribe", "client": "desktop", "chats": needed.sorted(), "pageLimit": Self.initialPageLimit]
                     if let selectedID, needed.contains(selectedID), !(sessions[selectedID]?.entries.isEmpty ?? true) {
                         command["known"] = [selectedID]
                     }
@@ -1642,8 +1672,16 @@ final class ChatModel: ObservableObject {
            sessions[id]?.transcriptToken == incomingToken, !(sessions[id]?.entries.isEmpty ?? true) {
             // Cached entries already match the worker's current transcript.
         } else {
-            entries = (try? payload([ChatEntry].self, "entries")) ?? []
-            if let id = stateChatID { storage.sessions[id]?.transcriptToken = incomingToken }
+            let decoded = (try? payload([ChatEntry].self, "entries")) ?? []
+            entries = decoded
+            let total = event["totalEntries"] as? Int ?? decoded.count
+            let earlier = event["hasEarlier"] as? Bool ?? false
+            if let id = stateChatID {
+                storage.sessions[id]?.transcriptToken = incomingToken
+                storage.sessions[id]?.hasEarlierEntries = earlier
+                storage.sessions[id]?.loadingEarlierEntries = false
+                storage.sessions[id]?.totalEntriesCount = total
+            }
         }
         if let id = stateChatID, !(sessions[id]?.entries.isEmpty ?? true) { noteTranscriptAccess(id) }
         tokenUsage = event["usage"] as? Int; contextLimit = selectedRoute?.context
@@ -1683,6 +1721,24 @@ final class ChatModel: ObservableObject {
         case "delta":
             guard isObserved(stateChatID), let id = event["id"] as? String else { return }
             applyDelta(id: id, event: event)
+        case "history_page":
+            guard isObserved(stateChatID), let id = stateChatID else { return }
+            let older = (try? payload([ChatEntry].self, "entries")) ?? []
+            let currentEntries = entries
+            let existingIDs = Set(currentEntries.map(\.id))
+            let uniqueOlder = older.filter { !existingIDs.contains($0.id) }
+            let total = event["totalEntries"] as? Int ?? (uniqueOlder.count + currentEntries.count)
+            let earlier = event["hasEarlier"] as? Bool ?? false
+            storage.sessions[id]?.hasEarlierEntries = earlier
+            storage.sessions[id]?.loadingEarlierEntries = false
+            storage.sessions[id]?.totalEntriesCount = total
+            if !uniqueOlder.isEmpty {
+                entries = uniqueOlder + currentEntries
+            }
+            if let target = event["target"] as? String {
+                let pane = paneModel(for: id)
+                pane.jumpRequest = ChatJumpRequest(id: target, token: (pane.jumpRequest?.token ?? 0) + 1)
+            }
         case "approval":
             let previous = approval?.id
             approval = decodeApproval(event["approval"])
@@ -1783,13 +1839,18 @@ final class ChatModel: ObservableObject {
 struct ChatParsedEvent {
     private static let selectedTag = Data("\"selected\"".utf8)
     private static let snapshotTag = Data("\"snapshot\"".utf8)
+    private static let historyPageTag = Data("\"history_page\"".utf8)
 
     private struct SnapshotEnvelope: Decodable {
         let event: String
         let id: String?
         let chat: String?
+        let before: String?
+        let target: String?
         let entries: [ChatEntry]?
         let entriesUnchanged: Bool?
+        let hasEarlier: Bool?
+        let totalEntries: Int?
         let transcriptToken: String?
         let usage: Int?
         let busy: Bool?
@@ -1799,19 +1860,23 @@ struct ChatParsedEvent {
         let approval: ChatApproval?
 
         private enum CodingKeys: String, CodingKey {
-            case event, id, chat, entries, entriesUnchanged, transcriptToken, usage, busy, interrupting, status, approval
+            case event, id, chat, before, target, entries, entriesUnchanged, hasEarlier, totalEntries, transcriptToken, usage, busy, interrupting, status, approval
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             event = try c.decode(String.self, forKey: .event)
-            guard event == "selected" || event == "snapshot" else {
+            guard event == "selected" || event == "snapshot" || event == "history_page" else {
                 throw DecodingError.dataCorruptedError(forKey: .event, in: c, debugDescription: "Not a snapshot")
             }
             id = try? c.decodeIfPresent(String.self, forKey: .id)
             chat = try? c.decodeIfPresent(String.self, forKey: .chat)
+            before = try? c.decodeIfPresent(String.self, forKey: .before)
+            target = try? c.decodeIfPresent(String.self, forKey: .target)
             entries = try? c.decodeIfPresent([ChatEntry].self, forKey: .entries)
             entriesUnchanged = try? c.decodeIfPresent(Bool.self, forKey: .entriesUnchanged)
+            hasEarlier = try? c.decodeIfPresent(Bool.self, forKey: .hasEarlier)
+            totalEntries = try? c.decodeIfPresent(Int.self, forKey: .totalEntries)
             transcriptToken = try? c.decodeIfPresent(String.self, forKey: .transcriptToken)
             usage = try? c.decodeIfPresent(Int.self, forKey: .usage)
             busy = try? c.decodeIfPresent(Bool.self, forKey: .busy)
@@ -1827,12 +1892,16 @@ struct ChatParsedEvent {
     var fields: [String: Any] = [:]
 
     init?(line: Data) {
-        if line.range(of: Self.selectedTag) != nil || line.range(of: Self.snapshotTag) != nil,
+        if line.range(of: Self.selectedTag) != nil || line.range(of: Self.snapshotTag) != nil || line.range(of: Self.historyPageTag) != nil,
            let snapshot = try? JSONDecoder().decode(SnapshotEnvelope.self, from: line) {
             var meta: [String: Any] = ["event": snapshot.event]
             if let id = snapshot.id { meta["id"] = id }
             if let chat = snapshot.chat { meta["chat"] = chat }
+            if let before = snapshot.before { meta["before"] = before }
+            if let target = snapshot.target { meta["target"] = target }
             if let unchanged = snapshot.entriesUnchanged { meta["entriesUnchanged"] = unchanged }
+            if let hasEarlier = snapshot.hasEarlier { meta["hasEarlier"] = hasEarlier }
+            if let totalEntries = snapshot.totalEntries { meta["totalEntries"] = totalEntries }
             if let token = snapshot.transcriptToken { meta["transcriptToken"] = token }
             if let usage = snapshot.usage { meta["usage"] = usage }
             if let busy = snapshot.busy { meta["busy"] = busy }

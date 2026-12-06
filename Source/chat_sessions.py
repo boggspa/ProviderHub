@@ -660,6 +660,14 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             self.subscriptions = {key: value for key, value in self.subscriptions.items() if key != client}
         self.prune()
 
+    @staticmethod
+    def _page_limit(command):
+        raw = command.get("pageLimit")
+        if type(raw) is int and 1 <= raw <= 5000:
+            return raw
+        from chat_runtime import default_page_limit
+        return default_page_limit()
+
     def session(self, identifier):
         if identifier not in self.sessions:
             service = self.new_session()
@@ -833,6 +841,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         if action == "subscribe":
             client, identifiers = command.get("client", "desktop"), command.get("chats")
             known = command.get("known", [])
+            page_limit = self._page_limit(command)
             if (not isinstance(client, str) or not client or len(client) > 128 or
                     not isinstance(identifiers, list) or len(identifiers) > 256 or
                     any(not isinstance(item, str) or item not in self.headers for item in identifiers) or
@@ -847,11 +856,17 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                 service = self.session(identifier)
                 with service._mutex:
                     token = service.chat.get("_transcriptToken") or service.chat.setdefault("_transcriptToken", uuid.uuid4().hex)
+                    from chat_runtime import slice_entries_tail
+                    sliced, has_earlier, total = slice_entries_tail(service.chat["entries"], page_limit)
+                    payload = {"event": "snapshot", "chat": identifier, "id": identifier,
+                               "entries": copy.deepcopy(sliced), "transcriptToken": token,
+                               "usage": service.chat.get("usage"),
+                               **self.state(service)}
+                    if page_limit is not None:
+                        payload["hasEarlier"] = has_earlier
+                        payload["totalEntries"] = total
                     with self._output:
-                        self.emit({"event": "snapshot", "chat": identifier, "id": identifier,
-                                   "entries": copy.deepcopy(service.chat["entries"]), "transcriptToken": token,
-                                   "usage": service.chat.get("usage"),
-                                   **self.state(service)})
+                        self.emit(payload)
                     # The snapshot is this chat's only transcript copy; its
                     # helper, Side Chat and Team state follow for the inspector,
                     # and its scheduled messages, even none, replace any older list.
@@ -859,6 +874,46 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                     chat_schedule.publish(service)
                     self.publish_remote_configuration(service)
             self.prune()
+            return
+        if action == "history_page":
+            identifier = command.get("chat") or command.get("id")
+            if not isinstance(identifier, str) or identifier not in self.headers:
+                raise ValueError("Choose an existing chat.")
+            before = command.get("before")
+            if before is not None and not isinstance(before, str):
+                raise ValueError("Invalid history cursor.")
+            target = command.get("target")
+            if target is not None and not isinstance(target, str):
+                raise ValueError("Invalid history target.")
+            load_all = command.get("all") is True
+            raw_limit = command.get("limit", 250)
+            limit = raw_limit if (type(raw_limit) is int and 1 <= raw_limit <= 2000) else 250
+            service = self.session(identifier)
+            with service._mutex:
+                entries = service.chat["entries"]
+                total = len(entries)
+                if before is None:
+                    end = total
+                else:
+                    end = next((i for i, row in enumerate(entries) if row.get("id") == before), None)
+                if end is None:
+                    page, has_earlier = [], False
+                else:
+                    if load_all:
+                        start = 0
+                    elif target:
+                        found = next((i for i in range(end) if entries[i].get("id") == target), None)
+                        start = max(0, found - 25) if found is not None else max(0, end - limit)
+                    else:
+                        start = max(0, end - limit)
+                    page = copy.deepcopy(entries[start:end])
+                    has_earlier = start > 0
+            payload = {"event": "history_page", "chat": identifier, "before": before,
+                       "entries": page, "hasEarlier": has_earlier, "totalEntries": total}
+            if target:
+                payload["target"] = target
+            with self._output:
+                self.emit(payload)
             return
         if action in {"remote_inspect", "remote_browser"}:
             identifier = command.get("chat")
@@ -978,10 +1033,12 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         if action == "select":
             identifier = command["id"]
             known_transcript = command.get("knownTranscript")
+            page_limit = self._page_limit(command)
             service = self.session(identifier)
             with service._mutex:
                 with self._output: self.view_id = identifier
-                service.publish(known_transcript=known_transcript if isinstance(known_transcript, str) else None)
+                service.publish(known_transcript=known_transcript if isinstance(known_transcript, str) else None,
+                                page_limit=page_limit)
                 chat_schedule.publish(service)
             self.workspaces.remember(service.chat["workspace"], require_available=False)
             self.prune()

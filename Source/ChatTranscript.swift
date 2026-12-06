@@ -47,7 +47,10 @@ private struct ChatTranscriptFindBar: View {
                 .help("Close transcript search")
         }.buttonStyle(.plain).padding(10)
         .onExitCommand { close() }
-        .onAppear { focused = true }
+        .onAppear {
+            focused = true
+            if model.hasEarlierEntries { model.loadEarlierEntries(all: true) }
+        }
         .onChange(of: focusRequest) { _, _ in focused = true }
         .task(id: Key(query: query, entryCount: entryCount)) {
             let query = query
@@ -299,6 +302,16 @@ struct ChatTranscript: View {
                 window = ChatTranscriptWindow(); follow.resume()
                 scrollToEnd(proxy)
             }
+            .onChange(of: model.entries.first?.id) { oldID, newID in
+                // Older server-paged rows prepended above a held window stay out of
+                // the viewport until the window grows; if the window was pinned at the
+                // top waiting for them, pull the next chunk in smoothly.
+                guard oldID != nil, oldID != newID, window.start != .tail else { return }
+                let segs = outline()
+                if let grown = window.earlier(in: segs), window.range(in: segs).lowerBound > 0 {
+                    window = grown
+                }
+            }
             .onAppear {
                 if let request = model.jumpRequest {
                     DispatchQueue.main.async { jump(to: request.id, proxy: proxy) }
@@ -375,9 +388,24 @@ struct ChatTranscript: View {
         }
         let shown = window.visible(segments, liveEntryIDs: liveEntryIDs)
         // Grown only once held; the probe asks while the reader is away from
-        // the latest and nears either end.
-        let earlier: (() -> Void)? = shown.hasEarlier && window.start != .tail
-            ? { if let grown = window.earlier(in: segments) { window = grown } } : nil
+        // the latest and nears either end. Also prefetch older server pages
+        // ahead of the top of the currently loaded slice.
+        let canFetchEarlier = model.hasEarlierEntries && !model.loadingEarlierEntries
+        let earlier: (() -> Void)?
+        if window.start == .tail {
+            earlier = (!shown.hasEarlier && canFetchEarlier) ? { model.loadEarlierEntries() } : nil
+        } else if shown.hasEarlier || canFetchEarlier {
+            earlier = {
+                let grown = window.earlier(in: segments)
+                if let grown { window = grown }
+                let targetWindow = grown ?? window
+                if canFetchEarlier && targetWindow.range(in: segments).lowerBound <= 50 {
+                    model.loadEarlierEntries()
+                }
+            }
+        } else {
+            earlier = nil
+        }
         let later: (() -> Void)? = shown.hasLater ? { if let grown = window.later(in: segments) { window = grown } } : nil
         // Eager, not lazy: a lazy stack only estimates the height of rows it
         // has not drawn, so when a Team member's section above the viewport
@@ -500,7 +528,10 @@ struct ChatTranscript: View {
             case .changes(let entries): return entries.contains { $0.id == entryID }
             default: return false
             }
-        }) else { return }
+        }) else {
+            if model.hasEarlierEntries { model.loadEarlierEntries(target: entryID) }
+            return
+        }
         let target = segments[index].id
         var inFold = false
         follow.pause()

@@ -171,6 +171,23 @@ def workspace_instructions(workspace: str) -> str:
     return rendered
 
 
+def slice_entries_tail(entries, limit):
+    """Return (tail_slice, has_earlier, total) for optional tail-first paging."""
+    total = len(entries)
+    if type(limit) is int and limit > 0 and total > limit:
+        return entries[-limit:], True, total
+    return entries, False, total
+
+
+def default_page_limit():
+    raw = os.environ.get("PROVIDER_HUB_PAGE_LIMIT", "").strip()
+    if raw.isdigit():
+        value = int(raw)
+        if 1 <= value <= 5000:
+            return value
+    return None
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -1486,10 +1503,10 @@ class ChatService:
         if mode_changed:
             self._recheck_pending_approval(new_mode)
 
-    def publish(self, *, known_transcript=None):
-        with self._mutex: self._publish(known_transcript=known_transcript)
+    def publish(self, *, known_transcript=None, page_limit=None):
+        with self._mutex: self._publish(known_transcript=known_transcript, page_limit=page_limit)
 
-    def _publish(self, *, known_transcript=None):
+    def _publish(self, *, known_transcript=None, page_limit=None):
         self.emit({"event": "chats", "chats": self.summaries()})
         if self.chat:
             token = self.chat.get("_transcriptToken") or self.chat.setdefault("_transcriptToken", uuid.uuid4().hex)
@@ -1497,8 +1514,14 @@ class ChatService:
                 self.emit({"event": "selected", "id": self.chat["id"], "entriesUnchanged": True,
                            "transcriptToken": token, "usage": self.chat.get("usage")})
             else:
-                self.emit({"event": "selected", "id": self.chat["id"], "entries": self.chat["entries"],
-                           "transcriptToken": token, "usage": self.chat.get("usage")})
+                effective = page_limit if (type(page_limit) is int and 1 <= page_limit <= 5000) else default_page_limit()
+                sliced, has_earlier, total = slice_entries_tail(self.chat["entries"], effective)
+                event = {"event": "selected", "id": self.chat["id"], "entries": sliced,
+                         "transcriptToken": token, "usage": self.chat.get("usage")}
+                if effective is not None:
+                    event["hasEarlier"] = has_earlier
+                    event["totalEntries"] = total
+                self.emit(event)
         else:
             self.emit({"event": "selected", "id": None, "entries": [], "usage": None})
         self._publish_inspector()
