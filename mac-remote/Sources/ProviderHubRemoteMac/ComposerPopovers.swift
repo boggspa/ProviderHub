@@ -64,8 +64,8 @@ class ComposerPopover: NSObject, NSPopoverDelegate {
     func closed() {}
 }
 
-/// The roster picker's popover. A solo choice closes it at once and the Mac's
-/// answer reaches the composer, as on the Mac. A Team change stays open until
+/// The roster picker's popover. A solo choice applies at once without closing
+/// it, and the Mac's answer reaches the composer, as on the Mac. A Team change stays open until
 /// the Mac has answered, so a refusal shows in the picker's footer: the Mac
 /// acknowledges `configure_team` as soon as it takes it, then publishes its
 /// Team panel, with the new roster or with the refusal as its notice, and
@@ -103,6 +103,7 @@ final class RosterPopover: ComposerPopover {
         guard opens() else { return }
         let picker = RosterPicker(roster: model.roster, presets: presets)
         picker.onCommit = { [weak self] in self?.commit($0) }
+        picker.onApplySolo = { [weak self] in self?.apply(choice: $0, effort: $1, speed: $2) }
         picker.onRefresh = { [weak self] in self?.model.refreshOptions() }
         picker.onClose = { [weak self] in self?.close() }
         picker.onModal = { [weak self] in self?.hold($0) }
@@ -117,6 +118,8 @@ final class RosterPopover: ComposerPopover {
     /// snapshots, which draw it alone as the Mac's render harness does.
     func detachedPicker(settings: Bool = false) -> RosterPicker {
         let picker = RosterPicker(roster: model.roster, presets: presets)
+        // As `show` wires it, so a solo snapshot draws the instant-apply footer.
+        picker.onApplySolo = { _, _, _ in }
         self.picker = picker
         shown = nil
         _ = picker.view
@@ -157,6 +160,13 @@ final class RosterPopover: ComposerPopover {
         shown = inputs
         picker.update(choices: model.pickerChoices, models: inputs.models, roster: roster, disabled: inputs.disabled,
                       pending: inputs.pending, notice: inputs.notice)
+    }
+
+    /// A solo choice applies as it is made; the popover stays open for the
+    /// next (an effort after a model, say) until Return, Escape or a click away.
+    private func apply(choice: String, effort: String, speed: String) {
+        guard !orphaned else { close(); return }
+        model.commitRoster(.model(choice: choice, effort: effort, speed: speed)) { _, _ in }
     }
 
     private func commit(_ commit: ChatRosterCommit) {

@@ -2,13 +2,19 @@ import AppKit
 import ProviderHubRemoteCore
 
 /// The roster picker in the composer chip's popover, as ChatSharedRosterPicker
-/// draws it on the Mac and iOS: a strip of seats, the selected seat's name and
-/// responsibility while there are two or more, then the model browser for
-/// that seat and one button for the whole roster. A `⋯` menu holds run
-/// settings (a second page), Team presets and turning the Team off. The
-/// roster's rules are ChatRoster's, shared with the other two; this draws them.
+/// draws it on the Mac and iOS. A solo chat shows only the model browser: a
+/// choice applies at once (`onApplySolo`) without closing, and the footer
+/// offers borderless `+ Team` (and `Restore · N` for a Team saved but off).
+/// A Team adds a header: a sideways-scrolling strip of seats with `+` and `⋯`
+/// pinned to its end, then the selected seat's Name field and the control that
+/// takes it off; one button commits the whole roster. `⋯` holds run settings
+/// (a second page), Team presets and turning the Team off. The roster's rules
+/// are ChatRoster's, shared with the other two; this draws them.
 final class RosterPicker: NSViewController, NSTextFieldDelegate {
     var onCommit: ((ChatRosterCommit) -> Void)?
+    /// When set, a solo model, account, effort or speed choice applies at once
+    /// and the picker stays open; nil keeps the one button for a solo chat too.
+    var onApplySolo: ((_ choice: String, _ effort: String, _ speed: String) -> Void)?
     var onRefresh: (() -> Void)?
     var onClose: (() -> Void)?
     /// A modal prompt is up: the popover must not close under it.
@@ -35,24 +41,35 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
     private var settings = false
     private let presetDefaults: UserDefaults
     private var presets: [ChatTeamPreset]
+    /// What the roster means now, before the footer words it.
+    private var statusText = ""
+    private var statusWarning = false
 
     private let root = PickerRoot()
+    // The Team header.
     private let stripScroll = PaneScrollView(), strip = FillView()
+    private let stripFade = CAGradientLayer()
     private var chips: [SeatChip] = []
-    private lazy var add = GlyphButton("plus", size: 12, side: 30, label: "Add a member", target: self, action: #selector(addSeat(_:)))
-    private lazy var restore = TextButton("", target: self, action: #selector(restoreTeam(_:)))
-    private lazy var more = GlyphButton("ellipsis", size: 13, side: 30, label: "Team options", target: self, action: #selector(showOptions(_:)))
+    private lazy var add = GlyphButton("plus", size: 12.5, weight: .semibold, side: 28, label: "Add a member", target: self, action: #selector(addSeat(_:)))
+    private lazy var more = GlyphButton("ellipsis", size: 13, side: 28, label: "Team options", target: self, action: #selector(showOptions(_:)))
+    private let nameLabel = Make.label("Name", Theme.font(11.5, .medium), Theme.secondaryInk)
+    private let nameWell = FieldWell()
     private let name = NSTextField()
-    private let responsibility = NSTextField()
-    private lazy var remove = GlyphButton("minus.circle", size: 13, weight: .regular, side: 28, label: "Remove member", target: self, action: #selector(removeSeat(_:)))
+    private lazy var remove = GlyphButton("minus.circle", size: 14, weight: .regular, side: 28, label: "Remove member", target: self, action: #selector(removeSeat(_:)))
     private let topRule = RuleView(), footRule = RuleView()
     let browser = ModelBrowser()
     private let page = RunSettingsPage()
-    private let status = Make.label("", Theme.font(10.5), Theme.secondaryInk, lines: 2)
+    // The footer.
+    private let status = Make.label("", Theme.font(11), Theme.secondaryInk, lines: 2)
+    private let dot = StatusDot()
+    private lazy var restore = TextButton("", target: self, action: #selector(restoreTeam(_:)))
+    private lazy var startTeam = TextButton("+ Team", symbol: "person.2.fill", inset: 6, target: self, action: #selector(addSeat(_:)))
     private let spinner = SpinnerView()
     private lazy var commitButton = PillButton("Use model", height: 22, target: self, action: #selector(commit(_:)))
     private var promptField: NSTextField?
     private var promptSave: NSButton?
+
+    private static let stripHeight: CGFloat = 47, nameHeight: CGFloat = 37, footerHeight: CGFloat = 46
 
     init(roster: ChatRosterState, presets: UserDefaults = .standard) {
         self.roster = roster
@@ -74,37 +91,41 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         stripScroll.hasVerticalScroller = false
         stripScroll.borderType = .noBorder
         stripScroll.horizontalScrollElasticity = .none
-        add.translatesAutoresizingMaskIntoConstraints = true
-        strip.addSubview(add)
-        strip.addSubview(restore)
+        stripScroll.wantsLayer = true
+        // Three or more seats fade out at the strip's end, so a hidden seat reads as more to scroll to.
+        stripFade.startPoint = CGPoint(x: 0, y: 0.5)
+        stripFade.endPoint = CGPoint(x: 1, y: 0.5)
+        stripFade.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
         add.toolTip = "Add a member"
-        restore.toolTip = "Bring back the Team saved with this chat"
         more.toolTip = "Run settings, presets, Team off"
-        for field in [name, responsibility] {
-            // The Mac's .roundedBorder fields: AppKit's standard bezel.
-            field.bezelStyle = .squareBezel
-            field.font = Theme.font(12)
-            field.delegate = self
-        }
-        name.placeholderString = "Name"
+        restore.toolTip = "Bring back the Team saved with this chat"
+        startTeam.toolTip = "Add a member to start a Team"
+        startTeam.strong = true
+        startTeam.setAccessibilityLabel("Add a member")
+        name.isBordered = false
+        name.drawsBackground = false
+        name.focusRingType = .none
+        name.font = Theme.font(12.5, .semibold)
+        name.textColor = Theme.ink
+        name.placeholderString = "Member name"
         name.setAccessibilityLabel("Member name")
         name.cell?.isScrollable = true
-        responsibility.placeholderString = "Responsibility (optional)"
-        responsibility.setAccessibilityLabel("Responsibility")
-        responsibility.cell?.wraps = true
-        responsibility.cell?.isScrollable = false
-        responsibility.usesSingleLineMode = false
+        name.cell?.wraps = false
+        name.delegate = self
+        nameWell.addSubview(name)
+        name.translatesAutoresizingMaskIntoConstraints = true
         remove.toolTip = "Remove from the Team"
         browser.editsSpeed = true
         browser.onChange = { [weak self] in self?.edit($0) }
         browser.onRefresh = { [weak self] in self?.onRefresh?() }
-        browser.onCommit = { [weak self] in self?.commit(nil) }
+        browser.onCommit = { [weak self] in self?.returnPressed() }
         browser.onEscape = { [weak self] in self?.onClose?() }
         page.onBack = { [weak self] in self?.showSettings(false) }
         page.onChange = { [weak self] run in self?.run = run; self?.refresh() }
         status.alignment = .left
         commitButton.keyEquivalent = "\r"
-        for view in [stripScroll, more, name, responsibility, remove, topRule, browser, page, footRule, status, spinner, commitButton] as [NSView] {
+        for view in [stripScroll, add, more, nameLabel, nameWell, remove, topRule, browser, page, footRule,
+                     status, dot, restore, startTeam, spinner, commitButton] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             root.addSubview(view)
         }
@@ -132,28 +153,52 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
 
     private var seat: ChatRosterSeat? { seats.first { $0.id == selected } }
     private var team: Bool { ChatRoster.isTeam(seats, roster: roster) }
+    /// A solo chat whose choices apply as they are made, with no button.
+    private var instantSolo: Bool { onApplySolo != nil && !team && commitTitle == nil }
+    /// The seat strip and Name row: a Team, a board Team's one seat (still a
+    /// member, with a name), or a sheet that drafts a Team.
+    private var showsTeamHeader: Bool { seats.count > 1 || roster.board || commitTitle != nil }
+    private var canAdd: Bool { seats.count < ChatRoster.maxSeats && choices.contains(where: \.supportsTools) }
     private var problem: String? { ChatRoster.problem(seats, run: run, team: team, choices: choices) }
     private var blocked: Bool { ChatRoster.isBlocked(seats, roster: roster) }
     private var request: ChatRosterCommit { ChatRoster.request(seats, selected: selected, run: run, roster: roster) }
     private var browsed: [CompanionPickerChoice] { team ? choices.filter(\.supportsTools) : choices }
+    private var accent: NSColor { choices.first { $0.id == seat?.choice }?.presentation(models: models).accent ?? Theme.approvalManual }
 
     private func refresh() {
         guard isViewLoaded else { return }
         rebuildStrip()
         if let seat {
             if name.currentEditor() == nil, name.stringValue != seat.name { name.stringValue = seat.name }
-            if responsibility.currentEditor() == nil, responsibility.stringValue != seat.responsibility { responsibility.stringValue = seat.responsibility }
             remove.setAccessibilityLabel("Remove " + seat.name)
         }
+        remove.isEnabled = seats.count > 1
+        remove.alphaValue = seats.count > 1 ? 1 : 0.3
+        browser.note = team ? "Tool-ready" : ""
         browser.update(choices: browsed, models: models, selection: PickerSelection(choice: seat?.choice ?? "", effort: seat?.effort ?? "", speed: seat?.speed ?? ""),
                        refreshable: !disabled)
         page.show(run)
         let state = ChatRoster.status(problem: problem, blocked: blocked, refusal: committed == request ? notice : "", roster: roster)
-        status.stringValue = state.text
+        statusText = state.text
+        statusWarning = state.warning
+        // Quiet words while nothing is wrong: what the Team is, or that a solo choice applies at once.
+        let summary = !state.warning && !roster.working && team && !seats.isEmpty && !instantSolo
+        if instantSolo {
+            status.stringValue = state.warning || roster.working ? state.text : "Instant apply · " + state.text
+        } else {
+            status.stringValue = summary ? ChatRoster.teamSummary(seats: seats.count, run: run) : state.text
+        }
         status.textColor = state.warning ? Theme.failure : Theme.secondaryInk
         status.toolTip = state.text
+        dot.isHidden = !summary
+        dot.color = accent
+        restore.isHidden = !(instantSolo && roster.stored.count > 1)
+        restore.title = "Restore · \(roster.stored.count)"
+        restore.setAccessibilityLabel("Restore Team · \(roster.stored.count)")
+        startTeam.isHidden = !(instantSolo && canAdd)
+        commitButton.isHidden = instantSolo
         commitButton.title = commitTitle ?? ChatRoster.commitTitle(seats, roster: roster)
-        commitButton.tint = choices.first { $0.id == seat?.choice }?.presentation(models: models).accent ?? Theme.approvalManual
+        commitButton.tint = accent
         commitButton.isEnabled = !disabled && problem == nil && !blocked && !pending
         spinner.isSpinning = pending
         spinner.isHidden = !pending
@@ -163,27 +208,36 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
 
     /// The selected seat takes what the browser chose: the model first, so a
     /// seat still named after its model is renamed, then the effort and speed.
+    /// A solo chat that applies at once sends the choice straight away.
     private func edit(_ next: PickerSelection) {
         guard let seat else { return }
         if next.choice != seat.choice { ChatRoster.edit(&seats, seat: selected, \.choice, to: next.choice, choices: choices) }
         if next.effort != seat.effort { ChatRoster.edit(&seats, seat: selected, \.effort, to: next.effort, choices: choices) }
         if next.speed != seat.speed { ChatRoster.edit(&seats, seat: selected, \.speed, to: next.speed, choices: choices) }
         refresh()
+        guard instantSolo, !disabled, problem == nil, !blocked, let now = self.seat,
+              (now.choice, now.effort, now.speed) != (seat.choice, seat.effort, seat.speed) else { return }
+        onApplySolo?(now.choice, now.effort, now.speed)
     }
 
     func controlTextDidChange(_ notification: Notification) {
         guard let field = notification.object as? NSTextField else { return }
         if field === promptField { promptSave?.isEnabled = !field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty; return }
-        let key: WritableKeyPath<ChatRosterSeat, String> = field === name ? \.name : \.responsibility
-        ChatRoster.edit(&seats, seat: selected, key, to: field.stringValue, choices: choices)
+        guard field === name else { return }
+        ChatRoster.edit(&seats, seat: selected, \.name, to: field.stringValue, choices: choices)
         refresh()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard control === name || control === responsibility else { return false }
+        guard control === name else { return false }
         if selector == #selector(NSResponder.cancelOperation(_:)) { onClose?(); return true }
-        if selector == #selector(NSResponder.insertNewline(_:)) { commit(nil); return true }
+        if selector == #selector(NSResponder.insertNewline(_:)) { returnPressed(); return true }
         return false
+    }
+
+    /// Return commits the roster; a solo choice is already applied, so it closes.
+    private func returnPressed() {
+        if instantSolo { onClose?() } else { commit(nil) }
     }
 
     @objc private func chooseSeat(_ sender: SeatChip) {
@@ -198,6 +252,7 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         seats.append(added)
         selected = added.id
         refresh()
+        root.layoutSubtreeIfNeeded()
         if let chip = chips.last { strip.scrollToVisible(chip.frame.insetBy(dx: -30, dy: 0)) }
     }
 
@@ -216,7 +271,7 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
     }
 
     @objc private func commit(_ sender: Any?) {
-        guard commitButton.isEnabled else { return }
+        guard !commitButton.isHidden, commitButton.isEnabled else { return }
         send(request)
     }
 
@@ -252,72 +307,93 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
             }
         }
         for chip in chips { chip.current = chip.seat == selected }
-        add.isHidden = !(seats.count < ChatRoster.maxSeats && choices.contains(where: \.supportsTools))
-        restore.isHidden = !(seats.count == 1 && roster.stored.count > 1)
-        restore.title = "Restore Team · \(roster.stored.count)"
     }
 
     // MARK: Layout
 
-    private var fieldsHeight: CGFloat {
-        guard seats.count > 1 else { return 0 }
-        let width = max(80, root.bounds.width - 16 - 28 - 150 - 28 - 16)
-        let one = ceil(name.intrinsicContentSize.height)
-        let wrapped = responsibility.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 1000)).height ?? one
-        return min(max(one, ceil(wrapped)), one + 2 * 15)
-    }
-
     private func place() {
         let width = root.bounds.width, height = root.bounds.height
-        let inner = width - 16
-        // The footer: what the roster means on the left, the one button on the right.
-        let button = commitButton.intrinsicContentSize
-        let footer: CGFloat = 46
-        commitButton.frame = NSRect(x: width - 8 - 14 - button.width, y: height - 8 - footer / 2 - button.height / 2, width: button.width, height: button.height)
-        spinner.frame = NSRect(x: commitButton.frame.minX - 8 - 12, y: commitButton.frame.midY - 6, width: 12, height: 12)
-        let statusWidth = (pending ? spinner.frame.minX : commitButton.frame.minX) - 8 - 22
+        let onPage = settings
+        let header = showsTeamHeader && !onPage
+
+        // The footer: what the roster means on the left; the one button, or
+        // for a solo chat `Restore · N` and `+ Team`, on the right.
+        let footer = Self.footerHeight
+        let mid = height - footer / 2
+        footRule.frame = NSRect(x: 0, y: height - footer - 1, width: width, height: 1)
+        var right = width - 14
+        if !commitButton.isHidden {
+            let button = commitButton.intrinsicContentSize
+            commitButton.frame = NSRect(x: right - button.width, y: mid - button.height / 2, width: button.width, height: button.height)
+            right = commitButton.frame.minX - 8
+        }
+        if !spinner.isHidden {
+            spinner.frame = NSRect(x: right - 12, y: mid - 6, width: 12, height: 12)
+            right = spinner.frame.minX - 8
+        }
+        for button in [startTeam, restore] where !button.isHidden {
+            let size = button.intrinsicContentSize
+            button.frame = NSRect(x: right - size.width, y: mid - size.height / 2, width: size.width, height: size.height)
+            right = button.frame.minX - 4
+        }
+        var left: CGFloat = 14
+        if !dot.isHidden {
+            dot.frame = NSRect(x: left, y: mid - 3, width: 6, height: 6)
+            left += 6 + 7
+        }
+        let statusWidth = max(40, right - 8 - left)
         let statusHeight = min(30, ceil(status.sizeThatFits(NSSize(width: statusWidth, height: 40)).height))
-        status.frame = NSRect(x: 22, y: height - 8 - footer / 2 - statusHeight / 2, width: statusWidth, height: statusHeight)
-        footRule.frame = NSRect(x: 8, y: height - 8 - footer - 1, width: inner, height: 1)
+        status.frame = NSRect(x: left, y: mid - statusHeight / 2, width: statusWidth, height: statusHeight)
         let bottom = footRule.frame.minY
 
-        let onPage = settings
         page.isHidden = !onPage
-        for view in [stripScroll, name, responsibility, remove, topRule, browser] as [NSView] { view.isHidden = onPage }
-        // `⋯` is the Team's: run settings, presets and Team off.
-        more.isHidden = onPage || seats.count <= 1
+        browser.isHidden = onPage
+        for view in [stripScroll, add, more, nameLabel, nameWell, remove, topRule] as [NSView] { view.isHidden = !header }
+        add.isHidden = !header || !canAdd
         if onPage {
-            page.frame = NSRect(x: 8, y: 8, width: inner, height: bottom - 8)
+            page.frame = NSRect(x: 0, y: 0, width: width, height: bottom)
             return
         }
-        // The strip: the chips scroll sideways; `⋯` stays at its end.
-        var y: CGFloat = 8
-        more.frame = NSRect(x: width - 8 - 6 - 30, y: y + 6, width: 30, height: 30)
-        let stripRight = more.isHidden ? width - 8 - 6 : more.frame.minX - 2
-        stripScroll.frame = NSRect(x: 8, y: y + 6, width: stripRight - 8, height: 30)
-        var x: CGFloat = 6
-        for chip in chips {
-            let chipWidth = chip.intrinsicContentSize.width
-            chip.frame = NSRect(x: x, y: 0, width: chipWidth, height: 30)
-            x += chipWidth + 4
+        var y: CGFloat = 0
+        if header {
+            // The strip: chips scroll sideways; `+` and `⋯` stay at its end.
+            let row: CGFloat = 10
+            more.frame = NSRect(x: width - 10 - 28, y: row + 1, width: 28, height: 28)
+            var stripRight = more.frame.minX - 4
+            if !add.isHidden {
+                add.frame = NSRect(x: stripRight - 28, y: row + 1, width: 28, height: 28)
+                stripRight = add.frame.minX - 4
+            }
+            stripScroll.frame = NSRect(x: 10, y: row, width: max(0, stripRight - 10), height: 30)
+            var x: CGFloat = 2
+            for chip in chips {
+                let chipWidth = chip.intrinsicContentSize.width
+                chip.frame = NSRect(x: x, y: 0, width: chipWidth, height: 30)
+                x += chipWidth + 6
+            }
+            let fades = seats.count >= 3
+            strip.frame = NSRect(x: 0, y: 0, width: max(stripScroll.frame.width, x - 6 + (fades ? 14 : 2)), height: 30)
+            let visible = stripScroll.frame.width
+            if fades, visible > 18 {
+                stripFade.frame = CGRect(x: 0, y: 0, width: visible, height: 30)
+                stripFade.locations = [0, NSNumber(value: Double((visible - 18) / visible)), 1]
+                stripScroll.layer?.mask = stripFade
+            } else {
+                stripScroll.layer?.mask = nil
+            }
+            y = Self.stripHeight
+            // The selected seat's name, and the control that takes it off.
+            let labelWidth = Make.fitWidth(nameLabel)
+            nameLabel.frame = NSRect(x: 12, y: y + (28 - 15) / 2, width: labelWidth, height: 15)
+            remove.frame = NSRect(x: width - 12 - 28, y: y, width: 28, height: 28)
+            nameWell.frame = NSRect(x: nameLabel.frame.maxX + 8, y: y, width: max(60, remove.frame.minX - 8 - nameLabel.frame.maxX - 8), height: 28)
+            let fieldHeight = ceil(name.intrinsicContentSize.height)
+            name.frame = NSRect(x: 8, y: (28 - fieldHeight) / 2, width: nameWell.bounds.width - 16, height: fieldHeight)
+            y += Self.nameHeight
+            topRule.frame = NSRect(x: 0, y: y, width: width, height: 1)
+            y += 1
         }
-        if !add.isHidden { add.frame = NSRect(x: x, y: 0, width: 30, height: 30); x += 30 + 4 }
-        if !restore.isHidden { restore.frame = NSRect(x: x, y: 0, width: restore.intrinsicContentSize.width, height: 30); x += restore.frame.width + 4 }
-        strip.frame = NSRect(x: 0, y: 0, width: max(stripScroll.frame.width, x + 2), height: 30)
-        y += 42
-        let fields = fieldsHeight
-        name.isHidden = fields == 0
-        responsibility.isHidden = fields == 0
-        remove.isHidden = fields == 0
-        if fields > 0 {
-            let one = ceil(name.intrinsicContentSize.height)
-            name.frame = NSRect(x: 8 + 14, y: y, width: 150, height: one)
-            remove.frame = NSRect(x: width - 8 - 14 - 28, y: y + (one - 28) / 2, width: 28, height: 28)
-            responsibility.frame = NSRect(x: name.frame.maxX + 8, y: y, width: remove.frame.minX - 8 - name.frame.maxX - 8, height: fields)
-            y += fields + 10
-        }
-        topRule.frame = NSRect(x: 8, y: y, width: inner, height: 1)
-        browser.frame = NSRect(x: 8, y: y + 1, width: inner, height: max(0, bottom - y - 1))
+        browser.frame = NSRect(x: 0, y: y, width: width, height: max(0, bottom - y))
     }
 
     // MARK: Options, run settings and presets
@@ -424,7 +500,7 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
 
     /// What the picker shows now, for the tests and the snapshots.
     var shown: (seats: [ChatRosterSeat], selected: String, status: String, warning: Bool, commit: String, enabled: Bool, settings: Bool) {
-        (seats, selected, status.stringValue, status.textColor == Theme.failure, commitButton.title, commitButton.isEnabled, settings)
+        (seats, selected, statusText, statusWarning, commitButton.title, commitButton.isEnabled, settings)
     }
 }
 
@@ -443,9 +519,8 @@ private final class PickerRoot: FillView {
     }
 }
 
-/// One seat in the strip: its model's mark and the member's name (for a solo
-/// chat, the model's), washed in its accent while selected, as the provider
-/// rail marks its choice.
+/// One seat in the strip: its model's mark and the member's name, washed and
+/// outlined in its accent while selected, a quiet fill otherwise.
 private final class SeatChip: NSButton {
     let seat: String
     let identity: String
@@ -476,26 +551,26 @@ private final class SeatChip: NSButton {
     private var label: NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
-        return NSAttributedString(string: text, attributes: [.font: Theme.font(12, current ? .semibold : .regular),
+        return NSAttributedString(string: text, attributes: [.font: Theme.font(12, current ? .semibold : .medium),
                                                               .foregroundColor: current ? Theme.ink : Theme.secondaryInk, .paragraphStyle: style])
     }
     override var intrinsicContentSize: NSSize {
         let width = NSAttributedString(string: text, attributes: [.font: Theme.font(12, .semibold)]).size().width
-        return NSSize(width: 9 + 14 + 6 + min(160, ceil(width)) + 9, height: 30)
+        return NSSize(width: 10 + 14 + 6 + min(160, ceil(width)) + 10, height: 30)
     }
 
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: 7, yRadius: 7)
-        if current {
-            (presentation?.accent ?? Theme.secondaryInk).withAlphaComponent(0.16).setFill()
-            shape.fill()
-        } else {
-            Theme.ink.withAlphaComponent(0.13).setStroke()
-            shape.lineWidth = 0.5
-            shape.stroke()
-        }
-        let mark = NSRect(x: 9, y: bounds.midY - 7, width: 14, height: 14)
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let accent = presentation?.accent ?? Theme.secondaryInk
+        let inset: CGFloat = current ? 0.5 : 0.25
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset), xRadius: 8, yRadius: 8)
+        (current ? accent.withAlphaComponent(dark ? 0.22 : 0.14) : Theme.ink.withAlphaComponent(dark ? 0.06 : 0.05)).setFill()
+        shape.fill()
+        (current ? accent.withAlphaComponent(dark ? 0.58 : 0.45) : Theme.ink.withAlphaComponent(dark ? 0.08 : 0.07)).setStroke()
+        shape.lineWidth = current ? 1 : 0.5
+        shape.stroke()
+        let mark = NSRect(x: 10, y: bounds.midY - 7, width: 14, height: 14)
         if let presentation { ProviderMark.draw(presentation, in: mark) } else {
             let unknown = Symbols.tinted("questionmark.circle", size: 12, color: Theme.secondaryInk)
             unknown.draw(in: NSRect(x: mark.midX - unknown.size.width / 2, y: mark.midY - unknown.size.height / 2, width: unknown.size.width, height: unknown.size.height),
@@ -503,8 +578,32 @@ private final class SeatChip: NSButton {
         }
         let string = label
         let height = ceil(string.size().height)
-        string.draw(with: NSRect(x: 9 + 14 + 6, y: bounds.midY - height / 2, width: bounds.width - 9 - 14 - 6 - 9, height: height),
+        string.draw(with: NSRect(x: 10 + 14 + 6, y: bounds.midY - height / 2, width: bounds.width - 10 - 14 - 6 - 10, height: height),
                     options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+/// The Name field's well: a quiet rounded fill with a hairline, as the
+/// SwiftUI picker's plain field draws it.
+private final class FieldWell: NSView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: 7, yRadius: 7)
+        Theme.ink.withAlphaComponent(dark ? 0.07 : 0.06).setFill()
+        shape.fill()
+        Theme.ink.withAlphaComponent(dark ? 0.10 : 0.08).setStroke()
+        shape.lineWidth = 0.5
+        shape.stroke()
+    }
+}
+
+/// The Team summary's dot, in the selected seat's accent.
+private final class StatusDot: NSView {
+    var color: NSColor = Theme.secondaryInk { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        color.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
     }
 }
 
@@ -516,6 +615,9 @@ final class TextButton: NSButton {
     private let inset: CGFloat
     private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
     private var tracking: NSTrackingArea?
+    /// Words that start something (the picker's `+ Team`) read in near-full ink.
+    var strong = false { didSet { needsDisplay = true } }
+    private var ink: NSColor { strong ? Theme.ink.withAlphaComponent(isEnabled ? 0.88 : 0.3) : Theme.secondaryInk.withAlphaComponent(isEnabled ? 0.6 : 0.25) }
 
     init(_ title: String, symbol: String? = nil, inset: CGFloat = 9, target: AnyObject?, action: Selector) {
         self.symbol = symbol
@@ -534,7 +636,7 @@ final class TextButton: NSButton {
     override var isEnabled: Bool { didSet { needsDisplay = true } }
     private var text: NSAttributedString {
         NSAttributedString(string: title, attributes: [.font: font ?? Theme.font(12, .medium),
-                                                       .foregroundColor: Theme.secondaryInk.withAlphaComponent(isEnabled ? 0.6 : 0.25)])
+                                                       .foregroundColor: ink])
     }
     override var intrinsicContentSize: NSSize {
         NSSize(width: ceil(text.size().width) + inset * 2 + symbolStep, height: font.map { $0.pointSize < 12 ? 22 : 26 } ?? 26)
@@ -562,7 +664,7 @@ final class TextButton: NSButton {
         }
         var x = inset
         if let symbol {
-            let image = Symbols.tinted(symbol, size: 11, weight: .semibold, color: Theme.secondaryInk)
+            let image = Symbols.tinted(symbol, size: 11, weight: .semibold, color: strong ? Theme.ink.withAlphaComponent(0.88) : Theme.secondaryInk)
             image.draw(in: NSRect(x: x, y: bounds.midY - image.size.height / 2, width: image.size.width, height: image.size.height),
                        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             x += symbolStep

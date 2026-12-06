@@ -5,6 +5,14 @@ private var favouriteInk: NSColor {
     Theme.isDark ? .systemYellow : NSColor(srgbRed: 0.61, green: 0.42, blue: 0.03, alpha: 1)
 }
 
+private var speedInk: NSColor {
+    Theme.isDark ? .systemOrange : NSColor(srgbRed: 0.72, green: 0.36, blue: 0.0, alpha: 1)
+}
+
+private var specialInk: NSColor {
+    Theme.isDark ? NSColor(srgbRed: 0.72, green: 0.6, blue: 1, alpha: 1) : .systemPurple
+}
+
 /// The model, effort and speed a browser has chosen.
 struct PickerSelection: Equatable {
     var choice = ""
@@ -12,12 +20,13 @@ struct PickerSelection: Equatable {
     var speed = ""
 }
 
-/// What every picker browses, as ChatSharedModelBrowser draws it on the Mac
-/// and iOS: search and refresh, the provider rail, the model list, then
-/// Reasoning (and Speed, where speed is edited) beside it, or as a bottom
-/// rail below 460 points. It edits the selection it is handed, so the roster
-/// picker can hand it one seat after another. The rules for listing rows are
-/// ChatPickerList's, shared with the other two.
+/// What every picker browses, as the Synara-adapted v2 picker draws it on
+/// the Mac and iOS: a scrolling provider strip (Favourites first, Refresh at
+/// its end), search, then one row per model with its accounts as inline
+/// toggles, and under the list a borderless bar: Fast, the effort, Default,
+/// and the effort slider. It edits the selection it is handed, so the roster
+/// picker can hand it one seat after another. The rules for listing and
+/// grouping rows are ChatPickerList's, shared with the other shells.
 ///
 /// The arrows move through the list while the search field has the keyboard,
 /// typing searches, Return commits and Escape closes, through the owner.
@@ -27,7 +36,9 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     var onCommit: (() -> Void)?
     var onEscape: (() -> Void)?
     /// The roster picker edits a seat's speed too; a new chat takes the default.
-    var editsSpeed = false
+    var editsSpeed = false { didSet { if editsSpeed != oldValue { rebuild() } } }
+    /// A word at the right of the list's heading, such as "Tool-ready" for a Team seat.
+    var note = "" { didSet { if note != oldValue { rebuild() } } }
 
     private(set) var selection = PickerSelection()
     private var choices: [CompanionPickerChoice] = []
@@ -35,52 +46,76 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private var provider = ""
     private var showsFavourites = false
     private let defaults: UserDefaults
+
+    // The provider strip.
+    private let stripScroll = PaneScrollView(), strip = FillView()
+    private lazy var favouritesButton = StripButton(group: nil, label: "Favourites", presentation: nil,
+                                                    target: self, action: #selector(chooseProvider(_:)))
+    private let stripDivider = RuleView()
+    private var stripButtons: [StripButton] = []
+    private var shownStrip: [String] = []
+    private lazy var refresh = GlyphButton("arrow.clockwise", size: 12, label: "Refresh enabled models", target: self, action: #selector(refreshModels(_:)))
+    private let stripRule = RuleView()
+
+    // Search.
     private let field = NSTextField()
     private let magnifier = NSImageView()
-    private lazy var refresh = GlyphButton("arrow.clockwise", size: 12, label: "Refresh enabled models", target: self, action: #selector(refreshModels(_:)))
     private let searchRule = RuleView()
-    private let railScroll = PaneScrollView(), rail = FillView()
-    private let listScroll = PaneScrollView(), list = FillView()
-    private let header = Make.label("", Theme.font(11, .semibold), Theme.secondaryInk)
-    private let empty = Make.label("", Theme.font(12), Theme.secondaryInk, lines: 0)
-    private let options = FillView()
-    private let railRule = RuleView(), optionsRule = RuleView()
-    private var rows: [ModelRow] = []
-    private var stars: [GlyphButton] = []
-    private lazy var favouritesButton = RailButton(group: nil, label: "Favourites", presentation: nil,
-                                                    target: self, action: #selector(chooseProvider(_:)))
-    private var railButtons: [RailButton] = []
-    private var shownRows: [String] = []
-    private var shownRail: [String] = []
-    /// What the options column was built from, so a click that changes nothing leaves it alone.
-    private var shownOptions: (choice: String?, effort: String, speed: String, compact: Bool, width: CGFloat)?
 
-    static let compactWidth: CGFloat = 460
+    // The list.
+    private let heading = NSTextField(labelWithString: "")
+    private let headingNote = Make.label("", Theme.font(10.5, .medium), Theme.secondaryInk)
+    private let listScroll = PaneScrollView(), list = FillView()
+    private let empty = Make.label("", Theme.font(12), Theme.secondaryInk, lines: 0)
+    private var rows: [GroupRow] = []
+    private var shownRows: [[String]] = []
+
+    // The effort bar.
+    private let barRule = RuleView()
+    private lazy var fast = BarButton("Fast", symbol: "bolt.fill", target: self, action: #selector(cycleSpeed(_:)))
+    private let effortTitle = NSTextField(labelWithString: "")
+    private lazy var reset = BarButton("Default", symbol: "arrow.counterclockwise", target: self, action: #selector(resetEffort(_:)))
+    private lazy var slider = EffortSlider(target: self, action: #selector(slideEffort(_:)))
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         super.init(Theme.pane)
-        magnifier.image = Symbols.image("magnifyingglass", size: 12)
+        magnifier.image = Symbols.image("magnifyingglass", size: 13)
         magnifier.contentTintColor = Theme.secondaryInk
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = Theme.font(12)
+        field.font = Theme.font(13)
         field.textColor = Theme.ink
-        field.placeholderString = "Find an enabled model"
+        field.placeholderString = "Search models…"
         field.delegate = self
         field.cell?.isScrollable = true
         field.cell?.wraps = false
-        field.setAccessibilityLabel("Find an enabled model")
-        for scroll in [railScroll, listScroll] {
-            scroll.hasVerticalScroller = scroll === listScroll
-            scroll.autohidesScrollers = true
-            scroll.borderType = .noBorder
-        }
-        railScroll.documentView = rail
-        rail.addSubview(favouritesButton)
+        field.setAccessibilityLabel("Search enabled models")
+        stripScroll.hasVerticalScroller = false
+        stripScroll.hasHorizontalScroller = false
+        stripScroll.horizontalScrollElasticity = .allowed
+        stripScroll.verticalScrollElasticity = .none
+        stripScroll.borderType = .noBorder
+        stripScroll.documentView = strip
+        strip.addSubview(favouritesButton)
+        strip.addSubview(stripDivider)
+        listScroll.hasVerticalScroller = true
+        listScroll.autohidesScrollers = true
+        listScroll.borderType = .noBorder
         listScroll.documentView = list
-        for view in [magnifier, field, refresh, searchRule, railScroll, railRule, header, listScroll, optionsRule, options] as [NSView] {
+        heading.isEditable = false
+        heading.isSelectable = false
+        heading.drawsBackground = false
+        heading.isBordered = false
+        heading.lineBreakMode = .byTruncatingTail
+        effortTitle.alignment = .center
+        effortTitle.lineBreakMode = .byTruncatingTail
+        fast.setAccessibilityLabel("Speed")
+        reset.setAccessibilityLabel("Default effort")
+        reset.toolTip = "Use the model's default reasoning effort"
+        for view in [stripScroll, refresh, stripRule, magnifier, field, searchRule, heading, headingNote, listScroll,
+                     barRule, fast, effortTitle, reset, slider] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
         }
@@ -91,7 +126,6 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { nil }
 
     var searchField: NSTextField { field }
-    private var compact: Bool { bounds.width < Self.compactWidth }
     private var search: String { field.stringValue }
     private var choice: CompanionPickerChoice? { choices.first { $0.id == selection.choice } }
     private var speeds: [ChatPickerSpeed] { editsSpeed ? choice?.speedOptions ?? [] : [] }
@@ -99,8 +133,12 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private var visible: [CompanionPickerChoice] {
         ChatPickerList.visible(choices, connection: provider, search: search, favourites: showsFavourites ? favourites : nil)
     }
+    /// What the list shows: one entry per model, its accounts inside it.
+    private var groups: [ChatPickerModelGroup<CompanionPickerChoice>] { ChatPickerList.grouped(visible) }
+    /// Marks tell models apart where the list mixes providers.
+    private var mixed: Bool { showsFavourites || !search.isEmpty }
 
-    /// The rows to browse and the selection to show. The rail opens on the
+    /// The rows to browse and the selection to show. The strip opens on the
     /// selection's provider and follows it when another seat is handed over.
     func update(choices: [CompanionPickerChoice], models: [RemoteValue], selection: PickerSelection, refreshable: Bool) {
         let followed = selection.choice != self.selection.choice || self.choices.isEmpty
@@ -111,210 +149,179 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
         if followed, let choice { provider = choice.connectionID }
         if !ChatPickerList.connections(choices).contains(provider) { provider = choice?.connectionID ?? ChatPickerList.connections(choices).first ?? "" }
         rebuild()
+        if followed { revealSelected() }
     }
 
     // MARK: Layout
 
+    static let stripHeight: CGFloat = 46
+    static let searchHeight: CGFloat = 40
+
+    /// The effort bar's height: its words, and the slider under them where the model has efforts.
+    private var barHeight: CGFloat { (choice?.efforts.isEmpty ?? true) ? 44 : 44 + EffortSlider.height + 10 }
+
     override func layout() {
         super.layout()
         let width = bounds.width, height = bounds.height
-        let searchHeight: CGFloat = 40
-        magnifier.frame = NSRect(x: 14, y: (searchHeight - 16) / 2, width: 16, height: 16)
-        refresh.frame = NSRect(x: width - 14 - 22, y: (searchHeight - 24) / 2, width: 24, height: 24)
+        // The strip, Refresh pinned at its end.
+        refresh.frame = NSRect(x: width - 12 - 28, y: (Self.stripHeight - 28) / 2, width: 28, height: 28)
+        stripScroll.frame = NSRect(x: 0, y: 0, width: max(0, refresh.frame.minX - 4), height: Self.stripHeight)
+        layoutStrip()
+        stripRule.frame = NSRect(x: 0, y: Self.stripHeight, width: width, height: 1)
+        // Search.
+        let top = Self.stripHeight + 1
+        magnifier.frame = NSRect(x: 16, y: top + (Self.searchHeight - 16) / 2, width: 16, height: 16)
         let fieldHeight = ceil(field.intrinsicContentSize.height)
-        field.frame = NSRect(x: 14 + 16 + 5, y: (searchHeight - fieldHeight) / 2, width: max(40, refresh.frame.minX - 35 - 8), height: fieldHeight)
-        searchRule.frame = NSRect(x: 0, y: searchHeight, width: width, height: 1)
-        let top = searchHeight + 1
-        let railWidth: CGFloat = compact ? 56 : 64
-        let optionsWidth: CGFloat = compact ? 0 : speeds.isEmpty ? 120 : 138
-        let bottom = compact ? optionsHeight(width: width) : 0
-        let body = max(0, height - top - bottom)
-        railScroll.frame = NSRect(x: 0, y: top, width: railWidth, height: body)
-        railRule.frame = NSRect(x: railWidth, y: top, width: 1, height: body)
-        let listX = railWidth + 1, listWidth = max(80, width - listX - (compact ? 0 : optionsWidth + 1))
-        header.frame = NSRect(x: listX + 14, y: top + 12, width: listWidth - 28, height: 14)
-        listScroll.frame = NSRect(x: listX, y: top + 30, width: listWidth, height: max(0, body - 30))
-        if compact {
-            optionsRule.frame = NSRect(x: 0, y: top + body, width: width, height: 1)
-            options.frame = NSRect(x: 0, y: top + body + 1, width: width, height: max(0, bottom - 1))
-        } else {
-            optionsRule.frame = NSRect(x: listX + listWidth, y: top, width: 1, height: body)
-            options.frame = NSRect(x: listX + listWidth + 1, y: top, width: optionsWidth, height: body)
-        }
-        layoutRail()
+        field.frame = NSRect(x: 16 + 16 + 8, y: top + (Self.searchHeight - fieldHeight) / 2, width: max(40, width - 40 - 16), height: fieldHeight)
+        searchRule.frame = NSRect(x: 0, y: top + Self.searchHeight, width: width, height: 1)
+        // The heading and the list.
+        let listTop = top + Self.searchHeight + 1
+        let noteWidth = headingNote.stringValue.isEmpty ? 0 : Make.fitWidth(headingNote)
+        headingNote.frame = NSRect(x: width - 16 - noteWidth, y: listTop + 10, width: noteWidth, height: 15)
+        heading.frame = NSRect(x: 16, y: listTop + 9, width: max(0, width - 32 - noteWidth - 8), height: 17)
+        let bar = barHeight
+        let listY = listTop + 32
+        listScroll.frame = NSRect(x: 0, y: listY, width: width, height: max(0, height - listY - bar - 1))
         layoutRows()
-        buildOptions()
+        // The effort bar.
+        let barY = height - bar
+        barRule.frame = NSRect(x: 0, y: barY - 1, width: width, height: 1)
+        let rowY = barY + 10
+        let fastWidth = fast.isHidden ? 0 : fast.intrinsicContentSize.width
+        fast.frame = NSRect(x: 8, y: rowY, width: fastWidth, height: 26)
+        let resetWidth = reset.intrinsicContentSize.width
+        reset.frame = NSRect(x: width - 8 - resetWidth, y: rowY, width: resetWidth, height: 26)
+        let side = max(fastWidth, resetWidth) + 12
+        let titleHeight = ceil(effortTitle.intrinsicContentSize.height)
+        effortTitle.frame = NSRect(x: 8 + side, y: rowY + (26 - titleHeight) / 2, width: max(0, width - 16 - side * 2), height: titleHeight)
+        slider.frame = NSRect(x: 16, y: rowY + 34, width: max(0, width - 32), height: EffortSlider.height)
     }
 
-    private func rebuild() {
-        let visibleRows = visible
-        let ids = visibleRows.map(\.id)
-        if ids != shownRows || rows.count != ids.count {
-            rows.forEach { $0.removeFromSuperview() }
-            stars.forEach { $0.removeFromSuperview() }
-            stars.removeAll()
-            rows = visibleRows.map { row in
-                let view = ModelRow(row, presentation: row.presentation(models: models), target: self, action: #selector(chooseRow(_:)))
-                list.addSubview(view)
-                let star = GlyphButton("star", size: 11, side: 30, label: "", target: self, action: #selector(toggleFavourite(_:)))
-                star.identifier = NSUserInterfaceItemIdentifier(row.id)
-                list.addSubview(star)
-                stars.append(star)
-                return view
-            }
-            shownRows = ids
+    private func layoutStrip() {
+        var x: CGFloat = 10
+        let side: CGFloat = 36, y = (Self.stripHeight - side) / 2
+        favouritesButton.frame = NSRect(x: x, y: y, width: side, height: side)
+        x += side + 6
+        stripDivider.frame = NSRect(x: x, y: 14, width: 1, height: Self.stripHeight - 28)
+        x += 1 + 6
+        for button in stripButtons {
+            button.frame = NSRect(x: x, y: y, width: side, height: side)
+            x += side + 4
         }
-        for row in rows { row.show(selected: row.choice.id == selection.choice, speeds: editsSpeed) }
-        let bank = favourites
-        for (row, star) in zip(rows, stars) {
-            let starred = bank.contains(row.choice.id)
-            let action = starred ? "Remove from Favourites" : "Add to Favourites"
-            star.symbol = starred ? "star.fill" : "star"
-            star.tint = favouriteInk
-            star.toolTip = action
-            star.setAccessibilityLabel(action + ": " + row.choice.label + ", " + row.choice.accountLabel)
-        }
-        let groups = ChatPickerList.connections(choices)
-        if groups != shownRail {
-            railButtons.forEach { $0.removeFromSuperview() }
-            railButtons = groups.compactMap { group in
-                guard let row = choices.first(where: { $0.connectionID == group }) else { return nil }
-                let button = RailButton(group: group, label: row.connectionLabel, presentation: row.connectionPresentation,
-                                        target: self, action: #selector(chooseProvider(_:)))
-                rail.addSubview(button)
-                return button
-            }
-            shownRail = groups
-        }
-        favouritesButton.selected = showsFavourites
-        for button in railButtons { button.selected = !showsFavourites && button.group == provider && search.isEmpty }
-        header.stringValue = showsFavourites ? "Favourites" : search.isEmpty ? choices.first(where: { $0.connectionID == provider })?.connectionLabel ?? "Models" : "Matches"
-        empty.stringValue = showsFavourites ? (search.isEmpty ? "Star a model to add it to Favourites." : "No matching favourites.")
-            : (search.isEmpty ? "Tick models in Provider Hub to list them here." : "No matching enabled models.")
-        empty.isHidden = !rows.isEmpty
-        needsLayout = true
-    }
-
-    private func layoutRail() {
-        let width = railScroll.frame.width
-        var y: CGFloat = 10
-        for button in [favouritesButton] + railButtons {
-            button.frame = NSRect(x: (width - 40) / 2, y: y, width: 40, height: 36)
-            y += 36 + 6
-        }
-        rail.frame = NSRect(x: 0, y: 0, width: width, height: max(railScroll.frame.height, y + 4))
+        strip.frame = NSRect(x: 0, y: 0, width: max(stripScroll.frame.width, x + 6), height: Self.stripHeight)
     }
 
     private func layoutRows() {
         let width = listScroll.frame.width
-        var y: CGFloat = 6
-        for (row, star) in zip(rows, stars) {
-            row.frame = NSRect(x: 8, y: y, width: width - 16, height: ModelRow.height)
-            star.frame = NSRect(x: row.frame.maxX - 32, y: y + (ModelRow.height - 30) / 2, width: 30, height: 30)
-            y += ModelRow.height + 2
-        }
-        if rows.isEmpty {
-            let size = empty.sizeThatFits(NSSize(width: width - 24, height: 200))
-            empty.frame = NSRect(x: 12, y: 12, width: width - 24, height: ceil(size.height))
-            y = 12 + ceil(size.height)
-        }
-        list.frame = NSRect(x: 0, y: 0, width: width, height: max(listScroll.frame.height, y + 6))
-    }
-
-    // MARK: Reasoning and Speed
-
-    private var effortValues: [String] { (choice?.efforts.reversed() ?? []) + [""] }
-    private var speedValues: [String] { [""] + speeds.map(\.id) }
-
-    /// The bottom rail's height in the compact layout: Reasoning's row, and Speed's under it.
-    private func optionsHeight(width: CGFloat) -> CGFloat {
-        let reasoning: CGFloat = 8 + 14 + 6 + 24
-        let speed: CGFloat = speeds.isEmpty ? 0 : 6 + 14 + 6 + 30
-        return reasoning + speed + 8 + 1
-    }
-
-    private func buildOptions() {
-        let key = (choice: choice?.id, effort: selection.effort, speed: selection.speed, compact: compact, width: options.frame.width)
-        if let shown = shownOptions, shown.choice == key.choice, shown.effort == key.effort, shown.speed == key.speed,
-           shown.compact == key.compact, shown.width == key.width { return }
-        shownOptions = key
-        options.subviews.forEach { $0.removeFromSuperview() }
-        let accent = choice?.presentation(models: models).accent ?? Theme.secondaryInk
-        func title(_ text: String) -> NSTextField {
-            let label = Make.label(text, Theme.font(11, .semibold), Theme.secondaryInk)
-            label.translatesAutoresizingMaskIntoConstraints = true
-            options.addSubview(label)
-            return label
-        }
-        let efforts = (choice?.efforts.isEmpty ?? true) ? [] : effortValues
-        let effortRows = efforts.map { value in
-            OptionRow(value: value, title: ChatSharedEffort.title(value), detail: "", glyph: .dot, accent: accent,
-                      selected: selection.effort == value, label: "Reasoning: " + ChatSharedEffort.title(value), target: self, action: #selector(chooseEffort(_:)))
-        }
-        let speedRows = speeds.isEmpty ? [] : speedValues.map { value -> OptionRow in
-            let option = speeds.first { $0.id == value }
-            let name = option?.label ?? "Standard"
-            return OptionRow(value: value, title: name, detail: compact ? "" : option?.detail ?? "", glyph: .speed(value), accent: accent,
-                             selected: selection.speed == value, label: "Speed: " + name + (option.map { ", " + $0.detail } ?? ""),
-                             target: self, action: #selector(chooseSpeed(_:)))
-        }
-        if compact {
-            var y: CGFloat = 8
-            title("Reasoning").frame = NSRect(x: 14, y: y, width: 200, height: 14)
-            y += 20
-            if effortRows.isEmpty {
-                let none = Make.label("Provider default", Theme.font(11), Theme.secondaryInk)
-                none.translatesAutoresizingMaskIntoConstraints = true
-                none.frame = NSRect(x: 14, y: y + 5, width: 200, height: 14)
-                options.addSubview(none)
-            }
-            var x: CGFloat = 14
-            for row in effortRows {
-                row.frame = NSRect(x: x, y: y, width: row.intrinsicContentSize.width, height: 24)
-                options.addSubview(row)
-                x += row.frame.width + 16
-            }
-            guard !speedRows.isEmpty else { return }
-            y += 30
-            title("Speed").frame = NSRect(x: 14, y: y, width: 200, height: 14)
-            y += 20
-            x = 14
-            for row in speedRows {
-                row.frame = NSRect(x: x, y: y, width: row.intrinsicContentSize.width, height: 24)
-                options.addSubview(row)
-                x += row.frame.width + 16
-            }
-            return
-        }
-        let width = options.frame.width - 20
-        var y: CGFloat = 10
-        title("Reasoning").frame = NSRect(x: 10, y: y, width: width, height: 14)
-        y += 22
-        if effortRows.isEmpty {
-            let none = Make.label("Provider default", Theme.font(11), Theme.secondaryInk)
-            none.translatesAutoresizingMaskIntoConstraints = true
-            none.frame = NSRect(x: 10, y: y, width: width, height: 14)
-            options.addSubview(none)
-            y += 22
-        }
-        for row in effortRows {
-            row.frame = NSRect(x: 10, y: y, width: width, height: 23)
-            options.addSubview(row)
-            y += 26
-        }
-        guard !speedRows.isEmpty else { return }
-        let rule = RuleView()
-        rule.frame = NSRect(x: 10, y: y + 2, width: width, height: 1)
-        options.addSubview(rule)
-        y += 11
-        title("Speed").frame = NSRect(x: 10, y: y, width: width, height: 14)
-        y += 20
-        for row in speedRows {
-            let height = row.intrinsicHeight(width: width)
-            row.frame = NSRect(x: 10, y: y, width: width, height: height)
-            options.addSubview(row)
+        var y: CGFloat = 2
+        for row in rows {
+            let height = row.height
+            row.frame = NSRect(x: 8, y: y, width: width - 16, height: height)
             y += height + 2
         }
+        if rows.isEmpty {
+            let size = empty.sizeThatFits(NSSize(width: width - 32, height: 200))
+            empty.frame = NSRect(x: 16, y: 8, width: width - 32, height: ceil(size.height))
+            y = 8 + ceil(size.height)
+        }
+        list.frame = NSRect(x: 0, y: 0, width: width, height: max(listScroll.frame.height, y + 8))
+    }
+
+    // MARK: Building
+
+    private func rebuild() {
+        let shown = groups
+        let ids = shown.map { $0.rows.map(\.id) }
+        if ids != shownRows || rows.count != ids.count {
+            rows.forEach { $0.removeFromSuperview() }
+            rows = shown.map { group in
+                let row = GroupRow(group, choices: choices, models: models, owner: self)
+                list.addSubview(row)
+                return row
+            }
+            shownRows = ids
+        }
+        let bank = favourites
+        for row in rows {
+            row.show(selected: selection.choice, marks: mixed, speeds: editsSpeed, starred: bank.contains(row.active(selection.choice).id))
+        }
+        buildStrip()
+        buildHeading()
+        empty.stringValue = showsFavourites ? (search.isEmpty ? "Star a model to add it to Favourites." : "No matching favourites.")
+            : (search.isEmpty ? "Tick models in Provider Hub to list them here." : "No matching enabled models.")
+        empty.isHidden = !rows.isEmpty
+        buildBar()
+        needsLayout = true
+    }
+
+    private func buildStrip() {
+        let connections = ChatPickerList.connections(choices)
+        if connections != shownStrip {
+            stripButtons.forEach { $0.removeFromSuperview() }
+            stripButtons = connections.compactMap { group in
+                guard let row = choices.first(where: { $0.connectionID == group }) else { return nil }
+                let button = StripButton(group: group, label: row.connectionLabel, presentation: row.connectionPresentation,
+                                         target: self, action: #selector(chooseProvider(_:)))
+                strip.addSubview(button)
+                return button
+            }
+            shownStrip = connections
+        }
+        favouritesButton.selected = showsFavourites && search.isEmpty
+        for button in stripButtons { button.selected = !showsFavourites && button.group == provider && search.isEmpty }
+    }
+
+    private func buildHeading() {
+        let text = NSMutableAttributedString()
+        if !search.isEmpty || showsFavourites {
+            let word = search.isEmpty ? "FAVOURITES" : "MATCHES"
+            text.append(NSAttributedString(string: word, attributes: [.font: Theme.font(10.5, .semibold), .kern: 1.2,
+                                                                      .foregroundColor: search.isEmpty ? favouriteInk : Theme.secondaryInk]))
+        } else if let first = choices.first(where: { $0.connectionID == provider }) {
+            text.append(NSAttributedString(string: first.connectionLabel, attributes: [.font: Theme.font(12, .semibold),
+                                                                                         .foregroundColor: first.connectionPresentation.accent]))
+            let source = ChatPickerList.sharedSourceLabel(choices.filter { $0.connectionID == provider })
+            if !source.isEmpty {
+                text.append(NSAttributedString(string: "  " + source, attributes: [.font: Theme.font(11), .foregroundColor: Theme.secondaryInk]))
+            }
+        } else {
+            text.append(NSAttributedString(string: "Models", attributes: [.font: Theme.font(12, .semibold), .foregroundColor: Theme.secondaryInk]))
+        }
+        heading.attributedStringValue = text
+        headingNote.stringValue = note
+    }
+
+    private func buildBar() {
+        let accent = choice?.presentation(models: models).accent ?? Theme.secondaryInk
+        let efforts = choice?.efforts ?? []
+        let title = efforts.isEmpty ? "Provider default" : ChatSharedEffort.title(selection.effort)
+        let text = NSMutableAttributedString(string: "● ", attributes: [.font: Theme.font(9), .baselineOffset: 2,
+                                                                         .foregroundColor: efforts.isEmpty ? Theme.secondaryInk : accent])
+        text.append(NSAttributedString(string: title, attributes: [.font: Theme.font(14, .semibold), .foregroundColor: Theme.ink]))
+        let centred = NSMutableParagraphStyle()
+        centred.alignment = .center
+        centred.lineBreakMode = .byTruncatingTail
+        text.addAttribute(.paragraphStyle, value: centred, range: NSRange(location: 0, length: text.length))
+        effortTitle.attributedStringValue = text
+        effortTitle.setAccessibilityLabel("Reasoning effort: " + title)
+
+        let options = speeds
+        fast.isHidden = options.isEmpty
+        if let option = options.first(where: { $0.id == selection.speed }) {
+            fast.title = option.label + (option.shortTag.map { " · " + $0 } ?? "")
+            fast.ink = speedInk
+            fast.toolTip = option.detail
+            fast.setAccessibilityValue(option.label)
+        } else {
+            fast.title = options.first?.label ?? "Fast"
+            fast.ink = nil
+            fast.toolTip = options.isEmpty ? nil : "Standard speed. Click for " + options.map(\.label).joined(separator: ", then ")
+            fast.setAccessibilityValue("Standard")
+        }
+        reset.isHidden = efforts.isEmpty
+        reset.isEnabled = !selection.effort.isEmpty
+        slider.isHidden = efforts.isEmpty
+        slider.show(values: efforts, selected: efforts.firstIndex(of: selection.effort), accent: accent)
     }
 
     // MARK: Choosing
@@ -326,44 +333,54 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
         onChange?(next)
     }
 
-    @objc private func chooseRow(_ sender: ModelRow) { choose(sender.choice) }
-
-    /// The rail follows the chosen row's connection, for when the search is cleared.
-    private func choose(_ row: CompanionPickerChoice) {
+    /// A model or one of its accounts: the strip follows its connection, for when the search is cleared.
+    fileprivate func choose(_ row: CompanionPickerChoice) {
         provider = row.connectionID
         change(PickerSelection(choice: row.id, effort: ChatPickerList.effort(selection.effort, on: row),
                                speed: editsSpeed ? ChatPickerList.speed(selection.speed, on: row) : selection.speed))
     }
 
-    @objc private func chooseProvider(_ sender: RailButton) {
-        showsFavourites = sender.group == nil
-        if let group = sender.group { provider = group }
-        field.stringValue = ""
-        rebuild()
-        listScroll.contentView.scroll(to: .zero)
-        listScroll.reflectScrolledClipView(listScroll.contentView)
-    }
-
-    @objc private func toggleFavourite(_ sender: GlyphButton) {
-        guard let id = sender.identifier?.rawValue else { return }
+    fileprivate func toggleFavourite(_ id: String) {
         var bank = favourites
         bank.toggle(id)
         defaults.set(bank.data, forKey: ChatPickerFavourites.defaultsKey)
         rebuild()
     }
 
-    @objc private func chooseEffort(_ sender: OptionRow) { change(PickerSelection(choice: selection.choice, effort: sender.value, speed: selection.speed)) }
-    @objc private func chooseSpeed(_ sender: OptionRow) { change(PickerSelection(choice: selection.choice, effort: selection.effort, speed: sender.value)) }
+    @objc private func chooseProvider(_ sender: StripButton) {
+        showsFavourites = sender.group == nil
+        if let group = sender.group { provider = group }
+        field.stringValue = ""
+        rebuild()
+        layoutSubtreeIfNeeded()
+        listScroll.contentView.scroll(to: .zero)
+        listScroll.reflectScrolledClipView(listScroll.contentView)
+    }
+
+    @objc private func cycleSpeed(_ sender: Any?) {
+        change(PickerSelection(choice: selection.choice, effort: selection.effort, speed: ChatPickerList.nextSpeed(after: selection.speed, on: choice)))
+    }
+    @objc private func resetEffort(_ sender: Any?) { change(PickerSelection(choice: selection.choice, effort: "", speed: selection.speed)) }
+    @objc private func slideEffort(_ sender: EffortSlider) {
+        guard let index = sender.selected, let efforts = choice?.efforts, efforts.indices.contains(index) else { return }
+        change(PickerSelection(choice: selection.choice, effort: efforts[index], speed: selection.speed))
+    }
     @objc private func refreshModels(_ sender: Any?) { onRefresh?() }
 
-    /// The next or previous row in the list, kept in view.
+    private func revealSelected() {
+        guard let row = rows.first(where: { $0.group.contains(choiceID: selection.choice) }) else { return }
+        layoutSubtreeIfNeeded()
+        list.scrollToVisible(row.frame.insetBy(dx: 0, dy: -6))
+    }
+
+    /// The next or previous model in the list, kept in view.
     private func step(_ offset: Int) {
-        let shown = visible
+        let shown = groups
         guard !shown.isEmpty else { return }
-        let current = shown.firstIndex { $0.id == selection.choice }
+        let current = shown.firstIndex { $0.contains(choiceID: selection.choice) }
         let next = current.map { min(max(0, $0 + offset), shown.count - 1) } ?? (offset > 0 ? 0 : shown.count - 1)
-        choose(shown[next])
-        if let row = rows.first(where: { $0.choice.id == shown[next].id }) { list.scrollToVisible(row.frame.insetBy(dx: 0, dy: -6)) }
+        choose(shown[next].activeRow(selectedID: selection.choice))
+        revealSelected()
     }
 
     func controlTextDidChange(_ notification: Notification) { rebuild() }
@@ -379,8 +396,26 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     }
 }
 
-/// One connection on the provider rail: its mark, washed in its accent while chosen.
-private final class RailButton: NSButton {
+/// Starts a hover wash: the views below that wash under the pointer share it.
+private class HoverButton: NSButton {
+    var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override var isFlipped: Bool { true }
+}
+
+/// One connection on the provider strip, or Favourites: its mark, with a bar
+/// of its accent under it while chosen.
+private final class StripButton: HoverButton {
     let group: String?
     private let presentation: Presentation?
     var selected = false {
@@ -404,159 +439,393 @@ private final class RailButton: NSButton {
     }
     required init?(coder: NSCoder) { nil }
 
-    override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        if selected {
-            (presentation?.accent ?? favouriteInk).withAlphaComponent(0.16).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
+        let accent = presentation?.accent ?? favouriteInk
+        if hovered || isHighlighted {
+            Theme.ink.withAlphaComponent(isHighlighted ? 0.1 : 0.06).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
         }
+        let mark = NSRect(x: bounds.midX - 10, y: bounds.midY - 12, width: 20, height: 20)
         if let presentation {
-            ProviderMark.draw(presentation, in: NSRect(x: bounds.midX - 12, y: bounds.midY - 12, width: 24, height: 24))
+            ProviderMark.draw(presentation, in: mark)
         } else {
-            let star = Symbols.tinted("star.fill", size: 19, weight: .medium, color: favouriteInk)
-            star.draw(in: NSRect(x: bounds.midX - star.size.width / 2, y: bounds.midY - star.size.height / 2,
-                                 width: star.size.width, height: star.size.height),
+            let star = Symbols.tinted(selected ? "star.fill" : "star", size: 17, weight: .medium, color: selected ? favouriteInk : Theme.secondaryInk)
+            star.draw(in: NSRect(x: mark.midX - star.size.width / 2, y: mark.midY - star.size.height / 2, width: star.size.width, height: star.size.height),
                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        if selected {
+            accent.setFill()
+            NSBezierPath(roundedRect: NSRect(x: bounds.midX - 9, y: bounds.maxY - 4, width: 18, height: 2.5), xRadius: 1.25, yRadius: 1.25).fill()
         }
     }
 }
 
-/// One model in the list: its mark, its name, and under it the account and
-/// context window; a bolt where it offers more speed, a tick when chosen.
-private final class ModelRow: NSButton {
-    static let height: CGFloat = 42
-    let choice: CompanionPickerChoice
+/// One model in the list: its mark where the list mixes providers, its name,
+/// its context window, a bolt where it offers more speed, a tick while
+/// chosen and its star; under them, its accounts as inline toggles where it
+/// has more than one. A click on the row chooses its active account.
+private final class GroupRow: HoverButton {
+    let group: ChatPickerModelGroup<CompanionPickerChoice>
+    private weak var owner: ModelBrowser?
     private let presentation: Presentation
-    private var selected = false
-    private var speeds = false
+    private let showsAccounts: Bool
+    private lazy var star = GlyphButton("star", size: 12, side: 28, label: "Add to Favourites", target: self, action: #selector(toggleStar(_:)))
+    private var toggles: [AccountToggle] = []
+    private var selectedID = ""
+    private var marks = false, speeds = false, starred = false
 
-    init(_ choice: CompanionPickerChoice, presentation: Presentation, target: AnyObject, action: Selector) {
+    static let line: CGFloat = 40
+    static let accounts: CGFloat = 28
+    var height: CGFloat { showsAccounts ? Self.line + Self.accounts : Self.line }
+
+    init(_ group: ChatPickerModelGroup<CompanionPickerChoice>, choices: [CompanionPickerChoice], models: [RemoteValue], owner: ModelBrowser) {
+        self.group = group
+        self.owner = owner
+        presentation = group.rows[0].presentation(models: models)
+        showsAccounts = ChatPickerList.showsAccounts(for: group, in: choices)
+        super.init(frame: .zero)
+        target = self
+        action = #selector(pick(_:))
+        isBordered = false
+        title = ""
+        star.translatesAutoresizingMaskIntoConstraints = true
+        addSubview(star)
+        if showsAccounts {
+            let source = ChatPickerList.sharedSourceLabel(choices.filter { $0.connectionID == group.rows[0].connectionID })
+            toggles = group.rows.map { row in
+                let toggle = AccountToggle(row, title: ChatPickerList.shortAccountLabel(row, headerSource: source), target: self, action: #selector(pickAccount(_:)))
+                addSubview(toggle)
+                return toggle
+            }
+        }
+        setAccessibilityLabel(group.rows[0].label)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    /// The account the row stands for: the chosen one where it is this model's, otherwise its first.
+    func active(_ selected: String) -> CompanionPickerChoice { group.activeRow(selectedID: selected) }
+    private var chosen: Bool { group.contains(choiceID: selectedID) }
+
+    func show(selected: String, marks: Bool, speeds: Bool, starred: Bool) {
+        selectedID = selected
+        self.marks = marks
+        self.speeds = speeds
+        self.starred = starred
+        let row = active(selected)
+        let action = starred ? "Remove from Favourites" : "Add to Favourites"
+        star.symbol = starred ? "star.fill" : "star"
+        star.tint = starred ? favouriteInk : Theme.secondaryInk.withAlphaComponent(0.7)
+        star.toolTip = action
+        star.identifier = NSUserInterfaceItemIdentifier(row.id)
+        star.setAccessibilityLabel(action + ": " + row.label + (showsAccounts ? ", " + row.accountLabel : ""))
+        for toggle in toggles { toggle.show(on: toggle.choice.id == row.id, chosen: chosen, accent: presentation.accent) }
+        setAccessibilityLabel(row.label + (showsAccounts ? ", " + row.accountLabel : ""))
+        setAccessibilityValue(chosen ? "Selected" : nil)
+        toolTip = speeds && !row.speedOptions.isEmpty ? "Offers " + row.speedOptions.map(\.label).joined(separator: " and ") : nil
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    private var textX: CGFloat { marks ? 12 + 16 + 9 : 12 }
+
+    override func layout() {
+        super.layout()
+        star.frame = NSRect(x: bounds.width - 6 - 28, y: (Self.line - 28) / 2, width: 28, height: 28)
+        var x = textX
+        let limit = bounds.width - 10
+        for toggle in toggles {
+            let width = min(toggle.intrinsicContentSize.width, max(0, limit - x))
+            toggle.frame = NSRect(x: x, y: Self.line - 6, width: width, height: 22)
+            toggle.isHidden = width < 28
+            x += width + 6
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let shape = NSBezierPath(roundedRect: bounds, xRadius: 9, yRadius: 9)
+        if chosen {
+            presentation.accent.withAlphaComponent(Theme.isDark ? 0.16 : 0.1).setFill()
+            shape.fill()
+        } else if hovered || isHighlighted {
+            Theme.ink.withAlphaComponent(isHighlighted ? 0.08 : 0.045).setFill()
+            shape.fill()
+        }
+        let row = active(selectedID)
+        if marks {
+            ProviderMark.draw(presentation, in: NSRect(x: 12, y: (Self.line - 16) / 2, width: 16, height: 16))
+        }
+        var right = bounds.width - 6 - 28 - 6
+        func glyph(_ image: NSImage, fraction: CGFloat = 1) {
+            right -= image.size.width
+            image.draw(in: NSRect(x: right, y: (Self.line - image.size.height) / 2, width: image.size.width, height: image.size.height),
+                       from: .zero, operation: .sourceOver, fraction: fraction, respectFlipped: true, hints: nil)
+            right -= 8
+        }
+        if chosen { glyph(Symbols.tinted("checkmark", size: 11, weight: .semibold, color: presentation.accent)) }
+        if speeds, !row.speedOptions.isEmpty { glyph(Symbols.tinted("bolt.fill", size: 9, color: speedInk), fraction: 0.85) }
+        if let badge = ChatPickerList.contextBadge(row.context) {
+            let text = NSAttributedString(string: badge, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+                                                                      .foregroundColor: Theme.secondaryInk])
+            let size = text.size()
+            right -= ceil(size.width)
+            text.draw(at: NSPoint(x: right, y: (Self.line - size.height) / 2))
+            right -= 10
+        }
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let name = NSAttributedString(string: row.label, attributes: [.font: Theme.font(13, chosen ? .semibold : .regular),
+                                                                      .foregroundColor: Theme.ink, .paragraphStyle: style])
+        let height = ceil(name.size().height)
+        name.draw(with: NSRect(x: textX, y: (Self.line - height) / 2, width: max(0, right - textX), height: height),
+                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+
+    @objc private func pick(_ sender: Any?) { owner?.choose(active(selectedID)) }
+    @objc private func pickAccount(_ sender: AccountToggle) { owner?.choose(sender.choice) }
+    @objc private func toggleStar(_ sender: Any?) { owner?.toggleFavourite(active(selectedID).id) }
+}
+
+/// One account of a model, inline under its name: a quiet capsule, filled
+/// with the provider's accent while it is the model's active account.
+private final class AccountToggle: HoverButton {
+    let choice: CompanionPickerChoice
+    private var on = false, chosen = false
+    private var accent = Theme.secondaryInk
+
+    init(_ choice: CompanionPickerChoice, title: String, target: AnyObject, action: Selector) {
         self.choice = choice
-        self.presentation = presentation
         super.init(frame: .zero)
         self.target = target
         self.action = action
         isBordered = false
-        title = ""
+        self.title = title
+        translatesAutoresizingMaskIntoConstraints = true
+        toolTip = choice.accountLabel
         setAccessibilityLabel(choice.label + ", " + choice.accountLabel)
     }
     required init?(coder: NSCoder) { nil }
 
-    func show(selected: Bool, speeds: Bool) {
-        guard selected != self.selected || speeds != self.speeds else { return }
-        self.selected = selected
-        self.speeds = speeds
-        setAccessibilityValue(selected ? "Selected" : nil)
-        toolTip = speeds && !choice.speedOptions.isEmpty ? "Offers " + choice.speedOptions.map(\.label).joined(separator: " and ") : nil
+    func show(on: Bool, chosen: Bool, accent: NSColor) {
+        guard on != self.on || chosen != self.chosen || accent != self.accent else { return }
+        self.on = on
+        self.chosen = chosen
+        self.accent = accent
+        setAccessibilityValue(on && chosen ? "Selected" : nil)
         needsDisplay = true
     }
 
-    override var isFlipped: Bool { true }
-    override func draw(_ dirtyRect: NSRect) {
-        if selected {
-            presentation.accent.withAlphaComponent(0.1).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
-        }
-        ProviderMark.draw(presentation, in: NSRect(x: 8, y: bounds.midY - 7, width: 14, height: 14))
-        var right = bounds.width - 36
-        if selected {
-            let tick = Symbols.tinted("checkmark", size: 10, weight: .semibold, color: presentation.accent)
-            right -= tick.size.width
-            tick.draw(in: NSRect(x: right, y: bounds.midY - tick.size.height / 2, width: tick.size.width, height: tick.size.height),
-                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-            right -= 7
-        }
-        if speeds, !choice.speedOptions.isEmpty {
-            let bolt = Symbols.tinted("bolt.fill", size: 8, color: Theme.secondaryInk)
-            right -= bolt.size.width
-            bolt.draw(in: NSRect(x: right, y: bounds.midY - bolt.size.height / 2, width: bolt.size.width, height: bolt.size.height),
-                      from: .zero, operation: .sourceOver, fraction: 0.7, respectFlipped: true, hints: nil)
-            right -= 7
-        }
+    private var text: NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
-        let x: CGFloat = 8 + 14 + 7
-        let name = NSAttributedString(string: choice.label, attributes: [.font: Theme.font(12, selected ? .medium : .regular),
-                                                                         .foregroundColor: Theme.ink, .paragraphStyle: style])
-        let detail = NSAttributedString(string: choice.accountLabel + (choice.context.map { " · \($0 / 1000)K" } ?? ""),
-                                        attributes: [.font: Theme.font(10), .foregroundColor: Theme.secondaryInk, .paragraphStyle: style])
-        name.draw(with: NSRect(x: x, y: 7, width: max(0, right - x), height: 16), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-        detail.draw(with: NSRect(x: x, y: 24, width: max(0, right - x), height: 13), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        return NSAttributedString(string: title, attributes: [.font: Theme.font(11, on ? .semibold : .regular), .paragraphStyle: style,
+                                                              .foregroundColor: on ? (chosen ? accent : Theme.ink) : Theme.secondaryInk])
+    }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: ceil(text.size().width) + 20, height: 22) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2 - 0.5, yRadius: bounds.height / 2 - 0.5)
+        if on {
+            (chosen ? accent.withAlphaComponent(Theme.isDark ? 0.24 : 0.16) : Theme.ink.withAlphaComponent(0.08)).setFill()
+            shape.fill()
+        } else if hovered || isHighlighted {
+            Theme.ink.withAlphaComponent(isHighlighted ? 0.1 : 0.06).setFill()
+            shape.fill()
+        }
+        (on && chosen ? accent.withAlphaComponent(0.55) : Theme.ink.withAlphaComponent(on ? 0.16 : 0.12)).setStroke()
+        shape.lineWidth = 1
+        shape.stroke()
+        let words = text
+        let height = ceil(words.size().height)
+        words.draw(with: NSRect(x: 10, y: (bounds.height - height) / 2, width: max(0, bounds.width - 20), height: height),
+                   options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 }
 
-/// A reasoning effort or a speed: its mark, its name and, for a speed, what it costs.
-private final class OptionRow: NSButton {
-    enum Glyph { case dot, speed(String) }
-    let value: String
-    private let name: String
-    private let detail: String
-    private let glyph: Glyph
-    private let accent: NSColor
-    private let selected: Bool
+/// A borderless word on the effort bar, its symbol before it: Fast and
+/// Default. `ink` colours it while it is in force.
+private final class BarButton: HoverButton {
+    private let symbol: String
+    var ink: NSColor? { didSet { needsDisplay = true } }
+    override var title: String { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
+    override var isEnabled: Bool { didSet { needsDisplay = true } }
 
-    init(value: String, title: String, detail: String, glyph: Glyph, accent: NSColor, selected: Bool, label: String, target: AnyObject, action: Selector) {
-        self.value = value
-        name = title
-        self.detail = detail
-        self.glyph = glyph
-        self.accent = accent
-        self.selected = selected
+    init(_ title: String, symbol: String, target: AnyObject, action: Selector) {
+        self.symbol = symbol
         super.init(frame: .zero)
         self.target = target
         self.action = action
         isBordered = false
-        self.title = ""
-        setAccessibilityLabel(label)
-        setAccessibilityValue(selected ? "Selected" : nil)
-        translatesAutoresizingMaskIntoConstraints = true
+        self.title = title
     }
     required init?(coder: NSCoder) { nil }
 
-    private var titleText: NSAttributedString {
-        NSAttributedString(string: name, attributes: [.font: Theme.font(11, selected ? .semibold : .regular),
-                                                       .foregroundColor: selected ? Theme.ink : Theme.secondaryInk])
+    private var colour: NSColor { (ink ?? Theme.secondaryInk).withAlphaComponent(isEnabled ? 1 : 0.4) }
+    private var text: NSAttributedString {
+        NSAttributedString(string: title, attributes: [.font: Theme.font(12, ink == nil ? .medium : .semibold), .foregroundColor: colour])
     }
-    private var detailText: NSAttributedString {
-        NSAttributedString(string: detail, attributes: [.font: Theme.font(9.5), .foregroundColor: Theme.secondaryInk])
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 10 + Symbols.image(symbol, size: 11, weight: .semibold).size.width + 5 + ceil(text.size().width) + 10, height: 26)
     }
-    private var glyphWidth: CGFloat { if case .speed = glyph { return 14 } else { return 6 } }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: glyphWidth + 7 + ceil(titleText.size().width) + 2, height: 24) }
+    override func draw(_ dirtyRect: NSRect) {
+        if isEnabled && (hovered || isHighlighted) {
+            Theme.ink.withAlphaComponent(isHighlighted ? 0.1 : 0.06).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+        }
+        let image = Symbols.tinted(symbol, size: 11, weight: .semibold, color: colour)
+        image.draw(in: NSRect(x: 10, y: (bounds.height - image.size.height) / 2, width: image.size.width, height: image.size.height),
+                   from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        let words = text
+        words.draw(at: NSPoint(x: 10 + image.size.width + 5, y: (bounds.height - words.size().height) / 2))
+    }
+}
 
-    func intrinsicHeight(width: CGFloat) -> CGFloat {
-        guard !detail.isEmpty else { return 23 }
-        let rect = detailText.boundingRect(with: NSSize(width: width - glyphWidth - 7, height: 100), options: [.usesLineFragmentOrigin])
-        return 4 + 14 + 1 + ceil(rect.height) + 4
+/// The reasoning effort as a pill track with a stop per effort, lowest at
+/// the left, a sparkle at a Max or Ultra stop, a knob on the chosen one
+/// (none while the model's Default is in force) and the stops' names under
+/// it, as ChatEffortSlider draws it in SwiftUI. Click or drag to choose;
+/// the arrow keys step while it has the keyboard.
+private final class EffortSlider: NSControl {
+    static let track: CGFloat = 26
+    static let height: CGFloat = track + 5 + 14
+    private(set) var selected: Int?
+    private var values: [String] = []
+    private var accent = Theme.secondaryInk
+
+    init(target: AnyObject, action: Selector) {
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        setAccessibilityElement(true)
+        setAccessibilityRole(.slider)
+        setAccessibilityLabel("Reasoning effort")
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func show(values: [String], selected: Int?, accent: NSColor) {
+        guard values != self.values || selected != self.selected || accent != self.accent else { return }
+        self.values = values
+        self.selected = selected
+        self.accent = accent
+        setAccessibilityValue(ChatSharedEffort.title(selected.map { values[$0] } ?? ""))
+        needsDisplay = true
     }
 
     override var isFlipped: Bool { true }
-    override func draw(_ dirtyRect: NSRect) {
-        // SwiftUI's secondary at 55% for a speed's mark and 30% for an effort's dot.
-        let tone = selected ? accent : Theme.ink.withAlphaComponent(0.33)
-        let lineY: CGFloat = detail.isEmpty ? bounds.midY : 4 + 7
-        switch glyph {
-        case .dot:
-            (selected ? accent : Theme.ink.withAlphaComponent(0.2)).setFill()
-            NSBezierPath(ovalIn: NSRect(x: 0, y: lineY - 3, width: 6, height: 6)).fill()
-        case .speed(let speed):
-            if speed.isEmpty {
-                tone.setFill()
-                NSBezierPath(ovalIn: NSRect(x: 0, y: lineY - 3, width: 6, height: 6)).fill()
-            } else {
-                let bolt = Symbols.tinted("bolt.fill", size: 9, weight: .semibold, color: tone)
-                for index in 0..<(speed == "ultrafast" ? 2 : 1) {
-                    bolt.draw(in: NSRect(x: CGFloat(index) * 5, y: lineY - bolt.size.height / 2, width: bolt.size.width, height: bolt.size.height),
-                              from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-                }
-            }
-        }
-        let x = glyphWidth + 7
-        let text = titleText
-        text.draw(at: NSPoint(x: x, y: lineY - text.size().height / 2))
-        if !detail.isEmpty {
-            detailText.draw(with: NSRect(x: x, y: lineY + 8, width: bounds.width - x, height: bounds.height - lineY - 8),
-                            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    override var acceptsFirstResponder: Bool { !values.isEmpty }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private var inset: CGFloat { Self.track / 2 }
+    private func stopX(_ index: Int) -> CGFloat {
+        guard values.count > 1 else { return bounds.width / 2 }
+        return inset + max(1, bounds.width - inset * 2) * CGFloat(index) / CGFloat(values.count - 1)
+    }
+    private func nearest(_ x: CGFloat) -> Int {
+        guard values.count > 1 else { return 0 }
+        let fraction = min(max((x - inset) / max(1, bounds.width - inset * 2), 0), 1)
+        return Int((fraction * CGFloat(values.count - 1)).rounded())
+    }
+
+    private func pick(_ index: Int?) {
+        guard index != selected else { return }
+        selected = index
+        setAccessibilityValue(ChatSharedEffort.title(index.map { values[$0] } ?? ""))
+        needsDisplay = true
+        sendAction(action, to: target)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !values.isEmpty else { return }
+        var location = convert(event.locationInWindow, from: nil)
+        pick(nearest(location.x))
+        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            location = convert(next.locationInWindow, from: nil)
+            pick(nearest(location.x))
+            if next.type == .leftMouseUp { break }
         }
     }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.specialKey {
+        case .rightArrow?, .upArrow?: accessibilityPerformIncrement()
+        case .leftArrow?, .downArrow?: accessibilityPerformDecrement()
+        default: super.keyDown(with: event)
+        }
+    }
+
+    override func accessibilityPerformIncrement() -> Bool {
+        guard !values.isEmpty else { return false }
+        pick(min(values.count - 1, (selected ?? -1) + 1))
+        return true
+    }
+    /// Below the lowest effort is the model's Default.
+    override func accessibilityPerformDecrement() -> Bool {
+        guard let selected else { return false }
+        pick(selected > 0 ? selected - 1 : nil)
+        return true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !values.isEmpty else { return }
+        let track = NSRect(x: 0, y: 0, width: bounds.width, height: Self.track)
+        let pill = NSBezierPath(roundedRect: track, xRadius: Self.track / 2, yRadius: Self.track / 2)
+        Theme.ink.withAlphaComponent(Theme.isDark ? 0.08 : 0.07).setFill()
+        pill.fill()
+        let active = selected.map(stopX)
+        if let active {
+            let fill = NSRect(x: 0, y: 0, width: min(track.width, max(Self.track, active + inset)), height: Self.track)
+            let gradient = NSGradient(starting: accent.withAlphaComponent(Theme.isDark ? 0.34 : 0.28), ending: accent.withAlphaComponent(Theme.isDark ? 0.88 : 0.82))
+            gradient?.draw(in: NSBezierPath(roundedRect: fill, xRadius: Self.track / 2, yRadius: Self.track / 2), angle: 0)
+        }
+        Theme.ink.withAlphaComponent(Theme.isDark ? 0.14 : 0.11).setStroke()
+        let edge = NSBezierPath(roundedRect: track.insetBy(dx: 0.25, dy: 0.25), xRadius: Self.track / 2 - 0.25, yRadius: Self.track / 2 - 0.25)
+        edge.lineWidth = 0.5
+        edge.stroke()
+        for (index, value) in values.enumerated() where index != selected {
+            let x = stopX(index), covered = selected.map { index <= $0 } ?? false
+            if ChatSharedEffort.isTopSpecial(value) {
+                let sparkle = Symbols.tinted("sparkle", size: 10, weight: .semibold, color: covered ? .white : specialInk)
+                sparkle.draw(in: NSRect(x: x - sparkle.size.width / 2, y: inset - sparkle.size.height / 2, width: sparkle.size.width, height: sparkle.size.height),
+                             from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            } else {
+                (covered ? NSColor.white.withAlphaComponent(0.85) : Theme.secondaryInk.withAlphaComponent(0.5)).setFill()
+                NSBezierPath(ovalIn: NSRect(x: x - 2, y: inset - 2, width: 4, height: 4)).fill()
+            }
+        }
+        if let active {
+            let knob = Self.track - 4
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(Theme.isDark ? 0.35 : 0.22)
+            shadow.shadowBlurRadius = 2.5
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.set()
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: NSRect(x: active - knob / 2, y: 2, width: knob, height: knob)).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        let shown = ChatSharedEffort.sliderLabelIndices(count: values.count, selectedIndex: selected)
+        for (index, value) in values.enumerated() where shown.contains(index) {
+            let picked = index == selected
+            let colour = picked ? accent : ChatSharedEffort.isTopSpecial(value) ? specialInk : Theme.secondaryInk
+            let text = NSAttributedString(string: ChatSharedEffort.shortTitle(value), attributes: [.font: Theme.font(10, picked ? .semibold : .medium), .foregroundColor: colour])
+            let width = ceil(text.size().width)
+            let x: CGFloat
+            if values.count == 1 { x = (bounds.width - width) / 2 }
+            else if index == 0 { x = 2 }
+            else if index == values.count - 1 { x = bounds.width - 2 - width }
+            else { x = stopX(index) - width / 2 }
+            text.draw(at: NSPoint(x: x, y: Self.track + 5))
+        }
+        if window?.firstResponder === self {
+            NSGraphicsContext.saveGraphicsState()
+            NSFocusRingPlacement.only.set()
+            pill.fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
 }

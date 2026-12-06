@@ -55,6 +55,9 @@ final class RosterTests: RemoteTestCase {
         }
 
         let first = browser()
+        // A model's accounts share one row, whose star stands for its active
+        // account, so the Work account is starred from a search for it.
+        search("Work", in: first)
         try XCTUnwrap(stars(first).first { $0.identifier?.rawValue == work.id }).performClick(nil)
         search("Other", in: first)
         try XCTUnwrap(stars(first).first).performClick(nil)
@@ -240,7 +243,7 @@ final class RosterTests: RemoteTestCase {
         XCTAssertTrue(picker.shown.enabled)
 
         // Two members one tag cannot tell apart are refused before the Mac sees them.
-        let name = views(NSTextField.self, in: picker.view).first { $0.placeholderString == "Name" }!
+        let name = views(NSTextField.self, in: picker.view).first { $0.placeholderString == "Member name" }!
         typed("gpt 6.1 sol", into: name, of: picker)
         XCTAssertEqual(picker.shown.status, "Give each member a different name, so an @name tag reaches one member.")
         XCTAssertTrue(picker.shown.warning)

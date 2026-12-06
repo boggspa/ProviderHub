@@ -129,6 +129,12 @@ final class RuleView: NSView {
 
 enum Make {
     /// A label. `lines` of 0 wraps freely; 1 truncates.
+    /// The width a one-line label needs to show its words whole, measured
+    /// from its text, since a label laid out by frame can report too little.
+    static func fitWidth(_ field: NSTextField) -> CGFloat {
+        ceil(field.attributedStringValue.size().width) + 5
+    }
+
     static func label(_ text: String, _ font: NSFont = Theme.font(13), _ color: NSColor = Theme.ink, lines: Int = 1,
                       selectable: Bool = false) -> NSTextField {
         let field = lines == 1 ? NSTextField(labelWithString: text) : NSTextField(wrappingLabelWithString: text)
