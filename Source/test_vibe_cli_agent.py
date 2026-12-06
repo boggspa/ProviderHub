@@ -143,10 +143,26 @@ class VibeCliTests(unittest.TestCase):
         events = self.scripted_turn(lambda prompt_id: [native("bash", {"command": "ls Source"})])
         self.assertEqual((events[0]["name"], events[0]["input"]), ("run_shell", {"command": "ls Source"}))
 
+    def test_native_read_from_a_line_keeps_vibes_one_based_offset(self):
+        # Live Vibe 3.1.4: the model's 0-based offset 139 arrives as line 140.
+        events = self.scripted_turn(lambda prompt_id: [
+            native("read_file", {"filePath": "package.json", "offset": 140, "limit": 111}), denial()])
+        self.assertEqual((events[0]["name"], events[0]["input"]),
+                         ("read_file", {"path": "package.json", "offset": 140, "limit": 111}))
+        self.assertEqual(events[1]["stop_reason"], "tool_use")
+
     def test_ambiguous_or_unmapped_native_calls_are_redirected(self):
         cases = [
             ("run_typescript", {"code": "await tools.file_system.read_file({path: 'a'})"}, HOST_TOOLS),
-            ("read_file", {"filePath": "a.txt", "offset": 20}, HOST_TOOLS),
+            # Unprojected input still counts from 0; a negative offset reads from the end.
+            ("read_file", {"path": "a.txt", "offset": 20}, HOST_TOOLS),
+            ("read_file", {"filePath": "a.txt", "offset": -1}, HOST_TOOLS),
+            ("read_file", {"filePath": "a.txt", "offset": True}, HOST_TOOLS),
+            ("read_file", {"filePath": "a.txt", "path": "b.txt"}, HOST_TOOLS),
+            ("read_file", {"filePath": "a.txt", "offset": 20},
+             [{"name": "read_file", "input_schema": {"properties": {"path": {}}}}]),
+            # A shell grep reaches the hub as Vibe's search summary, without its flags.
+            ("grep", {"pattern": "Scratch", "path": "AGENTS.md", "maxMatches": None}, HOST_TOOLS),
             ("bash", {"command": "ls"}, [HOST_TOOLS[0]]),
             ("read_file", {"filePath": "a.txt"}, []),
             ("search_tool_functions", {"mode": "best_match"}, HOST_TOOLS),

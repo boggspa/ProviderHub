@@ -271,18 +271,32 @@ def _host_tool(tools, name, *required):
 def _forward_native(name, raw, tools, scratch):
     """A native Vibe read or shell call as the matching host call, or None.
 
-    Only unambiguous calls cross: Vibe's read offset counts from 0 and the
-    host's from 1, so an offset stays native, and anything naming Vibe's own
-    scratch directory meant that directory, not the host workspace.
+    Only unambiguous calls cross. The model's read offset counts from 0, but
+    Vibe 3.1.4 sends a read as ``filePath`` with that offset already turned
+    into the 1-based line it would start at (None for the first line, a
+    negative count from the end left as is), which is the host's convention.
+    Raw ``path`` input only arrives when Vibe could not project the call, so
+    its offset is still 0-based and an offset there stays native. Reading
+    from line 140 by offset was redirected until 6 Dec 2026; Mistral Large 4
+    asked again natively and the second redirect ended its turn. Anything
+    naming Vibe's own scratch directory meant that directory, not the host
+    workspace.
     """
     if not isinstance(raw, dict):
         return None
     if name == "read_file" and _host_tool(tools, "read_file", "path"):
-        path = raw.get("filePath", raw.get("path"))
-        if set(raw) - {"filePath", "path", "offset", "limit"} or raw.get("offset") not in (None, 0) \
+        projected = "filePath" in raw
+        path = raw.get("filePath") if projected else raw.get("path")
+        offset = raw.get("offset")
+        if set(raw) - {"filePath" if projected else "path", "offset", "limit"} \
+                or not (offset is None or type(offset) is int and (offset == 0 or projected and offset > 0)) \
                 or not isinstance(path, str) or not path.strip() or "\x00" in path or scratch in path:
             return None
         arguments = {"path": path}
+        if type(offset) is int and offset > 1:
+            if not _host_tool(tools, "read_file", "offset"):
+                return None
+            arguments["offset"] = offset
         limit = raw.get("limit")
         if type(limit) is int and 1 <= limit <= 2000 and _host_tool(tools, "read_file", "limit"):
             arguments["limit"] = limit
