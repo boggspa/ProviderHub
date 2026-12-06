@@ -1889,8 +1889,41 @@ import Combine
                   "overflow detach must auto-reconnect via hello.resume on the same Host generation")
             print("Persistent ChatHost Swift overflow cursor resume passed")
 
+            // Build-skew check on Swift ChatModel: mismatched release build warns on ready;
+            // matching build clears mismatch; hasBackgroundDaemonWork tracks running processes & pending questions.
+            let skewModel = ChatModel(sendCommand: { _ in true }, preferences: preferences)
+            skewModel.expectedAppBuildOverride = ("0.5.7", "69")
+            skewModel.consume(Data(#"{"event":"host","protocol":1,"generation":"g-old","pid":42,"build":{"version":"0.5.6","build":"68"},"cursor":1,"resumed":false}"#.utf8) + Data([10]))
+            skewModel.consume(Data(#"{"event":"ready"}"#.utf8) + Data([10]))
+            check(skewModel.hostBuildMismatch && skewModel.notice.contains("older Chat Host build"),
+                  "mismatched release build must flag hostBuildMismatch and surface warning notice")
+            skewModel.consume(Data(#"{"event":"host","protocol":1,"generation":"g-new","pid":43,"build":{"version":"0.5.7","build":"69"},"cursor":1,"resumed":false}"#.utf8) + Data([10]))
+            check(!skewModel.hostBuildMismatch, "matching release build must clear hostBuildMismatch")
+            check(!skewModel.hasActiveWork && !skewModel.hasBackgroundDaemonWork, "idle model must not report daemon work")
+            skewModel.processes = [ChatProcess(id: "p1", command: "sleep 10", status: "running")]
+            check(!skewModel.hasActiveWork && skewModel.hasBackgroundDaemonWork,
+                  "running background process must report hasBackgroundDaemonWork without changing hasActiveWork")
+            skewModel.processes = []
+            check(!skewModel.hasBackgroundDaemonWork, "cleared processes must clear hasBackgroundDaemonWork")
+
+            // Real idle Host build-skew auto-retirement: attaching with a mismatched release build
+            // retires the idle Host via `chat_host.py stop --if-idle` and starts a new Host PID.
+            secondClient.detach()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let upgradeClient = ChatModel(bridge: hostBridge, startupTimeoutSeconds: 15)
+            upgradeClient.expectedAppBuildOverride = ("9.9.9", "999")
+            await upgradeClient.start()
+            waitTicks = 0
+            while (!upgradeClient.connected || upgradeClient.hostPID == firstPID) && waitTicks < 150 {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                waitTicks += 1
+            }
+            check(upgradeClient.connected && upgradeClient.hostPID != firstPID && upgradeClient.hostGeneration != firstGen,
+                  "mismatched release build must retire idle stale Host and launch a fresh Host")
+            print("Persistent ChatHost Swift idle build-skew retirement passed")
+
             // Explicit shutdown stops the persistent Host cleanly so no background daemon leaks.
-            secondClient.shutdown()
+            upgradeClient.shutdown()
             try await Task.sleep(nanoseconds: 300_000_000)
         }
         print("ChatModel state transitions passed")

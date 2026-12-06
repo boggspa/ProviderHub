@@ -122,22 +122,68 @@ def spawn(root, *, python=None, timeout=READY_SECONDS, env=None):
     return reply
 
 
-def ensure(root, *, timeout=READY_SECONDS, python=None, env=None):
+def build_identity(resources=None):
+    """The bundle's version and build, if this runtime came from a release."""
+    root = Path(resources) if resources is not None else Path(__file__).resolve().parent.parent
+    try:
+        manifest = json.loads((root / "build-manifest.json").read_text(encoding="utf-8"))
+        application = manifest["application"]
+        if isinstance(application["version"], str) and isinstance(application["build"], str):
+            return {"version": application["version"], "build": application["build"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {"version": "development", "build": None}
+
+
+def build_matches(running_build, expected_build):
+    """Return True when the running gateway matches a release build identity.
+
+    Development builds (build is None) accept any running gateway unless an
+    explicit release identity is supplied.
+    """
+    if not isinstance(expected_build, dict) or expected_build.get("build") is None:
+        return True
+    if not isinstance(running_build, dict):
+        return False
+    return (running_build.get("version") == expected_build.get("version")
+            and running_build.get("build") == expected_build.get("build"))
+
+
+def ensure(root, *, timeout=READY_SECONDS, python=None, env=None, expected_build=None):
     """Return the serving gateway's status, starting a detached one if none runs.
 
 `started` says whether this call started it. A gateway that holds the lock but
 does not yet answer is still starting; this waits for it instead of competing.
+When `expected_build` identifies a release build and a running gateway belongs
+to another build, this retires it if idle and starts the current build; if the
+older gateway is busy with active requests, it returns `build_mismatch: True`
+without interrupting them.
 """
+    expected = build_identity() if expected_build is None else expected_build
     deadline = time.monotonic() + timeout
+    retired_mismatch = False
     while True:
         if held(root):
             current = status(root, timeout=2)
-            if current: return {**current, "started": False}
+            if current:
+                if build_matches(current.get("build"), expected):
+                    return {**current, "started": False}
+                if retired_mismatch:
+                    return {**current, "started": False, "build_mismatch": True, "expected_build": expected}
+                try:
+                    stop(root, if_idle=True, timeout=min(STOP_SECONDS, max(1, deadline - time.monotonic())))
+                except GatewayBusy:
+                    return {**current, "started": False, "build_mismatch": True, "expected_build": expected}
+                retired_mismatch = True
+                continue
         else:
             reply = spawn(root, python=python, timeout=max(1, deadline - time.monotonic()), env=env)
             if reply.get("ready"):
                 current = status(root)
-                if current: return {**current, "started": True}
+                if current:
+                    if build_matches(current.get("build"), expected):
+                        return {**current, "started": True}
+                    return {**current, "started": True, "build_mismatch": True, "expected_build": expected}
             elif "already running" not in str(reply.get("error", "")):
                 raise GatewayError(reply.get("error") or "The gateway could not start. Check the runtime and gateway port.")
         if time.monotonic() >= deadline:

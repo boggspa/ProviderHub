@@ -680,6 +680,7 @@ class Runtime:
                     "total_input_tokens": self.input_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens,
                     "last_error": self.last_error, "last_model": self.last_model,
                     "credential_source": self.source, "uptime_seconds": int(time.time() - self.started), "pid": os.getpid(),
+                    "build": {"version": BUILD_IDENTITY["version"], "build": BUILD_IDENTITY["build"]},
                     "catalogue_fingerprint": self.catalogue_fingerprint,
                     "codex_catalogue_digest": self.codex_catalogue_digest,
                     "vibe_catalogue_digest": self.vibe_catalogue_digest,

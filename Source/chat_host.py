@@ -117,6 +117,25 @@ class HostPaths:
             raise HostError("The Chat state directory path is too long for a local socket.")
 
 
+def held(paths):
+    """Whether some process holds this state root's Chat Host lock right now."""
+    path = paths.lock
+    if path.is_symlink():
+        raise HostError("The Chat Host lock must not be a symbolic link.")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+
+
 def acquire_lock(paths):
     """The Host's ownership: an exclusive flock, released only when the process ends."""
     descriptor = os.open(paths.lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -1130,23 +1149,50 @@ def main(argv=None):
                               replay_frames=max(1, arguments.replay_frames),
                               replay_bytes=max(4096, arguments.replay_bytes))
         return host.serve(announce)
+    if arguments.action == "stop":
+        paths = HostPaths(root)
+        try:
+            if not held(paths):
+                print(json.dumps({"ok": True, "running": False}))
+                return 0
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 1
     try:
         session = connect(root, role="control", client="chat_host " + arguments.action)
     except (OSError, ValueError) as exc:
+        if arguments.action == "stop":
+            try:
+                if not held(HostPaths(root)):
+                    print(json.dumps({"ok": True, "running": False}))
+                    return 0
+            except (OSError, ValueError):
+                pass
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1
     try:
         if arguments.action == "status":
             session.send({"command": "host_status"})
             reply = session.until(lambda event: event.get("event") in {"host_status", "host_error"})
-        else:
-            session.send({"command": "shutdown", "ifIdle": arguments.if_idle})
-            reply = session.read(30)
-            reply = reply or {"event": "host_detached", "reason": "shutdown"}
-        print(json.dumps(reply))
-        return 0 if reply.get("event") != "host_error" else 1
+            print(json.dumps(reply))
+            return 0 if reply.get("event") != "host_error" else 1
+        session.send({"command": "shutdown", "ifIdle": arguments.if_idle})
+        reply = session.read(30)
+        reply = reply or {"event": "host_detached", "reason": "shutdown"}
+        if reply.get("event") == "host_error":
+            print(json.dumps({"ok": False, "busy": True, "error": reply.get("message", "The Chat Host refused to stop."), **reply}))
+            return 1
     finally:
         session.close()
+    paths = HostPaths(root)
+    deadline = time.monotonic() + 15
+    while held(paths):
+        if time.monotonic() >= deadline:
+            print(json.dumps({"ok": False, "error": "The Chat Host did not stop in time."}))
+            return 1
+        time.sleep(.05)
+    print(json.dumps({"ok": True, "running": False, **reply}))
+    return 0
 
 
 if __name__ == "__main__":

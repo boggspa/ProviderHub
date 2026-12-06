@@ -780,6 +780,47 @@ class HostProcessTests(unittest.TestCase):
         recovered = chat_host.CommandReceiptLedger(receipts_path, "gen-3")
         self.assertEqual(len(recovered), 0)
 
+    def test_cli_stop_if_idle_waits_for_lock_release_and_refuses_when_busy(self):
+        env = {**os.environ, "MISTRAL_BRIDGE_STATE_DIR": str(self.root)}
+        script = str(Path(__file__).with_name("chat_host.py"))
+
+        # Stopping when no Host is running succeeds cleanly.
+        not_running = subprocess.run([sys.executable, script, "stop", "--if-idle"], env=env,
+                                     capture_output=True, text=True, timeout=15)
+        self.assertEqual(not_running.returncode, 0, not_running.stdout + not_running.stderr)
+        self.assertEqual(json.loads(not_running.stdout), {"ok": True, "running": False})
+
+        # Start a Host with a blocked in-flight turn -> stop --if-idle must refuse with busy.
+        self.gateway = ScriptedGateway(self.root)
+        self.start()
+        session, events = self.attach()
+        chat_id = self.chat(events)["id"]
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.gateway.reply("holding ", "done.", gate=gate)
+        session.send({"command": "send", "id": chat_id, "chat": chat_id, "text": "hold open"})
+        wait_for(lambda: len(self.gateway.requests) >= 1, timeout=10, message="gateway turn to start")
+
+        busy = subprocess.run([sys.executable, script, "stop", "--if-idle"], env=env,
+                              capture_output=True, text=True, timeout=15)
+        self.assertEqual(busy.returncode, 1, busy.stdout + busy.stderr)
+        busy_reply = json.loads(busy.stdout)
+        self.assertFalse(busy_reply.get("ok"))
+        self.assertTrue(busy_reply.get("busy"))
+        self.assertTrue(chat_host.held(chat_host.HostPaths(self.root)))
+
+        # Finish the turn -> stop --if-idle succeeds and waits until host.lock is released.
+        gate.set()
+        session.until(lambda event: event.get("event") == "state" and event.get("chat") == chat_id and not event.get("busy"))
+        session.close()
+        stopped = subprocess.run([sys.executable, script, "stop", "--if-idle"], env=env,
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        stop_reply = json.loads(stopped.stdout)
+        self.assertTrue(stop_reply.get("ok"))
+        self.assertFalse(stop_reply.get("running"))
+        self.assertFalse(chat_host.held(chat_host.HostPaths(self.root)))
+
 
 class NativeSurfaceTests(unittest.TestCase):
     def actions(self):

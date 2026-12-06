@@ -81,11 +81,14 @@ also restart the gateway under the hub's desktop sessions. Now:
 3. **Swift attach** (done & verified on macOS): `ChatModel` connects to or
    launches detached `chat_host.py` over `<state>/host/host.sock` via
    `ChatHostSocket`, tracks `lastHostSeq` for `hello.resume` on overflow,
-   stamps stable `commandId` on `send`/`steer`/`approve`/`answer_question`, and
-   sends `detach` on normal app quit while leaving active runs alive.
-   `BridgeModel` fast-probes a live detached gateway over loopback HTTP and
-   falls back to `gateway_service.py ensure`/`stop`; app updates retire idle
-   daemons with `--if-idle`.
+   stamps stable `commandId` on `send`/`steer`/`approve`/`answer_question`,
+   verifies `build` identity on attach (retiring an idle stale-build Host via
+   `chat_host.py stop --if-idle` or warning if busy), stops idle daemons on
+   normal Quit, and confirms before detaching if active work is running.
+   `BridgeModel` fast-probes a live detached gateway over loopback HTTP (with
+   release build check) and falls back to `gateway_service.py ensure`/`stop`;
+   app updates defer restart if `chat_host.py stop --if-idle` or
+   `gateway_service.py stop --if-idle` reports active work or fails to stop.
 4. **Harness isolation** (next): run the Chat window as its own process (a
    second executable in the bundle) that attaches to the Host so the hub UI
    stays responsive even if Chat's main thread stalls.

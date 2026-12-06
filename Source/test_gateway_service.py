@@ -98,6 +98,46 @@ class GatewayServiceTests(unittest.TestCase):
         self.assertTrue(runtime.stopping.is_set())
         self.assertTrue(stopped.wait(5))
 
+    def test_status_exposes_build_and_ensure_checks_release_build_skew(self):
+        # build_matches rules: dev expected accepts any; release expected requires exact match.
+        self.assertTrue(gateway_service.build_matches({"version": "0.5.6", "build": "68"}, {"version": "development", "build": None}))
+        self.assertTrue(gateway_service.build_matches({"version": "0.5.6", "build": "68"}, {"version": "0.5.6", "build": "68"}))
+        self.assertFalse(gateway_service.build_matches({"version": "0.5.6", "build": "68"}, {"version": "0.5.7", "build": "69"}))
+        self.assertFalse(gateway_service.build_matches(None, {"version": "0.5.7", "build": "69"}))
+
+        first = gateway_service.ensure(self.root)
+        self.assertIn("build", first)
+        self.assertIn("version", first["build"])
+        self.assertIn("build", first["build"])
+        first_pid = first["pid"]
+
+        # When a release build differs from the running idle gateway, ensure retires it and starts fresh.
+        replaced = gateway_service.ensure(self.root, expected_build={"version": "9.9.9", "build": "999"})
+        self.assertTrue(replaced["started"])
+        self.assertNotEqual(replaced["pid"], first_pid)
+        self.assertTrue(replaced.get("build_mismatch"))
+        gateway_service.stop(self.root)
+
+        # When a mismatched gateway is busy with active requests, ensure warns without killing it.
+        runtime = Runtime(self.root)
+        server = Server(runtime, 0)
+        settings = json.loads((self.root / "settings.json").read_text())
+        settings["port"] = server.server_port
+        atomic_json(self.root / "settings.json", settings)
+        lock_fd = os.open(self.root / "gateway.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        import fcntl
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(lambda: (fcntl.flock(lock_fd, fcntl.LOCK_UN), os.close(lock_fd)))
+        stopped = threading.Event()
+        server.stop_service = stopped.set
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
+        self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
+        with runtime.lock: runtime.active = 1
+        busy_reply = gateway_service.ensure(self.root, expected_build={"version": "9.9.9", "build": "999"})
+        self.assertFalse(busy_reply["started"])
+        self.assertTrue(busy_reply.get("build_mismatch"))
+        self.assertFalse(stopped.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

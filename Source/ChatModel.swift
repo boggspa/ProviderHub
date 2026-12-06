@@ -661,6 +661,11 @@ final class ChatModel: ObservableObject {
     private var intentionalDetach = false
     private(set) var hostGeneration: String?
     private(set) var hostPID: Int?
+    private(set) var hostBuild: (version: String, build: String?)?
+    private(set) var hostBuildMismatch = false
+    private var hostBuildMismatchNotice = ""
+    var expectedAppBuildOverride: (version: String, build: String)?
+    private var attemptedMismatchRetire = false
     private(set) var lastHostSeq: Int?
     private(set) var lastHostResumed = false
     private var resumeHostCursor: (generation: String, afterSeq: Int)?
@@ -863,7 +868,25 @@ final class ChatModel: ObservableObject {
     }
     var activeAccent: Color { selectedRoute?.accent ?? .secondary }
     var hasActiveWork: Bool { unselected.active || sessions.values.contains(where: \.active) }
+    /// Includes active turns, approvals, pending user questions, and running background
+    /// processes so quit prompts and update restarts never orphan or overwrite live Host work.
+    var hasBackgroundDaemonWork: Bool {
+        hasActiveWork
+            || unselected.processes.contains { $0.status == "running" }
+            || sessions.values.contains { $0.processes.contains { $0.status == "running" } }
+            || unselected.entries.contains { $0.question?.status == "pending" }
+            || sessions.values.contains { $0.entries.contains { $0.question?.status == "pending" } }
+    }
     var hasUnsentDrafts: Bool { unselected.unsent || sessions.values.contains(where: \.unsent) }
+
+    private func expectedAppBuild() -> (version: String, build: String)? {
+        if let override = expectedAppBuildOverride { return override }
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              !version.isEmpty,
+              let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !build.isEmpty else { return nil }
+        return (version, build)
+    }
     func isBusy(_ chatID: String) -> Bool { sessions[chatID]?.busy == true }
     func needsApproval(_ chatID: String) -> Bool { sessions[chatID]?.approval != nil }
     func isActive(_ chatID: String) -> Bool { sessions[chatID]?.active == true }
@@ -1645,6 +1668,40 @@ final class ChatModel: ObservableObject {
                 if !resumed, let cursor = event["cursor"] as? Int {
                     lastHostSeq = cursor
                 }
+                let buildObj = event["build"] as? [String: Any]
+                let remoteVersion = buildObj?["version"] as? String ?? "unknown"
+                let remoteBuild = buildObj?["build"] as? String
+                hostBuild = (remoteVersion, remoteBuild)
+                if let expected = expectedAppBuild() {
+                    let matches = (remoteBuild != nil && remoteVersion == expected.version && remoteBuild == expected.build)
+                    hostBuildMismatch = !matches
+                    if !matches {
+                        let label = remoteBuild.map { "\(remoteVersion) (build \($0))" } ?? remoteVersion
+                        hostBuildMismatchNotice = "Connected to an older Chat Host build (\(label)) because it still has active work. Finish or stop that work, then quit and reopen Provider Hub to switch to the current build."
+                        if !attemptedMismatchRetire,
+                           let bridge, let python = bridge.python {
+                            let hostScript = bridge.helper.deletingLastPathComponent().appendingPathComponent("chat_host.py")
+                            if FileManager.default.fileExists(atPath: hostScript.path) {
+                                attemptedMismatchRetire = true
+                                let env = bridge.workerEnvironment
+                                resumeHostCursor = nil
+                                detach()
+                                Task { @MainActor [weak self] in
+                                    _ = await ChatHostSocket.stopIfIdle(python: python, script: hostScript.path, environment: env)
+                                    await self?.start()
+                                }
+                                return
+                            }
+                        }
+                        notice = hostBuildMismatchNotice
+                    } else {
+                        attemptedMismatchRetire = false
+                        hostBuildMismatchNotice = ""
+                    }
+                } else {
+                    hostBuildMismatch = false
+                    hostBuildMismatchNotice = ""
+                }
             case "command_receipt":
                 let status = event["status"] as? String ?? ""
                 if status == "conflict" || status == "uncertain",
@@ -1675,6 +1732,9 @@ final class ChatModel: ObservableObject {
             case "ready":
                 startupTimeout?.cancel(); startupTimeout = nil; clearConnectionFailure()
                 connected = true
+                if hostBuildMismatch, !hostBuildMismatchNotice.isEmpty {
+                    notice = hostBuildMismatchNotice
+                }
                 // The Host publishes the board only after a client asks, and
                 // Code needs its membership ("Show on Tasks board"), so every
                 // worker start asks once.
@@ -2345,6 +2405,38 @@ private enum ChatHostSocket {
             return reply
         }
         return ["ready": false, "reason": "error", "message": "The Chat Host exited before reporting readiness."]
+    }
+
+    static func stopIfIdle(python: String, script: String, environment: [String: String], timeout: TimeInterval = 20) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: python)
+                process.arguments = [script, "stop", "--if-idle"]
+                process.environment = environment
+                let stdout = Pipe(), stderr = Pipe()
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = stdout
+                process.standardError = stderr
+                do {
+                    try process.run()
+                    let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+                    let data = stdout.fileHandleForReading.readDataToEndOfFile()
+                    _ = stderr.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    watchdog.cancel()
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       obj["ok"] as? Bool == true {
+                        continuation.resume(returning: true)
+                    } else {
+                        continuation.resume(returning: process.terminationStatus == 0)
+                    }
+                } catch {
+                    continuation.resume(returning: false)
+                }
+            }
+        }
     }
 
     static func connectOrLaunch(python: String, script: String, stateDir: String, environment: [String: String], clientName: String,

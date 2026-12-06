@@ -358,9 +358,13 @@ window, is unchanged.
 `gateway_service.py ensure|status|stop [--if-idle]` (also importable):
 
 - `ensure` attaches to the state root's gateway if its lock is held and it
-  answers an authenticated `/_bridge/status`, and otherwise starts
-  `gateway.py serve --detach` in its own session. Concurrent callers end with
-  one gateway; `started` says whether this call started it.
+  answers an authenticated `/_bridge/status` with a matching release `build`
+  identity (when the caller itself is a release build), and otherwise starts
+  `gateway.py serve --detach` in its own session. When an older release build
+  is running and idle, `ensure` retires it with `stop(if_idle=True)` before
+  starting the current build; when it is busy, `ensure` reports
+  `build_mismatch: true` without interrupting active requests. Concurrent
+  callers end with one gateway; `started` says whether this call started it.
 - `stop` sends the authenticated `POST /_bridge/shutdown`
   (`{"ifIdle": bool}`; `409` while requests are active and `ifIdle` is set) and
   waits until the gateway's lock is released. An accepted stop closes
@@ -393,9 +397,15 @@ the model profile of an already-open target desktop app remains guarded.
 - The Host imports the worker's lazily imported modules at startup, so a
   bundle replaced underneath a running Host does not mix code versions on
   a later lazy import.
-- An app must not replace its bundle while a Host from it holds active work.
-  Use a control connection: `host_status`, then `shutdown` with `ifIdle`, or
-  defer the update. `chat_host.py stop --if-idle` does the same from a shell.
+- An app must not replace its bundle while a Host or gateway from it holds
+  active work. Use a control connection (`chat_host.py stop --if-idle`) and
+  `gateway_service.py stop --if-idle`, verify both release their locks before
+  launching the installer, or defer the update. On attach, release builds check
+  the running Host and gateway `build` identities, automatically retiring an
+  idle stale-build daemon and warning without interrupting work if it is busy.
+- Normal Quit stops idle daemons via `--if-idle` so an idle quit leaves no
+  background processes; when active work is running, Quit prompts the user to
+  either keep Provider Hub open or detach and let active runs continue.
 
 ## Verification
 
