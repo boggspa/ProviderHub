@@ -188,4 +188,86 @@ final class RosterTests: XCTestCase {
         let inspect = try XCTUnwrap(transport.sent.last)
         model.receiveRemote(["method": "session.ack", "params": ["requestId": inspect.requestId, "ok": true, "result": [String: Any]()]])
     }
+
+    func testPickerGroupingAccountsContextEffortAndSpeedHelpers() {
+        func row(_ id: String, route: String, label: String, account: String, source: String = "cli",
+                 context: Int? = nil, speeds: [RemoteValue] = []) -> CompanionPickerChoice {
+            var obj: [String: RemoteValue] = [
+                "id": .string(id),
+                "route": .string(route),
+                "label": .string(label),
+                "accountLabel": .string(account),
+                "source": .string(source),
+                "supportsTools": .bool(true),
+            ]
+            if let context { obj["context"] = .number(Double(context)) }
+            if !speeds.isEmpty { obj["speeds"] = .array(speeds) }
+            return CompanionPickerChoice(row: .object(obj))
+        }
+
+        let fastSpeed: RemoteValue = .object(["id": .string("fast"), "label": .string("Fast"), "detail": .string("2x speed · 2x usage")])
+        let ultraSpeed: RemoteValue = .object(["id": .string("ultrafast"), "label": .string("Ultrafast"), "detail": .string("6x speed · 6x usage")])
+        let r1 = row("claude/opus|a", route: "claude/opus", label: "Opus 5.5", account: "Default · Installed CLI",
+                     source: "cli", context: 1_000_000, speeds: [fastSpeed, ultraSpeed])
+        let r2 = row("claude/opus|b", route: "claude/opus", label: "Opus 5.5", account: "Work · Installed CLI",
+                     source: "cli", context: 200_000, speeds: [fastSpeed])
+        let r3 = row("claude/sonnet|a", route: "claude/sonnet", label: "Sonnet 5.5", account: "Default · API key",
+                     source: "keychain", context: 1_048_576)
+        let all = [r1, r2, r3]
+
+        let groups = ChatPickerList.grouped(all)
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertEqual(groups[0].rows.map(\.id), ["claude/opus|a", "claude/opus|b"])
+        XCTAssertEqual(groups[0].activeRow(selectedID: "claude/opus|b").id, "claude/opus|b")
+        XCTAssertEqual(groups[0].activeRow(selectedID: "other").id, "claude/opus|a")
+        XCTAssertTrue(groups[0].contains(choiceID: "claude/opus|b"))
+        XCTAssertFalse(groups[0].contains(choiceID: "claude/sonnet|a"))
+
+        // Inline account strip shows for multi-account models and single filtered rows of multi-account models.
+        XCTAssertTrue(ChatPickerList.showsAccounts(for: groups[0], in: all))
+        XCTAssertFalse(ChatPickerList.showsAccounts(for: groups[1], in: all))
+        let filteredOpus = ChatPickerList.grouped([r2])
+        XCTAssertTrue(ChatPickerList.showsAccounts(for: filteredOpus[0], in: all))
+
+        // Source labels and concise account names.
+        XCTAssertEqual(ChatPickerList.sharedSourceLabel([r1, r2]), "CLI")
+        XCTAssertEqual(ChatPickerList.sharedSourceLabel(all), "")
+        XCTAssertEqual(ChatPickerList.shortAccountLabel(r1, headerSource: "CLI"), "Default")
+        XCTAssertEqual(ChatPickerList.shortAccountLabel(r2, headerSource: "CLI"), "Work")
+        XCTAssertEqual(ChatPickerList.shortAccountLabel(r1, headerSource: ""), "Default · CLI")
+        XCTAssertEqual(ChatPickerList.shortAccountLabel(r3, headerSource: "API"), "Default")
+        XCTAssertEqual(ChatPickerList.shortAccountLabel(r3, headerSource: ""), "Default · API")
+        XCTAssertEqual(ChatPickerList.sourceLabel("environment"), "API")
+        XCTAssertEqual(ChatPickerList.sourceLabel("vibe"), "Vibe")
+        XCTAssertEqual(ChatPickerList.sourceLabel("ollama"), "Local")
+
+        // Context badges.
+        XCTAssertEqual(ChatPickerList.contextBadge(1_000_000), "1M")
+        XCTAssertEqual(ChatPickerList.contextBadge(1_048_576), "1M")
+        XCTAssertEqual(ChatPickerList.contextBadge(2_000_000), "2M")
+        XCTAssertEqual(ChatPickerList.contextBadge(200_000), "200K")
+        XCTAssertNil(ChatPickerList.contextBadge(nil))
+
+        // Speed cycling and short usage tags.
+        XCTAssertEqual(r1.speedOptions.map(\.shortTag), ["2x", "6x"])
+        XCTAssertEqual(ChatPickerList.nextSpeed(after: "", on: r1), "fast")
+        XCTAssertEqual(ChatPickerList.nextSpeed(after: "fast", on: r1), "ultrafast")
+        XCTAssertEqual(ChatPickerList.nextSpeed(after: "ultrafast", on: r1), "")
+        XCTAssertEqual(ChatPickerList.nextSpeed(after: "", on: r3), "")
+
+        // Effort short titles, top sparkle, and non-crowding slider ticks.
+        XCTAssertEqual(ChatSharedEffort.shortTitle("minimal"), "Min")
+        XCTAssertEqual(ChatSharedEffort.shortTitle("medium"), "Med")
+        XCTAssertEqual(ChatSharedEffort.shortTitle("xhigh"), "Xhigh")
+        XCTAssertTrue(ChatSharedEffort.isTopSpecial("max"))
+        XCTAssertTrue(ChatSharedEffort.isTopSpecial("ultra"))
+        XCTAssertFalse(ChatSharedEffort.isTopSpecial("high"))
+        XCTAssertEqual(ChatSharedEffort.sliderLabelIndices(count: 4, selectedIndex: 1), [0, 1, 2, 3])
+        XCTAssertEqual(ChatSharedEffort.sliderLabelIndices(count: 8, selectedIndex: 1), [1, 3, 7])
+        XCTAssertEqual(ChatSharedEffort.sliderLabelIndices(count: 8, selectedIndex: 6), [0, 3, 6])
+
+        // Team footer summary.
+        XCTAssertEqual(ChatRoster.teamSummary(seats: 3, run: ChatRosterRun(mode: "task")), "3 seats · Task mode")
+        XCTAssertEqual(ChatRoster.teamSummary(seats: 1, run: ChatRosterRun(mode: "contribution")), "1 seat · One contribution")
+    }
 }

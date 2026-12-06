@@ -29,6 +29,13 @@ public struct CompanionPickerChoice: ChatPickerRow {
             item["id"].text.isEmpty ? nil : ChatPickerSpeed(id: item["id"].text, label: item["label"].text, detail: item["detail"].text)
         }
     }
+    public var routeKey: String {
+        let route = row["route"].text
+        if !route.isEmpty { return route }
+        if let bar = id.firstIndex(of: "|"), bar > id.startIndex { return String(id[..<bar]) }
+        return id
+    }
+    public var sourceLabel: String { ChatPickerList.sourceLabel(row["source"].text) }
 }
 
 public enum CompanionRoster {

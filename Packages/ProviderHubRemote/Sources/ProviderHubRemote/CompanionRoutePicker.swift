@@ -26,9 +26,10 @@ struct CompanionRoutePicker: View {
     @Environment(\.dismiss) private var dismiss
     @State private var owner: String?
     var body: some View {
+        let activeChoiceID = initialChoiceID ?? model.configuration["choice"].text
         NavigationStack {
             ChatSharedModelPicker(choices: model.models.map(CompanionPickerChoice.init),
-                initialChoiceID: initialChoiceID ?? model.configuration["choice"].text,
+                initialChoiceID: activeChoiceID,
                 initialEffort: initialEffort ?? model.configuration["effort"].text,
                 disabled: !model.isConnected,
                 refresh: { Task { @MainActor in await model.refreshRemoteOptions() } },
@@ -41,7 +42,8 @@ struct CompanionRoutePicker: View {
                 .navigationTitle("Models").companionInlineTitle()
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
         }
-        .presentationDetents([.height(500), .large]).presentationDragIndicator(.visible)
+        .modifier(ChatPickerGlassSurface())
+        .presentationDetents([.height(540), .large]).presentationDragIndicator(.visible)
         .onAppear { owner = model.selectedChatID }
     }
 }

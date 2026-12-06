@@ -400,15 +400,15 @@ struct ChatTasksNewTeam: View {
             HStack(alignment: .top, spacing: 0) {
                 details(stacked: false).frame(width: 300)
                 Rectangle().fill(Semantic.hairline).frame(width: 1)
-                picker.frame(width: 540)
+                picker.frame(width: 416)
             }
             .frame(height: 596)
             VStack(spacing: 0) {
                 details(stacked: true)
                 Rectangle().fill(Semantic.hairline).frame(height: 1)
-                picker.frame(height: 340)
+                picker.frame(height: 450)
             }
-            .frame(width: 580)
+            .frame(width: 480)
         }
         .chatTasksSheet()
         .confirmationDialog("Run tools without approval prompts?", isPresented: Binding(

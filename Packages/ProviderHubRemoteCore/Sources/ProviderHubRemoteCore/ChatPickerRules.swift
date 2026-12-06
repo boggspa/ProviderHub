@@ -17,6 +17,21 @@ public struct ChatPickerSpeed: Decodable, Hashable, Identifiable {
     public init(id: String, label: String, detail: String) {
         self.id = id; self.label = label; self.detail = detail
     }
+
+    /// Concise usage multiplier parsed from `detail` (e.g. "2x", "6x"), or nil.
+    public var shortTag: String? {
+        let tokens = detail
+            .replacingOccurrences(of: ",", with: " ")
+            .replacingOccurrences(of: "·", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        for (index, token) in tokens.enumerated() where index + 1 < tokens.count {
+            if tokens[index + 1].lowercased().hasPrefix("usage"), token.lowercased().hasSuffix("x") {
+                return token
+            }
+        }
+        return nil
+    }
 }
 
 /// A model as a picker lists it. Each shell adds the colours it draws with
@@ -31,10 +46,21 @@ public protocol ChatPickerRow: Identifiable where ID == String {
     var speedOptions: [ChatPickerSpeed] { get }
     /// A Team seat needs a model that can call tools.
     var supportsTools: Bool { get }
+    /// Stable model key shared across accounts for the same route (`route|account` -> `route`).
+    var routeKey: String { get }
+    /// Concise credential source badge ("CLI", "API", "Vibe", "Local") when known.
+    var sourceLabel: String { get }
 }
 
 public extension ChatPickerRow {
     var speedOptions: [ChatPickerSpeed] { [] }
+    var routeKey: String {
+        if let bar = id.firstIndex(of: "|"), bar > id.startIndex {
+            return String(id[..<bar])
+        }
+        return id
+    }
+    var sourceLabel: String { "" }
 }
 
 /// A reasoning effort as every shell names it: "Extra high" for xhigh,
@@ -43,6 +69,68 @@ public enum ChatSharedEffort {
     public static func title(_ effort: String) -> String {
         if effort.isEmpty { return "Default" }
         return effort.lowercased() == "xhigh" ? "Extra high" : effort.prefix(1).uppercased() + effort.dropFirst()
+    }
+
+    /// Compact label for ticks beneath the horizontal effort slider.
+    public static func shortTitle(_ effort: String) -> String {
+        switch effort.lowercased() {
+        case "": return "Default"
+        case "none": return "None"
+        case "minimal": return "Min"
+        case "low": return "Low"
+        case "medium": return "Med"
+        case "high": return "High"
+        case "xhigh": return "Xhigh"
+        case "max": return "Max"
+        case "ultra": return "Ultra"
+        default: return title(effort)
+        }
+    }
+
+    /// Indices whose tick labels show beneath the horizontal effort slider without crowding.
+    public static func sliderLabelIndices(count: Int, selectedIndex: Int?) -> Set<Int> {
+        guard count > 0 else { return [] }
+        if count <= 4 { return Set(0..<count) }
+        var indices = Set<Int>()
+        if let selectedIndex, (0..<count).contains(selectedIndex) {
+            indices.insert(selectedIndex)
+        }
+        if !(count >= 7 && selectedIndex == 1) { indices.insert(0) }
+        if !(count >= 7 && selectedIndex == count - 2) { indices.insert(count - 1) }
+        let mid = (count - 1) / 2
+        if selectedIndex.map({ abs($0 - mid) >= 2 }) ?? true {
+            indices.insert(mid)
+        }
+        return indices
+    }
+
+    /// Whether an effort tier gets the sparkle dot at the top end of the slider.
+    public static func isTopSpecial(_ effort: String) -> Bool {
+        let lower = effort.lowercased()
+        return lower == "ultra" || lower == "max"
+    }
+}
+
+/// One logical model in a picker list, grouping every account/source row
+/// that serves the same `(connectionID, routeKey)` in catalogue order.
+public struct ChatPickerModelGroup<Row: ChatPickerRow>: Identifiable {
+    public let id: String
+    public let rows: [Row]
+
+    public init(id: String, rows: [Row]) {
+        self.id = id
+        self.rows = rows
+    }
+
+    /// The row representing this model: the selected choice if it belongs to
+    /// this group, otherwise the first row in catalogue order.
+    public func activeRow(selectedID: String) -> Row {
+        rows.first { $0.id == selectedID } ?? rows[0]
+    }
+
+    /// Whether this group holds `choiceID`.
+    public func contains(choiceID: String) -> Bool {
+        rows.contains { $0.id == choiceID }
     }
 }
 
@@ -74,6 +162,101 @@ public enum ChatPickerList {
     /// A speed carries over the same way; otherwise Standard.
     public static func speed<Row: ChatPickerRow>(_ speed: String, on row: Row?) -> String {
         row?.speedOptions.contains(where: { $0.id == speed }) == true ? speed : ""
+    }
+
+    /// Groups visible rows by `(connectionID, routeKey)` while preserving exact
+    /// catalogue order for both models and their inline accounts.
+    public static func grouped<Row: ChatPickerRow>(_ rows: [Row]) -> [ChatPickerModelGroup<Row>] {
+        var order: [String] = []
+        var buckets: [String: [Row]] = [:]
+        for row in rows {
+            let key = row.connectionID + "\u{1F}" + row.routeKey
+            if buckets[key] == nil { order.append(key) }
+            buckets[key, default: []].append(row)
+        }
+        return order.compactMap { key in buckets[key].map { ChatPickerModelGroup(id: key, rows: $0) } }
+    }
+
+    /// Whether a model group shows its inline account strip: whenever multiple
+    /// accounts are visible for the model, or a single filtered/favourited row
+    /// belongs to a multi-account model in `allChoices` so account identity stays clear.
+    public static func showsAccounts<Row: ChatPickerRow>(for group: ChatPickerModelGroup<Row>, in allChoices: [Row]) -> Bool {
+        if group.rows.count > 1 { return true }
+        guard let only = group.rows.first else { return false }
+        let total = allChoices.reduce(0) { count, row in
+            count + (row.connectionID == only.connectionID && row.routeKey == only.routeKey ? 1 : 0)
+        }
+        return total > 1
+    }
+
+    /// Compact context-window badge: "1M", "2M", "200K", "950K".
+    public static func contextBadge(_ context: Int?) -> String? {
+        guard let context, context > 0 else { return nil }
+        if context >= 1_000_000 {
+            if context <= 1_050_000 { return "1M" }
+            let tenths = Int((Double(context) / 100_000.0).rounded())
+            if tenths % 10 == 0 { return "\(tenths / 10)M" }
+            return "\(tenths / 10).\(tenths % 10)M"
+        }
+        if context >= 1_000 { return "\(context / 1_000)K" }
+        return "\(context)"
+    }
+
+    /// Next speed tier in cycle order: Standard ("") -> Fast -> Ultrafast -> Standard.
+    public static func nextSpeed<Row: ChatPickerRow>(after current: String, on row: Row?) -> String {
+        guard let options = row?.speedOptions, !options.isEmpty else { return "" }
+        let values = [""] + options.map(\.id)
+        let next = ((values.firstIndex(of: current) ?? 0) + 1) % values.count
+        return values[next]
+    }
+
+    /// Concise source tag for a credential mode ("CLI", "API", "Vibe", "Local").
+    public static func sourceLabel(_ source: String?) -> String {
+        switch (source ?? "").lowercased() {
+        case "cli": return "CLI"
+        case "keychain", "api", "environment": return "API"
+        case "vibe": return "Vibe"
+        case "local", "ollama": return "Local"
+        default: return ""
+        }
+    }
+
+    /// Shared source tag when every row in `rows` comes from the same credential source.
+    public static func sharedSourceLabel<Row: ChatPickerRow>(_ rows: [Row]) -> String {
+        let labels = Set(rows.map(\.sourceLabel).filter { !$0.isEmpty })
+        return labels.count == 1 ? (labels.first ?? "") : ""
+    }
+
+    /// Concise inline account label, dropping a redundant source suffix when `headerSource` already shows it.
+    public static func shortAccountLabel<Row: ChatPickerRow>(_ row: Row, headerSource: String) -> String {
+        let label = row.accountLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else { return "Default" }
+        // Host rows pair verbose CHAT_SOURCE_LABELS suffixes ("Installed CLI",
+        // "API key", "API key (environment)", "Vibe login") when a provider
+        // lists multiple sources. Normalize to concise tags and strip when the
+        // section header already carries that source.
+        let aliases: [(verbose: String, short: String)] = [
+            ("API key (environment)", "API"),
+            ("Installed CLI", "CLI"),
+            ("Vibe login", "Vibe"),
+            ("API key", "API"),
+        ]
+        var normalized = label
+        for alias in aliases {
+            let suffix = " · " + alias.verbose
+            if normalized.hasSuffix(suffix) {
+                normalized = String(normalized.dropLast(suffix.count)) + " · " + alias.short
+                break
+            }
+        }
+        if !headerSource.isEmpty {
+            let suffix = " · " + headerSource
+            if normalized.hasSuffix(suffix) {
+                let trimmed = String(normalized.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return normalized
     }
 }
 
@@ -298,6 +481,13 @@ public enum ChatRoster {
         if roster.working && roster.teamOn { return ("The Team is working: changes land at each member's next safe point.", false) }
         if roster.working { return ("Working: changes apply immediately or after the current action.", false) }
         return ("Enabled in Provider Hub", false)
+    }
+
+    /// Compact Team footer summary when no warning, refusal, or working note is active.
+    public static func teamSummary(seats: Int, run: ChatRosterRun) -> String {
+        let count = seats == 1 ? "1 seat" : "\(seats) seats"
+        let mode = run.mode == "task" ? "Task mode" : "One contribution"
+        return "\(count) · \(mode)"
     }
 
     /// A new seat starts on the selected seat's model where it can use tools,

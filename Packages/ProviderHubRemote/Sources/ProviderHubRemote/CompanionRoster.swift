@@ -126,21 +126,29 @@ struct CompanionRosterSheet: View {
             ChatSharedRosterPicker(choices: model.models.map(CompanionPickerChoice.init), roster: model.roster,
                                    disabled: teamOn ? !(model.isConnected && model.controlSurfaceAvailable && model.selectionBound) : !model.canEditSettings,
                                    critical: CompanionTheme.yolo, refresh: { Task { @MainActor in await model.refreshRemoteOptions() } },
-                                   commit: commit) { row, connection, size in
+                                   applySolo: applySolo, commit: commit) { row, connection, size in
                 CompanionProviderMark(presentation: connection ? row.connectionPresentation : row.presentation, size: size)
             }
             .navigationTitle(teamOn ? "Team" : "Model").companionInlineTitle()
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(teamOn ? "Cancel" : "Done") { dismiss() } } }
         }
-        // Opaque, as the inspector's sheet is: model names must not sit over the transcript.
-        .presentationBackground(CompanionTheme.surface)
-        .presentationDetents([.height(600), .large]).presentationDragIndicator(.visible)
+        .modifier(ChatPickerGlassSurface())
+        .presentationDetents([.height(620), .large]).presentationDragIndicator(.visible)
         .onAppear { owner = model.selectedChatID }
+    }
+
+    private func applySolo(_ choice: String, _ effort: String, _ speed: String) {
+        guard owner == model.selectedChatID else { dismiss(); return }
+        CompanionHaptic.selection.play()
+        model.commitRoster(.model(choice: choice, effort: effort, speed: speed))
     }
 
     private func commit(_ commit: ChatRosterCommit) {
         // The sheet outlived its chat: nothing it drafted belongs to the one now shown.
-        if owner == model.selectedChatID { model.commitRoster(commit) }
+        if owner == model.selectedChatID {
+            CompanionHaptic.success.play()
+            model.commitRoster(commit)
+        }
         dismiss()
     }
 }

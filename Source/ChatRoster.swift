@@ -177,10 +177,11 @@ struct ChatRosterPicker: View {
     var body: some View {
         ChatSharedRosterPicker(choices: model.models, roster: model.roster, disabled: !model.canEditRoster,
                                pending: model.teamRequest != nil, notice: model.teamNotice, critical: Semantic.contextCritical,
-                               refresh: model.refresh, commit: commit) { row, connection, size in
+                               refresh: model.refresh, applySolo: applySolo, commit: commit) { row, connection, size in
             row.pickerMark(connection: connection, size: size)
         }
-        .frame(width: 540, height: ChatModelPicker.height + 92)
+        .frame(width: 408, height: 568)
+        .modifier(ChatPickerGlassSurface())
         .onAppear { ownerID = model.selectedID }
         .onExitCommand(perform: dismiss)
         .onChange(of: model.teamRequest) { _, request in
@@ -188,6 +189,11 @@ struct ChatRosterPicker: View {
             self.sent = nil
             if model.teamNotice.isEmpty { dismiss() }
         }
+    }
+
+    private func applySolo(_ choice: String, _ effort: String, _ speed: String) {
+        guard ownerID == model.selectedID else { dismiss(); return }
+        model.commitRoster(.model(choice: choice, effort: effort, speed: speed))
     }
 
     private func commit(_ commit: ChatRosterCommit) {

@@ -10,9 +10,10 @@ import SwiftUI
 // ChatPickerRules.swift, which Provider Hub Remote draws from too.
 
 /// The roster picker: a strip of seats, the selected seat's name and
-/// responsibility while there are two or more, then the model picker's browser
-/// for that seat and one button for the whole roster. A `⋯` menu holds run
-/// settings (a second page), Team presets and turning the Team off.
+/// remove control while in Team mode, then the single-column model browser for
+/// that seat. Solo chats apply selections immediately and offer borderless
+/// `+ Team` in the footer; Team mode commits the whole roster with one button.
+/// A `⋯` menu holds run settings (a second page), Team presets and Team off.
 struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     var choices: [Choice]
     var roster: ChatRosterState
@@ -24,6 +25,9 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     /// The shell's failure colour, for what stops a commit.
     var critical: Color
     var refresh: () -> Void
+    /// When supplied, solo model/account/effort/speed edits apply immediately
+    /// without closing the picker or requiring a separate commit click.
+    var applySolo: ((String, String, String) -> Void)?
     var commit: (ChatRosterCommit) -> Void
     var mark: (Choice, Bool, CGFloat) -> Mark
     /// The one button's title where the caller knows better than the roster,
@@ -39,12 +43,17 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     /// describes what is drafted.
     @State private var committed: ChatRosterCommit?
     @StateObject private var presets = ChatTeamPresetStore()
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(choices: [Choice], roster: ChatRosterState, disabled: Bool = false, pending: Bool = false, notice: String = "",
-         critical: Color, commitTitle: String? = nil, refresh: @escaping () -> Void, commit: @escaping (ChatRosterCommit) -> Void,
+         critical: Color, commitTitle: String? = nil, refresh: @escaping () -> Void,
+         applySolo: ((String, String, String) -> Void)? = nil,
+         commit: @escaping (ChatRosterCommit) -> Void,
          @ViewBuilder mark: @escaping (Choice, Bool, CGFloat) -> Mark) {
         self.choices = choices; self.roster = roster; self.disabled = disabled; self.pending = pending; self.notice = notice
-        self.critical = critical; self.commitTitle = commitTitle; self.refresh = refresh; self.commit = commit; self.mark = mark
+        self.critical = critical; self.commitTitle = commitTitle; self.refresh = refresh
+        self.applySolo = applySolo; self.commit = commit; self.mark = mark
         _seats = State(initialValue: roster.seats)
         _selected = State(initialValue: roster.seats.first?.id ?? "")
         _run = State(initialValue: roster.run)
@@ -52,6 +61,8 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
 
     private var seat: ChatRosterSeat? { seats.first { $0.id == selected } }
     private var team: Bool { ChatRoster.isTeam(seats, roster: roster) }
+    private var instantSolo: Bool { applySolo != nil && !team && commitTitle == nil }
+    private var showsTeamHeader: Bool { team }
     private var problem: String? { ChatRoster.problem(seats, run: run, team: team, choices: choices) }
     private var blocked: Bool { ChatRoster.isBlocked(seats, roster: roster) }
     private var request: ChatRosterCommit { ChatRoster.request(seats, selected: selected, run: run, roster: roster) }
@@ -60,22 +71,25 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     }
 
     var body: some View {
+        let activeAccent = choices.first { $0.id == seat?.choice }?.accent ?? .clear
         VStack(spacing: 0) {
             if settings { ChatRosterRunSettings(run: $run) { settings = false } } else {
-                strip
-                // A board Team's one seat is still a member, with a name.
-                if seats.count > 1 || roster.board { seatFields }
-                Divider()
-                ChatSharedModelBrowser(choices: team ? choices.filter(\.supportsTools) : choices, choiceID: field(\.choice),
-                                       effort: field(\.effort), speed: field(\.speed), disabled: disabled, refresh: refresh, mark: mark)
+                if showsTeamHeader {
+                    VStack(spacing: 0) {
+                        strip
+                        nameRow
+                    }
+                    .background(scheme == .dark ? Color.white.opacity(0.025) : Color.black.opacity(0.02))
+                    ChatPickerDivider()
+                }
+                ChatSharedModelBrowser(choices: choices, choiceID: field(\.choice),
+                                       effort: field(\.effort), speed: field(\.speed), disabled: disabled,
+                                       toolReadyOnly: team, refresh: refresh, onSelectionChange: handleBrowserChange, mark: mark)
             }
-            Divider()
-            let status = status
-            ChatSharedPickerFooter(status: status.text, warning: status.warning ? critical : nil,
-                                   title: commitTitle ?? ChatRoster.commitTitle(seats, roster: roster),
-                                   accent: choices.first { $0.id == seat?.choice }?.accent ?? .accentColor,
-                                   enabled: !disabled && problem == nil && !blocked, pending: pending) { send(request) }
-        }.padding(8)
+            ChatPickerDivider()
+            footer
+        }
+        .background(ChatPickerAmbientGlow(accent: activeAccent))
         .alert("Save Team Preset", isPresented: $naming) {
             TextField("Preset name", text: $presetName)
             Button("Save") { presets.save(name: presetName, seats: seats, run: run) }
@@ -86,74 +100,179 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
         }
     }
 
+    // MARK: Footer
+
+    @ViewBuilder private var footer: some View {
+        let status = status
+        if instantSolo {
+            HStack(spacing: 8) {
+                let line = (status.warning || roster.working) ? status.text : "Instant apply · " + status.text
+                Text(line)
+                    .font(.system(size: 11))
+                    .foregroundStyle(status.warning ? critical : .secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if roster.stored.count > 1 {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            seats = roster.stored
+                            selected = seats[0].id
+                        }
+                    } label: {
+                        Text("Restore · \(roster.stored.count)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityLabel("Restore Team · \(roster.stored.count)")
+                    .help("Bring back the Team saved with this chat")
+                }
+                if seats.count < ChatRoster.maxSeats, choices.contains(where: \.supportsTools) {
+                    Button(action: addSeat) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "person.2.fill")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("+ Team")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .help("Add a member to start a Team")
+                    .accessibilityLabel("Add a member")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        } else {
+            let showSummary = !status.warning && !roster.working && team && !seats.isEmpty
+            let accent = choices.first { $0.id == seat?.choice }?.accent ?? .accentColor
+            ChatSharedPickerFooter(
+                status: showSummary ? ChatRoster.teamSummary(seats: seats.count, run: run) : status.text,
+                warning: status.warning ? critical : nil,
+                statusDot: showSummary ? accent : nil,
+                title: commitTitle ?? ChatRoster.commitTitle(seats, roster: roster),
+                accent: accent,
+                enabled: !disabled && problem == nil && !blocked,
+                pending: pending
+            ) { send(request) }
+        }
+    }
+
     // MARK: Seats
 
-    /// One chip per seat, the selected one washed in its accent as the
-    /// provider rail marks its selection; `+` adds a seat. A solo chat with a
-    /// Team saved but off can bring that Team back from here.
+    /// Horizontal scrolling seat row (never truncated with +N), with `+` and `⋯`
+    /// pinned to the trailing edge.
     private var strip: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 4) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 6) {
                         ForEach(seats) { seatChip($0) }
-                        if seats.count < ChatRoster.maxSeats, choices.contains(where: \.supportsTools) {
-                            Button(action: addSeat) {
-                                Image(systemName: "plus").font(.system(size: 12, weight: .medium)).frame(width: 30, height: 30).contentShape(Rectangle())
-                            }.buttonStyle(.plain).foregroundStyle(.secondary)
-                                .help("Add a member").accessibilityLabel("Add a member")
+                    }
+                    .padding(.leading, 2)
+                    .padding(.trailing, seats.count >= 3 ? 14 : 2)
+                }
+                .mask {
+                    if seats.count >= 3 {
+                        HStack(spacing: 0) {
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 18)
                         }
-                        if seats.count == 1, roster.stored.count > 1 {
-                            Button { seats = roster.stored; selected = seats[0].id } label: {
-                                Text("Restore Team · \(roster.stored.count)").font(.system(size: 12, weight: .medium))
-                                    .padding(.horizontal, 9).frame(height: 30).contentShape(Rectangle())
-                            }.buttonStyle(.plain).foregroundStyle(.secondary)
-                                .help("Bring back the Team saved with this chat")
-                        }
-                    }.padding(.horizontal, 6)
+                    } else {
+                        Color.black
+                    }
                 }
                 // A seat added past the strip's edge comes into view.
-                .onChange(of: selected) { _, id in withAnimation { proxy.scrollTo(id) } }
+                .onChange(of: selected) { _, id in withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { proxy.scrollTo(id) } }
             }
-            if seats.count > 1 || roster.board { options }
-        }.padding(.vertical, 6).padding(.trailing, 6)
+            .fixedSize(horizontal: false, vertical: true)
+            Rectangle()
+                .fill(scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.10))
+                .frame(width: 0.75, height: 15)
+            if seats.count < ChatRoster.maxSeats, choices.contains(where: \.supportsTools) {
+                Button(action: addSeat) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Add a member")
+                .accessibilityLabel("Add a member")
+            }
+            options
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 7)
     }
 
     private func seatChip(_ seat: ChatRosterSeat) -> some View {
         let row = choices.first { $0.id == seat.choice }
         let current = seat.id == selected
-        let title = seats.count > 1 ? seat.name : row?.label ?? seat.name
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let title = seat.name.isEmpty ? (row?.label ?? "Unnamed") : seat.name
+        let accent = row?.accent ?? .secondary
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button { selected = seat.id } label: {
             HStack(spacing: 6) {
                 if let row { mark(row, false, 14) } else { Image(systemName: "questionmark.circle").font(.system(size: 12)).foregroundStyle(.secondary) }
-                Text(title.isEmpty ? "Unnamed" : title).font(.system(size: 12, weight: current ? .semibold : .regular))
-                    .foregroundStyle(current ? Color.primary : .secondary).lineLimit(1)
+                Text(title.isEmpty ? "Unnamed" : title)
+                    .font(.system(size: 12, weight: current ? .semibold : .medium))
+                    .foregroundStyle(current ? Color.primary : .secondary)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 9).frame(height: 30)
-            .background(shape.fill(current ? (row?.accent ?? .secondary).opacity(0.16) : .clear))
-            .overlay(shape.strokeBorder(Color.secondary.opacity(current ? 0 : 0.22), lineWidth: 0.5))
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(shape.fill(current ? accent.opacity(scheme == .dark ? 0.22 : 0.14) : Color.primary.opacity(scheme == .dark ? 0.06 : 0.05)))
+            .overlay(shape.strokeBorder(current ? accent.opacity(scheme == .dark ? 0.58 : 0.45) : Color.primary.opacity(scheme == .dark ? 0.08 : 0.07), lineWidth: current ? 1 : 0.5))
             .contentShape(shape)
-        }.buttonStyle(.plain)
-            .accessibilityLabel(seats.count > 1 ? seat.name + ", " + (row?.label ?? "no model") : row?.label ?? "No model")
+        }
+        .buttonStyle(.plain)
+        .id(seat.id)
+            .accessibilityLabel(team ? seat.name + ", " + (row?.label ?? "no model") : row?.label ?? "No model")
             .accessibilityAddTraits(current ? .isSelected : [])
     }
 
-    /// The selected seat's own fields, with the control that takes it off.
-    private var seatFields: some View {
-        let name = TextField("Name", text: field(\.name)).textFieldStyle(.roundedBorder).accessibilityLabel("Member name")
-        let responsibility = TextField("Responsibility (optional)", text: field(\.responsibility), axis: .vertical)
-            .lineLimit(1...3).textFieldStyle(.roundedBorder).accessibilityLabel("Responsibility")
-        let remove = Button(role: .destructive, action: removeSeat) {
-            Image(systemName: "minus.circle").font(.system(size: 13)).frame(width: 28, height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundStyle(.secondary).help("Remove from the Team").accessibilityLabel("Remove " + (seat?.name ?? "member"))
-        return Group {
-            #if os(macOS)
-            HStack(alignment: .top, spacing: 8) { name.frame(width: 150); responsibility; remove }
-            #else
-            VStack(spacing: 8) { HStack(spacing: 8) { name; remove }; responsibility }
-            #endif
-        }.font(.system(size: 12)).padding(.horizontal, 14).padding(.bottom, 10)
+    /// Simple editable Name field (defaults to model name) and remove button.
+    private var nameRow: some View {
+        let fieldShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return HStack(spacing: 8) {
+            Text("Name")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            TextField("Member name", text: field(\.name))
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5, weight: .semibold))
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(fieldShape.fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.06)))
+                .overlay(fieldShape.strokeBorder(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08), lineWidth: 0.5))
+                .accessibilityLabel("Member name")
+            Button(role: .destructive, action: removeSeat) {
+                Image(systemName: "minus.circle")
+                    .font(.system(size: 14))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(seats.count > 1 ? Color.secondary : Color.secondary.opacity(0.3))
+            .disabled(seats.count <= 1)
+            .help("Remove from the Team")
+            .accessibilityLabel("Remove " + (seat?.name ?? "member"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 9)
     }
 
     /// Run settings, presets and turning the Team off: quiet until there is a Team to act on.
@@ -206,6 +325,11 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
         seats = preset.seats { choice in choices.first { $0.id == choice }?.label ?? "" }
         selected = seats.first?.id ?? ""
         run = preset.run
+    }
+
+    private func handleBrowserChange() {
+        guard instantSolo, !disabled, problem == nil, !blocked, let seat else { return }
+        applySolo?(seat.choice, seat.effort, seat.speed)
     }
 
     private func send(_ request: ChatRosterCommit) {

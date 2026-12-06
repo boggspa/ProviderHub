@@ -2,6 +2,8 @@ import SwiftUI
 
 extension ChatRoute: ChatPickerChoice {
     var speedOptions: [ChatPickerSpeed] { (speeds ?? []).map { ChatPickerSpeed(id: $0.id, label: $0.label, detail: $0.detail) } }
+    var routeKey: String { route.isEmpty ? (id.split(separator: "|").first.map(String.init) ?? id) : route }
+    var sourceLabel: String { ChatPickerList.sourceLabel(source) }
 
     /// A row's mark in a picker; the provider rail shows its connection's.
     @ViewBuilder func pickerMark(connection: Bool, size: CGFloat) -> some View {
@@ -15,10 +17,10 @@ extension ChatRoute: ChatPickerChoice {
 /// chat's catalogue. The chat's own model and its Team are chosen in the
 /// composer's roster picker (ChatRoster.swift).
 struct ChatModelPicker: View {
-    /// One height for every Mac picker: tall enough for about eight model
-    /// rows and a full Reasoning + Speed column. The roster picker adds its
-    /// seat strip above it.
-    static let height: CGFloat = 500
+    /// Single-column Liquid Glass dimensions matching the Synara-adapted v2
+    /// picker. The roster picker adds room above for the Team seat strip.
+    static let width: CGFloat = 396
+    static let height: CGFloat = 512
     @ObservedObject var model: ChatModel
     var dismiss: () -> Void
     var initialChoiceID: String?
@@ -30,7 +32,8 @@ struct ChatModelPicker: View {
                               refresh: model.refresh, choose: commit) { row, connection, size in
             row.pickerMark(connection: connection, size: size)
         }
-        .frame(width: 520, height: Self.height)
+        .frame(width: Self.width, height: Self.height)
+        .modifier(ChatPickerGlassSurface())
         .onAppear { ownerID = model.selectedID; model.refresh() }
         .onExitCommand(perform: dismiss)
     }

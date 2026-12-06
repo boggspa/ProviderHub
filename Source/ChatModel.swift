@@ -40,6 +40,7 @@ struct ChatRoute: Decodable, Identifiable {
     var provider: String
     var account: String
     var accountLabel: String
+    var source: String?
     var scope: String
     var efforts: [String]
     /// Speeds beyond Standard this model/account may request.
