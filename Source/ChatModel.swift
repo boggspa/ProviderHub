@@ -655,6 +655,12 @@ final class ChatModel: ObservableObject {
     var onSurfaceChange: (() -> Void)?
     private weak var bridge: BridgeModel?
     private var process: Process?
+    private var hostReadHandle: FileHandle?
+    private var connectionToken: UUID?
+    private(set) var attachedToPersistentHost = false
+    private var intentionalDetach = false
+    private(set) var hostGeneration: String?
+    private(set) var hostPID: Int?
     private var input: ChatOutboundWriter?
     private var output: Pipe?
     private var framer = ChatLineFramer()
@@ -882,13 +888,10 @@ final class ChatModel: ObservableObject {
                 catch { self?.notice = "Saved chats remain available. " + error.localizedDescription }
             }
             _ = gatewayStart
-            if let previous = process {
-                if previous.isRunning, !retryingFailure, input?.accepting == true { refresh(); return }
-                startupTimeout?.cancel(); startupTimeout = nil
-                process = nil
-                input?.cancel(); input = nil
-                output?.fileHandleForReading.readabilityHandler = nil; output = nil
-                if previous.isRunning { previous.terminate() }
+            let hasLiveConnection = (process?.isRunning == true || hostReadHandle != nil)
+            if hasLiveConnection || process != nil {
+                if hasLiveConnection, !retryingFailure, input?.accepting == true { refresh(); return }
+                closeActiveConnection(terminateProcess: true)
                 // A retry can overtake the old termination callback, including
                 // when shutdown was draining a blocked pipe. Settle that
                 // attachment's unacknowledged drafts before starting another.
@@ -896,22 +899,85 @@ final class ChatModel: ObservableObject {
                 clearConnectionFailure()
             }
             connected = false
+            intentionalDetach = false
+            var childEnv = bridge.workerEnvironment
+            if childEnv["PROVIDER_HUB_WAIT_GATEWAY"] == nil { childEnv["PROVIDER_HUB_WAIT_GATEWAY"] = "1" }
+            childEnv["PROVIDER_HUB_PAGE_LIMIT"] = "\(Self.initialPageLimit)"
+            let workerDir = bridge.helper.deletingLastPathComponent()
+            let hostScript = workerDir.appendingPathComponent("chat_host.py")
+            let stateDir = childEnv["MISTRAL_BRIDGE_STATE_DIR"] ?? ""
+            let sockPath = stateDir.isEmpty ? "" : (stateDir as NSString).appendingPathComponent("host/host.sock")
+            let usePersistentHost = FileManager.default.fileExists(atPath: hostScript.path)
+                && childEnv["PROVIDER_HUB_STDIO_WORKER"] != "1"
+                && !stateDir.isEmpty
+                && sockPath.utf8.count <= 103
+            let token = UUID()
+            connectionToken = token
+            let reader = ChatEventReader()
+            if usePersistentHost {
+                let clientName = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                    ?? "Provider Hub"
+                let pair = try await ChatHostSocket.connectOrLaunch(
+                    python: python,
+                    script: hostScript.path,
+                    stateDir: stateDir,
+                    environment: childEnv,
+                    clientName: "Provider Hub \(clientName)"
+                )
+                guard connectionToken == token else {
+                    try? pair.readHandle.close()
+                    try? pair.writeHandle.close()
+                    return
+                }
+                attachedToPersistentHost = true
+                framer = ChatLineFramer()
+                hostReadHandle = pair.readHandle
+                pair.readHandle.readabilityHandler = { [weak self] handle in
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        reader.finish { [weak self] in
+                            guard let owner = self, owner.connectionToken == token else { return }
+                            let wasIntentional = owner.intentionalDetach
+                            owner.closeActiveConnection(terminateProcess: false)
+                            if !wasIntentional {
+                                owner.connectionFailed("Chat Host disconnected. Saved chats are kept. Retry the connection.")
+                            }
+                        }
+                        return
+                    }
+                    guard let owner = self else { return }
+                    reader.consume(data) { parsed in
+                        guard owner.connectionToken == token else { return }
+                        owner.apply(parsed)
+                    }
+                }
+                input = try ChatOutboundWriter(handle: pair.writeHandle) { [weak self] in
+                    reader.finish { [weak self] in
+                        guard let self, self.connectionToken == token else { return }
+                        let wasIntentional = self.intentionalDetach
+                        self.closeActiveConnection(terminateProcess: false)
+                        if !wasIntentional {
+                            self.connectionFailed("Chat Host disconnected while sending. Your saved transcript is kept. Retry the connection.")
+                        }
+                    }
+                }
+                armStartupTimeout(token: token, child: nil)
+                return
+            }
+
             let child = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
             child.executableURL = URL(fileURLWithPath: python)
-            child.arguments = [bridge.helper.deletingLastPathComponent().appendingPathComponent("chat_runtime.py").path]
-            var childEnv = bridge.workerEnvironment
-            childEnv["PROVIDER_HUB_WAIT_GATEWAY"] = "1"
-            childEnv["PROVIDER_HUB_PAGE_LIMIT"] = "\(Self.initialPageLimit)"
+            child.arguments = [workerDir.appendingPathComponent("chat_runtime.py").path]
             child.environment = childEnv
             child.standardInput = stdin; child.standardOutput = stdout; child.standardError = stderr
-            let reader = ChatEventReader()
             let diagnostics = ChatWorkerDiagnostics()
             stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
                 let data = handle.availableData
                 if data.isEmpty { handle.readabilityHandler = nil; return }
                 guard let owner = self else { return }
                 reader.consume(data) { parsed in
-                    guard owner.process === child else { return }
+                    guard owner.connectionToken == token, owner.process === child else { return }
                     owner.apply(parsed)
                 }
             }
@@ -924,10 +990,8 @@ final class ChatModel: ObservableObject {
                 // Deliver the final JSON error before reporting process exit.
                 reader.finish { [weak self] in
                     guard let owner = self else { return }
-                    guard owner.process === child else { return }
-                    owner.startupTimeout?.cancel(); owner.startupTimeout = nil
-                    owner.process = nil; owner.input?.cancel(); owner.input = nil
-                    owner.output?.fileHandleForReading.readabilityHandler = nil; owner.output = nil
+                    guard owner.connectionToken == token, owner.process === child else { return }
+                    owner.closeActiveConnection(terminateProcess: false)
                     let detail = diagnostics.text
                     let reason = owner.workerFailure.isEmpty
                         ? "Chat worker exited (\(child.terminationReason == .uncaughtSignal ? "signal" : "status") \(child.terminationStatus))." + (detail.isEmpty ? "" : "\n" + detail)
@@ -938,33 +1002,50 @@ final class ChatModel: ObservableObject {
             // A listener lives in the worker that opened it; a replacement
             // starts without one, even if the old one's exit is still queued.
             remoteStatus = [:]
+            attachedToPersistentHost = false
             framer = ChatLineFramer(); output = stdout; process = child
             input = try ChatOutboundWriter(handle: stdin.fileHandleForWriting) { [weak self, weak child] in
                 // Apply already framed acknowledgements before restoring any
                 // remaining drafts. A previous connection cannot fail this one.
                 reader.finish { [weak self, weak child] in
-                    guard let self, let child, self.process === child else { return }
+                    guard let self, let child, self.connectionToken == token, self.process === child else { return }
                     self.input?.cancel(); self.input = nil
                     self.connectionFailed("Chat disconnected while sending. Your saved transcript is kept. Retry the connection.")
                     if child.isRunning { child.terminate() }
                 }
             }
             try child.run()
-            startupTimeout?.cancel()
-            let deadline = startupTimeoutSeconds
-            startupTimeout = Task { @MainActor [weak self] in
-                do { try await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000)) } catch { return }
-                guard let self, self.process === child, !self.connected else { return }
-                self.process = nil; self.input?.cancel(); self.input = nil
-                self.output?.fileHandleForReading.readabilityHandler = nil; self.output = nil
-                if child.isRunning { child.terminate() }
-                self.connectionFailed("Chat worker did not become ready within \(deadline.formatted()) seconds. Saved chats are kept. Retry the connection.")
-            }
+            armStartupTimeout(token: token, child: child)
         } catch {
-            process = nil; input?.cancel(); input = nil
-            output?.fileHandleForReading.readabilityHandler = nil; output = nil
+            closeActiveConnection(terminateProcess: false)
             connectionFailed("Could not start Chat: " + error.localizedDescription)
         }
+    }
+
+    private func armStartupTimeout(token: UUID, child: Process?) {
+        startupTimeout?.cancel()
+        let deadline = startupTimeoutSeconds
+        startupTimeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000)) } catch { return }
+            guard let self, self.connectionToken == token, !self.connected else { return }
+            self.closeActiveConnection(terminateProcess: child != nil)
+            self.connectionFailed("Chat worker did not become ready within \(deadline.formatted()) seconds. Saved chats are kept. Retry the connection.")
+        }
+    }
+
+    private func closeActiveConnection(terminateProcess: Bool) {
+        startupTimeout?.cancel(); startupTimeout = nil
+        connectionToken = nil
+        input?.cancel(); input = nil
+        hostReadHandle?.readabilityHandler = nil
+        try? hostReadHandle?.close()
+        hostReadHandle = nil
+        output?.fileHandleForReading.readabilityHandler = nil; output = nil
+        if let previous = process {
+            process = nil
+            if terminateProcess && previous.isRunning { previous.terminate() }
+        }
+        attachedToPersistentHost = false
     }
 
     private func connectionFailed(_ message: String) {
@@ -981,7 +1062,20 @@ final class ChatModel: ObservableObject {
         workerFailure = ""
     }
 
+    func detach() {
+        guard attachedToPersistentHost else { shutdown(); return }
+        intentionalDetach = true
+        write(["command": "detach"])
+        input?.finish()
+        hostReadHandle?.readabilityHandler = nil
+        try? hostReadHandle?.close()
+        hostReadHandle = nil
+        connectionToken = nil
+        connected = false
+    }
+
     func shutdown() {
+        intentionalDetach = true
         write(["command": "shutdown"])
         input?.finish()
     }
@@ -1534,6 +1628,27 @@ final class ChatModel: ObservableObject {
                 if ["ready", "catalogue", "chats", "plugins", "remote", "tasks_board"].contains(event["event"] as? String ?? "") { synchronizePaneMetadata() }
             }
             switch event["event"] as? String {
+            case "host":
+                hostGeneration = event["generation"] as? String
+                hostPID = event["pid"] as? Int
+            case "host_detached":
+                let reason = event["reason"] as? String ?? "detached"
+                closeActiveConnection(terminateProcess: false)
+                if reason == "overflow" {
+                    disconnected("Reconnecting to Chat…")
+                    Task { await self.start() }
+                } else if reason == "superseded" {
+                    intentionalDetach = true
+                    disconnected("Another Provider Hub window attached to Chat.")
+                } else if reason != "detached" {
+                    connectionFailed("Chat Host stopped (\(reason)). Saved chats are kept. Retry the connection.")
+                }
+            case "host_rejected":
+                let message = event["message"] as? String ?? "The Chat Host refused the connection."
+                closeActiveConnection(terminateProcess: false)
+                connectionFailed(message)
+            case "host_error":
+                if let message = event["message"] as? String, !message.isEmpty { notice = message }
             case "ready":
                 startupTimeout?.cancel(); startupTimeout = nil; clearConnectionFailure()
                 connected = true
@@ -2091,4 +2206,153 @@ private struct ChatEventKey: CodingKey {
     var intValue: Int? { nil }
     init(stringValue: String) { self.stringValue = stringValue }
     init?(intValue: Int) { nil }
+}
+
+/// Local AF_UNIX client and detached launcher for `chat_host.py`.
+private enum ChatHostSocket {
+    struct HostSocketError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    static func readCredential(at url: URL) throws -> String {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { throw HostSocketError(message: "Could not read Chat Host credential.") }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              info.st_uid == Darwin.getuid(),
+              (info.st_mode & 0o077) == 0 else {
+            throw HostSocketError(message: "The Chat Host credential must be private to this user.")
+        }
+        var buffer = [UInt8](repeating: 0, count: 256)
+        let count = Darwin.read(fd, &buffer, buffer.count)
+        guard count > 0 else { throw HostSocketError(message: "The Chat Host credential is empty.") }
+        return String(decoding: buffer[0..<count], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func connectUnix(socketPath: String) -> Int32? {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let utf8 = Array(socketPath.utf8)
+        guard utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            for (index, byte) in utf8.enumerated() { raw[index] = byte }
+            raw[utf8.count] = 0
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else { Darwin.close(fd); return nil }
+        return fd
+    }
+
+    static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n > 0 { written += n; continue }
+                if n < 0 && errno == EINTR { continue }
+                return false
+            }
+            return true
+        }
+    }
+
+    static func tryAttach(socketPath: String, credentialURL: URL, clientName: String) -> (readHandle: FileHandle, writeHandle: FileHandle)? {
+        guard let credential = try? readCredential(at: credentialURL), !credential.isEmpty,
+              let fd = connectUnix(socketPath: socketPath) else { return nil }
+        let helloObj: [String: Any] = [
+            "hello": [
+                "protocol": 1,
+                "role": "desktop",
+                "client": String(clientName.prefix(128)),
+                "credential": credential,
+            ]
+        ]
+        guard let payload = try? JSONSerialization.data(withJSONObject: helloObj),
+              writeAll(fd: fd, data: payload + Data([10])) else {
+            Darwin.close(fd)
+            return nil
+        }
+        let writeFD = Darwin.dup(fd)
+        guard writeFD >= 0 else { Darwin.close(fd); return nil }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(writeFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        return (
+            FileHandle(fileDescriptor: fd, closeOnDealloc: true),
+            FileHandle(fileDescriptor: writeFD, closeOnDealloc: true)
+        )
+    }
+
+    static func launchDetachedHost(python: String, script: String, environment: [String: String], timeout: TimeInterval = 30) throws -> [String: Any] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = [script, "serve", "--detach"]
+        process.environment = environment
+        let stdout = Pipe(), stderr = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        let watchdog = DispatchWorkItem {
+            if process.isRunning { process.terminate() }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        // chat_host.py redirects stdout to /dev/null immediately after emitting its
+        // readiness JSON line, so readDataToEndOfFile() returns right after readiness.
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        watchdog.cancel()
+        stdout.fileHandleForReading.closeFile()
+        stderr.fileHandleForReading.closeFile()
+        let line = data.firstIndex(of: 10).map { Data(data.prefix(upTo: $0)) } ?? data
+        if let reply = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+            return reply
+        }
+        return ["ready": false, "reason": "error", "message": "The Chat Host exited before reporting readiness."]
+    }
+
+    static func connectOrLaunch(python: String, script: String, stateDir: String, environment: [String: String], clientName: String) async throws -> (readHandle: FileHandle, writeHandle: FileHandle, launched: Bool) {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let hostDir = (stateDir as NSString).appendingPathComponent("host")
+                let sockPath = (hostDir as NSString).appendingPathComponent("host.sock")
+                let credURL = URL(fileURLWithPath: (hostDir as NSString).appendingPathComponent("credential"))
+                if let pair = tryAttach(socketPath: sockPath, credentialURL: credURL, clientName: clientName) {
+                    continuation.resume(returning: (pair.readHandle, pair.writeHandle, false))
+                    return
+                }
+                do {
+                    let announcement = try launchDetachedHost(python: python, script: script, environment: environment)
+                    let ready = announcement["ready"] as? Bool == true
+                    let alreadyRunning = announcement["reason"] as? String == "running"
+                    guard ready || alreadyRunning else {
+                        let msg = announcement["message"] as? String ?? "Could not start the persistent Chat Host."
+                        continuation.resume(throwing: HostSocketError(message: msg))
+                        return
+                    }
+                    let deadline = Date().addingTimeInterval(10)
+                    while Date() < deadline {
+                        if let pair = tryAttach(socketPath: sockPath, credentialURL: credURL, clientName: clientName) {
+                            continuation.resume(returning: (pair.readHandle, pair.writeHandle, ready))
+                            return
+                        }
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    continuation.resume(throwing: HostSocketError(message: "Could not attach to the Chat Host socket after startup."))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
 }

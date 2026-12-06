@@ -146,6 +146,7 @@ final class BridgeModel: ObservableObject {
     @Published var devinError = ""
     @Published var devinNotice = ""
     var gatewayProcess: Process?
+    var gatewayDetached = false
     var parentPipe: Pipe?
     var processBuffer = Data()
     private var gatewayWaiters: [CheckedContinuation<Void, Error>] = []
@@ -769,7 +770,7 @@ final class BridgeModel: ObservableObject {
             return
         }
         if running { try await checkIdleGateway() }
-        if gatewayProcess != nil { await stopGateway() }
+        if gatewayProcess != nil || gatewayDetached { await stopGateway() }
         try await writeSettings()
     }
 
@@ -853,6 +854,44 @@ final class BridgeModel: ObservableObject {
         }
         guard gatewayProcess == nil else { throw WorkerError(message: "The gateway is still stopping.") }
         guard let python else { throw WorkerError(message: "Provider Hub needs Python 3.11 or newer. Install a supported Python runtime, then reconnect.") }
+        let serviceScript = helper.deletingLastPathComponent().appendingPathComponent("gateway_service.py")
+        if FileManager.default.fileExists(atPath: serviceScript.path),
+           workerEnvironment["PROVIDER_HUB_GATEWAY_PIPE"] != "1" {
+            let env = workerEnvironment
+            try await withCheckedThrowingContinuation { continuation in
+                gatewayWaiters.append(continuation)
+                gatewayState = "Starting"
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.workerPreparation.value
+                    guard self.gatewayState == "Starting" else { return }
+                    do {
+                        let reply = try await Self.runGatewayService(python: python, script: serviceScript.path, action: "ensure", environment: env)
+                        guard self.gatewayState == "Starting" else { return }
+                        if reply["ok"] as? Bool == true {
+                            self.gatewayDetached = true
+                            var readyObj: [String: Any] = ["ready": true]
+                            if let source = reply["credential_source"] as? String { readyObj["credential_source"] = source }
+                            if let data = try? JSONSerialization.data(withJSONObject: readyObj) {
+                                self.processBuffer = Data()
+                                self.consumeOutput(data + Data([10]))
+                            }
+                        } else {
+                            let message = reply["error"] as? String ?? "The gateway could not start. Check the runtime and gateway port."
+                            self.gatewayState = "Error"
+                            self.tell(message, error: true)
+                            self.completeGatewayStartup(.failure(WorkerError(message: message)))
+                        }
+                    } catch {
+                        guard self.gatewayState == "Starting" else { return }
+                        self.gatewayState = "Error"
+                        self.tell(error.localizedDescription, error: true)
+                        self.completeGatewayStartup(.failure(error))
+                    }
+                }
+            }
+            return
+        }
         let process = Process()
         try await withCheckedThrowingContinuation { continuation in
             gatewayWaiters.append(continuation)
@@ -862,6 +901,39 @@ final class BridgeModel: ObservableObject {
                 await workerPreparation.value
                 guard gatewayProcess === process, gatewayState == "Starting" else { return }
                 launchGateway(process, python: python)
+            }
+        }
+    }
+
+    nonisolated private static func runGatewayService(python: String, script: String, action: String, extra: [String] = [], environment: [String: String]) async throws -> [String: Any] {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: python)
+                process.arguments = [script, action] + extra
+                process.environment = environment
+                let output = Pipe(), errors = Pipe()
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = output
+                process.standardError = errors
+                do {
+                    try process.run()
+                    let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 35, execute: watchdog)
+                    let data = output.fileHandleForReading.readDataToEndOfFile()
+                    _ = errors.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    watchdog.cancel()
+                    if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        continuation.resume(returning: object)
+                    } else if process.terminationStatus == 0 {
+                        continuation.resume(returning: ["ok": true])
+                    } else {
+                        continuation.resume(throwing: WorkerError(message: "The gateway service helper failed."))
+                    }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
@@ -956,6 +1028,16 @@ final class BridgeModel: ObservableObject {
     }
 
     func stopGateway() async {
+        if gatewayDetached {
+            gatewayState = "Stopping"
+            completeGatewayStartup(.failure(WorkerError(message: "The gateway was stopped during startup.")))
+            let serviceScript = helper.deletingLastPathComponent().appendingPathComponent("gateway_service.py")
+            if let python, FileManager.default.fileExists(atPath: serviceScript.path) {
+                _ = try? await Self.runGatewayService(python: python, script: serviceScript.path, action: "stop", environment: workerEnvironment)
+            }
+            gatewayDetached = false; gatewayState = "Stopped"; activeRequests = 0
+            return
+        }
         guard let process = gatewayProcess else { return }
         gatewayState = "Stopping"
         completeGatewayStartup(.failure(WorkerError(message: "The gateway was stopped during startup.")))
@@ -1148,7 +1230,25 @@ final class BridgeModel: ObservableObject {
             if failures != failed { failures = failed }
             if inputTokens != input { inputTokens = input }
             if outputTokens != output { outputTokens = output }
+        } catch let urlError as URLError where gatewayDetached && urlError.code == .cannotConnectToHost {
+            gatewayDetached = false
+            gatewayState = "Stopped"
+            activeRequests = 0
         } catch { }
+    }
+
+    func stopDetachedServicesIfIdle() async {
+        guard let python else { return }
+        let workerDir = helper.deletingLastPathComponent()
+        let env = workerEnvironment
+        let hostScript = workerDir.appendingPathComponent("chat_host.py")
+        if FileManager.default.fileExists(atPath: hostScript.path) {
+            _ = try? await Self.runGatewayService(python: python, script: hostScript.path, action: "stop", extra: ["--if-idle"], environment: env)
+        }
+        let serviceScript = workerDir.appendingPathComponent("gateway_service.py")
+        if FileManager.default.fileExists(atPath: serviceScript.path) {
+            _ = try? await Self.runGatewayService(python: python, script: serviceScript.path, action: "stop", extra: ["--if-idle"], environment: env)
+        }
     }
 
     // The 2s poll only re-reads the log when the gateway actually rewrote it,
@@ -2058,12 +2158,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             alert.runModal()
             return .terminateCancel
         }
-        if model.activeRequests > 0 || model.busy || model.chatWorking || chatModel.hasActiveWork {
+        let persistentHost = chatModel.attachedToPersistentHost
+        if model.busy || (!persistentHost && (model.activeRequests > 0 || model.chatWorking || chatModel.hasActiveWork)) {
             model.tell("Wait for the current operation to finish before quitting.", error: true); showWindow(); return .terminateCancel
         }
-        // Chat's worker runs inside Provider Hub, so nothing banked for later
-        // is sent while it is quit. An update's restart comes straight back.
-        let banked = chatModel.chats.reduce(0) { $0 + ($1.scheduledCount ?? 0) }
+        // Only warn about banked scheduled messages when Chat lives inside the
+        // UI process; a persistent Chat Host continues sending them after detach.
+        let banked = persistentHost ? 0 : chatModel.chats.reduce(0) { $0 + ($1.scheduledCount ?? 0) }
         if banked > 0, !HubUpdater.shared.restartRequested, !UserDefaults.standard.bool(forKey: "chatScheduledQuitNoteHidden") {
             let alert = NSAlert()
             alert.messageText = banked == 1 ? "A scheduled message is waiting" : "\(banked) scheduled messages are waiting"
@@ -2076,7 +2177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             if answer != .alertFirstButtonReturn { return .terminateCancel }
         }
         model.shuttingDown = true
-        chatModel.shutdown()
+        if persistentHost { chatModel.detach() } else { chatModel.shutdown() }
         Task {
             if model.codexRecoveryNeeded && !model.codexRunning {
                 do { _ = try await model.command("codex-restore"); model.codexRecoveryNeeded = false }
@@ -2094,7 +2195,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     model.tell(error.localizedDescription, error: true); showWindow(); NSApp.reply(toApplicationShouldTerminate: false); return
                 }
             }
-            await model.stopGateway()
+            if persistentHost && model.gatewayDetached {
+                // Leave the detached Host and gateway alive so active Chat runs,
+                // approvals, questions, and schedules continue and relaunch is instant.
+                // On an app update restart, retire idle daemons cleanly.
+                if HubUpdater.shared.restartRequested {
+                    await model.stopDetachedServicesIfIdle()
+                }
+            } else {
+                await model.stopGateway()
+            }
             do { try HubUpdater.shared.launchInstaller() }
             catch {
                 model.shuttingDown = false

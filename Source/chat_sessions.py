@@ -797,7 +797,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             except (OSError, ValueError, KeyError, TypeError): service = None
         if service is not None:
             with service._mutex:
-                service.publish()
+                service.publish(page_limit=self._page_limit({}))
                 chat_schedule.publish(service)
         else:
             with self._output: self.emit({"event": "selected", "id": None, "entries": [], "usage": None})

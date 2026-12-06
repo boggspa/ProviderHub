@@ -1796,6 +1796,63 @@ import Combine
               "history_page must prepend older entries and deduplicate overlapping IDs")
         check(pageModel.paneModel(for: "PG1").jumpRequest?.id == "p0",
               "history_page with target must raise jumpRequest on the pane")
+
+        // Real persistent chat_host.py Unix-socket cold launch, detach, instant warm reattach, and shutdown.
+        if CommandLine.arguments.count >= 3 {
+            let pyPath = CommandLine.arguments[1]
+            let srcDir = URL(fileURLWithPath: CommandLine.arguments[2])
+            let shortRoot = URL(fileURLWithPath: "/tmp/ph-host-" + String(UUID().uuidString.prefix(8)))
+            try FileManager.default.createDirectory(at: shortRoot, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: shortRoot) }
+
+            let hostBridge = BridgeModel()
+            hostBridge.python = pyPath
+            hostBridge.helper = srcDir.appendingPathComponent("gateway.py")
+            hostBridge.workerEnvironment = [
+                "MISTRAL_BRIDGE_STATE_DIR": shortRoot.path,
+                "PROVIDER_HUB_WAIT_GATEWAY": "0",
+                "PYTHONUNBUFFERED": "1",
+                "PYTHONPYCACHEPREFIX": shortRoot.appendingPathComponent("pycache").path,
+            ]
+
+            let firstClient = ChatModel(bridge: hostBridge, startupTimeoutSeconds: 15)
+            await firstClient.start()
+            var waitTicks = 0
+            while !firstClient.connected && waitTicks < 100 {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                waitTicks += 1
+            }
+            check(firstClient.connected && firstClient.attachedToPersistentHost,
+                  "first client must attach to persistent chat_host.py")
+            let firstGen = firstClient.hostGeneration
+            let firstPID = firstClient.hostPID
+            check(firstGen != nil && firstPID != nil, "host handshake must populate generation and pid")
+
+            // Detach must leave the persistent Host running.
+            firstClient.detach()
+            try await Task.sleep(nanoseconds: 100_000_000)
+            check(!firstClient.connected, "detach must disconnect the UI client")
+
+            // Second UI client reattaches to the SAME running Host generation & PID without spawning Python.
+            let secondClient = ChatModel(bridge: hostBridge, startupTimeoutSeconds: 15)
+            let reattachBegin = ProcessInfo.processInfo.systemUptime
+            await secondClient.start()
+            waitTicks = 0
+            while !secondClient.connected && waitTicks < 100 {
+                try await Task.sleep(nanoseconds: 20_000_000)
+                waitTicks += 1
+            }
+            let reattachMs = (ProcessInfo.processInfo.systemUptime - reattachBegin) * 1000
+            check(secondClient.connected && secondClient.attachedToPersistentHost,
+                  "second client must reattach to running persistent host")
+            check(secondClient.hostGeneration == firstGen && secondClient.hostPID == firstPID,
+                  "reattach must connect to the exact same persistent Host instance")
+            print(String(format: "Persistent ChatHost warm reattach passed in %.1f ms (pid=%d)", reattachMs, firstPID ?? -1))
+
+            // Explicit shutdown stops the persistent Host cleanly so no background daemon leaks.
+            secondClient.shutdown()
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
         print("ChatModel state transitions passed")
     }
 }
@@ -1810,7 +1867,7 @@ import Combine
                 str(Path(__file__).with_name("ChatModel.swift")), str(Path(__file__).with_name("ChatOutboundWriter.swift")), str(Path(__file__).with_name("ChatMentions.swift")), str(Path(__file__).with_name("ChatInspectorModel.swift")), str(Path(__file__).with_name("ChatWorkspaces.swift")), str(Path(__file__).with_name("ChatFolderPicker.swift")), str(Path(__file__).with_name("ChatSharedTime.swift")), str(Path(__file__).with_name("ChatBlackboardModel.swift")), str(Path(__file__).with_name("ChatGitOverview.swift")), str(Path(__file__).with_name("ChatTeamControls.swift")), str(Path(__file__).with_name("ChatNotifications.swift")), str(root / "Cases.swift"),
                 "-framework", "AppKit", "-framework", "SwiftUI", "-framework", "PDFKit", "-o", str(binary)], capture_output=True, text=True, timeout=90)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
-            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
+            ran = subprocess.run([str(binary), sys.executable, str(Path(__file__).resolve().parent)], capture_output=True, text=True, timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stderr)
             # Five invalid rosters, a missing snapshot and an unsolicited invalid
             # update; repeats within each failure period must not flood the log.
