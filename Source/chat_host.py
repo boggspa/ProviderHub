@@ -67,9 +67,15 @@ RECEIPT_COMMANDS = frozenset({
     "send", "steer", "retry", "approve", "answer_question", "stop", "stop_all",
     "schedule", "schedule_edit", "schedule_cancel", "schedule_send", "delete", "create",
 })
-# Modules the worker imports lazily. Loading them at start keeps a running Host
-# on the code it started with if its app bundle is replaced underneath it.
-RUNTIME_MODULES = ("chat_agents", "chat_inspector", "chat_remote", "cli_images", "claude_context")
+# Modules the worker imports lazily inside functions. Preloading them in a
+# background thread right after readiness keeps a running Host on the code it
+# started with if its app bundle is replaced underneath it.
+RUNTIME_MODULES = (
+    "chat_agents", "chat_attachments", "chat_browser", "chat_capabilities",
+    "chat_inspector", "chat_peers", "chat_remote", "chat_remote_actions",
+    "chat_remote_controls", "chat_remote_files", "cli_images",
+    "claude_context", "codex_cli_agent", "provider_requests",
+)
 
 
 class HostError(ValueError):

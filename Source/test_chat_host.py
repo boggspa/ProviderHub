@@ -821,6 +821,68 @@ class HostProcessTests(unittest.TestCase):
         self.assertFalse(stop_reply.get("running"))
         self.assertFalse(chat_host.held(chat_host.HostPaths(self.root)))
 
+    def test_stop_daemons_script_refuses_when_busy_and_stops_when_idle(self):
+        script = Path(__file__).resolve().parent.parent / "scripts" / "stop_daemons.sh"
+        env = {**os.environ, "MISTRAL_BRIDGE_STATE_DIR": str(self.root), "PROVIDER_HUB_PYTHON": sys.executable}
+
+        idle_none = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(idle_none.returncode, 0, idle_none.stdout + idle_none.stderr)
+
+        self.gateway = ScriptedGateway(self.root)
+        self.start()
+        session, events = self.attach()
+        chat_id = self.chat(events)["id"]
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.gateway.reply("holding ", "done.", gate=gate)
+        session.send({"command": "send", "id": chat_id, "chat": chat_id, "text": "hold open"})
+        wait_for(lambda: len(self.gateway.requests) >= 1, timeout=10, message="gateway turn to start")
+
+        refused = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(refused.returncode, 0, "stop_daemons.sh must fail while a daemon has active work")
+        self.assertTrue(chat_host.held(chat_host.HostPaths(self.root)))
+
+        gate.set()
+        session.until(lambda event: event.get("event") == "state" and event.get("chat") == chat_id and not event.get("busy"))
+        session.close()
+        stopped = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(chat_host.held(chat_host.HostPaths(self.root)))
+
+    def test_runtime_modules_cover_function_local_worker_imports(self):
+        import ast
+        # Measure what a fresh `import chat_host` loads so earlier tests in the
+        # same process cannot mask an unpinned lazy worker import.
+        probe = subprocess.run(
+            [sys.executable, "-c", "import json, sys, chat_host; print(json.dumps(sorted(sys.modules)))"],
+            cwd=SOURCE, capture_output=True, text=True, check=True, timeout=20,
+        )
+        worker_modules = {p.stem for p in SOURCE.glob("*.py") if not p.stem.startswith("test_")}
+        pinned = set(json.loads(probe.stdout)) | set(chat_host.RUNTIME_MODULES)
+        checked = (
+            "chat_runtime.py", "chat_sessions.py", "chat_tools.py", "chat_team.py",
+            "chat_agents.py", "chat_blackboard.py", "chat_todos.py", "chat_history.py",
+            "chat_catalogue.py", "chat_remote.py", "chat_remote_actions.py",
+            "chat_remote_controls.py", "chat_remote_files.py",
+        )
+        missing = set()
+        for filename in checked:
+            tree = ast.parse((SOURCE / filename).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Import):
+                        for alias in child.names:
+                            top = alias.name.split(".", 1)[0]
+                            if top in worker_modules and top not in pinned:
+                                missing.add((filename, top))
+                    elif isinstance(child, ast.ImportFrom) and child.module:
+                        top = child.module.split(".", 1)[0]
+                        if top in worker_modules and top not in pinned:
+                            missing.add((filename, top))
+        self.assertEqual(missing, set(), f"Unpinned lazy worker imports: {sorted(missing)}")
+
 
 class NativeSurfaceTests(unittest.TestCase):
     def actions(self):

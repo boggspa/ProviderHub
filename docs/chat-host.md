@@ -400,12 +400,15 @@ the model profile of an already-open target desktop app remains guarded.
 - An app must not replace its bundle while a Host or gateway from it holds
   active work. Use a control connection (`chat_host.py stop --if-idle`) and
   `gateway_service.py stop --if-idle`, verify both release their locks before
-  launching the installer, or defer the update. On attach, release builds check
-  the running Host and gateway `build` identities, automatically retiring an
-  idle stale-build daemon and warning without interrupting work if it is busy.
+  launching the installer, or defer the update. Before a manual `ditto` install
+  into `/Applications`, run `bash scripts/stop_daemons.sh` (which defaults to
+  `--if-idle` and exits non-zero if either daemon is busy). On attach, release
+  builds check the running Host and gateway `build` identities, automatically
+  retiring an idle stale-build daemon and warning without interrupting work if
+  it is busy.
 - Normal Quit stops idle daemons via `--if-idle` so an idle quit leaves no
   background processes; when active work is running, Quit prompts the user to
-  either keep Provider Hub open or detach and let active runs continue.
+  either keep Provider Hub open or quit and keep chats running in the background.
 
 ## Verification
 

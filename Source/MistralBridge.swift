@@ -2256,9 +2256,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if persistentHost && hasActiveWork && !HubUpdater.shared.restartRequested {
             let alert = NSAlert()
             alert.messageText = "Active work is still running"
-            alert.informativeText = "Chat runs, approvals, questions, background processes, or gateway requests are still active. You can quit the window while the background Chat Host finishes them, or keep Provider Hub open."
+            alert.informativeText = "Chat runs, approvals, questions, background processes, or gateway requests are still active. You can quit Provider Hub while the background Chat Host finishes them, or keep Provider Hub open."
             alert.addButton(withTitle: "Keep Provider Hub Open")
-            alert.addButton(withTitle: "Quit Window (Keep Running)")
+            alert.addButton(withTitle: "Quit and Keep Chats Running")
             if alert.runModal() == .alertFirstButtonReturn { return .terminateCancel }
             keepDaemonsRunning = true
         }

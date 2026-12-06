@@ -1881,6 +1881,15 @@ def serve(root, parent_pipe=False, detach=False):
         # Readiness is the only output a launcher reads; it may close the pipe.
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, 1); os.dup2(devnull, 2); os.close(devnull)
+        # Preload lazy handler modules off the critical startup path so a
+        # replaced bundle cannot mix new code into a running detached gateway.
+        def preload_gateway():
+            import importlib
+            for name in ("responses_compact", "vibe_accent", "antigravity_accent", "agy_accounts"):
+                if runtime.stopping.is_set(): break
+                try: importlib.import_module(name)
+                except ImportError: pass
+        threading.Thread(target=preload_gateway, daemon=True, name="gateway-preload").start()
     server.serve_forever(poll_interval=.2)
     runtime.stopping.set()
     with runtime.lock:
