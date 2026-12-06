@@ -823,10 +823,40 @@ class HostProcessTests(unittest.TestCase):
 
     def test_stop_daemons_script_refuses_when_busy_and_stops_when_idle(self):
         script = Path(__file__).resolve().parent.parent / "scripts" / "stop_daemons.sh"
-        env = {**os.environ, "MISTRAL_BRIDGE_STATE_DIR": str(self.root), "PROVIDER_HUB_PYTHON": sys.executable}
+        # Build a synthetic .app bundle with BridgeStateName="Provider Hub Preview"
+        # and verify stop_daemons.sh resolves ~/Library/Application Support/<BridgeStateName>
+        # from Info.plist WITHOUT MISTRAL_BRIDGE_STATE_DIR in the environment.
+        # Keep fake HOME under /tmp so the AF_UNIX host.sock path stays within 103 bytes.
+        fake_home_tmp = tempfile.TemporaryDirectory(dir="/tmp", prefix="ph-")
+        self.addCleanup(fake_home_tmp.cleanup)
+        fake_home = Path(fake_home_tmp.name)
+        app_state = fake_home / "Library" / "Application Support" / "Provider Hub Preview"
+        app_state.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(self.root, app_state)
+        app_bundle = self.root.parent / "Installed.app"
+        (app_bundle / "Contents").mkdir(parents=True, exist_ok=True)
+        (app_bundle / "Contents" / "Info.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>\n'
+            '  <key>CFBundleName</key><string>Provider Hub</string>\n'
+            '  <key>BridgeStateName</key><string>Provider Hub Preview</string>\n'
+            '  <key>BridgeDefaultPort</key><integer>11438</integer>\n'
+            '</dict></plist>\n',
+            encoding="utf-8",
+        )
+        env = {k: v for k, v in os.environ.items() if k not in {"MISTRAL_BRIDGE_STATE_DIR", "MISTRAL_BRIDGE_DEFAULT_PORT"}}
+        env.update({"HOME": str(fake_home), "PROVIDER_HUB_PYTHON": sys.executable})
 
-        idle_none = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+        # Missing target app must fail loudly rather than falling back to "Mistral Bridge".
+        missing = subprocess.run(["bash", str(script), "--app", str(self.root.parent / "Missing.app")],
+                                 env=env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(missing.returncode, 0, "missing --app must not silently succeed")
+
+        idle_none = subprocess.run(["bash", str(script), "--app", str(app_bundle)],
+                                   env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(idle_none.returncode, 0, idle_none.stdout + idle_none.stderr)
+        self.assertIn("Provider Hub Preview", idle_none.stderr)
 
         self.gateway = ScriptedGateway(self.root)
         self.start()
@@ -838,14 +868,16 @@ class HostProcessTests(unittest.TestCase):
         session.send({"command": "send", "id": chat_id, "chat": chat_id, "text": "hold open"})
         wait_for(lambda: len(self.gateway.requests) >= 1, timeout=10, message="gateway turn to start")
 
-        refused = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+        refused = subprocess.run(["bash", str(script), "--app", str(app_bundle)],
+                                 env=env, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(refused.returncode, 0, "stop_daemons.sh must fail while a daemon has active work")
         self.assertTrue(chat_host.held(chat_host.HostPaths(self.root)))
 
         gate.set()
         session.until(lambda event: event.get("event") == "state" and event.get("chat") == chat_id and not event.get("busy"))
         session.close()
-        stopped = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=20)
+        stopped = subprocess.run(["bash", str(script), "--app", str(app_bundle)],
+                                 env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(chat_host.held(chat_host.HostPaths(self.root)))
 

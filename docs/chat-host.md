@@ -394,18 +394,22 @@ launching another app keeps the endpoint used by existing sessions. It can be
 saved after the gateway is stopped, or used at the next fresh start. Editing
 the model profile of an already-open target desktop app remains guarded.
 
-- The Host imports the worker's lazily imported modules at startup, so a
-  bundle replaced underneath a running Host does not mix code versions on
-  a later lazy import.
+- The Host preloads the worker's lazily imported Python modules right after
+  announcing readiness as a backstop, though a running daemon still spawns
+  helper scripts from the bundle (`host_tools_mcp.py`, `codex_token.py`, accent
+  helpers) and imports Python standard-library modules from `Resources/python`.
+  Stopping daemons before replacing the bundle is therefore the real guard.
 - An app must not replace its bundle while a Host or gateway from it holds
   active work. Use a control connection (`chat_host.py stop --if-idle`) and
   `gateway_service.py stop --if-idle`, verify both release their locks before
   launching the installer, or defer the update. Before a manual `ditto` install
-  into `/Applications`, run `bash scripts/stop_daemons.sh` (which defaults to
-  `--if-idle` and exits non-zero if either daemon is busy). On attach, release
-  builds check the running Host and gateway `build` identities, automatically
-  retiring an idle stale-build daemon and warning without interrupting work if
-  it is busy.
+  into `/Applications`, run
+  `bash scripts/stop_daemons.sh --app '/Applications/Provider Hub.app'` (reads
+  `BridgeStateName` and `BridgeDefaultPort` from `Contents/Info.plist`,
+  defaults to `--if-idle`, and exits non-zero if either daemon is busy). On
+  attach, release builds check the running Host and gateway `build` identities,
+  automatically retiring an idle stale-build daemon and warning without
+  interrupting work if it is busy.
 - Normal Quit stops idle daemons via `--if-idle` so an idle quit leaves no
   background processes; when active work is running, Quit prompts the user to
   either keep Provider Hub open or quit and keep chats running in the background.
