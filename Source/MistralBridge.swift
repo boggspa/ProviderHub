@@ -1907,6 +1907,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var window: NSWindow!
     var content: HubWindowContent!
     var tabs: HubWindowTabs!
+    /// Which Settings section shows; Providers is its first.
+    let settingsNavigation = HubSettingsNavigation()
     var chatModel: ChatModel!
     /// The Tasks board over Code's chats (ChatTasksModel.swift); it talks to
     /// the same worker through chatModel.
@@ -1928,6 +1930,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let mainMenu = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: hubName)
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settingsItem.target = self; appMenu.addItem(settingsItem); appMenu.addItem(.separator())
         let quitItem = NSMenuItem(title: "Quit " + hubName, action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         appMenu.addItem(quitItem); appItem.submenu = appMenu; mainMenu.addItem(appItem)
@@ -1939,13 +1943,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         editItem.submenu = editMenu; mainMenu.addItem(editItem)
         let viewItem = NSMenuItem()
         let viewMenu = ChatZoomCommands.shared.menu()
-        // ⌘1, ⌘2 and ⌘3 do what the switch at the top of the sidebar does.
-        for (index, tab) in HubWindowTab.allCases.enumerated() {
+        // ⌘1 and ⌘2 do what the switch at the top of the sidebar does; ⌘,
+        // (in the app menu) opens Settings.
+        for (index, tab) in HubWindowTab.switchable.enumerated() {
             let item = NSMenuItem(title: tab.title, action: #selector(chooseTab(_:)), keyEquivalent: String(index + 1))
             item.target = self; item.representedObject = tab.rawValue
             viewMenu.insertItem(item, at: index); tabMenuItems[tab] = item
         }
-        viewMenu.insertItem(.separator(), at: HubWindowTab.allCases.count)
+        viewMenu.insertItem(.separator(), at: HubWindowTab.switchable.count)
         viewItem.submenu = viewMenu; mainMenu.addItem(viewItem)
         NSApp.mainMenu = mainMenu
         model = BridgeModel()
@@ -2042,28 +2047,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             unsavedSettings: model.changed, drafts: chatModel.hasUnsentDrafts)
     }
 
-    /// "compact" is the compact shell (CompactShell.swift); "classic" is the
-    /// original pages. Both drive the same model, so switching mid-edit keeps
-    /// unsaved changes. The choice persists in UserDefaults. Only the
-    /// Providers half is rebuilt; Code is untouched.
-    var design: String { UserDefaults.standard.string(forKey: "hubDesign") ?? "compact" }
-    func applyDesign() {
-        if tabs.current == .providers || content.has(.providers) { installProviders() }
-        applyTab()
-    }
-
-    private func installProviders() {
-        if design == "classic" {
-            content.install(ClassicHubFrame(model: model, tabs: tabs), for: .providers)
-        } else {
-            content.install(CompactShell(model: model).environment(\.hubWindow, windowContext), for: .providers)
-        }
-    }
-
-    /// What either half needs from the window: the switch, the hub model for
-    /// its title-row controls, and the way back to the Providers half.
+    /// What every part needs from the window: the switch, the hub model for
+    /// its title-row controls, and the way into Settings.
     var windowContext: HubWindowContext {
-        HubWindowContext(tabs: tabs, hub: model, tasks: tasksModel, attention: { [weak self] in self?.noticeAttention() })
+        HubWindowContext(tabs: tabs, hub: model, tasks: tasksModel, settings: settingsNavigation,
+                         attention: { [weak self] in self?.noticeAttention() })
     }
 
     /// Show the selected part. Each part is built the first time it is
@@ -2071,7 +2059,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// part is always installed before it shows, so the window is never blank.
     func applyTab() {
         let tab = tabs.current
-        if tab == .providers, !content.has(.providers) { installProviders() }
+        if tab == .settings, !content.has(.settings) {
+            content.install(HubSettingsPart(tabs: tabs, navigation: settingsNavigation, hub: model, chat: chatModel)
+                .environment(\.hubWindow, windowContext), for: .settings)
+        }
         if tab == .code, !content.has(.code) {
             content.install(ChatWindow(model: chatModel).environment(\.hubWindow, windowContext), for: .code)
         }
@@ -2088,14 +2079,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         applyWindowStyle()
     }
 
-    /// Each half's own minimum, including the band that holds the switch:
-    /// Code's narrow layout hides its rail, the compact hub needs a little
-    /// more width, and the classic pages keep their larger frame.
+    /// Each part's own minimum, including the band that holds the switch:
+    /// Code's narrow layout hides its rail, and Settings needs a little more
+    /// width for its sidebar beside the provider cards.
     var minimumSize: NSSize {
         if tabs.current == .code { return NSSize(width: 720, height: 536) }
         // The board's narrow layout hides the Inbox, as Code hides its rail.
         if tabs.current == .tasks { return NSSize(width: 720, height: 536) }
-        return design == "classic" ? NSSize(width: 870, height: 752) : NSSize(width: 760, height: 536)
+        return NSSize(width: 760, height: 536)
     }
 
     /// A switch to a half with a larger minimum grows the window from its
@@ -2109,15 +2100,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.setFrame(frame, display: true)
     }
 
-    /// One surface preference for both halves; the classic pages stay opaque.
+    /// One surface preference for every part.
     func applyWindowStyle() {
-        guard let window, let tabs else { return }
-        let glass = HubTheme.WindowStyle.mode == .glass && !(tabs.current == .providers && design == "classic")
+        guard let window, tabs != nil else { return }
+        let glass = HubTheme.WindowStyle.mode == .glass
         window.isOpaque = !glass
         window.backgroundColor = glass ? .clear : .windowBackgroundColor
     }
-    @objc func chooseCompact() { UserDefaults.standard.set("compact", forKey: "hubDesign"); applyDesign() }
-    @objc func chooseClassic() { UserDefaults.standard.set("classic", forKey: "hubDesign"); applyDesign() }
 
     /// System, Light or Dark. The choice persists beside the design choice and
     /// takes effect at once: NSApp.appearance drives every window and every
@@ -2141,8 +2130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         windowOpen = true
         if tabs.current == .code || tabs.current == .tasks { openChat() }
     }
-    /// Models & Settings: the Providers half.
-    @objc func showWindow() { tabs.select(.providers); present() }
+    /// Providers & Settings: Settings, on its Providers section.
+    @objc func showWindow() { settingsNavigation.section = .providers; tabs.select(.settings); present() }
+    /// ⌘,: Settings, on the section it was left at.
+    @objc func showSettings() { tabs.select(.settings); present() }
     /// Where a launch or gateway notice is seen. Both halves show hub notices,
     /// so an open window keeps its half and is not brought forward over the
     /// app a launch just opened; a closed window reopens where it was left.
@@ -2201,14 +2192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if model.settings.codex_quick_composer && model.codexAccentInput != nil {
             add(menu, "Recent chats…", #selector(showQuickComposer), "")
         }
-        add(menu, "Models & Settings…", #selector(showWindow), ",")
-        let designItem = NSMenuItem(title: "Design", action: nil, keyEquivalent: "")
-        let designMenu = NSMenu(title: "Design")
-        for (title, key, action) in [("Compact", "compact", #selector(chooseCompact)), ("Classic", "classic", #selector(chooseClassic))] {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: ""); item.target = self
-            item.state = design == key ? .on : .off; designMenu.addItem(item)
-        }
-        designItem.submenu = designMenu; menu.addItem(designItem)
+        add(menu, "Providers & Settings…", #selector(showWindow), ",")
         let appearanceItem = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
         let appearanceMenu = NSMenu(title: "Appearance")
         for (mode, action) in [(HubTheme.Appearance.Mode.system, #selector(chooseSystemAppearance)),

@@ -1,14 +1,15 @@
 import AppKit
 import SwiftUI
 
-// Unified Settings sidebar + main pane workspace for Provider Hub.
-// Replaces the legacy Chat popover menu and modal sheets (Plugins, Devices,
-// Custom Colours) with an inline sidebar + scrollable detail pane, and adds
-// the new Model Usage telemetry page.
+// Unified Settings sidebar + main pane workspace for Provider Hub: the
+// window's Settings part. Its Hub group leads with Providers (one pane of
+// expandable provider cards), then the desktop apps and the gateway; Chat's
+// own preferences and Model Usage follow.
 
 private typealias SettingsSemantic = HubTheme.Semantic
 
 enum HubSettingsSection: String, CaseIterable, Identifiable {
+    case providers
     case general
     case appearance
     case colours
@@ -22,6 +23,7 @@ enum HubSettingsSection: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .providers: return "Providers"
         case .general: return "General"
         case .appearance: return "Appearance"
         case .colours: return "Colours"
@@ -35,19 +37,21 @@ enum HubSettingsSection: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
+        case .providers: return "Connect a provider, then choose which of its models each app lists"
         case .general: return "Search and notification preferences for Chat"
         case .appearance: return "Theme, window surface, seasonal touches, sky effects, reading font and text size"
         case .colours: return "Pick a hue for each surface; brightness follows Light and Dark"
         case .modelUsage: return "Tokens, quotas and estimated API-equivalent spend"
         case .plugins: return "Built-in Browser Use and optional Computer Use capabilities"
         case .devices: return "Remote access over LAN or Tailscale and paired companions"
-        case .desktopApps: return "Claude Desktop, Codex / ChatGPT, Vibe and Antigravity preferences"
+        case .desktopApps: return "Each app launches on Provider Hub’s profile with its catalogue; open one to choose what its model picker lists"
         case .gateway: return "Shared local gateway port and automatic shutdown"
         }
     }
 
     var symbol: String {
         switch self {
+        case .providers: return "point.3.connected.trianglepath.dotted"
         case .general: return "slider.horizontal.3"
         case .appearance: return "paintbrush"
         case .colours: return "paintpalette"
@@ -61,6 +65,16 @@ enum HubSettingsSection: String, CaseIterable, Identifiable {
 
     var usesWideCanvas: Bool { self == .modelUsage }
 
+    /// How wide the section's content may grow: Model Usage's tables widest,
+    /// the card lists a little wider than plain preference panels.
+    var canvasWidth: CGFloat {
+        switch self {
+        case .modelUsage: return 1160
+        case .providers, .desktopApps: return 860
+        default: return 720
+        }
+    }
+
     struct SidebarGroup: Identifiable {
         let id: String
         let title: String
@@ -69,6 +83,15 @@ enum HubSettingsSection: String, CaseIterable, Identifiable {
 
     static func sidebarGroups(hasChat: Bool, hasBridge: Bool) -> [SidebarGroup] {
         var groups: [SidebarGroup] = []
+        // The hub's own sections lead: nothing else works until a provider
+        // is connected.
+        if hasBridge {
+            groups.append(SidebarGroup(
+                id: "hub",
+                title: "Hub",
+                sections: [.providers, .desktopApps, .gateway]
+            ))
+        }
         if hasChat {
             groups.append(SidebarGroup(
                 id: "chat",
@@ -87,13 +110,6 @@ enum HubSettingsSection: String, CaseIterable, Identifiable {
             title: "Telemetry",
             sections: [.modelUsage]
         ))
-        if hasBridge {
-            groups.append(SidebarGroup(
-                id: "hub",
-                title: "Desktop & Gateway",
-                sections: [.desktopApps, .gateway]
-            ))
-        }
         return groups
     }
 
@@ -102,8 +118,34 @@ enum HubSettingsSection: String, CaseIterable, Identifiable {
     }
 
     static func defaultSection(hasChat: Bool, hasBridge: Bool) -> HubSettingsSection {
+        if hasBridge { return .providers }
         if hasChat { return .general }
         return .modelUsage
+    }
+}
+
+/// Which provider card is open in Settings › Providers, and which of its
+/// models shows its details. One card opens at a time, because a pasted key
+/// belongs to the open card's provider. Desktop Apps' "Change" sets both and
+/// switches to Providers, which scrolls the card into view.
+@MainActor
+final class HubProviderFocus: ObservableObject {
+    @Published var provider: String?
+    @Published var route: String?
+    /// Bumped by a jump, so Providers scrolls even to a card already open.
+    @Published var reveal = 0
+}
+
+private struct HubSettingsScrollKey: EnvironmentKey {
+    static let defaultValue: ScrollViewProxy? = nil
+}
+
+extension EnvironmentValues {
+    /// The Settings pane's scroll position, for a section that brings one of
+    /// its rows into view.
+    var hubSettingsScroll: ScrollViewProxy? {
+        get { self[HubSettingsScrollKey.self] }
+        set { self[HubSettingsScrollKey.self] = newValue }
     }
 }
 
@@ -130,6 +172,11 @@ struct HubSettingsWorkspace: View {
     var backLabel: String = "Back"
     @Binding var section: HubSettingsSection
     var onClose: () -> Void
+    /// The open provider card, kept by the window so it is still open when
+    /// Settings is left and reopened; a workspace drawn alone keeps its own.
+    var focus: HubProviderFocus? = nil
+    @StateObject private var ownFocus = HubProviderFocus()
+    private var providerFocus: HubProviderFocus { focus ?? ownFocus }
 
     private var groups: [HubSettingsSection.SidebarGroup] {
         HubSettingsSection.sidebarGroups(hasChat: chatModel != nil, hasBridge: bridgeModel != nil)
@@ -294,6 +341,7 @@ struct HubSettingsWorkspace: View {
     // MARK: - Main Pane
 
     private var mainPane: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if !activeSection.usesWideCanvas {
@@ -308,16 +356,33 @@ struct HubSettingsWorkspace: View {
                 }
                 sectionBody
             }
-            .frame(maxWidth: activeSection.usesWideCanvas ? 1160 : 720, alignment: .topLeading)
+            .frame(maxWidth: activeSection.canvasWidth, alignment: .topLeading)
             .padding(.horizontal, 24)
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
+        .environment(\.hubSettingsScroll, proxy)
+        }
+    }
+
+    /// Desktop Apps' "Change" on a model: open its provider's card on it.
+    private func revealRoute(_ route: String) {
+        var provider = String(route.split(separator: "/", maxSplits: 1).first ?? "")
+        // devin-cli's routes live in the Devin card.
+        if provider == "devin-cli" { provider = "devin" }
+        providerFocus.provider = provider
+        providerFocus.route = route
+        providerFocus.reveal += 1
+        section = .providers
     }
 
     @ViewBuilder
     private var sectionBody: some View {
         switch activeSection {
+        case .providers:
+            if let bridgeModel {
+                HubProvidersSettingsView(model: bridgeModel, focus: providerFocus)
+            }
         case .general:
             if let chatModel {
                 ChatGeneralSettingsView(model: chatModel)
@@ -342,7 +407,7 @@ struct HubSettingsWorkspace: View {
             }
         case .desktopApps:
             if let bridgeModel {
-                HubDesktopAppsSettingsView(model: bridgeModel)
+                HubDesktopAppsSettingsView(model: bridgeModel, jump: revealRoute)
             }
         case .gateway:
             if let bridgeModel {

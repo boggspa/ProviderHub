@@ -102,7 +102,7 @@ class ApiKeyPrimaryTests(unittest.TestCase):
 
     def test_account_controls_exist_in_both_provider_surfaces(self):
         source=Path(__file__).parent
-        compact=(source/"CompactShell.swift").read_text()
+        compact=(source/"HubProviderCards.swift").read_text()
         sub=compact[compact.index('if model.settings.providers[provider.id]?.credential_mode == "keychain"'):]
         self.assertIn("KeyAccountsSection(model: model, provider: provider.id)",sub)
         view=(source/"ProviderViews.swift").read_text()

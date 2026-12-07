@@ -1,4 +1,4 @@
-"""Providers, Code and Tasks share one window: a Providers | Code | Tasks switch picks the part."""
+"""Code, Tasks and Settings share one window: a Code | Tasks switch picks the working part, and Settings (with Providers) is the third."""
 from pathlib import Path
 import platform
 import re
@@ -35,9 +35,13 @@ class OneWindowRoutingTests(unittest.TestCase):
         # visibility, never by swapping the window's content view.
         self.assertEqual(self.delegate.count("window.contentView ="), 1)
         self.assertIn("content.install(ChatWindow(model: chatModel)", self.delegate)
-        self.assertIn("content.install(CompactShell(model: model)", self.delegate)
-        self.assertIn("content.install(ClassicHubFrame(model: model, tabs: tabs), for: .providers)", self.delegate)
+        # Providers is a section of Settings now; no separate hub half or
+        # classic design is installed.
+        self.assertNotIn("CompactShell", self.delegate)
+        self.assertNotIn("ClassicHubFrame", self.delegate)
         apply = between(self.delegate, "func applyTab() {", "\n    }\n")
+        self.assertIn("if tab == .settings, !content.has(.settings)", apply)
+        self.assertIn("content.install(HubSettingsPart(tabs: tabs, navigation: settingsNavigation, hub: model, chat: chatModel)", apply)
         self.assertIn("if tab == .code, !content.has(.code)", apply)
         # Tasks is installed lazily like Code, and always before it shows, so
         # the window is never blank on the third part.
@@ -51,18 +55,21 @@ class OneWindowRoutingTests(unittest.TestCase):
 
     def test_every_entry_point_lands_on_its_half(self):
         show_window = between(self.delegate, "@objc func showWindow()", "\n")
-        self.assertIn("tabs.select(.providers); present()", show_window)
+        self.assertIn("settingsNavigation.section = .providers; tabs.select(.settings); present()", show_window)
+        self.assertIn("tabs.select(.settings); present()", between(self.delegate, "@objc func showSettings()", "\n"))
+        self.assertIn('NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")', self.delegate)
         show_chat = between(self.delegate, "@objc func showChat() {", "\n    }\n")
         self.assertIn("tabs.select(.code); present()", show_chat)
         reopen = between(self.delegate, "func applicationShouldHandleReopen", "\n    }\n")
         self.assertIn("if !hasVisibleWindows { present() }", reopen)
         menu = between(self.delegate, "func menuWillOpen(_ menu: NSMenu) {", "\n    }\n")
         self.assertIn('add(menu, "Chat with Model…", #selector(showChat), "k")', menu)
-        self.assertIn('add(menu, "Models & Settings…", #selector(showWindow), ",")', menu)
-        # ⌘1, ⌘2 and ⌘3 in the View menu do what the switch does: one item per part.
-        self.assertIn("for (index, tab) in HubWindowTab.allCases.enumerated()", self.delegate)
+        self.assertIn('add(menu, "Providers & Settings…", #selector(showWindow), ",")', menu)
+        self.assertNotIn("Design", menu)
+        # ⌘1 and ⌘2 in the View menu do what the switch does: one item per switchable part.
+        self.assertIn("for (index, tab) in HubWindowTab.switchable.enumerated()", self.delegate)
         self.assertIn("#selector(chooseTab(_:)), keyEquivalent: String(index + 1)", self.delegate)
-        self.assertIn("case providers, code, tasks", read("HubWindow.swift"))
+        self.assertIn("case code, tasks, settings", read("HubWindow.swift"))
         # Tasks brings Chat's worker up as Code does, and Open in Code lands
         # on Code with that chat, as a notification's click does.
         self.assertIn("if tab == .code || tab == .tasks { self.openChat() }", self.delegate)
@@ -74,14 +81,15 @@ class OneWindowRoutingTests(unittest.TestCase):
         # brings it over the app just launched; a closed window reopens as left.
         self.assertIn("attention: { [weak self] in self?.noticeAttention() })", between(self.delegate, "@objc func launchClaude()", "\n"))
         self.assertIn("attention: { [weak self] in self?.noticeAttention() })", between(self.delegate, "@objc func launchCodex()", "\n"))
-        self.assertIn("HubWindowContext(tabs: tabs, hub: model, tasks: tasksModel, attention: { [weak self] in self?.noticeAttention() })", self.delegate)
+        self.assertIn("HubWindowContext(tabs: tabs, hub: model, tasks: tasksModel, settings: settingsNavigation,", self.delegate)
+        self.assertIn("attention: { [weak self] in self?.noticeAttention() })", between(self.delegate, "var windowContext: HubWindowContext {", "\n    }\n"))
         attention = between(self.delegate, "func noticeAttention() {", "\n    }\n")
         self.assertIn("guard !windowOpen else { return }", attention)
         self.assertIn("present()", attention)
         self.assertNotIn("tabs.select", attention)
         # Code shows the hub's notice itself, over its own content.
         self.assertIn("HubNoticeOverlay(model: hubWindow.hub)", read("ChatWindow.swift"))
-        self.assertIn("HubNoticeBanner(model: model)", read("CompactShell.swift"))
+        self.assertIn("HubNoticeOverlay(model: hub)", between(read("HubWindow.swift"), "struct HubSettingsPart: View {", "\n}\n"))
 
     def test_window_keeps_its_dock_frame_style_and_size_rules(self):
         present = between(self.delegate, "func present() {", "\n    }\n")
@@ -95,12 +103,12 @@ class OneWindowRoutingTests(unittest.TestCase):
         minimum = between(self.delegate, "var minimumSize: NSSize {", "\n    }\n")
         self.assertIn("if tabs.current == .code { return NSSize(width: 720, height: 536) }", minimum)
         self.assertIn("if tabs.current == .tasks { return NSSize(width: 720, height: 536) }", minimum)
-        self.assertIn('design == "classic" ? NSSize(width: 870, height: 752) : NSSize(width: 760, height: 536)', minimum)
+        self.assertIn("return NSSize(width: 760, height: 536)", minimum)
         apply = between(self.delegate, "func applyTab() {", "\n    }\n")
         self.assertIn("ChatZoomCommands.shared.window = tab == .code ? window : nil", apply)
         self.assertIn("window.minSize = minimumSize", apply)
         style = between(self.delegate, "func applyWindowStyle() {", "\n    }\n")
-        self.assertIn('!(tabs.current == .providers && design == "classic")', style)
+        self.assertIn("let glass = HubTheme.WindowStyle.mode == .glass", style)
         # The updater's restart blocker still reads both halves' state.
         blocker = between(self.delegate, "func updateRestartBlocker() -> String? {", "\n    }\n")
         self.assertIn("unsavedSettings: model.changed, drafts: chatModel.hasUnsentDrafts", blocker)
@@ -124,7 +132,8 @@ class SwitchAndTitleRowTests(unittest.TestCase):
 
     def setUp(self):
         self.window = read("HubWindow.swift")
-        self.shell = read("CompactShell.swift")
+        self.settings_part = between(self.window, "struct HubSettingsPart: View {", "\n}\n")
+        self.sidebar = read("HubSidebar.swift")
         self.chat = read("ChatWindow.swift")
 
     def test_switch_is_a_custom_capsule_not_a_stock_control(self):
@@ -134,11 +143,13 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         for token in ("Capsule().fill(Semantic.raisedSurface)", "Capsule().strokeBorder(Semantic.hairline",
                       "Capsule().fill(Semantic.selection)", ".buttonStyle(.plain)", "accessibilityAddTraits(on ? .isSelected : [])"):
             self.assertIn(token, switch)
-        # Three parts, each with its label.
+        # Three parts, each with its label; the switch offers Code and Tasks.
         tab = between(self.window, "enum HubWindowTab: String, CaseIterable {", "\n}\n")
-        self.assertIn("case providers, code, tasks", tab)
-        for label in ('case .providers: return "Providers"', 'case .code: return "Code"', 'case .tasks: return "Tasks"'):
+        self.assertIn("case code, tasks, settings", tab)
+        self.assertIn("static let switchable: [HubWindowTab] = [.code, .tasks]", tab)
+        for label in ('case .code: return "Code"', 'case .tasks: return "Tasks"', 'case .settings: return "Settings"'):
             self.assertIn(label, tab)
+        self.assertIn("ForEach(HubWindowTab.switchable, id: \\.self) { segment($0) }", switch)
         # The compact form is the same capsule with a mark per part, and each
         # mark still names its part for VoiceOver and in its help.
         self.assertIn("if compact { Image(systemName: tab.symbol)", switch)
@@ -148,18 +159,24 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         self.assertIn("frame(width: compact ? Self.compactWidth : Self.width", switch)
 
     def test_switch_sits_in_the_same_place_in_every_half(self):
-        # Under the title row, at the left, in a band of one fixed height.
-        body = between(self.shell, "    var body: some View {\n", ".font(.system(size: 11.5))")
-        self.assertLess(body.index("titleBar"), body.index("HubModeSwitchBand(tabs: hubWindow.tabs)"))
-        self.assertLess(body.index("HubModeSwitchBand(tabs: hubWindow.tabs)"), body.index("if tab == .settings"))
+        # Code and Tasks share one sidebar: the band at its head, their own
+        # list, then Settings at its foot.
+        column = between(self.sidebar, "struct HubSidebar<Content: View>: View {", "\n}\n")
+        self.assertLess(column.index("if let tabs { HubModeSwitchBand(tabs: tabs) }"), column.index("content.frame("))
+        self.assertLess(column.index("content.frame("), column.index("HubSidebarSettingsButton()"))
         rail = between(self.chat, "if panes.rail > 0 {", ".hubGlassPane(.sidebar)")
-        self.assertLess(rail.index("HubModeSwitchBand(tabs: hubWindow.tabs)"), rail.index("ChatWorkspaceRail(model: model)"))
+        self.assertLess(rail.index("HubSidebar(tabs: hubWindow?.tabs) {"), rail.index("ChatWorkspaceRail(model: model)"))
         self.assertIn("if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }", self.chat)
-        classic = between(self.window, "struct ClassicHubFrame: View {", "\n}\n")
-        self.assertLess(classic.index("HubTitleRow"), classic.index("HubModeSwitchBand(tabs: tabs)"))
-        self.assertLess(classic.index("HubModeSwitchBand(tabs: tabs)"), classic.index("BridgeWindow(model: model)"))
-        # Every half draws the same title row, so the band starts at the same height.
-        self.assertIn("HubTitleRow {", between(self.shell, "private var titleBar: some View {", "// MARK: rail"))
+        # One width and one shown/hidden choice for both parts.
+        for name in ("ChatWindow.swift", "ChatTasksBoard.swift"):
+            source = read(name)
+            self.assertIn("@AppStorage(HubSidebarMetrics.visibleKey) private var railPreferred = true", source)
+            self.assertIn("@AppStorage(HubSidebarMetrics.widthKey) private var railWidth", source)
+        # Settings heads its own sidebar with the same band.
+        self.assertIn("HubModeSwitchBand(tabs: tabs)", read("HubSettingsView.swift"))
+        # Every part draws the same title row, so the band starts at the same height.
+        self.assertIn("HubTitleRow {", self.settings_part)
+        self.assertLess(self.settings_part.index("HubTitleRow {"), self.settings_part.index("HubSettingsWorkspace("))
         self.assertIn("HubTitleRow {", between(self.chat, "private var titleBar: some View {", "\n    }\n"))
         # Code's rail minimum stays 150: raising it would widen rails users
         # stored narrower. The labelled switch fits the rail's default width,
@@ -183,7 +200,7 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         # Tasks keeps its Inbox where Code keeps its rail, with the same band
         # at its head and the same 150-point minimum.
         tasks = read("ChatTasksBoard.swift")
-        self.assertLess(tasks.index("if let switchTabs { HubModeSwitchBand(tabs: switchTabs) }"), tasks.index("ChatTasksInbox("))
+        self.assertLess(tasks.index("HubSidebar(tabs: switchTabs) {"), tasks.index("ChatTasksInbox("))
         self.assertIn("railWidth = Double(ChatPaneSizing.clamp($0, 150, 360))", tasks)
 
     def test_code_title_row_reuses_the_hub_launchers_and_gateway(self):
@@ -193,10 +210,10 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         self.assertIn("HubGatewayControl(model: model, attention: attention)", quick)
         self.assertIn("HubLaunchCluster(model: model, attention: attention)", quick)
         self.assertNotIn("showsAddress: true", quick)
-        shell_title = between(self.shell, "private var titleBar: some View {", "// MARK: rail")
-        self.assertIn("HubGatewayControl(model: model, showsAddress: true)", shell_title)
-        self.assertIn("HubLaunchCluster(model: model)", shell_title)
-        self.assertNotIn("func launchMark", self.shell)
+        self.assertIn("HubSaveButton(model: model)", quick)
+        self.assertIn("HubGatewayControl(model: hub, showsAddress: true, attention: hubWindow?.attention)", self.settings_part)
+        self.assertIn("HubLaunchCluster(model: hub, attention: hubWindow?.attention)", self.settings_part)
+        self.assertIn("HubSaveButton(model: hub)", self.settings_part)
         # The controls call the hub's one implementation of each action.
         gateway = between(self.window, "struct HubGatewayControl: View {", "\n}\n")
         self.assertIn("await model.toggleGateway()", gateway)
@@ -252,22 +269,32 @@ struct Half: View {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let tabs = HubWindowTabs(defaults: defaults)
-        check(tabs.current == .providers, "a fresh install must open on Providers")
+        check(tabs.current == .settings, "a fresh install must open on Settings, where providers connect")
+        check(tabs.previous == .code, "Settings must go back to Code when nothing else was shown")
         var selected: [HubWindowTab] = []
         tabs.onSelect = { selected.append($0) }
-        check(HubWindowTab.allCases == [.providers, .code, .tasks], "the window must have three parts in switch order")
+        check(HubWindowTab.allCases == [.code, .tasks, .settings], "the window must have three parts")
+        check(HubWindowTab.switchable == [.code, .tasks], "the switch must offer Code and Tasks in order")
         tabs.select(.code); tabs.select(.code)
         check(selected == [.code], "choosing the shown half switched again")
         check(HubWindowTabs(defaults: defaults).current == .code, "the chosen half did not persist")
+        tabs.select(.tasks); tabs.select(.settings)
+        check(tabs.previous == .tasks, "Settings must go back to the part it was opened from")
+        tabs.select(.code)
+        check(tabs.previous != .settings, "leaving Settings must not make it the way back")
+        tabs.select(.settings)
+        check(tabs.previous == .code, "Settings must go back to the last working part")
+        defaults.set("providers", forKey: HubWindowTabs.defaultsKey)
+        check(HubWindowTabs(defaults: defaults).current == .settings, "a stored Providers part must open Settings")
 
         let window = HubWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 320), styleMask: [.titled, .resizable],
                                backing: .buffered, defer: false)
         let content = HubWindowContent()
         window.contentView = content
         let counter = Counter()
-        content.install(Half(name: "providers", counter: counter), for: .providers)
+        content.install(Half(name: "providers", counter: counter), for: .settings)
         content.install(Half(name: "code", counter: counter), for: .code)
-        content.show(.providers)
+        content.show(.settings)
         window.setFrameOrigin(NSPoint(x: -20000, y: -20000)); window.orderFrontRegardless()
         settle()
         func press() {
@@ -290,7 +317,7 @@ struct Half: View {
             window.firstResponder === view || (window.firstResponder as? NSText)?.delegate === view
         }
         check(window.makeFirstResponder(field) && focused(field), "the shown half could not take focus")
-        content.show(.providers); settle()
+        content.show(.settings); settle()
         check(!((window.firstResponder as? NSView)?.isHiddenOrHasHiddenAncestor ?? false), "the hidden half kept the keyboard")
         check(!window.makeFirstResponder(field), "a hidden half took focus")
         content.show(.code); settle()
@@ -304,9 +331,9 @@ struct Half: View {
         check(counter.hits == ["providers": 1, "code": 1, "tasks": 1], "only the shown part may take ⌘N")
         check(content.subviews.filter { !$0.isHidden }.count == 1, "more than one part showed")
         content.show(.code); settle()
-        // A design change rebuilds Providers only.
-        content.install(Half(name: "classic", counter: counter), for: .providers)
-        content.show(.providers); settle()
+        // Reinstalling Settings leaves Code and Tasks alone.
+        content.install(Half(name: "classic", counter: counter), for: .settings)
+        content.show(.settings); settle()
         check(counter.appeared == ["providers": 1, "code": 1, "tasks": 1, "classic": 1], "replacing Providers disturbed Code")
         check(content.subviews.count == 3, "the replaced half stayed in the window")
         window.orderOut(nil)
@@ -387,7 +414,7 @@ struct Content: View {
         press()
         check(!follow.followsLatest, "a press on the shown transcript's scroller did not pause follow")
         follow.resume(); settle(0.4)
-        // Code hidden behind Providers: the same spot now belongs to the hub.
+        // Code hidden behind Settings: the same spot now belongs to it.
         host.isHidden = true; settle()
         press()
         check(follow.followsLatest, "a press in the other half paused the hidden transcript's follow")
@@ -400,8 +427,8 @@ struct Content: View {
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "AppKit scrolling test needs macOS")
 class HiddenTranscriptTests(unittest.TestCase):
-    """Code stays in the window while Providers shows; its transcript must
-    not read the hub's clicks as the user scrolling Chat."""
+    """Code stays in the window while Settings shows; its transcript must
+    not read Settings' clicks as the user scrolling Chat."""
 
     def test_hidden_transcript_ignores_presses_over_its_frame(self):
         with tempfile.TemporaryDirectory() as directory:

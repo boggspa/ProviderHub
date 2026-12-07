@@ -13,9 +13,11 @@ SOURCE = Path(__file__).parent
 class SettingsSidebarStructureTests(unittest.TestCase):
     def test_chat_settings_replaces_popover_menu_and_modal_sheets(self):
         settings = (SOURCE / "ChatSettings.swift").read_text()
-        menu = settings.split("struct ChatSettingsMenu: View {", 1)[1].split("struct ChatGeneralSettingsView: View {", 1)[0]
+        # The Settings row now sits at the foot of the sidebar Code and Tasks share.
+        self.assertNotIn("struct ChatSettingsMenu", settings)
+        menu = (SOURCE / "HubSidebar.swift").read_text().split("struct HubSidebarSettingsButton: View {", 1)[1]
         self.assertIn("@Environment(\\.chatOpenSettings) private var openSettings", menu)
-        self.assertIn("openSettings?(nil)", menu)
+        self.assertIn("if let openSettings { openSettings(nil) } else { hubWindow?.openSettings() }", menu)
         self.assertNotIn(".sheet(isPresented:", menu)
         self.assertNotIn("Menu {", menu)
         # Existing chat notification setting remains in ChatSettings.swift.
@@ -31,22 +33,33 @@ class SettingsSidebarStructureTests(unittest.TestCase):
             "ChatCapabilitiesSettings(model: chatModel, embedded: true)",
             "ChatDevicesSettings(model: chatModel, embedded: true)",
             "HubModelUsageView(",
-            "HubDesktopAppsSettingsView(model: bridgeModel)",
+            "HubProvidersSettingsView(model: bridgeModel, focus: providerFocus)",
+            "HubDesktopAppsSettingsView(model: bridgeModel, jump: revealRoute)",
             "HubGatewaySettingsView(model: bridgeModel)",
         ):
             self.assertIn(expected, workspace)
         self.assertNotIn(".sheet(isPresented:", workspace)
 
-    def test_compact_shell_uses_unified_settings_workspace(self):
-        shell = (SOURCE / "CompactShell.swift").read_text()
-        self.assertIn("HubSettingsWorkspace(", shell)
-        self.assertIn("struct HubDesktopAppsSettingsView: View", shell)
-        self.assertIn("struct HubGatewaySettingsView: View", shell)
+    def test_settings_part_hosts_the_workspace_with_providers_first(self):
+        part = (SOURCE / "HubWindow.swift").read_text().split("struct HubSettingsPart: View {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("HubSettingsWorkspace(", part)
+        self.assertIn("section: $navigation.section", part)
+        self.assertIn('backLabel: "Back to " + tabs.previous.title', part)
+        cards = (SOURCE / "HubProviderCards.swift").read_text()
+        for expected in ("struct HubProvidersSettingsView: View", "struct HubDesktopAppsSettingsView: View",
+                         "struct HubGatewaySettingsView: View", "private struct ExpandableCard<", "private struct CardGroup<"):
+            self.assertIn(expected, cards)
+        self.assertFalse((SOURCE / "CompactShell.swift").exists(), "the rail-and-panes shell is retired")
+        workspace = (SOURCE / "HubSettingsView.swift").read_text()
+        hub = workspace.split('id: "hub"', 1)[1].split("))", 1)[0]
+        self.assertIn("sections: [.providers, .desktopApps, .gateway]", hub)
+        self.assertLess(workspace.index('id: "hub"'), workspace.index('id: "chat"'))
 
-    def test_chat_window_hosts_settings_workspace_overlay(self):
+    def test_chat_window_routes_settings_to_the_window_part(self):
         window = (SOURCE / "ChatWindow.swift").read_text()
         self.assertIn("HubSettingsWorkspace(", window)
         self.assertIn(".environment(\\.chatOpenSettings,", window)
+        self.assertIn("if let hubWindow { hubWindow.openSettings(target); return }", window)
 
     def test_model_usage_view_observes_store_and_renders_tally_and_quotas(self):
         usage_view = (SOURCE / "HubModelUsageView.swift").read_text()
@@ -119,7 +132,8 @@ struct ChatAppearanceSettingsView: View { var chatModel: ChatModel?; var body: s
 struct ChatHueSettings: View { var embedded: Bool = false; var body: some View { EmptyView() } }
 struct ChatCapabilitiesSettings: View { var model: ChatModel; var embedded: Bool = false; var body: some View { EmptyView() } }
 struct ChatDevicesSettings: View { var model: ChatModel; var embedded: Bool = false; var body: some View { EmptyView() } }
-struct HubDesktopAppsSettingsView: View { var model: BridgeModel; var body: some View { EmptyView() } }
+struct HubDesktopAppsSettingsView: View { var model: BridgeModel; var jump: (String) -> Void; var body: some View { EmptyView() } }
+struct HubProvidersSettingsView: View { var model: BridgeModel; var focus: HubProviderFocus; var body: some View { EmptyView() } }
 struct HubGatewaySettingsView: View { var model: BridgeModel; var body: some View { EmptyView() } }
 actor HubModelUsageReader {
     static let shared = HubModelUsageReader()
@@ -212,11 +226,13 @@ import Foundation
 
         // Settings sidebar routing
         let fullSections = HubSettingsSection.available(hasChat: true, hasBridge: true)
+        precondition(fullSections.first == .providers, "Providers leads Settings")
         precondition(fullSections.contains(.general) && fullSections.contains(.modelUsage) && fullSections.contains(.plugins) && fullSections.contains(.devices) && fullSections.contains(.colours) && fullSections.contains(.desktopApps) && fullSections.contains(.gateway), "all sections available in combined mode")
         let hubOnly = HubSettingsSection.available(hasChat: false, hasBridge: true)
         precondition(!hubOnly.contains(.plugins) && !hubOnly.contains(.devices) && hubOnly.contains(.modelUsage) && hubOnly.contains(.appearance) && hubOnly.contains(.desktopApps) && hubOnly.contains(.gateway), "hub-only sections")
-        precondition(HubSettingsSection.defaultSection(hasChat: true, hasBridge: true) == .general, "chat default")
-        precondition(HubSettingsSection.defaultSection(hasChat: false, hasBridge: true) == .modelUsage, "providers default")
+        precondition(HubSettingsSection.defaultSection(hasChat: true, hasBridge: true) == .providers, "combined default")
+        precondition(HubSettingsSection.defaultSection(hasChat: false, hasBridge: true) == .providers, "hub default")
+        precondition(HubSettingsSection.defaultSection(hasChat: true, hasBridge: false) == .general, "chat-only default")
         precondition(HubSettingsSection.modelUsage.usesWideCanvas && !HubSettingsSection.general.usesWideCanvas, "wide canvas for usage")
     }
 }

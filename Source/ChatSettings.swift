@@ -1,36 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct ChatSettingsMenu: View {
-    @ObservedObject var model: ChatModel
-    @Environment(\.chatOpenSettings) private var openSettings
-
-    var body: some View {
-        Button {
-            openSettings?(nil)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 13))
-                    .foregroundStyle(HubTheme.Semantic.secondaryInk)
-                    .frame(width: 15)
-                Text("Settings")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(HubTheme.Semantic.ink)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .modifier(ChatHoverFill())
-        .help("Open Settings (General, Appearance, Colours, Model Usage, Plugins, Devices)")
-        .accessibilityLabel("Chat settings")
-    }
-}
-
 struct ChatGeneralSettingsView: View {
     @ObservedObject var model: ChatModel
     @AppStorage(ChatNotifications.defaultsKey) private var notifications = true

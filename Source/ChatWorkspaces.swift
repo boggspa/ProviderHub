@@ -160,17 +160,16 @@ struct ChatWorkspaceRail: View {
                                           namedProjects: model.namedProjects)
         let names = Dictionary(grouping: rail.projects + rail.workspaces, by: \.name)
         VStack(alignment: .leading, spacing: 0) {
-            VStack(spacing: 2) {
-                Button { model.newChat() } label: { actionLabel("square.and.pencil", "New chat", hint: "⌘N") }
-                    .buttonStyle(.plain).disabled(!model.connected).modifier(ChatRailBacking())
-                    .help("New chat (⌘N)").accessibilityLabel("New chat")
+            HubSidebarActions {
+                HubSidebarAction(icon: "square.and.pencil", title: "New chat", hint: "⌘N") { model.newChat() }
+                    .disabled(!model.connected)
                 // The search row turns into its own field, so the glass stays put.
                 if searching { searchField } else {
-                    Button { searching = true } label: { actionLabel("magnifyingglass", "Search", hint: "⇧⌘F") }
-                        .buttonStyle(.plain).modifier(ChatRailBacking())
+                    Button { searching = true } label: { HubSidebarActionLabel(icon: "magnifyingglass", title: "Search", hint: "⇧⌘F") }
+                        .buttonStyle(.plain).modifier(ChatHoverFill())
                         .help("Search all threads (⇧⌘F)").accessibilityLabel("Search all threads")
                 }
-            }.padding(.horizontal, 6).padding(.top, 8).padding(.bottom, 2)
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     if searching && !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -259,8 +258,6 @@ struct ChatWorkspaceRail: View {
                     }
                 }.padding(.horizontal, 6).padding(.bottom, 8)
             }
-            Divider()
-            HStack { ChatSettingsMenu(model: model) }.padding(.horizontal, 6).padding(.vertical, 8)
         }
         .onAppear { if searchRequest != nil { searching = true } }
         .onChange(of: searchRequest) { _, request in if request != nil { searching = true; searchFocused = true } }
@@ -277,17 +274,6 @@ struct ChatWorkspaceRail: View {
         ), presenting: pendingDelete) { chat in
             Button("Delete", role: .destructive) { model.delete(chat.id) }
         } message: { _ in Text("The saved transcript is removed from this Mac.") }
-    }
-
-    /// New chat and Search: a glyph in the rows' mark column, the name, and
-    /// the shortcut as a quiet hint.
-    private func actionLabel(_ icon: String, _ title: String, hint: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: 12.5)).foregroundStyle(Semantic.secondaryInk).frame(width: 16, height: 16)
-            Text(title).font(.system(size: 13)).foregroundStyle(Semantic.ink).lineLimit(1)
-            Spacer(minLength: 4)
-            Text(hint).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk.opacity(0.7)).fixedSize()
-        }.padding(.leading, 12).padding(.trailing, 8).frame(height: 30).contentShape(Rectangle())
     }
 
     private var searchField: some View {
@@ -307,11 +293,7 @@ struct ChatWorkspaceRail: View {
 
     private func closeSearch() { searching = false; searchText = ""; searchFocused = false }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title).font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(Semantic.secondaryInk)
-            .padding(.leading, 12).padding(.top, 14).padding(.bottom, 4)
-    }
+    private func sectionHeader(_ title: String) -> some View { HubSidebarSectionHeader(title: title) }
 
     private var noChats: some View {
         Text("No chats yet").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).padding(.leading, 36).padding(.vertical, 4)

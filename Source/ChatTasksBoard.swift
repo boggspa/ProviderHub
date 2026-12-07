@@ -303,8 +303,9 @@ struct ChatTasksWindow: View {
     var attached: [String: [String]]
     @State private var focus: ChatTasksFocus
     @State private var sheet: ChatTasksSheet?
-    @AppStorage("tasksRailVisible") private var railPreferred = true
-    @AppStorage("tasksRailWidth") private var railWidth = Double(ChatPaneSizing.railDefault)
+    /// The sidebar is Code's: one width and one shown/hidden choice for both.
+    @AppStorage(HubSidebarMetrics.visibleKey) private var railPreferred = true
+    @AppStorage(HubSidebarMetrics.widthKey) private var railWidth = Double(ChatPaneSizing.railDefault)
     /// The workspace filter: this viewer's own choice, never the Host's.
     @AppStorage("tasksWorkspaceFilter") private var filterFolder = ""
     @AppStorage(HubTheme.WindowStyle.defaultsKey) private var windowStyle = HubTheme.WindowStyle.Mode.glass
@@ -349,8 +350,7 @@ struct ChatTasksWindow: View {
                                                   rail: railWidth, inspector: 0)
                 HStack(spacing: 0) {
                     if panes.rail > 0 {
-                        VStack(spacing: 0) {
-                            if let switchTabs { HubModeSwitchBand(tabs: switchTabs) }
+                        HubSidebar(tabs: switchTabs) {
                             ChatTasksInbox(tasks: shown.inbox, teams: snapshot.teams, newTask: { newTask() },
                                            newTeam: newTeam, open: { sheet = .task($0) },
                                            give: { task, team in model?.give(task.id, to: team) },
@@ -721,9 +721,9 @@ private struct ChatTasksHeader: View {
 
 // MARK: - Inbox
 
-/// The Inbox in Code's rail: New task and New Team as Code's New chat and
-/// Search rows, then the tasks no Team has yet. Dragging one onto a Team
-/// gives it to them; a click opens it.
+/// The Inbox in the sidebar Tasks shares with Code: New task and New Team as
+/// Code's New chat and Search rows, then the tasks no Team has yet. Dragging
+/// one onto a Team gives it to them; a click opens it.
 private struct ChatTasksInbox: View {
     var tasks: [ChatTaskItem]
     /// The board's Teams, for "Give to" in a task's menu.
@@ -736,22 +736,13 @@ private struct ChatTasksInbox: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(spacing: 2) {
-                Button(action: newTask) { actionLabel("square.and.pencil", "New task", hint: "⌘N") }
-                    .buttonStyle(.plain).modifier(ChatHoverFill()).help("New task (⌘N)").accessibilityLabel("New task")
-                Button(action: newTeam) { actionLabel("person.2", "New Team", hint: "⇧⌘N") }
-                    .buttonStyle(.plain).modifier(ChatHoverFill()).help("New Team (⇧⌘N)").accessibilityLabel("New Team")
+            HubSidebarActions {
+                HubSidebarAction(icon: "square.and.pencil", title: "New task", hint: "⌘N", action: newTask)
+                HubSidebarAction(icon: "person.2", title: "New Team", hint: "⇧⌘N", action: newTeam)
             }
-            .padding(.horizontal, 6).padding(.top, 8).padding(.bottom, 2)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("Inbox").font(.system(size: 11, weight: .semibold))
-                        if !tasks.isEmpty { Text("\(tasks.count)").font(.system(size: 11)).monospacedDigit() }
-                    }
-                    .foregroundStyle(Semantic.secondaryInk)
-                    .padding(.leading, 12).padding(.top, 14).padding(.bottom, 4)
-                    .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+                    HubSidebarSectionHeader(title: "Inbox", count: tasks.count)
                     ForEach(tasks) { row($0) }
                     if tasks.isEmpty {
                         Text("Tasks you write wait here until you give them to a Team.")
@@ -767,16 +758,6 @@ private struct ChatTasksInbox: View {
                     .padding(.horizontal, 18).padding(.vertical, 12)
             }
         }
-    }
-
-    private func actionLabel(_ icon: String, _ title: String, hint: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon).font(.system(size: 12.5)).foregroundStyle(Semantic.secondaryInk).frame(width: 16, height: 16)
-            Text(title).font(.system(size: 13)).foregroundStyle(Semantic.ink).lineLimit(1)
-            Spacer(minLength: 4)
-            Text(hint).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk.opacity(0.7)).fixedSize()
-        }
-        .padding(.leading, 12).padding(.trailing, 8).frame(height: 30).contentShape(Rectangle())
     }
 
     private func row(_ task: ChatTaskItem) -> some View {

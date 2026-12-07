@@ -1,39 +1,45 @@
 import AppKit
 import SwiftUI
 
-// Provider Hub's one window. Providers (the Hub), Code (Chat) and Tasks (the
-// Teams board over Code's chats) are its parts, chosen by a switch at the top
-// of the sidebar. All of them live in one view hierarchy and only one is
-// shown, so switching never rebuilds a view: unsaved hub edits, chats, split
-// panes and scroll positions all stay where they were. The title row of each
-// carries the gateway and the Claude and Codex launchers, so a launch is one
-// click from any of them.
+// Provider Hub's one window. Code (Chat) and Tasks (the Teams board over
+// Code's chats) are its working parts, chosen by a switch at the top of the
+// sidebar they share; Settings, which holds Providers, the desktop apps and
+// the gateway beside Chat's own preferences, is the third part, opened from
+// that sidebar's footer, ⌘, or the menu bar. All of them live in one view
+// hierarchy and only one is shown, so switching never rebuilds a view:
+// unsaved hub edits, chats, split panes and scroll positions all stay where
+// they were. The title row of each carries the gateway and the desktop-app
+// launchers, so a launch is one click from any of them.
 
 private typealias Semantic = HubTheme.Semantic
 
 enum HubWindowTab: String, CaseIterable {
-    case providers, code, tasks
+    case code, tasks, settings
+
+    /// The parts the switch offers, in its order. Settings is reached from
+    /// the shared sidebar's footer, ⌘, and the menu bar instead.
+    static let switchable: [HubWindowTab] = [.code, .tasks]
 
     var title: String {
         switch self {
-        case .providers: return "Providers"
         case .code: return "Code"
         case .tasks: return "Tasks"
+        case .settings: return "Settings"
         }
     }
     var help: String {
         switch self {
-        case .providers: return "Providers, models and the desktop apps (⌘1)"
-        case .code: return "Chat with a model in your folders (⌘2)"
-        case .tasks: return "Teams and the tasks you give them (⌘3)"
+        case .code: return "Chat with a model in your folders (⌘1)"
+        case .tasks: return "Teams and the tasks you give them (⌘2)"
+        case .settings: return "Providers, desktop apps, gateway and Chat preferences (⌘,)"
         }
     }
     /// The compact switch's mark for each part, where its labels do not fit.
     var symbol: String {
         switch self {
-        case .providers: return "point.3.connected.trianglepath.dotted"
         case .code: return "chevron.left.forwardslash.chevron.right"
         case .tasks: return "checklist"
+        case .settings: return "gearshape"
         }
     }
 }
@@ -44,16 +50,24 @@ enum HubWindowTab: String, CaseIterable {
 final class HubWindowTabs: ObservableObject {
     static let defaultsKey = "hubWindowTab"
     @Published private(set) var current: HubWindowTab
+    /// The working part Settings goes back to.
+    private(set) var previous: HubWindowTab
     var onSelect: ((HubWindowTab) -> Void)?
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        current = HubWindowTab(rawValue: defaults.string(forKey: Self.defaultsKey) ?? "") ?? .providers
+        let stored = defaults.string(forKey: Self.defaultsKey) ?? ""
+        // A fresh install opens on Settings, where providers are connected.
+        // Earlier builds saved "providers" for the part Settings now holds.
+        let opening: HubWindowTab = stored == "providers" ? .settings : HubWindowTab(rawValue: stored) ?? .settings
+        current = opening
+        previous = opening == .settings ? .code : opening
     }
 
     func select(_ tab: HubWindowTab) {
         guard tab != current else { return }
+        if current != .settings { previous = current }
         current = tab
         defaults.set(tab.rawValue, forKey: Self.defaultsKey)
         onSelect?(tab)
@@ -67,7 +81,33 @@ struct HubWindowContext {
     let tabs: HubWindowTabs
     let hub: BridgeModel
     var tasks: ChatTasksModel? = nil
+    var settings: HubSettingsNavigation? = nil
     let attention: @MainActor () -> Void
+
+    /// Show the Settings part, on `section` when one is named; otherwise on
+    /// the section it was left at.
+    @MainActor func openSettings(_ section: HubSettingsSection? = nil) {
+        if let section { settings?.section = section }
+        tabs.select(.settings)
+    }
+}
+
+/// Which Settings section shows, kept for the window's life and across
+/// launches, so ⌘, comes back to where it was left.
+@MainActor
+final class HubSettingsNavigation: ObservableObject {
+    static let defaultsKey = "hubSettingsSection"
+    @Published var section: HubSettingsSection {
+        didSet { defaults.set(section.rawValue, forKey: Self.defaultsKey) }
+    }
+    /// The open provider card and model in Settings › Providers.
+    let providerFocus = HubProviderFocus()
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        section = HubSettingsSection(rawValue: defaults.string(forKey: Self.defaultsKey) ?? "") ?? .providers
+    }
 }
 
 private struct HubWindowContextKey: EnvironmentKey {
@@ -92,23 +132,23 @@ enum HubWindowMetrics {
 
 // MARK: - The switch
 
-/// "Providers | Code | Tasks" as the shell mockup's .seg control: a capsule
-/// track with the chosen part on a raised thumb. Its width is fixed, not the
-/// sidebar's, so it sits exactly the same in every part. Three labels need
-/// more than Code's narrowest rail (150 pt less the 12 pt inset), and raising
-/// that minimum would widen rails users stored narrower, so a band too narrow
-/// for the labels gets the compact switch: the same capsule with one mark per
-/// part, each still named for VoiceOver and in its help.
+/// "Code | Tasks" as the shell mockup's .seg control: a capsule track with the
+/// chosen part on a raised thumb. Its width is fixed, not the sidebar's, so it
+/// sits exactly the same in every part; in Settings neither segment is
+/// raised, and either one leaves Settings for its part. A band too narrow for
+/// the labels (a rail dragged to its 150 pt minimum, less the 12 pt inset)
+/// gets the compact switch: the same capsule with one mark per part, each
+/// still named for VoiceOver and in its help.
 struct HubModeSwitch: View {
     @ObservedObject var tabs: HubWindowTabs
     var compact = false
-    static let width: CGFloat = 196
-    static let compactWidth: CGFloat = 114
+    static let width: CGFloat = 148
+    static let compactWidth: CGFloat = 84
     static let height: CGFloat = 26
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(HubWindowTab.allCases, id: \.self) { segment($0) }
+            ForEach(HubWindowTab.switchable, id: \.self) { segment($0) }
         }
         .padding(3)
         .frame(width: compact ? Self.compactWidth : Self.width, height: Self.height)
@@ -144,10 +184,9 @@ struct HubModeSwitch: View {
 }
 
 /// The sidebar header that holds the switch, directly under the title row in
-/// every part. Code and Tasks put it at the top of their rails; the hub, whose
-/// rail is too narrow for it, gives it the band's full width. A band narrower
-/// than the labelled switch (a rail dragged down to its 150-point minimum)
-/// shows the compact one in the same place.
+/// every part: at the head of the sidebar Code and Tasks share, and of the
+/// Settings sidebar. A band narrower than the labelled switch (a rail dragged
+/// down to its 150-point minimum) shows the compact one in the same place.
 struct HubModeSwitchBand: View {
     let tabs: HubWindowTabs
     var body: some View {
@@ -390,8 +429,9 @@ struct HubLaunchCluster: View {
     }
 }
 
-/// What Code's title row adds: the gateway without its address, the
-/// launchers, and the hub's busy spinner, since a launch can take a while.
+/// What Code's and Tasks' title rows add: the gateway without its address,
+/// the launchers, Save while hub settings are unsaved, and the hub's busy
+/// spinner, since a launch can take a while.
 struct HubQuickControls: View {
     @ObservedObject var model: BridgeModel
     var attention: (@MainActor () -> Void)?
@@ -400,28 +440,76 @@ struct HubQuickControls: View {
         HStack(spacing: 8) {
             HubGatewayControl(model: model, attention: attention)
             HubLaunchCluster(model: model, attention: attention).padding(.leading, 10)
+            HubSaveButton(model: model)
             if model.busy { ProgressView().controlSize(.mini) }
         }
     }
 }
 
-// MARK: - Classic pages
+/// Save for unsaved hub settings (a provider's source, an app's catalogue),
+/// in every part's title row, so an edit made in Settings can be saved from
+/// wherever the user goes next.
+struct HubSaveButton: View {
+    @ObservedObject var model: BridgeModel
+    var body: some View {
+        if model.changed {
+            Button { Task { await model.saveFromUI() } } label: { Text("Save").foregroundStyle(HubTheme.Control.ink) }
+                .buttonStyle(.borderedProminent).controlSize(.mini).tint(HubTheme.Accent.brand)
+                .disabled(model.busy || model.settingsSaveBlocker != nil).help(model.settingsSaveBlocker ?? "Save unsaved hub settings")
+                .padding(.leading, 4)
+        }
+    }
+}
 
-/// The classic pages as the Providers half. The window's title bar is drawn
-/// by the content in both halves now, so they sit under the same title row
-/// and switch as Code, on their own dark surface.
-struct ClassicHubFrame: View {
-    let model: BridgeModel
-    let tabs: HubWindowTabs
+// MARK: - Settings part
+
+/// Settings as the window's third part: the same title row as Code and Tasks
+/// (with the gateway's address, since this is where it is configured), then
+/// the Settings sidebar and the chosen section. Providers is its first
+/// section. "Back to Code" (or Tasks) returns to the part it was opened from.
+struct HubSettingsPart: View {
+    @ObservedObject var tabs: HubWindowTabs
+    @ObservedObject var navigation: HubSettingsNavigation
+    let hub: BridgeModel
+    let chat: ChatModel
+    @AppStorage(HubTheme.WindowStyle.defaultsKey) private var windowStyle = HubTheme.WindowStyle.Mode.glass
+    @Environment(\.hubWindow) private var hubWindow
+    @State private var showAudit = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HubTitleRow { HubQuickControls(model: model) }
-            HubModeSwitchBand(tabs: tabs)
-            BridgeWindow(model: model)
+            HubTitleRow {
+                HubGatewayControl(model: hub, showsAddress: true, attention: hubWindow?.attention)
+                HubLaunchCluster(model: hub, attention: hubWindow?.attention).padding(.leading, 10)
+                HubSaveButton(model: hub)
+                if UserDefaults.standard.bool(forKey: "hubShowAudit") {
+                    Button { showAudit = true } label: { Image(systemName: "list.bullet.rectangle") }
+                        .buttonStyle(.borderless).help("Audit")
+                }
+                if hub.busy { ProgressView().controlSize(.mini) }
+            }
+            HubSettingsWorkspace(
+                chatModel: chat,
+                bridgeModel: hub,
+                tabs: tabs,
+                backLabel: "Back to " + tabs.previous.title,
+                section: $navigation.section,
+                onClose: { tabs.select(tabs.previous) },
+                focus: navigation.providerFocus
+            )
+            .overlay(alignment: .top) { HubNoticeOverlay(model: hub) }
         }
-        .background(HubTheme.Surface.window)
+        .frame(minWidth: 760, minHeight: 500)
+        .environment(\.hubSurfaceStyle, windowStyle)
+        .chatHues()
+        .background {
+            if windowStyle == .glass { VibrancyBackground().overlay(Semantic.glassScrim).ignoresSafeArea() }
+            else { Color(nsColor: .windowBackgroundColor).ignoresSafeArea() }
+        }
         .ignoresSafeArea()
+        .sheet(isPresented: $showAudit) { HubAuditSheet(model: hub) { showAudit = false } }
+        .onChange(of: windowStyle) { _, _ in (NSApp.delegate as? AppDelegate)?.applyWindowStyle() }
+        .accentColor(HubTheme.Accent.brand)
     }
 }
 

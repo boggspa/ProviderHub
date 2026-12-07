@@ -58,7 +58,11 @@ enum HubTheme {
 }
 struct ProviderMark: View { var presentation: ProviderPresentation; var size: CGFloat; var body: some View { Text("provider") } }
 struct ChatSharedSpinner: View { var accent: Color; var size: CGFloat = 12; var body: some View { Text("working") } }
-struct ChatSettingsMenu: View { var model: ChatModel; var body: some View { Text("settings") } }
+struct ChatHoverFill: ViewModifier { func body(content: Content) -> some View { content } }
+struct HubSidebarActions<Content: View>: View { @ViewBuilder var content: Content; var body: some View { VStack { content } } }
+struct HubSidebarAction: View { var icon: String; var title: String; var hint: String; var action: () -> Void; var body: some View { Button(title, action: action) } }
+struct HubSidebarActionLabel: View { var icon: String; var title: String; var hint: String; var body: some View { Text(title) } }
+struct HubSidebarSectionHeader: View { var title: String; var count: Int? = nil; var body: some View { Text(title) } }
 struct ChatSchedulePanel: View {
     var model: ChatModel; var draft: Bool; var chatID: String?; var dismiss: () -> Void
     var body: some View { Text("schedule") }

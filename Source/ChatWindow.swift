@@ -35,8 +35,8 @@ extension EnvironmentValues {
 
 struct ChatWindow: View {
     @ObservedObject var model: ChatModel
-    @AppStorage("chatRailVisible") private var railPreferred = true
-    @AppStorage("chatRailWidth") private var railWidth = Double(ChatPaneSizing.railDefault)
+    @AppStorage(HubSidebarMetrics.visibleKey) private var railPreferred = true
+    @AppStorage(HubSidebarMetrics.widthKey) private var railWidth = Double(ChatPaneSizing.railDefault)
     @AppStorage("chatInspectorWidth") private var inspectorWidth = 0.0
     @AppStorage(HubTheme.WindowStyle.defaultsKey) private var windowStyle = HubTheme.WindowStyle.Mode.glass
     @AppStorage("chatMonospacedText") private var monospacedText = false
@@ -78,10 +78,9 @@ struct ChatWindow: View {
                 ZStack {
                     HStack(spacing: 0) {
                         if panes.rail > 0 {
-                            VStack(spacing: 0) {
-                                // The window's Providers | Code switch heads the rail,
-                                // where the Providers half keeps it too.
-                                if let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
+                            // The sidebar Tasks shares: the switch at its head,
+                            // Settings at its foot.
+                            HubSidebar(tabs: hubWindow?.tabs) {
                                 ChatWorkspaceRail(model: model)
                             }
                             .hubGlassPane(.sidebar).frame(width: panes.rail)
@@ -139,6 +138,9 @@ struct ChatWindow: View {
         .frame(minWidth: 720, minHeight: 500)
         .environment(\.chatSearchRequest, railSearchRequest)
         .environment(\.chatOpenSettings, ChatOpenSettingsAction { target in
+            // In the window, Settings is its own part; the overlay is for a
+            // Chat drawn on its own (previews and render harnesses).
+            if let hubWindow { hubWindow.openSettings(target); return }
             if let target { settingsSection = target }
             settingsOpen = true
         })

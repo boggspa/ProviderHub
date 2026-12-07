@@ -103,6 +103,9 @@ class GlassPresentationWiringTests(unittest.TestCase):
         # The rail column (the window switch above the saved chats) takes the
         # sidebar fill as one pane.
         self.assertRegex(chat, r"ChatWorkspaceRail\(model: model\)\s*\}\s*\.hubGlassPane\(\.sidebar\)")
+        tasks = (SOURCE / "ChatTasksBoard.swift").read_text()
+        sidebar = tasks.index("HubSidebar(tabs: switchTabs) {")
+        self.assertLess(sidebar, tasks.index(".hubGlassPane(.sidebar).frame(width: panes.rail)", sidebar))
         self.assertIn(".hubGlassPane(.inspector)", chat)
         # The transcript's paper runs under the live strip and the composer to
         # the window's bottom edge; no hard edge above the composer.
@@ -110,10 +113,9 @@ class GlassPresentationWiringTests(unittest.TestCase):
         self.assertLess(pane.index("ChatTranscript(model: model)"), pane.index("ChatComposer(model: model)"))
         self.assertLess(pane.index("ChatComposer(model: model)"), pane.index(".hubGlassPane(.transcript)"))
         self.assertEqual(pane.count(".hubGlassPane(.transcript)"), 1)
-        shell = (SOURCE / "CompactShell.swift").read_text()
-        self.assertIn('.environment(\\.hubSurfaceStyle, windowStyle)', shell)
-        self.assertIn("railView.hubGlassPane(.sidebar)", shell)
-        self.assertIn("sidePane.hubGlassPane(.inspector)", shell)
+        settings_part = (SOURCE / "HubWindow.swift").read_text().split("struct HubSettingsPart: View {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('.environment(\\.hubSurfaceStyle, windowStyle)', settings_part)
+        self.assertIn(".hubGlassPane(.sidebar)", (SOURCE / "HubSettingsView.swift").read_text())
         glass = (SOURCE / "HubGlass.swift").read_text()
         self.assertIn("HubTheme.WindowStyle.Mode.glass", glass)
         self.assertIn("HubTheme.Glass.transcript", glass)
