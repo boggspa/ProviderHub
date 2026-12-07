@@ -780,6 +780,10 @@ class ChatHost:
             # the model list arriving can each clear a scheduled message's wait.
             self.scheduler.wake()
             self.board.wake(service, kind)
+        if kind in {"state", "team", "team_tasks"} and chat_schedule.conditional(service.chat):
+            # A turn ending, a member stopping or a task changing status can be
+            # what a scheduled message waits on.
+            self.scheduler.watch(service.chat["id"])
         if kind == "ready" and self._initializing: return
         if kind == "state" and event.get("status") is not None: service.display_status = event["status"]
         if kind == "catalogue":

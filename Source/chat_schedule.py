@@ -8,6 +8,12 @@ the user (change, cancel, send now) or deleting the chat removes one. Other
 sends, a stop, a retry, a model or Team change, a detaching client and a Host
 restart leave it where it is. docs/chat-host.md is the contract.
 
+A message can wait on work instead of a clock (`after`): the chat's running
+turn ending, a Team member stopping in a chosen way, or a Team task reaching a
+chosen status. It is checked on the serial owner whenever the chat's state, Team
+or task list changes, and once its condition holds it is due at that moment and
+goes like any other.
+
 Due times are wall clock. A monotonic wait stands still while the Mac sleeps, so
 the thread never waits longer than TICK before comparing time.time() again, and
 a message that fell due during sleep, or while no Host ran, goes at the first
@@ -33,8 +39,18 @@ POLL = 30
 COMMANDS = {"schedule", "schedule_edit", "schedule_cancel", "schedule_send"}
 # The chat list's clock. A chat's saved metadata row carries it, so a starting
 # Host learns every due time without loading a transcript.
-HEADER = ("scheduledCount", "scheduledNext")
+HEADER = ("scheduledCount", "scheduledNext", "scheduledAfter")
 FIELDS = ("id", "text", "mentions", "due", "created", "state", "reason")
+# What a message can wait on instead of a time.
+AFTER = ("turn", "member", "task")
+# A member's outcomes, by the statuses that end its work (standing by, "ready",
+# is finishing without failing).
+MEMBER_OUTCOMES = {"done": ("done", "ready"), "failed": ("error", "stopped", "interrupted"),
+                   "limit": ("limit_reached",), "input": ("needs_input",)}
+MEMBER_WORDS = {"done": ("finishes",), "failed": ("is stopped", "fails"), "limit": ("hits its limit",), "input": ("needs input",)}
+# A member that is doing (or about to do) work; seeing it so arms the wait.
+MEMBER_ACTIVE = {"working", "queued", "continuing", "waiting"}
+TASK_OUTCOMES = {"in_progress": "started", "blocked": "blocked", "paused": "paused", "completed": "completed"}
 
 
 def header(chat):
@@ -46,18 +62,57 @@ message counts, but has no due time until the user changes or sends it.
     items = chat.get("scheduled")
     if items is None:
         # Read back from disk: a damaged value must not reach the scheduler.
-        count, upcoming = chat.get("scheduledCount"), chat.get("scheduledNext")
+        count, upcoming, after = chat.get("scheduledCount"), chat.get("scheduledNext"), chat.get("scheduledAfter")
         if type(count) is not int or count < 1: return {}
-        return {"scheduledCount": count, "scheduledNext": upcoming if type(upcoming) in (int, float) else None}
-    upcoming = [item["due"] for item in items if item["state"] != "failed"]
-    return {"scheduledCount": len(items), "scheduledNext": min(upcoming, default=None)} if items else {}
+        return {"scheduledCount": count, "scheduledNext": upcoming if type(upcoming) in (int, float) else None,
+                **({"scheduledAfter": after} if type(after) is int and 0 < after <= count else {})}
+    if not items: return {}
+    live = [item for item in items if item["state"] != "failed"]
+    # A message waiting on work has no due time until its condition holds.
+    after = sum(1 for item in live if pending(item))
+    return {"scheduledCount": len(items), "scheduledNext": min((item["due"] for item in live if not pending(item)), default=None),
+            **({"scheduledAfter": after} if after else {})}
+
+
+def pending(item):
+    """Whether a message still waits on work rather than a time."""
+    return bool(item.get("after")) and not item["after"].get("met")
 
 
 def public(chat):
     """The banked list as clients see it, in delivery order."""
     return [{**{key: item[key] for key in FIELDS},
-             "attachments": [{key: row[key] for key in ("id", "name", "path", "kind", "size")} for row in item["attachments"]]}
+             "attachments": [{key: row[key] for key in ("id", "name", "path", "kind", "size")} for row in item["attachments"]],
+             **({"after": public_after(chat, item["after"])} if item.get("after") else {})}
             for item in chat.get("scheduled", [])]
+
+
+def public_after(chat, after):
+    """What a message waits on, with a label ready to show ("When Lead finishes")
+    under the names the chat uses now, and a member's route for its mark."""
+    import chat_team
+    kind, result = after["kind"], {"kind": after["kind"]}
+    if kind == "turn":
+        result["label"] = "When the Team's run ends" if chat_team.enabled(chat) else "When the current turn ends"
+    elif kind == "member":
+        member = next((row for row in (chat.get("team") or {}).get("members", []) if row.get("id") == after["id"]), None)
+        name = member["name"] if member else after["name"]
+        words = ("stops for any reason" if set(after["on"]) == set(MEMBER_OUTCOMES)
+                 else _either(word for key in after["on"] for word in MEMBER_WORDS[key]))
+        result.update(id=after["id"], on=list(after["on"]), name=name, label=f"When {name} {words}")
+        if member and member.get("route"): result["route"] = member["route"]
+    else:
+        row = next((row for row in chat.get("teamTasks", []) if isinstance(row, dict) and row.get("id") == after["id"]), None)
+        title = row["title"] if row else after["name"]
+        result.update(id=after["id"], on=list(after["on"]), name=title,
+                      label=f"When \u201c{title}\u201d is " + _either(TASK_OUTCOMES[key] for key in after["on"]))
+    if after.get("met"): result["met"] = after["met"]
+    return result
+
+
+def _either(words):
+    words = list(words)
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " or " + words[-1]
 
 
 def publish(service, *, request=None, notice=None):
@@ -71,7 +126,88 @@ def publish(service, *, request=None, notice=None):
 
 def due(chat, now):
     """What should go now, oldest due first (ties by creation)."""
-    return [item for item in chat.get("scheduled", []) if item["state"] != "failed" and item["due"] <= now]
+    return [item for item in chat.get("scheduled", []) if item["state"] != "failed" and not pending(item) and item["due"] <= now]
+
+
+def conditional(chat):
+    """Whether any message still waits on work in this chat."""
+    return any(pending(item) and item["state"] != "failed" for item in (chat or {}).get("scheduled", []))
+
+
+def condition(service, value):
+    """Check what a message is to wait on, against the chat as it is now.
+
+A member wait is armed once the member is seen at work (or has started another
+contribution since), so waiting on an idle member means its next piece of work.
+A task wait holds when the task reaches one of the statuses, so a task already
+there is refused. A turn wait needs a running turn.
+"""
+    import chat_team, chat_todos
+    chat = service.chat
+    if not isinstance(value, dict) or value.get("kind") not in AFTER:
+        raise ValueError("Choose what this message waits for: the running turn, a Team member or a task.")
+    kind = value["kind"]
+    if set(value) - {"kind", "id", "on"} or (kind == "turn") != ("id" not in value and "on" not in value):
+        raise ValueError("Choose what this message waits for: the running turn, a Team member or a task.")
+    if kind == "turn":
+        if not service.busy:
+            raise ValueError("Nothing is running in this chat. Send the message now instead.")
+        return {"kind": "turn"}
+    choices = MEMBER_OUTCOMES if kind == "member" else TASK_OUTCOMES
+    on = value.get("on")
+    if not isinstance(on, list) or not on or any(key not in choices for key in on):
+        raise ValueError("Choose when it goes: " + ", ".join(choices) + ".")
+    on = [key for key in choices if key in on]
+    if kind == "member":
+        members = chat["team"]["members"] if chat_team.enabled(chat) else []
+        member = next((row for row in members if row["id"] == value.get("id")), None)
+        if member is None:
+            raise ValueError("That Team member is no longer in this chat.")
+        return {"kind": "member", "id": member["id"], "name": member["name"], "on": on,
+                "baseline": member.get("contributionID"), "armed": member.get("status") in MEMBER_ACTIVE}
+    row = next((row for row in chat_todos.tasks(chat) if row["id"] == value.get("id")), None)
+    if row is None:
+        raise ValueError("That task is no longer on this chat's list.")
+    if row["status"] in on:
+        raise ValueError(f"\u201c{row['title']}\u201d is already {TASK_OUTCOMES[row['status']]}. Send the message now instead.")
+    return {"kind": "task", "id": row["id"], "name": row["title"], "on": on}
+
+
+def settle(service, now):
+    """Make every message whose condition now holds due at `now`; fail one whose
+    condition can no longer hold. Returns whether the bank changed."""
+    import chat_team
+    chat, changed = service.chat, False
+    for item in chat.get("scheduled", []):
+        if not pending(item) or item["state"] == "failed": continue
+        after = item["after"]
+        try:
+            if after["kind"] == "turn":
+                holds = not service.busy
+            elif after["kind"] == "member":
+                members = chat["team"]["members"] if chat_team.enabled(chat) else None
+                if members is None:
+                    raise ValueError(f"This chat no longer has a Team, so {after['name']} will not finish this. Change it or send it now.")
+                member = next((row for row in members if row["id"] == after["id"]), None)
+                if member is None:
+                    raise ValueError(f"{after['name']} left the Team, so this will not happen. Change it or send it now.")
+                if not after["armed"] and (member.get("status") in MEMBER_ACTIVE or member.get("contributionID") != after["baseline"]):
+                    after["armed"] = changed = True
+                holds = after["armed"] and any(member.get("status") in MEMBER_OUTCOMES[key] for key in after["on"])
+            else:
+                row = next((row for row in chat.get("teamTasks", []) if isinstance(row, dict) and row.get("id") == after["id"]), None)
+                if row is None:
+                    raise ValueError(f"\u201c{after['name']}\u201d was removed from the task list. Change it or send it now.")
+                holds = row.get("status") in after["on"]
+        except ValueError as exc:
+            changed |= _mark(item, "failed", str(exc))
+            continue
+        if holds:
+            after["met"] = item["due"] = now
+            changed = True
+    if changed:
+        _assign(chat, sorted(chat.get("scheduled", []), key=_order))
+    return changed
 
 
 def waiting(chat):
@@ -104,7 +240,12 @@ def handle(host, service, command):
         if action == "schedule":
             if len(items) >= MAX_ITEMS:
                 raise ValueError(f"A chat holds at most {MAX_ITEMS} scheduled messages. Send or cancel one first.")
-            when = _due_time(command.get("due"), now)
+            if ("due" in command) == ("after" in command):
+                raise ValueError("Choose a time or what the message waits for.")
+            # A message waiting on work keeps its creation time as `due` until
+            # the condition holds, so every client can still read a number.
+            after = condition(service, command["after"]) if "after" in command else None
+            when = now if after else _due_time(command.get("due"), now)
             identifier = uuid.uuid4().hex
             folder = _folder(service, identifier)
             try:
@@ -114,6 +255,7 @@ def handle(host, service, command):
                 item = {"id": identifier, "text": accepted["text"], "mentions": accepted.get("mentions", []),
                         "attachments": _bank(folder, accepted["attachments"], command.get("attachments") or []),
                         "due": when, "created": now, "state": "scheduled", "reason": ""}
+                if after: item["after"] = after
                 _store(service, sorted([*items, item], key=_order), items)
             except BaseException:
                 shutil.rmtree(folder, ignore_errors=True)
@@ -124,12 +266,17 @@ def handle(host, service, command):
             if item is None:
                 raise ValueError("This scheduled message was already sent or cancelled.")
             if action == "schedule_edit":
-                if not {"due", "text", "mentions"} & set(command):
+                if not {"due", "after", "text", "mentions"} & set(command):
                     raise ValueError("Change the time or the text.")
+                if {"due", "after"} <= set(command):
+                    raise ValueError("Choose a time or what the message waits for.")
                 # Any change is the user's answer to a failure: it is due again.
                 changed = {**item, "state": "scheduled", "reason": ""}
                 if "due" in command:
                     changed["due"] = _due_time(command["due"], now)
+                    changed.pop("after", None)
+                elif "after" in command:
+                    changed.update(due=now, after=condition(service, command["after"]))
                 if "text" in command or "mentions" in command:
                     text = command.get("text", item["text"])
                     changed["mentions"] = service.check_text(text, command.get("mentions"), item["attachments"])
@@ -143,6 +290,7 @@ def handle(host, service, command):
     publish(service, request=command.get("request"))
     host.publish_summaries()
     host.scheduler.changed()
+    if conditional(service.chat): host.scheduler.watch(service.chat["id"])
     return result
 
 
@@ -186,6 +334,8 @@ send to deliver.
         # Chat -> wall time before which it is not tried again: a waiting chat
         # waits for a wake-up or the next poll, never a loop.
         self.retry = {}
+        # Chats whose conditional messages are to be checked on the next pass.
+        self.watching = set()
         self.pending = False
         self._wake = threading.Event()
         self._lock = threading.Lock()
@@ -193,6 +343,11 @@ send to deliver.
 
     def start(self):
         if self.host.dispatch_event is None or self._thread is not None: return
+        # A message saved waiting on work is checked once at start: recovery
+        # can have ended the member or turn it waited on.
+        with self.host._metadata:
+            saved = {identifier for identifier, row in self.host.headers.items() if row.get("scheduledAfter")}
+        with self._lock: self.watching |= saved
         self._thread = threading.Thread(target=self._run, name="chat-schedule", daemon=True)
         self._thread.start()
 
@@ -203,6 +358,11 @@ send to deliver.
 
     def changed(self):
         """A banked list changed: look again for the next due time."""
+        self._wake.set()
+
+    def watch(self, identifier):
+        """The chat's state, Team or tasks changed while a message waits on them."""
+        with self._lock: self.watching.add(identifier)
         self._wake.set()
 
     def wake(self):
@@ -227,6 +387,8 @@ send to deliver.
             try:
                 if not self.pending:
                     moment = self.next_due()
+                    with self._lock:
+                        if self.watching: moment = self.clock()
                     if moment is not None:
                         delay = moment - self.clock()
                         if delay <= 0:
@@ -245,6 +407,21 @@ send to deliver.
         try:
             if self.host.closing: return
             now = self.clock()
+            with self._lock: watched, self.watching = self.watching, set()
+            settled = False
+            for identifier in watched:
+                try:
+                    service = self.host.session(identifier)
+                    with service._mutex:
+                        if not settle(service, now): continue
+                        service.store.save(service.chat)
+                    publish(service)
+                    settled = True
+                    # A condition that now holds is due at once, not at the next poll.
+                    with self._lock: self.retry.pop(identifier, None)
+                except Exception as exc:
+                    self._notice(identifier, exc)
+            if settled: self.host.publish_summaries()
             with self.host._metadata:
                 ready = [identifier for identifier, row in self.host.headers.items()
                          if row.get("scheduledNext") is not None and row["scheduledNext"] <= now]
@@ -303,7 +480,8 @@ send to deliver.
 
 
 def _order(item):
-    return item["due"], item["created"]
+    # A message still waiting on work has no place in time yet: it follows the timed ones.
+    return pending(item), item["due"], item["created"]
 
 
 def _due_time(value, now):

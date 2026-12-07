@@ -249,8 +249,8 @@ answering `scheduled` event echoes.
 
 | Command | Fields | Effect |
 | --- | --- | --- |
-| `schedule` | `text`, `attachments`, `mentions` exactly as `send`; `due` (epoch seconds) | Banks a message, checked by Send's own rules now and again at delivery. Attachments are copied into the chat now, under their own names, so the originals may change or disappear. Returns `{"scheduled": <id>}` to an in-process caller (the companion's ack). |
-| `schedule_edit` | `scheduled` (item ID); `due` and/or `text`, `mentions` | Changes the time and/or text. Any change returns a `waiting` or `failed` message to `scheduled`; one whose due time has passed goes at the next pass. New text without `mentions` is for the whole Team, as with Send. Attachments are kept. |
+| `schedule` | `text`, `attachments`, `mentions` exactly as `send`; `due` (epoch seconds) or `after` (see "Waiting on work") | Banks a message, checked by Send's own rules now and again at delivery. Attachments are copied into the chat now, under their own names, so the originals may change or disappear. Returns `{"scheduled": <id>}` to an in-process caller (the companion's ack). |
+| `schedule_edit` | `scheduled` (item ID); `due` or `after`, and/or `text`, `mentions` | Changes the time (`due` drops a condition, `after` replaces the time or the earlier condition) and/or text. Any change returns a `waiting` or `failed` message to `scheduled`; one whose due time has passed goes at the next pass. New text without `mentions` is for the whole Team, as with Send. Attachments are kept. |
 | `schedule_cancel` | `scheduled` | Removes it and its copied files. |
 | `schedule_send` | `scheduled` | Sends it now as an ordinary Send (no `scheduledFor`). It is refused exactly as Send would be (the previous update still interrupting, the running-chat limit, a branch operation, a model that left the catalogue) and then stays banked unchanged. This is also how a `failed` message is retried. |
 
@@ -280,6 +280,7 @@ delete), inside `subscribe` after the chat's `snapshot`, and in
 | `attachments` | `[{id, name, path, kind, size}]`, the banked copies (`path` is private to this Mac) |
 | `mentions` | `[{id, name, route, start, length}]` as `send` carries them (UTF-16 offsets) |
 | `due`, `created` | epoch seconds |
+| `after` | present only on a message that waits on work: `{kind, label, id?, on?, name?, route?, met?}` (see "Waiting on work") |
 | `state` | `scheduled`, `waiting` or `failed` |
 | `reason` | empty while `scheduled`; otherwise why it waits or failed, ready to show |
 
@@ -295,8 +296,43 @@ delete), inside `subscribe` after the chat's `snapshot`, and in
   sends it now.
 
 `chats` rows carry `scheduledCount` and `scheduledNext` (the earliest due time
-of a message that has not failed, or null when every banked message failed)
-while the chat holds banked messages; both are absent otherwise.
+of a message that has not failed and does not wait on work, or null when there
+is none) while the chat holds banked messages; both are absent otherwise.
+`scheduledAfter` counts the messages still waiting on work, and is absent when
+none do.
+
+### Waiting on work
+
+Instead of `due`, `schedule` and `schedule_edit` can carry `after`, and the
+message goes when that work is done rather than at a time
+([chat_schedule.py](../Source/chat_schedule.py), `condition` and `settle`):
+
+| `after` | Goes when | Refused when |
+| --- | --- | --- |
+| `{"kind": "turn"}` | the chat's running turn (a Team's whole run) ends, however it ends | nothing is running |
+| `{"kind": "member", "id", "on": [...]}` | that Team member stops in one of the ways in `on`: `done` (finished, or standing by), `failed` (error, stopped, interrupted), `limit` (limit reached), `input` (needs input) | the member is not on the chat's enabled Team |
+| `{"kind": "task", "id", "on": [...]}` | that Team task reaches one of the statuses in `on`: `in_progress`, `blocked`, `paused`, `completed` | the task is not on the list, or is already in one of them |
+
+A member wait is armed when the member is seen at work (working, queued,
+continuing or waiting) or has begun a contribution since the message was
+banked, so waiting on an idle member waits for its next piece of work, never
+its earlier finish. The Host checks banked conditions on the serial owner
+after each `state`, `team` or `team_tasks` event of the chat, and once at
+start for chats whose saved header has `scheduledAfter` (recovery may have
+ended the turn or member). When the condition holds, the message's `due` and
+`after.met` become that moment and it is delivered like any due message: a
+new turn if the chat is idle, an update if it still runs (a Team takes it at a
+member boundary), or `waiting` while Send would be held back. If the member
+leaves the Team, the Team is switched off, or the task is removed, the message
+`failed` with that reason.
+
+Until then `due` keeps the time it was banked, so every client can still read
+a number, `state` is `scheduled`, and it is listed after the timed messages.
+The published `after` adds `label`, ready to show under the names the chat uses
+now ("When Lead finishes", "When “Fix the build” is blocked or completed",
+"When the current turn ends"), a member's `name` and `route` for its mark, and
+`met` once it held. The phone's scheduled panel carries `kind`, `label`,
+`route` and `met`.
 
 The delivered user entry records `scheduledFor` (the due time, epoch seconds)
 beside `time` (when it arrived), so a client can show "Scheduled 18:00" and

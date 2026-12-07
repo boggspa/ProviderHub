@@ -109,7 +109,8 @@ struct CompanionScheduledLine: View {
         HStack(spacing: 4) {
             Button(action: open) {
                 HStack(spacing: 6) {
-                    Image(systemName: "clock").font(.footnote.weight(.medium)).foregroundStyle(accent)
+                    Image(systemName: items.count == 1 && items.first.map(CompanionScheduledRow.waitsOnWork) == true ? "hourglass" : "clock")
+                        .font(.footnote.weight(.medium)).foregroundStyle(accent)
                     if items.count == 1, let item = items.first {
                         Text(CompanionScheduledRow.time(item)).font(.footnote.weight(.medium)).fixedSize()
                         CompanionScheduledState(item: item)
@@ -266,8 +267,14 @@ private struct CompanionScheduledRow: View {
     var edit: () -> Void
     var cancel: () -> Void
 
+    /// Its time, or what it waits on as the Mac words it ("When Lead finishes").
     static func time(_ item: RemoteValue) -> String {
-        ChatScheduleTime.label(Date(timeIntervalSince1970: item["due"].number ?? 0))
+        if waitsOnWork(item) { return item["after"]["label"].text }
+        return ChatScheduleTime.label(Date(timeIntervalSince1970: item["due"].number ?? 0))
+    }
+    /// A message that goes when work is done, not at a time, until that happens.
+    static func waitsOnWork(_ item: RemoteValue) -> Bool {
+        !item["after"]["label"].text.isEmpty && item["after"]["met"].number == nil
     }
     /// The message's opening words, or its files when it has no text.
     static func firstLine(_ item: RemoteValue) -> String {
@@ -280,8 +287,8 @@ private struct CompanionScheduledRow: View {
         let files = item["attachments"].rows
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "clock").font(.caption.weight(.medium)).foregroundStyle(CompanionTheme.secondary)
-                Text(Self.time(item)).font(.subheadline.weight(.semibold))
+                Image(systemName: Self.waitsOnWork(item) ? "hourglass" : "clock").font(.caption.weight(.medium)).foregroundStyle(CompanionTheme.secondary)
+                Text(Self.time(item)).font(.subheadline.weight(.semibold)).lineLimit(2)
                 CompanionScheduledState(item: item)
                 Spacer(minLength: 0)
                 if !files.isEmpty {
@@ -304,7 +311,7 @@ private struct CompanionScheduledRow: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Scheduled for " + Self.time(item))
+        .accessibilityLabel(Self.waitsOnWork(item) ? "Scheduled: " + Self.time(item) : "Scheduled for " + Self.time(item))
     }
 }
 
@@ -331,8 +338,9 @@ struct CompanionScheduledMark: View {
     var chat: RemoteChat
     var body: some View {
         if let count = chat.scheduledCount, count > 0 {
-            // Without a next time, every one of them failed.
-            let next = chat.scheduledNext.map { " · next " + ChatScheduleTime.label(Date(timeIntervalSince1970: $0)) } ?? " · failed"
+            // Without a next time, the rest wait on work or failed.
+            let next = chat.scheduledNext.map { " · next " + ChatScheduleTime.label(Date(timeIntervalSince1970: $0)) }
+                ?? ((chat.scheduledAfter ?? 0) > 0 ? " · waiting on work" : " · failed")
             HStack(spacing: 2) {
                 Image(systemName: "clock").font(.system(size: 10, weight: .medium))
                 if count > 1 { Text("\(count)").monospacedDigit() }

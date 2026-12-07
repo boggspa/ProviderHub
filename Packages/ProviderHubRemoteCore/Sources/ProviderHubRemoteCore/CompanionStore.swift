@@ -20,6 +20,9 @@ public struct RemoteChat: Codable, Equatable, Identifiable {
     /// banked one failed); both absent when nothing is banked.
     public var scheduledCount: Int?
     public var scheduledNext: Double?
+    /// How many of them wait on work (a turn, a Team member or a task)
+    /// rather than a time; absent when none do.
+    public var scheduledAfter: Int?
     /// The folder the chat works in, as the Mac's rail groups it. Hosts
     /// before the field leave it nil, and the remote shows no Workspaces.
     public var workspace: String?

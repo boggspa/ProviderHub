@@ -578,7 +578,7 @@ def project_event(event):
             try: projected["updated"] = int(datetime.fromisoformat(row["updated"]).timestamp())
             except (KeyError, TypeError, ValueError): pass
             # The list's clock: present only while the chat holds scheduled messages.
-            for key in ("scheduledCount", "scheduledNext"):
+            for key in ("scheduledCount", "scheduledNext", "scheduledAfter"):
                 if type(row.get(key)) in (int, float): projected[key] = row[key]
             length = len(json.dumps(projected, ensure_ascii=False).encode("utf8"))
             if size + length > 32000: break

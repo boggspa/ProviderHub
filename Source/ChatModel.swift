@@ -17,9 +17,11 @@ struct ChatSummary: Decodable, Identifiable, Equatable {
     var approvalMode: String?
     var scope: String?
     /// Messages banked for a set time, and when the next is due: absent while
-    /// none are, and no due time while every one has failed (chat_schedule.py).
+    /// none are, and no due time while every one has failed or waits on work (chat_schedule.py).
     var scheduledCount: Int?
     var scheduledNext: Double?
+    /// How many banked messages wait on work rather than a time (absent when none).
+    var scheduledAfter: Int?
     /// A mid-turn solo model switch waiting for the running tool to finish.
     var pendingChange: ChatPendingSoloChange? = nil
 }
@@ -117,9 +119,103 @@ struct ChatScheduledMessage: Decodable, Identifiable {
     var id: String
     var text: String
     var attachments: [ChatAttachment]
+    /// The due time; for a message waiting on work, when it was banked until
+    /// the work it waits on is done, then that moment.
     var due: Double
     var state: String
     var reason: String
+    var after: ChatScheduleCondition?
+    /// Whether it still waits on work rather than a time.
+    var waitsOnWork: Bool { after != nil && after?.met == nil }
+}
+
+/// What a banked message waits on instead of a time, as the Host words it
+/// (chat_schedule.public_after): the running turn, a Team member or a task.
+struct ChatScheduleCondition: Decodable, Equatable {
+    var kind: String
+    var id: String?
+    var on: [String]?
+    var name: String?
+    var label: String
+    /// A member's route, for its mark.
+    var route: String?
+    /// When the condition held; the message goes then.
+    var met: Double?
+}
+
+/// One thing a message can wait on, with the outcomes the Host accepts for it
+/// (chat_schedule.condition), best first.
+struct ChatScheduleSubject: Identifiable, Equatable {
+    struct Outcome: Equatable, Hashable { var title: String; var on: [String] }
+    enum Kind: String { case turn, member, task }
+    var kind: Kind
+    /// The member or task ID; "turn" for the running turn.
+    var id: String
+    var name: String
+    /// Its status now, to tell members and tasks apart in the menu.
+    var detail: String
+    var route: String?
+    var outcomes: [Outcome]
+
+    static let memberOutcomes = [
+        Outcome(title: "finishes", on: ["done"]),
+        Outcome(title: "stops for any reason", on: ["done", "failed", "limit", "input"]),
+        Outcome(title: "is stopped or fails", on: ["failed"]),
+        Outcome(title: "hits its limit", on: ["limit"]),
+        Outcome(title: "is stopped, fails or hits its limit", on: ["failed", "limit"]),
+        Outcome(title: "needs input", on: ["input"]),
+    ]
+    static let taskOutcomes = [
+        Outcome(title: "is completed", on: ["completed"]),
+        Outcome(title: "is completed or blocked", on: ["completed", "blocked"]),
+        Outcome(title: "is blocked", on: ["blocked"]),
+        Outcome(title: "is paused", on: ["paused"]),
+        Outcome(title: "is started", on: ["in_progress"]),
+    ]
+    /// The task statuses each outcome key stands for, to leave out outcomes a
+    /// task has already reached (the Host refuses them).
+    private static let taskStatus = ["completed": "completed", "blocked": "blocked", "paused": "paused", "in_progress": "in_progress"]
+
+    /// The running turn, the Team's members and the open tasks, in that order.
+    static func list(busy: Bool, team: ChatTeamSnapshot?, tasks: [ChatTeamTask]) -> [ChatScheduleSubject] {
+        var out: [ChatScheduleSubject] = []
+        let teamOn = team?.enabled == true
+        if busy {
+            out.append(ChatScheduleSubject(kind: .turn, id: "turn", name: teamOn ? "The Team's run" : "This turn",
+                                           detail: "Running", outcomes: [Outcome(title: "ends", on: [])]))
+        }
+        if let team, teamOn {
+            for member in team.members {
+                out.append(ChatScheduleSubject(kind: .member, id: member.id, name: member.name, detail: member.statusLabel,
+                                               route: member.route, outcomes: memberOutcomes))
+            }
+            let names = Dictionary(team.members.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+            for task in tasks where task.status != "completed" {
+                let open = taskOutcomes.filter { !$0.on.contains { taskStatus[$0] == task.status } }
+                guard !open.isEmpty else { continue }
+                let status = task.status.replacingOccurrences(of: "_", with: " ")
+                out.append(ChatScheduleSubject(kind: .task, id: task.id, name: task.title,
+                                               detail: status.prefix(1).uppercased() + status.dropFirst() + " · " + (names[task.owner] ?? "Unassigned"),
+                                               outcomes: open))
+            }
+        }
+        return out
+    }
+
+    /// Who to offer first: a member at work, then one about to be, else the
+    /// running turn, else the first member or task.
+    static func preferred(_ subjects: [ChatScheduleSubject], team: ChatTeamSnapshot?) -> ChatScheduleSubject? {
+        let members = team?.members ?? []
+        for statuses in [["working"], ["continuing", "waiting", "queued"]] {
+            let ids = Set(members.filter { statuses.contains($0.status) }.map(\.id))
+            if let found = subjects.first(where: { $0.kind == .member && ids.contains($0.id) }) { return found }
+        }
+        return subjects.first
+    }
+
+    func wire(_ outcome: Outcome) -> [String: Any] {
+        kind == .turn ? ["kind": "turn"] : ["kind": kind.rawValue, "id": id, "on": outcome.on]
+    }
 }
 
 struct ChatScheduleState {
@@ -1293,15 +1389,32 @@ final class ChatModel: ObservableObject {
 
     /// Banks the draft as Send would take it, for the Host to send at `due`.
     /// The composer clears as after a send; a refusal puts the draft back.
-    func schedule(at due: Date) {
+    func schedule(at due: Date) { bankDraft(["due": due.timeIntervalSince1970]) }
+    /// Banks the draft to go when the work it names is done (chat_schedule.condition).
+    func schedule(after subject: ChatScheduleSubject, _ outcome: ChatScheduleSubject.Outcome) {
+        bankDraft(["after": subject.wire(outcome)])
+    }
+    /// What a message in `chat` (nil: the selected one) can wait on.
+    func scheduleSubjects(in chat: String?) -> [ChatScheduleSubject] {
+        guard let chat, chat != stateChatID else { return ChatScheduleSubject.list(busy: busy, team: team, tasks: teamTasks) }
+        let state = sessions[chat] ?? ChatSessionState()
+        return ChatScheduleSubject.list(busy: state.busy, team: state.team, tasks: state.teamTasks)
+    }
+    func scheduleTeam(in chat: String?) -> ChatTeamSnapshot? {
+        guard let chat, chat != stateChatID else { return team }
+        return sessions[chat]?.team
+    }
+    private func bankDraft(_ timing: [String: Any]) {
         guard connected, let selectedID, pendingSchedule == nil,
               !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
         let text = draft, files = attachments, request = UUID().uuidString
         draft = ""; attachments = []; notice = ""
         pendingSchedule = (request, text, files); scheduleState.request = request
         let mentions = ChatMentions.resolve(text, members: mentionTargets).map(\.wire)
-        if !write(["command": "schedule", "id": selectedID, "chat": selectedID, "request": request, "text": text,
-                   "attachments": files.map(\.request), "mentions": mentions, "due": due.timeIntervalSince1970]) {
+        var command: [String: Any] = ["command": "schedule", "id": selectedID, "chat": selectedID, "request": request, "text": text,
+                                      "attachments": files.map(\.request), "mentions": mentions]
+        command.merge(timing) { _, new in new }
+        if !write(command) {
             restorePendingSchedule(); scheduleState.request = nil
         }
     }
@@ -1317,6 +1430,10 @@ final class ChatModel: ObservableObject {
     func refreshSchedule(in chat: String) { scheduleCommand("schedule_list", in: chat) }
     func reschedule(_ item: ChatScheduledMessage, at due: Date, in chat: String? = nil) {
         scheduleCommand("schedule_edit", in: chat, item: item, due: due)
+    }
+    /// Makes a banked message wait on work instead of its time or its earlier condition.
+    func reschedule(_ item: ChatScheduledMessage, after subject: ChatScheduleSubject, _ outcome: ChatScheduleSubject.Outcome, in chat: String? = nil) {
+        scheduleCommand("schedule_edit", in: chat, item: item, after: subject.wire(outcome))
     }
     func cancelScheduled(_ item: ChatScheduledMessage, in chat: String? = nil) {
         scheduleCommand("schedule_cancel", in: chat, item: item)
@@ -1355,7 +1472,8 @@ final class ChatModel: ObservableObject {
         return true
     }
     @discardableResult
-    private func scheduleCommand(_ command: String, in chat: String? = nil, item: ChatScheduledMessage? = nil, due: Date? = nil) -> Bool {
+    private func scheduleCommand(_ command: String, in chat: String? = nil, item: ChatScheduledMessage? = nil, due: Date? = nil,
+                                 after: [String: Any]? = nil) -> Bool {
         guard connected, let owner = chat ?? stateChatID else { return false }
         let request = UUID().uuidString
         withChat(owner) {
@@ -1367,6 +1485,7 @@ final class ChatModel: ObservableObject {
         var message: [String: Any] = ["command": command, "id": owner, "chat": owner, "request": request]
         if let item { message["scheduled"] = item.id }
         if let due { message["due"] = due.timeIntervalSince1970 }
+        if let after { message["after"] = after }
         guard !write(message) else { return true }
         withChat(owner) {
             var state = scheduleState

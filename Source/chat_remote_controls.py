@@ -430,6 +430,11 @@ def project(event, entry_projector):
                             "mentions": [pick(chip, ("id", "name", "route", "start", "length")) for chip in (row.get("mentions") or [])[:72] if isinstance(chip, dict)]},
                            share)
             item["truncated"] = item.get("text") != text
+            # What it waits on, as the label the Mac shows; never a Mac path.
+            if isinstance(row.get("after"), dict):
+                item["after"] = {key: row["after"][key] for key in ("kind", "label", "route", "met")
+                                 if isinstance(row["after"].get(key), (str, int, float)) and not isinstance(row["after"].get(key), bool)}
+                if isinstance(item["after"].get("label"), str): item["after"]["label"] = item["after"]["label"][:300]
             value.append(item)
         return {"event": "control", "chat": event.get("chat"), "panel": "scheduled", "value": value,
                 "notice": str(event.get("notice") or "")[:500]}

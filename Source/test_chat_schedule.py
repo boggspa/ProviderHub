@@ -505,6 +505,185 @@ class WaitingTests(Fixture):
         self.assertIn("connection changed", self.bank(chat)[0]["reason"])
 
 
+class ConditionTests(Fixture):
+    """Messages that wait on work, not a clock: the running turn, a Team member
+    or a Team task. The scheduler thread is not running here, so each test runs
+    the owner's pass itself after the change that should release a message."""
+
+    def team(self, chat, *names):
+        self.host.handle({"command": "configure_team", "chat": chat, "request": "roster", "enabled": True,
+                          "members": [{"name": name, "choice": self.host.models[0]["id"], "effort": "", "responsibility": ""}
+                                      for name in names]})
+        return {member["name"]: member for member in self.host.session(chat).chat["team"]["members"]}
+
+    def after(self, chat, text="Afterwards", **after):
+        result = self.host.handle({"command": "schedule", "chat": chat, "id": chat, "text": text, "after": after})
+        return result["scheduled"]
+
+    def task(self, chat, title):
+        self.host.handle({"command": "team_task_user", "chat": chat, "id": chat, "title": title})
+        return next(row for row in self.host.session(chat).chat["teamTasks"] if row["title"] == title)
+
+    def set_task(self, chat, row, status):
+        self.host.handle({"command": "team_task_user", "chat": chat, "id": chat, "task": row["id"],
+                          "owner": row.get("owner", ""), "expectedOwner": row.get("owner", ""), "status": status})
+
+    def test_message_waits_for_the_running_turn_then_starts_the_next_one(self):
+        chat = self.create()
+        run, started, release = self.blocked("Long job")
+        service = self.send(chat, [run, response("Next one done")])
+        self.assertTrue(started.wait(2))
+        identifier = self.after(chat, "Now the follow-up", kind="turn")
+        item = self.published(chat)["scheduled"][0]
+        self.assertEqual((item["state"], item["after"]["kind"], item["after"]["label"]),
+                         ("scheduled", "turn", "When the current turn ends"))
+        self.assertEqual(self.host.headers[chat]["scheduledAfter"], 1)
+        self.assertIsNone(self.host.headers[chat]["scheduledNext"], "a condition has no due time")
+        self.assertIsNone(self.host.scheduler.next_due())
+        self.advance(3600)
+        self.assertTrue(service.busy)
+        self.assertEqual(len(self.users(service)), 1, "it never steers the turn it waits on")
+        release.set()
+        self.wait(lambda: not service.busy)
+        self.now += 5
+        self.host.scheduler.deliver()
+        self.wait(lambda: not service.busy and len(self.users(service)) == 2)
+        user = self.users(service)[-1]
+        self.assertEqual((user["text"], user["clientRequest"], user["scheduledFor"]), ("Now the follow-up", identifier, self.now))
+        self.assertEqual(service.chat["entries"][-1]["text"], "Next one done")
+        self.assertNotIn("scheduled", service.chat)
+
+    def test_a_turn_condition_needs_a_running_turn(self):
+        chat = self.create()
+        with self.assertRaisesRegex(ValueError, "Nothing is running"):
+            self.after(chat, kind="turn")
+        with self.assertRaisesRegex(ValueError, "Choose a time or what"):
+            self.host.handle({"command": "schedule", "chat": chat, "id": chat, "text": "x", "due": self.now + 60, "after": {"kind": "turn"}})
+        with self.assertRaisesRegex(ValueError, "Choose what this message waits for"):
+            self.after(chat, kind="process", id="p1")
+        self.assertNotIn("scheduled", self.host.session(chat).chat)
+
+    def test_member_wait_goes_when_that_member_finishes_not_before(self):
+        chat = self.create("team")
+        lead = self.team(chat, "Lead")["Lead"]
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def working(payload, cancel, delta):
+            started.set(); release.wait(3)
+            return response("Lead finished")
+        self.pending_children.append([working, response("Took the follow-up")])
+        service = self.send(chat, [])
+        self.assertTrue(started.wait(2))
+        self.after(chat, "Over to the review", kind="member", id=lead["id"], on=["done"])
+        after = self.bank(chat)[0]["after"]
+        self.assertTrue(after["armed"], "a member at work arms the wait at once")
+        self.assertEqual(self.published(chat)["scheduled"][0]["after"]["label"], "When Lead finishes")
+        self.assertEqual(self.published(chat)["scheduled"][0]["after"]["route"], lead["route"])
+        self.host.scheduler.deliver()
+        self.assertTrue(self.bank(chat), "still working: nothing goes")
+        release.set()
+        self.wait(lambda: not service.busy)
+        self.host.scheduler.deliver()
+        self.wait(lambda: not service.busy and any(row["text"] == "Over to the review" for row in self.users(service)))
+        self.assertNotIn("scheduled", service.chat)
+
+    def test_waiting_on_an_idle_member_means_its_next_piece_of_work(self):
+        chat = self.create("team")
+        lead = self.team(chat, "Lead")["Lead"]
+        self.pending_children.append([response("First"), response("Second"), response("Third")])
+        service = self.send(chat, [])
+        self.wait(lambda: not service.busy)
+        self.assertEqual(service.chat["team"]["members"][0]["status"], "done")
+        self.after(chat, "After the next one", kind="member", id=lead["id"], on=["done", "failed", "limit", "input"])
+        self.assertFalse(self.bank(chat)[0]["after"]["armed"])
+        self.assertEqual(self.published(chat)["scheduled"][0]["after"]["label"], "When Lead stops for any reason")
+        self.host.scheduler.watch(chat)
+        self.host.scheduler.deliver()
+        self.assertEqual(len(self.bank(chat)), 1, "an idle member's earlier finish does not count")
+        self.host.handle({"command": "send", "chat": chat, "id": chat, "request": "again", "text": "Go again"})
+        self.wait(lambda: not service.busy)
+        self.host.scheduler.deliver()
+        self.wait(lambda: not service.busy and any(row["text"] == "After the next one" for row in self.users(service)))
+
+    def test_member_outcomes_filter_and_a_removed_member_fails_the_message(self):
+        chat = self.create("team")
+        members = self.team(chat, "Lead", "Peer")
+        self.pending_children.extend([[response("Lead done")], [response("Peer done")]])
+        service = self.send(chat, [])
+        self.after(chat, "Only on a limit", kind="member", id=members["Lead"]["id"], on=["limit"])
+        self.wait(lambda: not service.busy)
+        self.host.scheduler.deliver()
+        self.assertEqual(self.bank(chat)[0]["state"], "scheduled", "finishing is not hitting the limit")
+        self.assertEqual(self.published(chat)["scheduled"][0]["after"]["label"], "When Lead hits its limit")
+        self.after(chat, "When Peer fails", kind="member", id=members["Peer"]["id"], on=["failed", "limit"])
+        self.assertEqual(self.published(chat)["scheduled"][1]["after"]["label"], "When Peer is stopped, fails or hits its limit")
+        self.host.handle({"command": "configure_team", "chat": chat, "request": "roster", "enabled": True,
+                          "members": [{"id": members["Lead"]["id"], "name": "Lead", "choice": self.host.models[0]["id"], "effort": "", "responsibility": ""}]})
+        self.host.scheduler.deliver()
+        peer = next(item for item in self.bank(chat) if item["text"] == "When Peer fails")
+        self.assertEqual(peer["state"], "failed")
+        self.assertIn("Peer left the Team", peer["reason"])
+        self.assertEqual(self.host.headers[chat]["scheduledAfter"], 1, "a failed message no longer waits")
+        with self.assertRaisesRegex(ValueError, "no longer in this chat"):
+            self.after(chat, kind="member", id=members["Peer"]["id"], on=["done"])
+        with self.assertRaisesRegex(ValueError, "Choose when it goes"):
+            self.after(chat, kind="member", id=members["Lead"]["id"], on=["sometime"])
+
+    def test_task_wait_goes_when_the_task_reaches_a_chosen_status(self):
+        chat = self.create("team")
+        self.team(chat, "Lead")
+        row = self.task(chat, "Fix the build")
+        identifier = self.after(chat, "Ship it", kind="task", id=row["id"], on=["completed", "blocked"])
+        self.assertEqual(self.published(chat)["scheduled"][0]["after"]["label"], "When \u201cFix the build\u201d is blocked or completed")
+        self.set_task(chat, row, "in_progress")
+        self.assertIn(chat, self.host.scheduler.watching, "a task change asks for a check")
+        self.host.scheduler.deliver()
+        self.assertEqual([item["id"] for item in self.bank(chat)], [identifier])
+        self.pending_children.append([response("Shipping")])
+        self.set_task(chat, row, "completed")
+        self.host.scheduler.deliver()
+        service = self.host.session(chat)
+        self.wait(lambda: not service.busy and self.users(service))
+        self.assertEqual(self.users(service)[-1]["text"], "Ship it")
+        self.assertNotIn("scheduled", service.chat)
+        with self.assertRaisesRegex(ValueError, "already completed"):
+            self.after(chat, kind="task", id=row["id"], on=["completed"])
+
+    def test_change_switches_between_a_time_and_a_condition_and_survives_restart(self):
+        chat = self.create("team")
+        self.team(chat, "Lead")
+        row = self.task(chat, "Write docs")
+        identifier = self.schedule(chat, "Timed", due=600)
+        self.host.handle({"command": "schedule_edit", "chat": chat, "id": chat, "scheduled": identifier,
+                          "after": {"kind": "task", "id": row["id"], "on": ["completed"]}})
+        self.assertEqual(self.bank(chat)[0]["after"]["kind"], "task")
+        self.assertIsNone(self.host.headers[chat]["scheduledNext"])
+        with self.store.path(chat).open() as stream:
+            first_line = json.loads(stream.readline())["value"]
+        self.assertEqual((first_line["scheduledCount"], first_line["scheduledAfter"]), (1, 1))
+        self.host.shutdown()
+        self.host = self.start()
+        self.assertEqual(self.host.headers[chat]["scheduledAfter"], 1)
+        self.host.dispatch_event = lambda callback: True
+        self.host.scheduler.start()
+        self.assertEqual(self.host.scheduler.watching, {chat}, "a saved condition is checked at start")
+        self.host.scheduler.stop()
+        self.host.scheduler.deliver()
+        self.assertEqual(self.bank(chat)[0]["state"], "scheduled")
+        self.host.handle({"command": "schedule_edit", "chat": chat, "id": chat, "scheduled": identifier, "due": self.now + 60})
+        self.assertNotIn("after", self.bank(chat)[0])
+        self.assertEqual(self.host.headers[chat]["scheduledNext"], self.now + 60)
+        self.assertNotIn("scheduledAfter", self.host.headers[chat])
+
+    def test_phone_sees_what_a_message_waits_on(self):
+        chat = self.create("team")
+        self.team(chat, "Lead")
+        row = self.task(chat, "Review")
+        self.after(chat, "Then this", kind="task", id=row["id"], on=["completed"])
+        projected = project_event(self.published(chat))
+        self.assertEqual(projected["value"][0]["after"], {"kind": "task", "label": "When \u201cReview\u201d is completed"})
+
+
 class AttachmentTests(Fixture):
     def test_originals_are_copied_at_schedule_time_and_delivered_under_their_names(self):
         chat = self.create()
