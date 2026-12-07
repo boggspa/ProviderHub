@@ -32,7 +32,7 @@ import SwiftUI
         check(ChatSeasonal.choiceKey == "chatSeasonalTheme", "Unexpected choiceKey")
         check(!ChatSeasonal.enabledKey.contains("."), "enabledKey contains a dot")
         check(!ChatSeasonal.choiceKey.contains("."), "choiceKey contains a dot")
-        check(ChatSeasonal.defaultEnabled == true, "Seasonal touches should default on")
+        check(ChatSeasonal.defaultEnabled == false, "Seasonal touches should default off")
 
         // Calendar month -> meteorological season for all 12 months.
         let expected: [(Int, ChatSeason)] = [

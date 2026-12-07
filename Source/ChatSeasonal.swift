@@ -96,7 +96,7 @@ struct ChatSeasonal: Equatable, Sendable {
     /// UserDefaults by key path.
     static let enabledKey = "chatSeasonalTouches"
     static let choiceKey = "chatSeasonalTheme"
-    static let defaultEnabled = true
+    static let defaultEnabled = false
 
     var enabled: Bool = Self.defaultEnabled
     var choice: ChatSeasonChoice = .auto
