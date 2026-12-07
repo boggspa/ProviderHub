@@ -439,7 +439,36 @@ class OpenRouterProviderTests(unittest.TestCase):
         plan = prepare_request("openrouter", {}, "key", {"messages": [{"role": "user", "content": "hi"}],
              "thinking": {"type": "adaptive", "display": "omitted", "budget_tokens": 1000},
              "output_config": {"effort": "high"}}, row["id"], row)
-        self.assertEqual(plan["body"]["thinking"], {"type": "enabled", "display": "omitted"})
+        # OpenRouter's Messages schema requires budget_tokens on an enabled
+        # thinking block, so the enable switch rides on output_config.effort
+        # and no thinking block is sent at all.
+        self.assertNotIn("thinking", plan["body"])
+        self.assertEqual(plan["body"]["output_config"], {"effort": "high"})
+
+    def test_messages_wire_never_sends_an_enabled_thinking_block_without_budget(self):
+        """A bare `thinking: {"type": "enabled"}` fails OpenRouter's Messages
+        schema (budget_tokens is required on enabled) and comes back as HTTP
+        400 "Invalid Anthropic Messages API request". The effort ladder is
+        carried by output_config.effort; only the off switch uses thinking,
+        which needs no budget."""
+        row = spec()
+        plan = prepare_request("openrouter", {}, "key", {"messages": [{"role": "user", "content": "hi"}],
+             "max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 4096, "display": "omitted"},
+             "output_config": {"effort": "low"}}, row["id"], row)
+        self.assertNotIn("thinking", plan["body"])
+        self.assertEqual(plan["body"]["output_config"], {"effort": "high"})
+        # A client-sent enabled block with no budget and no effort is repaired
+        # the same way, using the model's default effort.
+        plan = prepare_request("openrouter", {}, "key", {"messages": [{"role": "user", "content": "hi"}],
+             "max_tokens": 1024, "thinking": {"type": "enabled"}}, row["id"], row)
+        self.assertNotIn("thinking", plan["body"])
+        self.assertEqual(plan["body"]["output_config"], {"effort": "high"})
+        # The off switch stays on thinking, where the schema allows it bare.
+        plan = prepare_request("openrouter", {}, "key", {"messages": [{"role": "user", "content": "hi"}],
+             "max_tokens": 1024, "thinking": {"type": "disabled"}, "output_config": {"effort": "none"}},
+             row["id"], row)
+        self.assertEqual(plan["body"]["thinking"], {"type": "disabled"})
+        self.assertNotIn("output_config", plan["body"])
 
     def test_endpoint_and_control_changes_invalidate_the_gateway_snapshot(self):
         settings = defaults(SLOTS, "unused")

@@ -376,6 +376,17 @@ covered by the synthetic tests. No OpenRouter key and no inference was used;
 catalogue listing is not an inference test, and account access to a stealth
 route still follows key entry.
 
+First live use through the Messages path surfaced a 400 "Invalid Anthropic
+Messages API request": OpenRouter's Messages schema requires `budget_tokens`
+on a `thinking` block of type `enabled`, and the adapter was rewriting every
+enabled thinking block to a bare `{"type": "enabled"}` (dropping the client's
+budget) while carrying the effort in `output_config.effort`. The adapter now
+sends no `thinking` block when enabling reasoning — `output_config.effort`
+alone controls it, since an effort implies enabled — and keeps
+`{"type": "disabled"}` for the off switch, which the schema allows bare. A
+client-sent enabled block without a budget is repaired the same way. The
+Responses path is unchanged (`reasoning.effort` there).
+
 Sources:
 
 - https://openrouter.ai/stealth/tinsel-alpha

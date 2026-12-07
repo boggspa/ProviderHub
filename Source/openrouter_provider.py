@@ -268,10 +268,19 @@ def normalize_messages(body, model_id, spec):
         target = "disabled" if effort == "none" else "enabled"
         if thinking and thinking.get("type") not in {target, "adaptive"}:
             raise OpenRouterError("OpenRouter received conflicting thinking and effort controls.")
-        body["thinking"] = {**(thinking or {}), "type": target}
-        if "budget_tokens" in body["thinking"]:
-            body["thinking"].pop("budget_tokens")
-            compatibility["thinking_budget"] = "replaced_by_effort"
+        if target == "enabled":
+            # OpenRouter's Messages schema requires budget_tokens on an enabled
+            # thinking block, so a bare {"type": "enabled"} is rejected with
+            # HTTP 400 "Invalid Anthropic Messages API request". A budget would
+            # also compete with the effort ladder, so the enable switch is
+            # dropped and output_config.effort alone controls reasoning (an
+            # effort implies enabled on OpenRouter).
+            body.pop("thinking", None)
+            compatibility["thinking_enabled"] = "carried_by_output_config_effort"
+        else:
+            disabled = {**(thinking or {}), "type": "disabled"}
+            disabled.pop("budget_tokens", None)
+            body["thinking"] = disabled
         if effort == "none" or spec.get("effort_control") == "toggle":
             output.pop("effort", None)
         else:
@@ -282,6 +291,20 @@ def normalize_messages(body, model_id, spec):
             body.pop("output_config", None)
         if requested != effort:
             compatibility["reasoning_effort"] = f"{requested}_normalized_to_{effort}"
+    elif thinking and thinking.get("type") == "enabled" and "budget_tokens" not in thinking:
+        # A client-sent enabled block without budget_tokens is invalid on the
+        # same schema; carry the enable through the effort instead.
+        body.pop("thinking", None)
+        levels = spec.get("effort_modes") or []
+        default = spec.get("default_effort")
+        output["effort"] = default if default in levels else (levels[-1] if levels else None)
+        if output.get("effort") is None:
+            output.pop("effort", None)
+        if output:
+            body["output_config"] = output
+        else:
+            body.pop("output_config", None)
+        compatibility["thinking_budget"] = "missing_budget_carried_by_effort"
     return compatibility
 
 
