@@ -36,7 +36,7 @@ enum HubSettingsSection: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .general: return "Search and notification preferences for Chat"
-        case .appearance: return "Theme, window surface, reading font and text size"
+        case .appearance: return "Theme, window surface, seasonal touches, reading font and text size"
         case .colours: return "Pick a hue for each surface; brightness follows Light and Dark"
         case .modelUsage: return "Tokens, quotas and estimated API-equivalent spend"
         case .plugins: return "Built-in Browser Use and optional Computer Use capabilities"

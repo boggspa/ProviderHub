@@ -151,6 +151,7 @@ struct ChatWindow: View {
             selection: ChatFonts.selection(fontChoice, legacyMonospaced: monospacedText), customName: customFontName,
             zoom: ChatZoom.clamp(zoom)))
         .chatHues()
+        .chatSeasonal()
         .background {
             if windowStyle == .glass { VibrancyBackground().overlay(Semantic.glassScrim).ignoresSafeArea() }
             else { Color(nsColor: .windowBackgroundColor).ignoresSafeArea() }
@@ -317,6 +318,7 @@ struct ChatPane: View {
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.hubWindow) private var hubWindow
+    @Environment(\.chatPaneTitled) private var paneTitled
     /// What the transcript last reported through `chatScrollerInset`.
     @State private var scrollerInset: CGFloat = 0
     /// The usage element and provider the New Thread room last showed, kept
@@ -389,6 +391,10 @@ struct ChatPane: View {
                         .padding(.horizontal, 20).padding(.bottom, 14)
                         .transition(.opacity)
                 }
+            }
+            .background { ChatSeasonalBackdrop() }
+            .overlay(alignment: .topTrailing) {
+                ChatSeasonalHidePill(visible: !paneTitled || model.hasPaneFocus)
             }
             .hubGlassPane(.transcript)
             .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.isNewThread)
@@ -867,6 +873,7 @@ private struct ChatComposer: View {
             }
             .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, 10)
             .background(composerSurface)
+            .overlay(alignment: .top) { ChatSeasonalComposerCap() }
             .contentShape(Rectangle())
             .dropDestination(for: ComposerFileDrop.self) { files, _ in
                 model.acceptChatDrop(files.map(\.url))
@@ -907,6 +914,7 @@ private struct ChatComposer: View {
         let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.composer, style: .continuous)
         return shape.fill(hues.composerFill ?? Semantic.composerFill)
             .chatElevation()
+            .overlay { ChatSeasonalComposerFrost(focused: focused).clipShape(shape) }
             .overlay {
                 ChatComposerOutline(surface: shape, width: targeted ? 2 : 0.5)
                     .fill(targeted ? model.activeAccent : rim, style: FillStyle(eoFill: true))

@@ -72,6 +72,8 @@ struct ChatAppearanceSettingsView: View {
     @AppStorage("chatFontChoice") private var fontChoice = ""
     @AppStorage("chatCustomFontName") private var customFontName = ""
     @AppStorage("chatTextSize") private var textSize = 13.0
+    @AppStorage(ChatSeasonal.enabledKey) private var seasonalTouches = ChatSeasonal.defaultEnabled
+    @AppStorage(ChatSeasonal.choiceKey) private var seasonalChoiceRaw = ChatSeasonChoice.auto.rawValue
     @Environment(\.chatHues) private var hues
     @Environment(\.chatOpenSettings) private var openSettings
 
@@ -132,6 +134,47 @@ struct ChatAppearanceSettingsView: View {
                         Button("Customize Colours…") {
                             openSettings?(.colours)
                         }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Seasonal touches").font(.system(size: 12.5, weight: .medium))
+                        Text(ChatSeasonal.settingsSubtitle(enabled: seasonalTouches, choice: seasonalChoice))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("Seasonal touches", isOn: $seasonalTouches)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .accessibilityLabel("Seasonal touches")
+                }
+
+                if seasonalTouches {
+                    Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Season").font(.system(size: 12.5, weight: .medium))
+                            Text("Follow the calendar automatically or pin a seasonal theme.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Picker("Season", selection: Binding(
+                            get: { seasonalChoice },
+                            set: { seasonalChoiceRaw = $0.rawValue }
+                        )) {
+                            ForEach(ChatSeasonChoice.allCases) { choice in
+                                Text(choice.title).tag(choice)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 295)
                     }
                 }
             }
@@ -225,6 +268,7 @@ struct ChatAppearanceSettingsView: View {
         }
     }
     private var selectedFont: String { ChatFonts.selection(fontChoice, legacyMonospaced: monospaced) }
+    private var seasonalChoice: ChatSeasonChoice { ChatSeasonChoice(rawValue: seasonalChoiceRaw) ?? .auto }
     private var customFontTitle: String {
         guard !customFontName.isEmpty else { return "Custom…" }
         return "Custom: " + (NSFont(name: customFontName, size: 13)?.displayName ?? customFontName) + "…"
