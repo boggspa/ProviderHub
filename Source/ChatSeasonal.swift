@@ -158,9 +158,12 @@ extension EnvironmentValues {
 struct ChatSeasonalEnvironment: ViewModifier {
     @AppStorage(ChatSeasonal.enabledKey) private var enabled = ChatSeasonal.defaultEnabled
     @AppStorage(ChatSeasonal.choiceKey) private var choiceRaw = ChatSeasonChoice.auto.rawValue
+    @AppStorage(ChatSkySettings.enabledKey) private var skyEnabled = ChatSkySettings.defaultEnabled
 
     func body(content: Content) -> some View {
-        content.environment(\.chatSeasonal, ChatSeasonal(enabled: enabled, choice: ChatSeasonChoice(rawValue: choiceRaw) ?? .auto))
+        content
+            .environment(\.chatSeasonal, ChatSeasonal(enabled: enabled, choice: ChatSeasonChoice(rawValue: choiceRaw) ?? .auto))
+            .environment(\.chatSkyEnabled, skyEnabled)
     }
 }
 

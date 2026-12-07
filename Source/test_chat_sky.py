@@ -146,6 +146,26 @@ import SwiftUI
         approx(stars[0].x, 1 + 0.27521697245538235 * 98, 1e-9, "First star x from the seeded roll")
         check(stars[0].size == 2.5, "First star size bucket from the first roll")
 
+        // --- Sky effects preference: carries Seasonal touches over once ---
+        let suite = "chat-sky-tests-\(ProcessInfo.processInfo.processIdentifier)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(true, forKey: ChatSeasonal.enabledKey)
+        ChatSkySettings.migrateDefaults(defaults)
+        check(defaults.bool(forKey: ChatSkySettings.enabledKey), "Sky inherits Seasonal touches on first launch")
+        defaults.set(false, forKey: ChatSkySettings.enabledKey)
+        ChatSkySettings.migrateDefaults(defaults)
+        check(!defaults.bool(forKey: ChatSkySettings.enabledKey), "Migration never overrides a saved Sky choice")
+        defaults.removePersistentDomain(forName: suite)
+        let fresh = UserDefaults(suiteName: suite + "-fresh")!
+        ChatSkySettings.migrateDefaults(fresh)
+        check(fresh.object(forKey: ChatSkySettings.enabledKey) as? Bool == false, "Fresh installs start with the sky off")
+        fresh.removePersistentDomain(forName: suite + "-fresh")
+        check(ChatSkySettings.enabledKey == "chatSkyEffects", "Unexpected sky key")
+        check(ChatSkySettings.settingsSubtitle(enabled: true) != ChatSkySettings.settingsSubtitle(enabled: false), "Subtitle reflects the toggle")
+
+        // --- Painter: the fade mask eases monotonically to clear ---
+        let mask = ChatSkyPainter.fadeMask.stops
+        check(mask.first!.location == 0 && mask.last!.location == 1, "Mask spans the band")
         print("Sky astronomy, scene and starfield checks passed")
     }
 }
@@ -194,11 +214,12 @@ class ChatSkyWiringTests(unittest.TestCase):
         # The sky sits behind the seasonal particles in the pane background.
         self.assertLess(pane.index("ChatSkyBackdrop()"), pane.index("ChatSeasonalBackdrop()"))
 
-    def test_sky_backdrop_is_gated_by_the_seasonal_toggle_and_pauses(self):
+    def test_sky_backdrop_has_its_own_toggle_and_pauses(self):
         sky = (SOURCE / "ChatSky.swift").read_text()
-        backdrop = sky.split("struct ChatSkyBackdrop: View", 1)[1]
-        self.assertIn("@Environment(\\.chatSeasonal)", backdrop)
-        self.assertIn("if seasonal.enabled", backdrop)
+        backdrop = sky.split("struct ChatSkyBackdrop: View", 1)[1].split("enum ChatSkyPainter", 1)[0]
+        self.assertIn("@Environment(\\.chatSkyEnabled)", backdrop)
+        self.assertIn("if skyEnabled", backdrop)
+        self.assertNotIn("chatSeasonal", backdrop)
         self.assertIn("TimelineView(.animation", backdrop)
         self.assertIn("paused: paused", backdrop)
         self.assertIn("reduceMotion || !appActive", backdrop)
@@ -206,6 +227,34 @@ class ChatSkyWiringTests(unittest.TestCase):
         self.assertIn("NSApplication.didResignActiveNotification", backdrop)
         self.assertIn(".allowsHitTesting(false)", backdrop)
         self.assertIn(".accessibilityHidden(true)", backdrop)
+
+    def test_sky_toggle_is_injected_migrated_and_in_appearance_settings(self):
+        seasonal = (SOURCE / "ChatSeasonal.swift").read_text()
+        environment = seasonal.split("struct ChatSeasonalEnvironment: ViewModifier", 1)[1].split("extension View", 1)[0]
+        self.assertIn("@AppStorage(ChatSkySettings.enabledKey)", environment)
+        self.assertIn(".environment(\\.chatSkyEnabled, skyEnabled)", environment)
+        launch = (SOURCE / "MistralBridge.swift").read_text().split("func applicationDidFinishLaunching", 1)[1][:600]
+        self.assertIn("ChatSkySettings.migrateDefaults()", launch)
+        settings = (SOURCE / "ChatSettings.swift").read_text()
+        appearance = settings.split("struct ChatAppearanceSettingsView: View", 1)[1]
+        self.assertIn("@AppStorage(ChatSkySettings.enabledKey) private var skyEffects", appearance)
+        self.assertIn('Toggle("Sky effects", isOn: $skyEffects)', appearance)
+        # The Sky row follows the closed `if seasonalTouches` block (same
+        # indent as the Seasonal row), so it stays reachable with it off.
+        self.assertIn(
+            ".frame(width: 295)\n                    }\n                }\n\n"
+            "                Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)\n"
+            "                HStack(alignment: .center, spacing: 12) {\n"
+            "                    VStack(alignment: .leading, spacing: 2) {\n"
+            '                        Text("Sky effects")', appearance)
+
+    def test_sky_fades_through_one_mask_with_no_rimmed_halos(self):
+        sky = (SOURCE / "ChatSky.swift").read_text()
+        painter = sky.split("enum ChatSkyPainter", 1)[1]
+        self.assertIn("context.drawLayer", painter)
+        self.assertIn("blendMode = .destinationIn", painter)
+        # No stroked rays: soft streaks only.
+        self.assertNotIn("context.stroke(", painter)
 
     def test_build_script_compiles_chat_sky(self):
         build = (SOURCE / "build.sh").read_text()

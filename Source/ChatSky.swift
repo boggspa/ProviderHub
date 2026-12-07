@@ -9,7 +9,7 @@ import SwiftUI
 // TaskWraith's own coordinate-free path: a clock-shaped synthetic solar
 // elevation, the real lunar phase from the date alone, and the same seeded
 // procedural starfield. The layer paints only in the New Thread room, behind
-// the seasonal particles, and is gated by the same "Seasonal touches" toggle.
+// the seasonal particles, and has its own "Sky effects" toggle in Appearance.
 //
 // All math is pure and clock-injected, so every palette and arc is testable
 // against TaskWraith's computeSkyScene with fixed instants.
@@ -439,6 +439,42 @@ enum ChatSkyMoon {
     }
 }
 
+// MARK: - Sky effects preference
+
+/// The living sky has its own switch in Settings → Appearance, apart from
+/// Seasonal touches: one is weather and holidays, the other the time of day.
+enum ChatSkySettings {
+    /// No dots: @AppStorage observes UserDefaults by key path.
+    static let enabledKey = "chatSkyEffects"
+    static let defaultEnabled = false
+
+    /// The sky used to ride on Seasonal touches. The first launch that knows
+    /// the separate key carries that choice over, so nobody's sky vanishes
+    /// or turns up uninvited after the update.
+    static func migrateDefaults(_ defaults: UserDefaults = .standard) {
+        guard defaults.object(forKey: enabledKey) == nil else { return }
+        defaults.set(defaults.bool(forKey: ChatSeasonal.enabledKey), forKey: enabledKey)
+    }
+
+    /// Caption for the Appearance settings toggle row.
+    static func settingsSubtitle(enabled: Bool) -> String {
+        enabled
+            ? "Sun, moon, stars and drifting cloud behind New Thread, following your clock."
+            : "The sky behind New Thread is off."
+    }
+}
+
+private struct ChatSkyEnabledKey: EnvironmentKey { static let defaultValue = ChatSkySettings.defaultEnabled }
+
+extension EnvironmentValues {
+    /// Injected beside `chatSeasonal` by `.chatSeasonal()`, so every split
+    /// pane follows the Sky effects switch live.
+    var chatSkyEnabled: Bool {
+        get { self[ChatSkyEnabledKey.self] }
+        set { self[ChatSkyEnabledKey.self] = newValue }
+    }
+}
+
 // MARK: - Sky backdrop
 
 /// The sky behind the New Thread room: gradient, twilight glow, stars, sun,
@@ -446,41 +482,26 @@ enum ChatSkyMoon {
 /// with a soft fade to transparent at the bottom, like TaskWraith's masked
 /// `.sky-visual-fx` layer. Pauses automatically when Reduce Motion is active
 /// or the app moves to the background, and renders nothing while the
-/// seasonal-touches toggle is off.
+/// Sky effects toggle is off.
 struct ChatSkyBackdrop: View {
-    @Environment(\.chatSeasonal) private var seasonal
+    @Environment(\.chatSkyEnabled) private var skyEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appActive = NSApp?.isActive ?? true
 
-    /// The dust field is seeded, so every pane draws the same sky.
-    private static let dust = ChatSkyStarfield.make()
-
-    /// The five drifting cloud blobs, as fractions of the sky layer (TaskWraith
-    /// positions them in px of a 780×640 layer). Band 1 (the no-weather
-    /// minimum) shows the first three.
-    private struct CloudDef {
-        var topFrac, leftFrac, widthFrac, heightFrac, scaleX, duration, delay, selfAlpha: Double
-        var visible: Bool
-    }
-    private static let clouds: [CloudDef] = [
-        CloudDef(topFrac: 48 / 640, leftFrac: -190 / 780, widthFrac: 178 / 780, heightFrac: 62 / 640, scaleX: 1, duration: 148, delay: 0, selfAlpha: 1, visible: true),
-        CloudDef(topFrac: 112 / 640, leftFrac: 0.28, widthFrac: 224 / 780, heightFrac: 72 / 640, scaleX: 1.08, duration: 176, delay: -72, selfAlpha: 0.55, visible: true),
-        CloudDef(topFrac: 20 / 640, leftFrac: 1 + 210 / 780, widthFrac: 190 / 780, heightFrac: 66 / 640, scaleX: 1, duration: 164, delay: -112, selfAlpha: 0.5, visible: true),
-        CloudDef(topFrac: 172 / 640, leftFrac: -230 / 780, widthFrac: 248 / 780, heightFrac: 78 / 640, scaleX: 1.18, duration: 206, delay: -38, selfAlpha: 0.42, visible: false),
-        CloudDef(topFrac: 88 / 640, leftFrac: 0.82, widthFrac: 126 / 780, heightFrac: 44 / 640, scaleX: 0.92, duration: 188, delay: -140, selfAlpha: 0.46, visible: false),
-    ]
-
     var body: some View {
-        if seasonal.enabled {
+        if skyEnabled {
             let paused = reduceMotion || !appActive
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
+            // Everything in the sky moves slowly (cloud drift is a few points
+            // a second), so 24 fps reads as smooth at a fraction of the cost.
+            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: paused)) { timeline in
                 // Reduce Motion freezes the scene at a fixed pleasant day sky.
                 let date = reduceMotion
                     ? (Calendar.autoupdatingCurrent.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date())
                     : timeline.date
                 Canvas { context, size in
                     guard size.width > 40, size.height > 40 else { return }
-                    draw(in: &context, size: size, at: date)
+                    ChatSkyPainter.paint(&context, size: size, scene: ChatSkyScene.compute(at: date),
+                                         elapsed: date.timeIntervalSinceReferenceDate)
                 }
             }
             .allowsHitTesting(false)
@@ -494,230 +515,406 @@ struct ChatSkyBackdrop: View {
             }
         }
     }
+}
 
-    private func draw(in context: inout GraphicsContext, size: CGSize, at date: Date) {
-        let scene = ChatSkyScene.compute(at: date)
-        let w = size.width
-        // The sky occupies the top of the pane and fades out toward the foot.
-        let skyH = min(size.height * 0.70, 640)
-        guard skyH > 40 else { return }
-        let elapsed = date.timeIntervalSinceReferenceDate
-        context.opacity = 0.9
+// MARK: - Painter
 
-        drawGradient(in: &context, width: w, skyH: skyH, scene: scene)
-        drawGlow(in: &context, width: w, skyH: skyH, scene: scene)
-        if scene.starOpacity > 0.01 {
-            drawStars(in: &context, width: w, skyH: skyH, scene: scene, elapsed: elapsed)
+/// Draws one frame of the sky. Pure: the scene and the animation clock come
+/// in, so offscreen renders can pin any instant.
+///
+/// Every soft shape fades to exactly zero through many sampled stops (a
+/// gaussian, or a bloom with a bright knee and a long tail), so no halo ever
+/// shows a rim. Star and moon light add with `.plusLighter` the way light
+/// does; sun and horizon light use `.screen`, which brightens without
+/// clipping, so a warm glow over a warm sky stays warm instead of saturating
+/// to olive. Solid bodies (sun and moon discs, clouds) paint normally with
+/// crisp anti-aliased limbs.
+enum ChatSkyPainter {
+    /// The dust field is seeded, so every pane draws the same sky.
+    static let dust = ChatSkyStarfield.make()
+
+    /// Per-star colour temperature, from its own seed so the TaskWraith dust
+    /// positions stay bit-for-bit: mostly white, some warm, some blue.
+    static let starTints: [ChatSkyRGB] = {
+        let rand = ChatSkyStarfield.mulberry32(0x5eb1)
+        return dust.map { _ in
+            let roll = rand()
+            if roll < 0.22 { return ChatSkyRGB(r: 255, g: 228, b: 196) }
+            if roll < 0.50 { return ChatSkyRGB(r: 202, g: 220, b: 255) }
+            return ChatSkyRGB(r: 240, g: 246, b: 255)
         }
-        if scene.sunOpacity > 0.01 {
-            drawSun(in: &context, width: w, skyH: skyH, scene: scene, elapsed: elapsed)
-        }
-        if scene.moonVisible && scene.moonBright > 0.01 {
-            drawMoon(in: &context, width: w, skyH: skyH, scene: scene)
-        }
-        drawClouds(in: &context, width: w, skyH: skyH, scene: scene, elapsed: elapsed)
+    }()
+
+    /// One soft puff of a cloud, in the cloud's own box: x as a fraction of
+    /// its width, y and radius as fractions of its height.
+    struct Puff { var x, y, r: Double }
+
+    /// The five drifting clouds, as fractions of the sky layer (TaskWraith
+    /// positions them in px of a 780×640 layer). Band 1 (the no-weather
+    /// minimum) shows the first three.
+    struct CloudDef {
+        var topFrac, leftFrac, widthFrac, heightFrac, scaleX, duration, delay, selfAlpha: Double
+        var visible: Bool
+        var puffs: [Puff]
     }
 
-    private func drawGradient(in context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene) {
+    private static let cumulus: [Puff] = [
+        Puff(x: 0.16, y: 0.64, r: 0.34), Puff(x: 0.31, y: 0.47, r: 0.46), Puff(x: 0.50, y: 0.36, r: 0.56),
+        Puff(x: 0.68, y: 0.46, r: 0.46), Puff(x: 0.84, y: 0.62, r: 0.32), Puff(x: 0.30, y: 0.72, r: 0.34),
+        Puff(x: 0.52, y: 0.70, r: 0.40), Puff(x: 0.71, y: 0.72, r: 0.32),
+    ]
+    private static let stratus: [Puff] = [
+        Puff(x: 0.10, y: 0.62, r: 0.28), Puff(x: 0.25, y: 0.52, r: 0.38), Puff(x: 0.42, y: 0.44, r: 0.44),
+        Puff(x: 0.60, y: 0.48, r: 0.40), Puff(x: 0.76, y: 0.54, r: 0.34), Puff(x: 0.91, y: 0.62, r: 0.24),
+        Puff(x: 0.36, y: 0.70, r: 0.32), Puff(x: 0.64, y: 0.70, r: 0.32),
+    ]
+    private static let wisp: [Puff] = [
+        Puff(x: 0.18, y: 0.58, r: 0.34), Puff(x: 0.38, y: 0.42, r: 0.48), Puff(x: 0.60, y: 0.46, r: 0.42),
+        Puff(x: 0.80, y: 0.60, r: 0.30), Puff(x: 0.46, y: 0.70, r: 0.36),
+    ]
+
+    static let clouds: [CloudDef] = [
+        CloudDef(topFrac: 48 / 640, leftFrac: -190 / 780, widthFrac: 178 / 780, heightFrac: 62 / 640, scaleX: 1, duration: 148, delay: 0, selfAlpha: 1, visible: true, puffs: cumulus),
+        CloudDef(topFrac: 112 / 640, leftFrac: 0.28, widthFrac: 224 / 780, heightFrac: 72 / 640, scaleX: 1.08, duration: 176, delay: -72, selfAlpha: 0.55, visible: true, puffs: stratus),
+        CloudDef(topFrac: 20 / 640, leftFrac: 1 + 210 / 780, widthFrac: 190 / 780, heightFrac: 66 / 640, scaleX: 1, duration: 164, delay: -112, selfAlpha: 0.5, visible: true, puffs: wisp),
+        CloudDef(topFrac: 172 / 640, leftFrac: -230 / 780, widthFrac: 248 / 780, heightFrac: 78 / 640, scaleX: 1.18, duration: 206, delay: -38, selfAlpha: 0.42, visible: false, puffs: stratus),
+        CloudDef(topFrac: 88 / 640, leftFrac: 0.82, widthFrac: 126 / 780, heightFrac: 44 / 640, scaleX: 0.92, duration: 188, delay: -140, selfAlpha: 0.46, visible: false, puffs: wisp),
+    ]
+
+    /// The sky occupies the top of the pane and fades out toward the foot.
+    static func skyHeight(for size: CGSize) -> CGFloat { min(size.height * 0.80, 760) }
+
+    /// Scene positions are percent of TaskWraith's layer, whose horizon sits
+    /// at 88%. The painter lifts them so the horizon lands at ~70% of the
+    /// band, above the long fade into the pane, and a setting sun stays clear.
+    static let verticalScale = 0.80
+
+    /// Where the fade into the pane starts, as a fraction of the band.
+    static let fadeStart = 0.64
+
+    static func paint(_ context: inout GraphicsContext, size: CGSize, scene: ChatSkyScene, elapsed: Double) {
+        let w = size.width
+        let skyH = skyHeight(for: size)
+        guard w > 40, skyH > 40 else { return }
+        context.opacity = 0.95
+
+        // Paint the whole sky into one layer, then mask it: everything (sun,
+        // glow, cloud) eases out together, so nothing floats over the pane.
+        context.drawLayer { sky in
+            drawGradient(&sky, width: w, skyH: skyH, scene: scene)
+            drawGlow(&sky, width: w, skyH: skyH, scene: scene)
+            if scene.starOpacity > 0.01 {
+                drawStars(&sky, width: w, skyH: skyH, scene: scene, elapsed: elapsed)
+            }
+            if scene.moonVisible && scene.moonBright > 0.01 {
+                drawMoon(&sky, width: w, skyH: skyH, scene: scene)
+            }
+            if scene.sunOpacity > 0.01 {
+                drawSun(&sky, width: w, skyH: skyH, scene: scene, elapsed: elapsed)
+            }
+            drawClouds(&sky, width: w, skyH: skyH, scene: scene, elapsed: elapsed)
+
+            sky.blendMode = .destinationIn
+            sky.fill(Path(CGRect(origin: .zero, size: size)),
+                     with: .linearGradient(fadeMask, startPoint: CGPoint(x: w / 2, y: 0),
+                                           endPoint: CGPoint(x: w / 2, y: skyH)))
+        }
+    }
+
+    /// Opaque down to `fadeStart`, then a smootherstep (zero slope at both
+    /// ends) to clear, so the sky has no visible start or end to its fade.
+    static let fadeMask: Gradient = {
+        var stops: [Gradient.Stop] = [.init(color: .black, location: 0), .init(color: .black, location: fadeStart)]
+        for i in 1...16 {
+            let t = Double(i) / 16
+            let eased = t * t * t * (t * (t * 6 - 15) + 10)
+            stops.append(.init(color: Color.black.opacity(1 - eased), location: fadeStart + (1 - fadeStart) * t))
+        }
+        return Gradient(stops: stops)
+    }()
+
+    // MARK: Falloffs
+
+    /// A gaussian fade that reaches exactly zero at the rim (no visible edge).
+    static func gaussian(_ rgb: ChatSkyRGB, _ peak: Double, sharpness k: Double = 2.4, samples: Int = 14) -> Gradient {
+        let floor = exp(-k * k)
+        return Gradient(stops: (0...samples).map { i in
+            let t = Double(i) / Double(samples)
+            let a = max(0, (exp(-pow(t * k, 2)) - floor) / (1 - floor))
+            return Gradient.Stop(color: rgb.color(peak * a), location: t)
+        })
+    }
+
+    /// Light bloom: a bright knee with a long 1/(1+x²) tail, windowed so it
+    /// still lands on zero at the rim. Reads like light scattering in air.
+    static func bloom(_ rgb: ChatSkyRGB, _ peak: Double, knee: Double = 5, samples: Int = 18) -> Gradient {
+        Gradient(stops: (0...samples).map { i in
+            let t = Double(i) / Double(samples)
+            let window = pow(1 - t * t, 2)
+            let a = (1 / (1 + pow(t * knee, 2))) * window
+            return Gradient.Stop(color: rgb.color(peak * a), location: t)
+        })
+    }
+
+    /// A soft-edged solid disc: flat to `inner`, then a smoothstep to zero.
+    static func softDisc(_ rgb: ChatSkyRGB, _ peak: Double, inner: Double = 0.38, samples: Int = 10) -> Gradient {
+        Gradient(stops: (0...samples).map { i in
+            let t = Double(i) / Double(samples)
+            let u = max(0, min(1, (t - inner) / (1 - inner)))
+            let a = 1 - u * u * (3 - 2 * u)
+            return Gradient.Stop(color: rgb.color(peak * a), location: t)
+        })
+    }
+
+    /// Fills a circle (or, with `scaleY`/`angle`, a rotated ellipse) with a
+    /// radial gradient centred on it.
+    static func fillRadial(_ context: inout GraphicsContext, center: CGPoint, radius: CGFloat,
+                           gradient: Gradient, scaleY: CGFloat = 1, angle: Double = 0) {
+        guard radius > 0.2 else { return }
+        var layer = context
+        layer.translateBy(x: center.x, y: center.y)
+        if angle != 0 { layer.rotate(by: .radians(angle)) }
+        if scaleY != 1 { layer.scaleBy(x: 1, y: scaleY) }
+        layer.fill(
+            Path(ellipseIn: CGRect(x: -radius, y: -radius, width: 2 * radius, height: 2 * radius)),
+            with: .radialGradient(gradient, center: .zero, startRadius: 0, endRadius: radius))
+    }
+
+    private static func clamp(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(hi, max(lo, v)) }
+
+    private static func smoothstep(_ e0: Double, _ e1: Double, _ x: Double) -> Double {
+        let t = clamp((x - e0) / (e1 - e0), 0, 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    private static func mix(_ a: ChatSkyRGB, _ b: ChatSkyRGB, _ t: Double) -> ChatSkyRGB {
+        ChatSkyRGB(r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t)
+    }
+
+    // MARK: Layers
+
+    /// Zenith-to-horizon gradient (opaque; the layer mask does the fade).
+    private static func drawGradient(_ context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene) {
         let stops: [Gradient.Stop] = [
             .init(color: scene.top.color(), location: 0),
+            .init(color: mix(scene.top, scene.upper, 0.55).color(), location: 0.16),
             .init(color: scene.upper.color(), location: 0.30),
-            .init(color: scene.mid.color(), location: 0.56),
-            .init(color: scene.horizon.color(), location: 0.74),
-            .init(color: scene.horizon.color(0.72), location: 0.84),
-            .init(color: scene.horizon.color(0.38), location: 0.92),
-            .init(color: scene.horizon.color(0), location: 1.0),
+            .init(color: mix(scene.upper, scene.mid, 0.5).color(), location: 0.42),
+            .init(color: scene.mid.color(), location: 0.54),
+            .init(color: mix(scene.mid, scene.horizon, 0.55).color(), location: 0.63),
+            .init(color: scene.horizon.color(), location: 0.70),
+            // Below the horizon the colour settles back toward the deeper sky
+            // as the mask fades it, so no pale band hangs over the pane.
+            .init(color: mix(scene.horizon, scene.mid, 0.35).color(), location: 0.84),
+            .init(color: mix(scene.mid, scene.upper, 0.45).color(), location: 1),
         ]
         context.fill(
             Path(CGRect(x: 0, y: 0, width: width, height: skyH)),
-            with: .linearGradient(
-                Gradient(stops: stops),
-                startPoint: CGPoint(x: width / 2, y: 0),
-                endPoint: CGPoint(x: width / 2, y: skyH)))
+            with: .linearGradient(Gradient(stops: stops),
+                                  startPoint: CGPoint(x: width / 2, y: 0),
+                                  endPoint: CGPoint(x: width / 2, y: skyH)))
     }
 
     /// Warm bloom tracking the sun along the horizon (sunrise/sunset body).
-    private func drawGlow(in context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene) {
+    private static func drawGlow(_ context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene) {
         guard scene.glowOpacity > 0.01 else { return }
+        var light = context
+        light.blendMode = .screen
         let gx = width * scene.glowX / 100
-        for (yFrac, xScale, yScale, radiusFrac, alpha) in [
-            (0.96, 0.58, 0.44, 0.5, 0.66),
-            (1.02, 1.20, 0.34, 0.5, 0.34),
-        ] {
-            var layer = context
-            layer.translateBy(x: gx, y: skyH * yFrac)
-            layer.scaleBy(x: xScale, y: yScale)
-            let radius = width * radiusFrac
-            layer.fill(
-                Path(ellipseIn: CGRect(x: -radius, y: -radius, width: 2 * radius, height: 2 * radius)),
-                with: .radialGradient(
-                    Gradient(colors: [
-                        scene.glowColor.color(scene.glowOpacity * alpha),
-                        scene.glowColor.color(scene.glowOpacity * alpha * 0.36),
-                        scene.glowColor.color(0),
-                    ]),
-                    center: .zero, startRadius: 0, endRadius: radius))
-        }
+        // A tight band hugging the horizon and a wide, faint wash above it.
+        fillRadial(&light, center: CGPoint(x: gx, y: skyH * 0.71), radius: width * 0.42,
+                   gradient: bloom(scene.glowColor, scene.glowOpacity * 0.55, knee: 2.6), scaleY: 0.30)
+        fillRadial(&light, center: CGPoint(x: gx, y: skyH * 0.66), radius: width * 0.75,
+                   gradient: gaussian(scene.glowColor, scene.glowOpacity * 0.26, sharpness: 2.0), scaleY: 0.48)
     }
 
-    private func drawStars(in context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene, elapsed: Double) {
-        let starColor = Color(red: 239 / 255, green: 247 / 255, blue: 1)
-        for star in Self.dust {
-            let frac = (elapsed / star.durationSec + star.delaySec / star.durationSec).truncatingRemainder(dividingBy: 1)
-            // Twinkle: 0.42 → 0.95 → 0.42 over each star's duration.
+    private static func drawStars(_ context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene, elapsed: Double) {
+        var light = context
+        light.blendMode = .plusLighter
+        // The moon's disc, lit or not, hides the stars behind it.
+        if scene.moonVisible && scene.moonBright > 0.01 {
+            light.clip(to: Path(ellipseIn: moonDisc(width: width, skyH: skyH, scene: scene)), options: .inverse)
+        }
+        for (index, star) in dust.enumerated() {
+            let frac = ((elapsed + star.delaySec) / star.durationSec).truncatingRemainder(dividingBy: 1)
+            // Gentle twinkle: 0.55 → 1 → 0.55 over each star's own period.
             let v = 0.5 - 0.5 * cos(2 * .pi * frac)
-            let alpha = scene.starOpacity * (0.42 + 0.53 * v)
-            guard alpha > 0.01 else { continue }
-            let s = star.size * (0.8 + 0.65 * v)
-            let center = CGPoint(x: width * star.x / 100, y: skyH * star.y / 100)
+            // Stars thin out into the horizon haze rather than sitting in it.
+            let haze = 1 - smoothstep(0.50, 0.90, star.y / 100)
+            let alpha = scene.starOpacity * (0.55 + 0.45 * v) * haze
+            guard alpha > 0.015 else { continue }
+            let tint = starTints[index]
+            let center = CGPoint(x: width * star.x / 100, y: skyH * star.y / 100 * verticalScale)
+            let core = CGFloat(star.size) * 0.42
+            // Point of light: a tight gaussian with a brighter pinpoint.
+            fillRadial(&light, center: center, radius: core * 2.6, gradient: gaussian(tint, alpha * 0.9, sharpness: 2.2, samples: 8))
+            fillRadial(&light, center: center, radius: core * 0.9, gradient: gaussian(ChatSkyRGB(r: 255, g: 255, b: 255), alpha, sharpness: 1.6, samples: 6))
             if star.soft {
-                let haloR = s * 3
-                context.fill(
-                    Path(ellipseIn: CGRect(x: center.x - haloR, y: center.y - haloR, width: 2 * haloR, height: 2 * haloR)),
-                    with: .radialGradient(
-                        Gradient(colors: [starColor.opacity(alpha * 0.5), starColor.opacity(0)]),
-                        center: center, startRadius: 0, endRadius: haloR))
+                fillRadial(&light, center: center, radius: core * 7, gradient: gaussian(tint, alpha * 0.16, samples: 8))
             }
-            context.fill(
-                Path(ellipseIn: CGRect(x: center.x - s / 2, y: center.y - s / 2, width: s, height: s)),
-                with: .color(starColor.opacity(alpha)))
+            // The brightest few carry a faint four-point glint that breathes.
+            if star.size >= 3.5 {
+                let length = core * (5 + 4 * v)
+                for angle in [0.0, .pi / 2] {
+                    fillRadial(&light, center: center, radius: length,
+                               gradient: gaussian(tint, alpha * 0.45 * v, sharpness: 2.0, samples: 8),
+                               scaleY: 0.07, angle: angle)
+                }
+            }
         }
     }
 
-    /// Sun disc on its arc: halo, day rays, and the elevation-coloured disc.
-    private func drawSun(in context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene, elapsed: Double) {
-        let center = CGPoint(x: width * scene.sunX / 100, y: skyH * scene.sunY / 100)
-        let r = 34 * scene.sunScale
+    /// Sun on its arc: scattered daylight, bloom, slow soft rays, then a
+    /// crisp limb-darkened disc that flattens a touch near the horizon.
+    private static func drawSun(_ context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene, elapsed: Double) {
+        let center = CGPoint(x: width * scene.sunX / 100, y: skyH * scene.sunY / 100 * verticalScale)
+        let o = scene.sunOpacity
+        let r = 21 * scene.sunScale
+        // Refraction squashes a setting sun slightly.
+        let low = clamp((5 - scene.elevationDeg) / 6, 0, 1)
+        let squash = 1 - 0.09 * low
+        // A low sun burns orange through more air; a high one is white-hot.
+        let core = mix(scene.sunCore, scene.sunMid, 0.45 * low)
+        let mid = mix(scene.sunMid, scene.sunEdge, 0.35 * low)
 
-        // Halo (the CSS box-shadow stack, folded into one radial gradient).
-        let haloR = r * 5
-        context.fill(
-            Path(ellipseIn: CGRect(x: center.x - haloR, y: center.y - haloR, width: 2 * haloR, height: 2 * haloR)),
-            with: .radialGradient(
-                Gradient(stops: [
-                    .init(color: scene.sunMid.color(scene.sunOpacity * 0.82), location: 0),
-                    .init(color: scene.sunEdge.color(scene.sunOpacity * 0.58), location: 0.35),
-                    .init(color: scene.sunEdge.color(scene.sunOpacity * 0.34), location: 0.67),
-                    .init(color: scene.sunMid.color(scene.sunOpacity * 0.18), location: 1),
-                ]),
-                center: center, startRadius: r * 0.8, endRadius: haloR))
+        var light = context
+        // High sun: light adds (bright, sparkling). Low sun: screen, so the
+        // warm bloom over a warm sky brightens without clipping to olive.
+        light.blendMode = scene.elevationDeg < 8 ? .screen : .plusLighter
+        // Sky brightening around the sun: wide, faint, no rim.
+        fillRadial(&light, center: center, radius: max(width * 0.40, r * 12),
+                   gradient: bloom(mid, (0.20 + 0.14 * low) * o, knee: 4.5))
+        // Bloom and inner corona.
+        fillRadial(&light, center: center, radius: r * 5.2, gradient: bloom(mid, (0.42 + 0.08 * low) * o, knee: 3.6 - 1.0 * low))
+        fillRadial(&light, center: center, radius: r * (2.0 + 0.5 * low), gradient: gaussian(core, (0.50 + 0.32 * low) * o, sharpness: 2.1 + 0.2 * low))
 
-        // Slow conic rays in full daylight.
-        if scene.sunRayOpacity > 0.05 {
-            var rays = Path()
-            let base = elapsed / 54 * 2 * .pi + 7 * .pi / 180
-            for k in 0..<18 {
-                let angle = base + Double(k) * (20 * .pi / 180)
-                let dir = CGPoint(x: cos(angle), y: sin(angle))
-                rays.move(to: CGPoint(x: center.x + dir.x * r * 1.05, y: center.y + dir.y * r * 1.05))
-                rays.addLine(to: CGPoint(x: center.x + dir.x * r * 2.1, y: center.y + dir.y * r * 2.1))
+        // Slow soft rays: six streaks through the disc (twelve rays), each a
+        // thin gaussian ellipse that breathes in length; no hard strokes.
+        if scene.sunRayOpacity > 0.04 {
+            let turn = elapsed / 240 * 2 * .pi
+            for k in 0..<6 {
+                let phase = Double(k) * 1.7
+                let long = k % 2 == 0
+                let length = r * (long ? 3.9 : 2.7) * (1 + 0.12 * sin(elapsed * 0.23 + phase))
+                fillRadial(&light, center: center, radius: length,
+                           gradient: gaussian(scene.sunMid, 0.20 * scene.sunRayOpacity * o, sharpness: 2.0, samples: 10),
+                           scaleY: long ? 0.075 : 0.055, angle: turn + Double(k) * .pi / 6)
             }
-            context.stroke(rays, with: .color(scene.sunMid.color(scene.sunRayOpacity * 0.72 * 0.34)),
-                           style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
         }
 
-        // Disc: highlight offset toward 32%/28% like the CSS radial-gradient.
-        let discCenter = CGPoint(x: center.x + (0.32 - 0.5) * 2 * r, y: center.y + (0.28 - 0.5) * 2 * r)
+        // Disc: white-hot core, limb darkening to the edge colour, crisp edge.
+        let disc = CGRect(x: center.x - r, y: center.y - r * squash, width: 2 * r, height: 2 * r * squash)
         context.fill(
-            Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r)),
+            Path(ellipseIn: disc),
             with: .radialGradient(
                 Gradient(stops: [
-                    .init(color: scene.sunCore.color(scene.sunOpacity), location: 0),
-                    .init(color: scene.sunCore.color(scene.sunOpacity), location: 0.13),
-                    .init(color: scene.sunMid.color(scene.sunOpacity * 0.98), location: 0.26),
-                    .init(color: scene.sunEdge.color(scene.sunOpacity * 0.96), location: 0.58),
-                    .init(color: scene.sunEdge.color(scene.sunOpacity * 0.78), location: 0.82),
-                    .init(color: scene.sunEdge.color(0), location: 0.84),
+                    .init(color: core.color(o), location: 0),
+                    .init(color: core.color(o), location: 0.55),
+                    .init(color: mix(core, mid, 0.45).color(o), location: 0.80),
+                    .init(color: mix(core, mid, 0.75).color(o), location: 0.94),
+                    .init(color: mix(core, mid, 0.9).color(o), location: 1),
                 ]),
-                center: discCenter, startRadius: 0, endRadius: r * 1.2))
+                center: center, startRadius: 0, endRadius: r))
+        // Light bleeding over the limb: too bright to look perfectly sharp.
+        fillRadial(&light, center: center, radius: r * 1.5, gradient: gaussian(core, 0.42 * o, sharpness: 1.7), scaleY: squash)
     }
 
-    /// Moon on its night arc: halo, earthshine disc, then the lit phase with
-    /// maria, clipped to the lit path so the dark side never silhouettes.
-    private func drawMoon(in context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene) {
-        let center = CGPoint(x: width * scene.moonX / 100, y: skyH * scene.moonY / 100)
-        let size: CGFloat = 72
-        let r = size / 2
+    static let moonRadius: CGFloat = 20
+
+    static func moonDisc(width: CGFloat, skyH: CGFloat, scene: ChatSkyScene) -> CGRect {
+        let center = CGPoint(x: width * scene.moonX / 100, y: skyH * scene.moonY / 100 * verticalScale)
+        return CGRect(x: center.x - moonRadius, y: center.y - moonRadius, width: 2 * moonRadius, height: 2 * moonRadius)
+    }
+
+    /// Moon on its night arc: moonlit air, a disc that hides the stars behind
+    /// it, faint earthshine, then the lit phase with soft maria.
+    private static func drawMoon(_ context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene) {
+        let discRect = moonDisc(width: width, skyH: skyH, scene: scene)
+        let center = CGPoint(x: discRect.midX, y: discRect.midY)
+        let discR = discRect.width / 2
         let bright = scene.moonBright
+        // The lit surface stays bright once the sky is dark; brightness
+        // mostly drives the glow around it.
+        let surface01 = min(1, bright * 1.8)
+        // Glow follows how much of the disc is lit: a new moon has none.
+        let lit = pow(scene.moonIllumination, 0.8)
+        let glowTint = ChatSkyRGB(r: 196, g: 218, b: 255)
 
-        // Halo (the CSS drop-shadow stack).
-        let haloR = r * 2.6
-        context.fill(
-            Path(ellipseIn: CGRect(x: center.x - haloR, y: center.y - haloR, width: 2 * haloR, height: 2 * haloR)),
-            with: .radialGradient(
-                Gradient(stops: [
-                    .init(color: Color(red: 244 / 255, green: 250 / 255, blue: 1).opacity(bright * 0.72), location: 0),
-                    .init(color: Color(red: 178 / 255, green: 220 / 255, blue: 1).opacity(bright * 0.5), location: 0.4),
-                    .init(color: Color(red: 99 / 255, green: 157 / 255, blue: 1).opacity(bright * 0.3), location: 0.75),
-                    .init(color: .clear, location: 1),
-                ]),
-                center: center, startRadius: r * 0.5, endRadius: haloR))
+        var light = context
+        light.blendMode = .plusLighter
+        fillRadial(&light, center: center, radius: discR * 10, gradient: bloom(glowTint, 0.26 * bright * lit, knee: 4.5))
+        fillRadial(&light, center: center, radius: discR * 2.3, gradient: gaussian(ChatSkyRGB(r: 226, g: 236, b: 255), 0.40 * bright * lit, sharpness: 2.2))
 
-        let scale = size / 96
+        // Earthshine: the dark side at a whisper.
+        context.fill(Path(ellipseIn: discRect),
+                     with: .radialGradient(Gradient(colors: [ChatSkyRGB(r: 150, g: 166, b: 196).color(0.08 * surface01),
+                                                             ChatSkyRGB(r: 120, g: 136, b: 170).color(0.05 * surface01)]),
+                                           center: center, startRadius: 0, endRadius: discR))
+
+        guard let litShape = ChatSkyMoon.litPath(phase: scene.moonPhase) else { return }
+        let scale = discR / 44
         let toLayer = CGAffineTransform(scaleX: scale, y: scale)
             .concatenating(CGAffineTransform(translationX: center.x - 48 * scale, y: center.y - 48 * scale))
+        let litPath = litShape.applying(toLayer)
 
-        // Earthshine: the whole disc at a whisper, beneath the lit limb.
-        let discR = 44 * scale
-        context.fill(
-            Path(ellipseIn: CGRect(x: center.x - discR, y: center.y - discR, width: 2 * discR, height: 2 * discR)),
-            with: .color(Color(red: 0.91, green: 0.93, blue: 0.96).opacity(0.09 * bright)))
-
-        guard let lit = ChatSkyMoon.litPath(phase: scene.moonPhase) else { return }
-        let litPath = lit.applying(toLayer)
-
-        // Aim the disc's radial highlight at the LIT limb so the phase
-        // direction is unmistakable; full-ish moons centre it.
+        // Aim the radial highlight at the lit limb so the phase reads at once.
         let litOnRight = scene.moonPhase < 0.5
-        let highlightX = litOnRight ? 0.68 : 0.32
-        var layer = context
-        layer.clip(to: litPath)
-        layer.fill(
+        let highlightX = litOnRight ? 0.66 : 0.34
+        var surface = context
+        surface.clip(to: litPath)
+        surface.fill(
             litPath,
             with: .radialGradient(
                 Gradient(stops: [
-                    .init(color: Color(red: 0.99, green: 1, blue: 1).opacity(bright), location: 0),
-                    .init(color: Color(red: 0.91, green: 0.93, blue: 0.96).opacity(bright), location: 0.55),
-                    .init(color: Color(red: 0.78, green: 0.83, blue: 0.90).opacity(bright), location: 0.85),
-                    .init(color: Color(red: 0.68, green: 0.75, blue: 0.85).opacity(bright), location: 1),
+                    .init(color: Color(red: 1, green: 1, blue: 0.99).opacity(surface01), location: 0),
+                    .init(color: Color(red: 0.93, green: 0.94, blue: 0.96).opacity(surface01), location: 0.5),
+                    .init(color: Color(red: 0.80, green: 0.84, blue: 0.90).opacity(surface01), location: 0.85),
+                    .init(color: Color(red: 0.70, green: 0.76, blue: 0.85).opacity(surface01), location: 1),
                 ]),
-                center: CGPoint(x: center.x + (highlightX - 0.5) * 2 * discR, y: center.y + (0.40 - 0.5) * 2 * discR),
-                startRadius: 0, endRadius: discR * 1.6))
-        // Maria, inside the lit limb only.
-        let maria: [(x: CGFloat, y: CGFloat, rx: CGFloat, ry: CGFloat)] = [
-            (36, 38, 11, 9), (58, 30, 7, 6), (55, 56, 12, 10), (34, 62, 6, 5), (66, 66, 3.4, 3.4),
+                center: CGPoint(x: center.x + (highlightX - 0.5) * 2 * discR, y: center.y - 0.2 * discR),
+                startRadius: 0, endRadius: discR * 1.7))
+        // Maria and a couple of bright craters, soft-edged, inside the lit limb.
+        let maria: [(x: CGFloat, y: CGFloat, r: CGFloat, a: Double)] = [
+            (36, 37, 12, 0.30), (57, 30, 8, 0.24), (55, 55, 13, 0.28), (35, 61, 7, 0.22), (67, 64, 5, 0.18), (46, 47, 6, 0.16),
         ]
+        let mareTint = ChatSkyRGB(r: 92, g: 108, b: 138)
         for spot in maria {
-            let rect = CGRect(
-                x: center.x + (spot.x - 48) * scale - spot.rx * scale,
-                y: center.y + (spot.y - 48) * scale - spot.ry * scale,
-                width: 2 * spot.rx * scale, height: 2 * spot.ry * scale)
-            layer.fill(Path(ellipseIn: rect),
-                       with: .color(Color(red: 104 / 255, green: 122 / 255, blue: 152 / 255).opacity(0.2 * bright)))
+            fillRadial(&surface,
+                       center: CGPoint(x: center.x + (spot.x - 48) * scale, y: center.y + (spot.y - 48) * scale),
+                       radius: spot.r * scale, gradient: softDisc(mareTint, spot.a * surface01, inner: 0.25))
+        }
+        var glint = surface
+        glint.blendMode = .plusLighter
+        for crater in [(x: CGFloat(44), y: CGFloat(76), r: CGFloat(3.2)), (x: 70, y: 44, r: 2.4)] {
+            fillRadial(&glint,
+                       center: CGPoint(x: center.x + (crater.x - 48) * scale, y: center.y + (crater.y - 48) * scale),
+                       radius: crater.r * scale * 1.6, gradient: gaussian(ChatSkyRGB(r: 255, g: 255, b: 255), 0.28 * surface01))
         }
     }
 
-    private func drawClouds(in context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene, elapsed: Double) {
-        for cloud in Self.clouds where cloud.visible {
-            // Drift -8% → 112% of the width over each cloud's duration.
-            let progress = ((elapsed - cloud.delay) / cloud.duration).truncatingRemainder(dividingBy: 1)
-            let x = width * (cloud.leftFrac + (-0.08 + 1.2 * progress))
-            let rect = CGRect(x: x, y: skyH * cloud.topFrac,
-                              width: width * cloud.widthFrac * cloud.scaleX, height: skyH * cloud.heightFrac)
+    /// Clouds as clusters of soft puffs: lit on top, shaded underneath, so
+    /// they read as volume instead of a single flat ellipse.
+    private static func drawClouds(_ context: inout GraphicsContext, width: CGFloat, skyH: CGFloat, scene: ChatSkyScene, elapsed: Double) {
+        for cloud in clouds where cloud.visible {
             let alpha = 0.85 * cloud.selfAlpha * scene.cloudOpacity
             guard alpha > 0.01 else { continue }
-            let center = CGPoint(x: rect.midX, y: rect.midY)
-            let radius = max(rect.width, rect.height) / 2
-            context.fill(
-                Path(ellipseIn: rect),
-                with: .radialGradient(
-                    Gradient(colors: [
-                        scene.cloudLit.color(alpha * 0.68),
-                        scene.cloudLit.color(alpha * 0.34),
-                        scene.cloudShade.color(alpha * 0.22),
-                        scene.cloudShade.color(0),
-                    ]),
-                    center: center, startRadius: 0, endRadius: radius))
+            // Drift -8% → 112% of the width over each cloud's duration.
+            let progress = ((elapsed - cloud.delay) / cloud.duration).truncatingRemainder(dividingBy: 1)
+            let boxW = width * cloud.widthFrac * cloud.scaleX
+            let boxH = skyH * cloud.heightFrac
+            let originX = width * (cloud.leftFrac + (-0.08 + 1.2 * progress))
+            let originY = skyH * cloud.topFrac
+            // A soft shaded base under the puffs keeps the underside flat.
+            fillRadial(&context, center: CGPoint(x: originX + boxW * 0.5, y: originY + boxH * 0.74),
+                       radius: boxW * 0.50, gradient: softDisc(scene.cloudShade, alpha * 0.34, inner: 0.3), scaleY: 0.22)
+            for puff in cloud.puffs {
+                let shade = clamp((puff.y - 0.34) / 0.42, 0, 1)
+                let tint = mix(scene.cloudLit, scene.cloudShade, shade * 0.8)
+                fillRadial(&context,
+                           center: CGPoint(x: originX + boxW * puff.x, y: originY + boxH * puff.y),
+                           radius: boxH * puff.r * 1.5,
+                           gradient: softDisc(tint, alpha * 0.34, inner: 0.42))
+            }
         }
     }
 }

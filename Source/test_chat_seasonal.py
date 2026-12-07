@@ -170,6 +170,8 @@ class ChatSeasonalNativeTests(unittest.TestCase):
                 "-module-cache-path", str(root / "cache"),
                 str(SOURCE / "HubTheme.swift"),
                 str(SOURCE / "ChatSeasonal.swift"),
+                # The seasonal environment also injects the Sky effects switch.
+                str(SOURCE / "ChatSky.swift"),
                 str(root / "Cases.swift"),
                 "-framework", "AppKit", "-framework", "SwiftUI",
                 "-o", str(binary),

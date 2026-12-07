@@ -74,6 +74,7 @@ struct ChatAppearanceSettingsView: View {
     @AppStorage("chatTextSize") private var textSize = 13.0
     @AppStorage(ChatSeasonal.enabledKey) private var seasonalTouches = ChatSeasonal.defaultEnabled
     @AppStorage(ChatSeasonal.choiceKey) private var seasonalChoiceRaw = ChatSeasonChoice.auto.rawValue
+    @AppStorage(ChatSkySettings.enabledKey) private var skyEffects = ChatSkySettings.defaultEnabled
     @Environment(\.chatHues) private var hues
     @Environment(\.chatOpenSettings) private var openSettings
 
@@ -176,6 +177,20 @@ struct ChatAppearanceSettingsView: View {
                         .labelsHidden()
                         .frame(width: 295)
                     }
+                }
+
+                Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sky effects").font(.system(size: 12.5, weight: .medium))
+                        Text(ChatSkySettings.settingsSubtitle(enabled: skyEffects))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("Sky effects", isOn: $skyEffects)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .accessibilityLabel("Sky effects")
                 }
             }
             .padding(14)
