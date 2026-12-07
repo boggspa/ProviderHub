@@ -46,6 +46,51 @@ class ToolCallError(ValueError):
     """A tool definition or envelope body is not usable."""
 
 
+#: Longest string argument a history envelope repeats in full.
+HISTORY_ARGUMENT_CHARS = 600
+
+#: The transcript spelling of a past call before 7 Dec 2026. Text-envelope
+#: models (Mistral through Vibe) copied it from their own earlier turns, so
+#: the host saw prose and the turn ended with no call.
+_BRACKET_CALL = re.compile(r"\[tool call: ([A-Za-z0-9_-]{1,64}) \([^)\n]{0,128}\) with \{")
+
+
+def _clip_arguments(value):
+    """``value`` with long strings shortened, still valid JSON of the same shape."""
+    if isinstance(value, str) and len(value) > HISTORY_ARGUMENT_CHARS:
+        return value[:HISTORY_ARGUMENT_CHARS] + f"…[{len(value) - HISTORY_ARGUMENT_CHARS} more characters]"
+    if isinstance(value, dict):
+        return {key: _clip_arguments(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clip_arguments(item) for item in value]
+    return value
+
+
+def render_history_call(name, call_id, arguments) -> str:
+    """A past host call in the same envelope the model must write for a new one.
+
+    A transcript is the strongest example a text-envelope model has, so its
+    own earlier calls must read exactly like a working call. The id pairs the
+    call with its "[tool result for ...]" turn; the parser ignores it.
+    """
+    body = {"name": name, **({"id": call_id} if call_id else {}),
+            "input": _clip_arguments(arguments if isinstance(arguments, dict) else {})}
+    try:
+        text = json.dumps(body, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        text = json.dumps({"name": name, "input": {}})
+    return f"{OPEN_SENTINEL}\n{text}\n{CLOSE_SENTINEL}"
+
+
+def bracket_call_name(text, tools=None):
+    """The offered tool a "[tool call: NAME (id) with {...}]" line names, or None."""
+    names = {tool["name"] for tool in tools or () if isinstance(tool, dict)}
+    for match in _BRACKET_CALL.finditer(text or ""):
+        if match.group(1) in names:
+            return match.group(1)
+    return None
+
+
 HOST_EXECUTION_NOTE = (
     "The host application owns tool execution, the working directory, and all "
     "permission and approval decisions. This nested CLI is only the model "

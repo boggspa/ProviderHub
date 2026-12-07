@@ -481,6 +481,63 @@ class FailedHandoffTests(unittest.TestCase):
         self.assertIn("do not perform that work again", correction)
         self.assertIn("tool-call delimiters", correction)
 
+    def test_vibe_history_spells_past_calls_in_the_envelope_it_must_write(self):
+        # 7 Dec 2026: Mistral through Vibe copied "[tool call: ...]" history
+        # lines into its replies, so no call reached the host.
+        from cli_tool_call import HISTORY_ARGUMENT_CHARS, ToolCallParser
+        long_text = "x" * (HISTORY_ARGUMENT_CHARS + 50)
+        payload = {"tools": TOOLS, "messages": [
+            {"role": "user", "content": "Write it"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Writing."},
+                                              {"type": "tool_use", "id": "c1", "name": "write_file",
+                                               "input": {"path": "a.txt", "text": long_text}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]}]}
+        plan = cli_routes.plan_turn("mistral", "mistral-large", payload, {}, wanted_output=64)
+        assistant = plan["body"]["messages"][1]["content"]
+        self.assertNotIn("[tool call:", assistant)
+        parser = ToolCallParser()
+        events = parser.feed(assistant) + parser.finish()
+        call = next(payload for kind, payload in events if kind == "call")
+        self.assertEqual(call["name"], "write_file")
+        self.assertEqual(call["input"]["path"], "a.txt")
+        self.assertTrue(call["input"]["text"].endswith("…[50 more characters]"))
+        self.assertIn('"id": "c1"', assistant)
+        self.assertIn("[tool result for c1]", plan["body"]["messages"][2]["content"])
+        # A native-tool route keeps the bracket spelling; its calls never come from text.
+        claude = cli_routes.plan_turn("claude", "sonnet", payload, {}, wanted_output=64)
+        self.assertIn("[tool call: write_file (c1)", claude["body"]["messages"][1]["content"])
+
+    def test_a_call_written_as_bracket_text_gets_one_correction_then_stands(self):
+        bracket = '[tool call: read_file (vibe_1) with {"path": "a.txt"}]'
+        for second in (envelope(), bracket):
+            with self.subTest(second=second[:12]):
+                requests = []
+                def run(request, **kwargs):
+                    requests.append(request)
+                    yield {"type": "text_delta", "text": "Checking.\n" + (bracket if len(requests) == 1 else second)}
+                    yield {"type": "message_stop", "stop_reason": "end_turn"}
+                request = {"tools": TOOLS, "messages": [{"role": "user", "content": "Read file"}]}
+                events = [event for event in cli_routes._tool_turn(SimpleNamespace(run_turn=run), request, timeout=10)
+                          if event["type"] != "ping"]
+                self.assertEqual(len(requests), 2)
+                correction = requests[1]["messages"][-1]["content"]
+                self.assertIn("read_file call was written as bracketed transcript text", correction)
+                self.assertIn("tool-call delimiters", correction)
+                if second == bracket:
+                    # Out of corrections: the reply stands rather than failing the turn.
+                    self.assertEqual([event["type"] for event in events], ["text_delta", "message_stop"])
+                    self.assertEqual(events[-1]["stop_reason"], "end_turn")
+                else:
+                    self.assertEqual([event["type"] for event in events],
+                                     ["text_delta", "tool_call", "message_stop"])
+        # Prose naming a tool the host did not offer is left alone.
+        def unoffered(request, **kwargs):
+            yield {"type": "text_delta", "text": '[tool call: delete_all (x) with {}]'}
+            yield {"type": "message_stop", "stop_reason": "end_turn"}
+        events = list(cli_routes._tool_turn(SimpleNamespace(run_turn=unoffered),
+                                            {"tools": TOOLS, "messages": []}, timeout=10))
+        self.assertEqual(events[-1], {"type": "message_stop", "stop_reason": "end_turn"})
+
     def test_live_narration_reaches_the_client_before_the_step_ends(self):
         progress = []
         def run(request, **kwargs):

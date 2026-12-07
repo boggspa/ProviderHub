@@ -34,8 +34,9 @@ import cli_structured_reply
 from cli_lifecycle import ManagedTurn, TurnTiming, observe_events, is_context_overflow
 from cli_image_history import compact_image_history
 from cli_tool_call import (HOST_EXECUTION_NOTE, MAX_CALLS_PER_TURN, TOOL_RESULTS_KEY, ToolCallError,
-                           ToolCallParser, hosted_search_note, normalize_tools,
-                           render_tool_anchor, render_tool_manifest, validate_host_call)
+                           ToolCallParser, bracket_call_name, hosted_search_note, normalize_tools,
+                           render_history_call, render_tool_anchor, render_tool_manifest,
+                           validate_host_call)
 from effort_map import EFFORT_ORDER
 from fast_models import fixed_speed_tier, requested_speed, route_speeds, speed_options, supports_fast_toggle
 from cli_images import (IMAGE_COORDINATE_NOTE, CliImageError, image_label,
@@ -320,13 +321,16 @@ def account_states(settings: dict, provider_id: str, *, timeout: int = 40) -> li
 # Turns
 # ---------------------------------------------------------------------------
 
-def _flatten_blocks(content, *, images=None, full_tool_history=False) -> str:
+def _flatten_blocks(content, *, images=None, full_tool_history=False, envelope_history=False) -> str:
     """Render Messages block-list content as plain transcript text.
 
     The Responses bridge spells every message as typed blocks. Text
     transports receive numbered image references plus separate binary
     attachments. Codex additionally keeps typed call/result history. Prior
-    reasoning remains provider state rather than transcript text.
+    reasoning remains provider state rather than transcript text. A route
+    that calls host tools with the text envelope sees its past calls in that
+    same envelope (``envelope_history``): shown any other spelling, the model
+    copies it and the host finds no call.
     """
     if isinstance(content, str):
         return content
@@ -341,7 +345,8 @@ def _flatten_blocks(content, *, images=None, full_tool_history=False) -> str:
         elif kind == "thinking":
             continue
         elif kind == "tool_result":
-            inner = _flatten_blocks(block.get("content"), images=images, full_tool_history=full_tool_history)
+            inner = _flatten_blocks(block.get("content"), images=images, full_tool_history=full_tool_history,
+                                    envelope_history=envelope_history)
             if full_tool_history:
                 parts.append(json.dumps({"type": "tool_result", "tool_use_id": block.get("tool_use_id"),
                                          "is_error": bool(block.get("is_error")), "content": inner}, ensure_ascii=False))
@@ -356,6 +361,8 @@ def _flatten_blocks(content, *, images=None, full_tool_history=False) -> str:
             if full_tool_history:
                 parts.append(json.dumps({"type": "tool_use", "id": block.get("id"),
                                          "name": name, "input": block.get("input") or {}}, ensure_ascii=False))
+            elif envelope_history:
+                parts.append(render_history_call(name, block.get("id"), block.get("input")))
             else:
                 parts.append(f"[tool call: {name} ({block.get('id') or 'call'}) with {args[:200]}]")
         elif kind in {"input_image", "image"}:
@@ -382,7 +389,7 @@ def _only_tool_results(content):
         for kind, block in zip(kinds, content))
 
 
-def _messages_for_cli(messages, system, *, images=None, full_tool_history=False):
+def _messages_for_cli(messages, system, *, images=None, full_tool_history=False, envelope_history=False):
     """Fold developer/system messages into system; flatten block content.
 
     The Responses bridge (Codex desktop) delivers developer-role messages in
@@ -399,7 +406,8 @@ def _messages_for_cli(messages, system, *, images=None, full_tool_history=False)
         if not isinstance(message, dict):
             continue
         role = message.get("role")
-        text = _flatten_blocks(message.get("content"), images=images, full_tool_history=full_tool_history)
+        text = _flatten_blocks(message.get("content"), images=images, full_tool_history=full_tool_history,
+                               envelope_history=envelope_history)
         if role in {"developer", "system"}:
             if text.strip() and all(text.strip() not in part for part in parts):
                 parts.append(text.strip())
@@ -469,6 +477,11 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
     if system is not None and not isinstance(system, str):
         system = None
     images = []
+    raw_tools = payload.get("tools")
+    tools = normalize_tools(raw_tools)
+    tool_choice = payload.get("tool_choice")
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "none":
+        tools, tool_choice = [], None
     transport = getattr(adapter, "HOST_TOOL_TRANSPORT", None)
     # An adapter that offers host tools natively (over MCP, or through the
     # CLI's own use_tool dispatcher) needs neither the structured reply schema
@@ -484,8 +497,13 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
                   and payload.get("_provider_hub_surface") == "chat"
                   and any(isinstance(tool, dict) and tool.get("name") == "read_history"
                           for tool in payload.get("tools") or []) else history)
+        # Only where the text manifest below carries the tools: Vibe, and Muse
+        # on the Responses surface.
+        envelope_history = bool(tools) and not structured_surface and not native_surface \
+            and transport != "dynamic"
         messages, system = _messages_for_cli(replay, system, images=images,
-                                            full_tool_history=structured_surface)
+                                            full_tool_history=structured_surface,
+                                            envelope_history=envelope_history)
         if images:
             if not getattr(adapter, "IMAGE_TRANSPORT", None):
                 raise CliImageError(f"The {provider_id} CLI does not support screenshot/image input. "
@@ -495,11 +513,6 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
             images = normalize_images(images)
     except CliImageError as exc:
         raise CliRouteError(str(exc)) from exc
-    raw_tools = payload.get("tools")
-    tools = normalize_tools(raw_tools)
-    tool_choice = payload.get("tool_choice")
-    if isinstance(tool_choice, dict) and tool_choice.get("type") == "none":
-        tools, tool_choice = [], None
     dynamic_tools = transport == "dynamic"
     # AntiGravity enforces its response schema on both desktop surfaces.
     # Muse/Grok retain their existing Responses handoff; their Messages
@@ -773,6 +786,13 @@ def _tool_turn(adapter, request, *, timeout):
                     restart = "protocol"
                     redirect_detail = event.get("message", "")
                     break
+                if event.get("type") == "bracket_tool_call":
+                    if corrections and time.monotonic() < deadline:
+                        restart = "protocol"
+                        redirect_detail = (f"the {event.get('name')} call was written as bracketed transcript "
+                                           "text, which the host cannot run")
+                        break
+                    continue
                 if event.get("code") == "vibe_runaway_output" and corrections \
                         and time.monotonic() < deadline:
                     restart = "runaway"
@@ -892,11 +912,14 @@ def _parse_tool_stream(events, *, tools=None, tool_choice=None, native=False):
     """
     parser = ToolCallParser()
     calls = []
+    # Plain text kept only to spot a call written as transcript prose.
+    written = []
 
     def flush(chunks):
         for ptype, payload in chunks:
             if ptype == "text":
                 if payload:
+                    written.append(payload)
                     yield {"type": "text_delta", "text": payload}
             else:
                 add_call(payload)
@@ -926,6 +949,10 @@ def _parse_tool_stream(events, *, tools=None, tool_choice=None, native=False):
                     return
                 yield from flush(parser.finish())
                 choice = tool_choice if isinstance(tool_choice, dict) else {}
+                if not calls and (named := bracket_call_name("".join(written), tools)):
+                    # Nothing ran. _tool_turn retries once with a correction;
+                    # past that the reply stands, since it may be quoting one.
+                    yield {"type": "bracket_tool_call", "name": named}
                 if choice.get("type") in {"any", "required", "tool"} and not calls:
                     raise ToolCallError("the model did not make the required host tool call")
                 if choice.get("type") == "tool" and any(
