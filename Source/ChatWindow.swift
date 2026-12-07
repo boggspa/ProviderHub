@@ -392,7 +392,12 @@ struct ChatPane: View {
                         .transition(.opacity)
                 }
             }
-            .background { ChatSeasonalBackdrop() }
+            .background {
+                // The living sky (sun/moon/stars, TaskWraith-style) fills the
+                // New Thread room, under the seasonal particles.
+                if model.isNewThread { ChatSkyBackdrop() }
+                ChatSeasonalBackdrop()
+            }
             .overlay(alignment: .topTrailing) {
                 ChatSeasonalHidePill(visible: !paneTitled || model.hasPaneFocus)
             }
