@@ -136,6 +136,7 @@
     "pi/openrouter/sakana/fugu-ultra-v2": {"input": 5.0, "output": 30.0, "cached": 0.5, "source": "https://openrouter.ai/sakana/fugu-ultra-v2"},
     "pi/openrouter/stealth/ox-alpha": {"input": 0.0, "output": 0.0, "source": "https://openrouter.ai/stealth/ox-alpha"},
     "pi/openrouter/stealth/space-bunny-alpha": {"input": 0.0, "output": 0.0, "source": "https://openrouter.ai/stealth/space-bunny-alpha"},
+    "pi/openrouter/stealth/tinsel-alpha": {"input": 0.0, "output": 0.0, "source": "https://openrouter.ai/stealth/tinsel-alpha"},
     "pi/openrouter/stealth/union-alpha": {"input": 0.0, "output": 0.0, "source": "https://openrouter.ai/stealth/union-alpha"},
     "pi/openrouter/tencent/hy4-preview": {"input": 0.834, "output": 2.501, "source": "https://openrouter.ai/tencent/hy4-preview"},
     "pi/openrouter/thinkingmachines/inkling-small:free": {"input": 0.0, "output": 0.0, "source": "https://openrouter.ai/thinkingmachines/inkling-small:free"},

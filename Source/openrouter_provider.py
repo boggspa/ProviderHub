@@ -47,6 +47,12 @@ CURATED = {
     # announced end date: nothing here pins it, so once OpenRouter stops
     # listing it discovery reports it as absent and the route disappears.
     "stealth/space-bunny-alpha": "Space Bunny Alpha",
+    # Added 2026-12-07, three days after OpenRouter published it (2026-12-04),
+    # rather than from the 09-13 snapshot. Another anonymous third party's
+    # free stealth preview; the Models API carries no expiration date for it,
+    # so nothing here pins a window and a withdrawal removes the route the
+    # same way.
+    "stealth/tinsel-alpha": "Tinsel Alpha",
 }
 EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 TAG = re.compile(r"[a-z0-9][a-z0-9._/-]{0,159}\Z", re.I)

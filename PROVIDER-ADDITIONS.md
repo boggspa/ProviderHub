@@ -327,3 +327,57 @@ Sources:
 - https://openrouter.ai/stealth/space-bunny-alpha
 - https://openrouter.ai/api/v1/models
 - https://openrouter.ai/api/v1/models/stealth/space-bunny-alpha/endpoints
+
+## Tinsel Alpha — OpenRouter stealth preview
+
+`stealth/tinsel-alpha` joins the curated OpenRouter roster, labelled Tinsel
+Alpha. Like the previews before it, it is a free model from a third-party
+provider that has chosen to stay anonymous: OpenRouter routes requests to it
+but is not its developer, owner or provider, and the model page carries the
+Stealth Model Terms notice that prompts and completions may be retained by
+that provider though they are not used for training. OpenRouter published it
+on 4 December 2026 (the Models API `created` is 2026-12-04T02:40:12Z), and the
+card's `expiration_date` is null, so no preview window is recorded here.
+Membership is still the curated shortlist intersected with the live Models
+API, so a withdrawal removes the route and the catalogue warning names it.
+
+The roster entry is the only code change. The `stealth/` prefix rule kept
+after Union Alpha's withdrawal gives it the Stealth label, the `STL` initials
+and the `#9E6C00` gold described above, while `runtimeProvider` stays
+`openrouter`: the connection, the key and the bill are OpenRouter's.
+
+On 7 December 2026 the public metadata described one standard endpoint,
+`stealth`, with 1,048,576 context and 943,718 max completion tokens (the
+model page rounded both to 1.05M when published); text, image, video, file
+and audio input; and `reasoning`, `reasoning_effort`, `include_reasoning`,
+`tools`, `tool_choice`, `response_format`, `structured_outputs`,
+`temperature`, `top_p` and `max_tokens`. That yields a single route,
+`openrouter/stealth/tinsel-alpha`, which Codex sees with a 1,048,576-token
+window. The catalogue has no video, file or audio field, so the route is
+marked image-capable and the other input modalities go unused.
+
+Its reasoning is a single mandatory rung: `supported_efforts` is `["max"]`
+with `max` as the default and `mandatory` true, so both pickers offer only
+max — Codex's Ultra aliases it — and because the ladder cannot be switched
+off, a disabled thinking block or a `none` effort is refused with an error
+rather than silently run at the model's max default. Unlike the earlier
+previews, this host advertises `none`, `auto` and `required` tool choice
+(`function` stays false), so a forced or suppressed choice passes the
+endpoint check. All of this follows from the metadata, and a refresh picks up
+any change to it.
+
+One test covers the addition. It takes the live card, trimmed to the fields
+discovery reads, through discovery, the catalogue and the Codex projection
+and into finalization, checking the upstream ID, limits, the max-only ladder,
+the Stealth presentation, the advertised tool choices and the refused off
+switch. It pins the real ID on purpose, so it leaves with the roster entry
+when OpenRouter withdraws the preview; the generic stealth behaviour stays
+covered by the synthetic tests. No OpenRouter key and no inference was used;
+catalogue listing is not an inference test, and account access to a stealth
+route still follows key entry.
+
+Sources:
+
+- https://openrouter.ai/stealth/tinsel-alpha
+- https://openrouter.ai/api/v1/models
+- https://openrouter.ai/api/v1/models/stealth/tinsel-alpha/endpoints

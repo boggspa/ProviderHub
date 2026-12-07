@@ -381,6 +381,58 @@ class OpenRouterProviderTests(unittest.TestCase):
             with self.subTest(off=off), self.assertRaises(OpenRouterError):
                 normalize_messages({"model": "m", "messages": [], **off}, identifier, row)
 
+    def test_tinsel_alpha_is_curated_by_id_with_a_mandatory_max_only_ladder(self):
+        """`stealth/tinsel-alpha` as OpenRouter published it on 4 December 2026,
+        trimmed to the fields discovery reads: one `stealth` endpoint, a
+        1,048,576 context, and mandatory reasoning whose only level is max - a
+        single-rung ladder, so there is no off stop and no lower rung to
+        normalize down to.
+
+        This pins a real preview on purpose. When OpenRouter withdraws it, the
+        test goes with the CURATED entry; the generic stealth behaviour stays
+        covered by the synthetic tests above.
+        """
+        identifier = "stealth/tinsel-alpha"
+        self.assertEqual(CURATED[identifier], "Tinsel Alpha")
+        parameters = ["include_reasoning", "max_tokens", "reasoning", "reasoning_effort", "response_format",
+                      "structured_outputs", "temperature", "tool_choice", "tools", "top_p"]
+        model = {"id": identifier, "context_length": 1048576, "supported_parameters": parameters,
+                 "architecture": {"input_modalities": ["text", "image", "video", "file", "audio"],
+                                  "output_modalities": ["text"]},
+                 "reasoning": {"mandatory": True, "supported_efforts": ["max"], "default_effort": "max"}}
+        endpoint_parameters = ["reasoning", "include_reasoning", "max_tokens", "temperature", "top_p",
+                               "structured_outputs", "tool_choice", "tools", "response_format", "reasoning_effort"]
+        rows = _entries(model, {"data": {"id": identifier, "endpoints": [
+            {"tag": "stealth", "model_id": identifier, "context_length": 1048576, "max_completion_tokens": 943718,
+             "status": 0, "supported_parameters": endpoint_parameters,
+             "supports_tool_choice": {"none": True, "auto": True, "required": True, "function": False}}]}})
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual((row["upstream_model_id"], row["context"], row["max_output"]), (identifier, 1048576, 943718))
+        self.assertTrue(row["vision"])
+        self.assertEqual((row["effort_modes"], row["effort_control"]), (["max"], "levels"))
+        self.assertEqual((row["default_effort"], row["reasoning_mandatory"]), ("max", True))
+        # Unlike the earlier previews, this host advertises disabled and forced
+        # tool choice, so those pass the endpoint check.
+        self.assertEqual(row["routing_endpoints"][0]["tool_choice"],
+                         {"none": True, "auto": True, "required": True, "function": False})
+        settings = defaults(SLOTS, "unused")
+        projected = project_catalogue("openrouter", {"models": rows, "source": "provider_api"}, settings)
+        self.assertEqual(projected[0]["presentation"]["displayProvider"], "Stealth")
+        self.assertEqual(projected[0]["presentation"]["runtimeProvider"], "openrouter")
+        codex = project_codex(settings, {"models": projected})["models"][0]
+        self.assertEqual((codex["slug"], codex["default_reasoning_level"]), ("openrouter/" + identifier, "max"))
+        # Ultra aliases the only rung, and the route stays pinned to the one host.
+        body = {"input": "hello", "store": False, "tools": [{"name": "read"}], "reasoning": {"effort": "ultra"}}
+        finalize(body, row, "key", responses=True)
+        self.assertEqual((body["model"], body["reasoning"]), (identifier, {"effort": "max"}))
+        self.assertEqual(body["provider"]["only"], ["stealth"])
+        # There is no off stop to reach, so asking for one is refused rather
+        # than quietly left to the model's max default.
+        for off in ({"thinking": {"type": "disabled"}}, {"output_config": {"effort": "none"}}):
+            with self.subTest(off=off), self.assertRaises(OpenRouterError):
+                normalize_messages({"model": "m", "messages": [], **off}, identifier, row)
+
     def test_thinking_display_survives_and_speed_variants_are_ignored(self):
         row = catalogue(endpoints=[endpoint("host", 262144), endpoint("host/fast-us", 1048576)])["models"][0]
         self.assertEqual(row["routing_ignore"], ["host/fast-us"])
