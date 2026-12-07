@@ -878,6 +878,8 @@ private struct ChatComposer: View {
             }
             .padding(.horizontal, 10).padding(.top, 12).padding(.bottom, 10)
             .background(composerSurface)
+            // The fir stands under the snow cap so the drift buries its trunk.
+            .overlay(alignment: .topTrailing) { ChatSeasonalComposerTree() }
             .overlay(alignment: .top) { ChatSeasonalComposerCap() }
             .contentShape(Rectangle())
             .dropDestination(for: ComposerFileDrop.self) { files, _ in

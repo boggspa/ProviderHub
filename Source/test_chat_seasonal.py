@@ -196,6 +196,9 @@ class ChatSeasonalWiringTests(unittest.TestCase):
         composer = window.split("private struct ChatComposer: View", 1)[1].split("private var editable: Bool", 1)[0]
         self.assertIn("ChatSeasonalComposerCap()", composer)
         self.assertIn("ChatSeasonalComposerFrost(focused: focused)", composer)
+        # The fir is drawn before the snow cap, so the drift sits over its trunk.
+        self.assertIn("ChatSeasonalComposerTree()", composer)
+        self.assertLess(composer.index("ChatSeasonalComposerTree()"), composer.index("ChatSeasonalComposerCap()"))
         # Snow cap sits beneath the @ mention menu so the popup always floats on top.
         self.assertLess(composer.index("ChatSeasonalComposerCap()"), composer.index("ChatMentionList("))
 

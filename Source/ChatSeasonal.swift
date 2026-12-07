@@ -226,12 +226,17 @@ enum ChatSeasonalSnowGeometry {
     /// at normalized horizontal coordinate `u` in `0...1`.
     static func frontCrestHeight(u: CGFloat) -> CGFloat {
         let clamped = max(0, min(1, u))
-        let shoulder = smoothstep(0.0, 0.055, clamped) * smoothstep(1.0, 0.945, clamped)
-        let wave1 = sin(clamped * .pi * 3.1 + 0.45) * 1.45
-        let wave2 = sin(clamped * .pi * 7.4 + 1.9) * 0.95
-        let wave3 = cos(clamped * .pi * 13.2 + 0.35) * 0.45
-        let base: CGFloat = 6.2
-        return max(0, (base + wave1 + wave2 + wave3) * shoulder)
+        // A longer taper on the right lets the deeper bank ease round the corner.
+        let shoulder = smoothstep(0.0, 0.055, clamped) * smoothstep(1.0, 0.91, clamped)
+        // Lopsided on purpose: thin through the middle, one wind-blown hump
+        // near the left, and a deeper bank piling up toward the fir on the right.
+        let pileUp = 3.0 * smoothstep(0.30, 0.92, clamped)
+        let hump = 2.1 * exp(-pow((clamped - 0.17) / 0.045, 2) / 2)
+        let wave1 = sin(clamped * .pi * 2.3 + 0.9) * 0.9
+        let wave2 = sin(clamped * .pi * 8.6 + 0.4) * 0.7
+        let wave3 = cos(clamped * .pi * 15.1 + 1.2) * 0.35
+        let base: CGFloat = 4.4
+        return max(0, (base + pileUp + hump + wave1 + wave2 + wave3) * shoulder)
     }
 
     /// Slightly phase-shifted secondary snow bank crest behind the main drift
@@ -641,142 +646,193 @@ struct ChatSeasonalComposerFrost: View {
             ? Color(red: 0.90, green: 0.96, blue: 1.0)
             : Color(red: 0.34, green: 0.58, blue: 0.86)
 
-        // 1. Soft frosted corner haze hugging the right side and bottom-left.
-        let hazeZones: [(center: CGPoint, radius: CGFloat, peak: Double)] = [
-            (CGPoint(x: w - 6, y: 6), min(w * 0.30, 180), isDark ? 0.24 : 0.24),
-            (CGPoint(x: w - 58, y: 2), min(w * 0.20, 115), isDark ? 0.12 : 0.14),
-            (CGPoint(x: w - 10, y: h - 4), min(w * 0.26, 152), isDark ? 0.18 : 0.19),
-            (CGPoint(x: 10, y: h - 4), min(w * 0.16, 100), isDark ? 0.15 : 0.16),
-            (CGPoint(x: 8, y: 6), min(w * 0.10, 62), isDark ? 0.06 : 0.08),
-        ]
-        for zone in hazeZones {
-            let r = zone.radius
-            let rect = CGRect(x: zone.center.x - r, y: zone.center.y - r, width: r * 2, height: r * 2)
-            context.fill(
-                Path(ellipseIn: rect),
-                with: .radialGradient(
+        // 1. Window-sill frost: a hazy band creeping up from the bottom edge,
+        // climbing higher at both lower corners and in a couple of loose
+        // tongues, the way frost gathers on the cold bottom of a pane.
+        let sillSteps = max(40, min(160, Int(w / 7)))
+        var sill = Path()
+        sill.move(to: CGPoint(x: -12, y: h + 12))
+        sill.addLine(to: CGPoint(x: -12, y: h * 0.35))
+        for i in 0...sillSteps {
+            let u = CGFloat(i) / CGFloat(sillSteps)
+            let corners = pow(1 - u, 6) * 0.48 + pow(u, 5) * 0.40
+            let tongues = exp(-pow((u - 0.27) / 0.05, 2)) * 0.16 + exp(-pow((u - 0.71) / 0.07, 2)) * 0.12
+            let ripple = sin(u * .pi * 11.0 + 0.8) * 0.035 + sin(u * .pi * 23.0 + 2.2) * 0.02
+            let reach = min(h * 0.92, h * (0.20 + corners + tongues + ripple))
+            sill.addLine(to: CGPoint(x: u * w, y: h - max(4, reach)))
+        }
+        sill.addLine(to: CGPoint(x: w + 12, y: h * 0.42))
+        sill.addLine(to: CGPoint(x: w + 12, y: h + 12))
+        sill.closeSubpath()
+        context.drawLayer { layer in
+            // Blurred so the band has no edge of its own, only a drift of haze.
+            layer.addFilter(.blur(radius: 9))
+            layer.fill(
+                sill,
+                with: .linearGradient(
                     Gradient(stops: [
-                        .init(color: frostTint.opacity(zone.peak), location: 0.0),
-                        .init(color: frostTint.opacity(zone.peak * 0.42), location: 0.45),
+                        .init(color: frostTint.opacity(isDark ? 0.16 : 0.22), location: 0.0),
+                        .init(color: frostTint.opacity(isDark ? 0.06 : 0.09), location: 0.5),
                         .init(color: frostTint.opacity(0.0), location: 1.0),
                     ]),
-                    center: zone.center,
-                    startRadius: 0,
-                    endRadius: r
+                    startPoint: CGPoint(x: w / 2, y: h),
+                    endPoint: CGPoint(x: w / 2, y: max(0, h - h * 0.9))
                 )
             )
         }
 
-        // 2. Dendritic ice-crystal fern veins branching inward from corners.
-        var rng = ChatSeasonalRNG(seed: 0xF205_7C21_5749_4E54)
-        let stems: [(origin: CGPoint, angle: CGFloat, length: CGFloat, alpha: Double)] = [
-            // Top-right corner & upper-right edge (richest frost filigree).
-            (CGPoint(x: w - 14, y: 0), .pi * 0.68, min(h * 0.82, 62), 0.40),
-            (CGPoint(x: w - 42, y: 0), .pi * 0.60, min(h * 0.62, 46), 0.32),
-            (CGPoint(x: w - 76, y: 0), .pi * 0.56, min(h * 0.44, 34), 0.23),
-            (CGPoint(x: w - 112, y: 0), .pi * 0.52, min(h * 0.30, 24), 0.16),
-            (CGPoint(x: w, y: 14), .pi * 0.86, min(w * 0.16, 68), 0.38),
-            (CGPoint(x: w, y: min(h * 0.45, 38)), .pi * 0.96, min(w * 0.13, 54), 0.28),
+        // A lighter breath of frost under the fir that peeks over the top right.
+        let breathCenter = CGPoint(x: w - 58, y: 0)
+        let breathRadius = min(w * 0.17, 96)
+        context.fill(
+            Path(ellipseIn: CGRect(x: breathCenter.x - breathRadius, y: breathCenter.y - breathRadius,
+                                   width: breathRadius * 2, height: breathRadius * 2)),
+            with: .radialGradient(
+                Gradient(colors: [frostTint.opacity(isDark ? 0.10 : 0.15), frostTint.opacity(0)]),
+                center: breathCenter, startRadius: 0, endRadius: breathRadius
+            )
+        )
+
+        // 2. Curling feather fronds growing up off the sill and in from the
+        // sides: each spine bends as it grows, needles longer on the outside
+        // of the curve.
+        var rng = ChatSeasonalRNG(seed: 0xC0_11ED_F205_7EA7)
+        let fronds: [(origin: CGPoint, angle: CGFloat, length: CGFloat, curl: CGFloat, alpha: Double)] = [
+            // Bottom-left corner: the fullest cluster.
+            (CGPoint(x: 4, y: h), -.pi * 0.36, min(h * 0.78, 58), 0.95, 0.38),
+            (CGPoint(x: 26, y: h), -.pi * 0.47, min(h * 0.54, 40), -0.70, 0.28),
+            (CGPoint(x: 0, y: max(h - 22, 16)), -.pi * 0.10, min(w * 0.09, 44), 0.80, 0.26),
+            // A few small sprigs strung along the sill.
+            (CGPoint(x: w * 0.27, y: h), -.pi * 0.55, min(h * 0.34, 24), -0.85, 0.17),
+            (CGPoint(x: w * 0.30, y: h), -.pi * 0.42, min(h * 0.24, 17), 0.70, 0.13),
+            (CGPoint(x: w * 0.71, y: h), -.pi * 0.50, min(h * 0.30, 21), 0.90, 0.15),
             // Bottom-right corner.
-            (CGPoint(x: w - 12, y: h), -.pi * 0.72, min(h * 0.68, 50), 0.32),
-            (CGPoint(x: w - 46, y: h), -.pi * 0.64, min(h * 0.45, 34), 0.21),
-            (CGPoint(x: w, y: max(h - 16, 20)), -.pi * 0.86, min(w * 0.12, 48), 0.27),
-            // Bottom-left corner (delicate frost accent matching the reference).
-            (CGPoint(x: 10, y: h), -.pi * 0.28, min(h * 0.64, 46), 0.31),
-            (CGPoint(x: 34, y: h), -.pi * 0.36, min(h * 0.42, 30), 0.21),
-            (CGPoint(x: 0, y: max(h - 14, 18)), -.pi * 0.14, min(w * 0.10, 40), 0.27),
+            (CGPoint(x: w - 6, y: h), -.pi * 0.66, min(h * 0.68, 50), -0.90, 0.34),
+            (CGPoint(x: w - 32, y: h), -.pi * 0.54, min(h * 0.42, 30), 0.75, 0.22),
+            (CGPoint(x: w, y: max(h - 20, 16)), -.pi * 0.90, min(w * 0.08, 38), -0.70, 0.24),
+            // Top-right: one shy frond reaching down beneath the tree.
+            (CGPoint(x: w - 30, y: 0), .pi * 0.62, min(h * 0.48, 34), 0.80, 0.22),
         ]
-        for stem in stems {
-            drawDendrite(in: &context, origin: stem.origin, angle: stem.angle, length: stem.length,
-                         baseAlpha: stem.alpha * (isDark ? 1.0 : 0.92), color: crystalTint, rng: &rng)
+        for frond in fronds {
+            drawFrond(in: &context, origin: frond.origin, angle: frond.angle, length: frond.length,
+                      curl: frond.curl, baseAlpha: frond.alpha * (isDark ? 1.0 : 0.92), color: crystalTint, rng: &rng)
         }
 
-        // 3. Crystalline rime speckles concentrated in the frosted corners.
-        var rimeRNG = ChatSeasonalRNG(seed: 0x5249_4D45_4652_4F53)
+        // 3. A handful of tiny six-armed crystals etched into the glass, the
+        // way single flakes stick to a cold window.
+        let crystals: [(x: CGFloat, y: CGFloat, r: CGFloat, turn: CGFloat, alpha: Double)] = [
+            (w * 0.115, h * 0.70, 3.4, 0.20, 0.30),
+            (w * 0.41, h * 0.86, 2.4, 0.55, 0.20),
+            (w * 0.58, h * 0.80, 2.9, 0.05, 0.22),
+            (w * 0.83, h * 0.66, 3.2, 0.40, 0.26),
+            (w - 70, h * 0.22, 2.6, 0.30, 0.20),
+        ]
+        for c in crystals {
+            drawCrystal(in: &context, center: CGPoint(x: c.x, y: c.y), radius: c.r, turn: c.turn,
+                        alpha: c.alpha * (isDark ? 1.0 : 0.9), color: crystalTint)
+        }
+
+        // 4. Rime dust: sparse, scattered along the sill rather than packed
+        // into corners.
+        var rimeRNG = ChatSeasonalRNG(seed: 0x5249_4D45_5349_4C4C)
         let sparkleColor = isDark ? Color(red: 0.94, green: 0.98, blue: 1.0) : Color(red: 0.42, green: 0.66, blue: 0.90)
-        let clusters: [(anchor: CGPoint, spreadX: CGFloat, spreadY: CGFloat, count: Int, signX: CGFloat, signY: CGFloat)] = [
-            (CGPoint(x: w - 2, y: 2), min(w * 0.24, 158), min(h * 0.92, 86), 88, -1, 1),
-            (CGPoint(x: w - 2, y: h - 2), min(w * 0.20, 128), min(h * 0.72, 64), 50, -1, -1),
-            (CGPoint(x: 2, y: h - 2), min(w * 0.13, 84), min(h * 0.68, 56), 38, 1, -1),
-        ]
-        for cluster in clusters {
-            for _ in 0..<cluster.count {
-                // Square-biased distribution concentrates rime right along the glass edge.
-                let ux = CGFloat(pow(rimeRNG.unit(), 1.85))
-                let uy = CGFloat(pow(rimeRNG.unit(), 1.65))
-                let px = cluster.anchor.x + cluster.signX * ux * cluster.spreadX
-                let py = cluster.anchor.y + cluster.signY * uy * cluster.spreadY
-                let falloff = max(0, 1.0 - Double(hypot(ux, uy) * 0.78))
-                let radius = rimeRNG.cgRange(0.45, 1.25)
-                let dotAlpha = rimeRNG.range(0.14, 0.56) * falloff
-                guard dotAlpha > 0.03 else { continue }
-                let rect = CGRect(x: px - radius, y: py - radius, width: radius * 2, height: radius * 2)
-                context.fill(Path(ellipseIn: rect), with: .color(sparkleColor.opacity(dotAlpha)))
-            }
+        for _ in 0..<Int(min(140, w / 6)) {
+            let u = CGFloat(rimeRNG.unit())
+            let lift = CGFloat(pow(rimeRNG.unit(), 2.2))
+            let corners = pow(1 - u, 6) * 0.48 + pow(u, 5) * 0.40
+            let reach = h * (0.18 + corners)
+            let px = u * w
+            let py = h - 1 - lift * reach
+            let radius = rimeRNG.cgRange(0.4, 1.1)
+            let dotAlpha = rimeRNG.range(0.12, 0.48) * Double(1 - lift * 0.8)
+            guard dotAlpha > 0.03 else { continue }
+            let rect = CGRect(x: px - radius, y: py - radius, width: radius * 2, height: radius * 2)
+            context.fill(Path(ellipseIn: rect), with: .color(sparkleColor.opacity(dotAlpha)))
         }
 
-        // 4. Crisp frosted inner rim sheen (strongest near the top & right corners).
+        // 5. Frosted inner rim, brightest along the bottom where the frost sits.
         let rimRect = CGRect(origin: .zero, size: size).insetBy(dx: 0.75, dy: 0.75)
         let rimPath = Path(roundedRect: rimRect, cornerRadius: max(HubTheme.Radius.composer - 0.75, 4), style: .continuous)
         context.stroke(
             rimPath,
             with: .linearGradient(
                 Gradient(stops: [
-                    .init(color: frostTint.opacity(isDark ? 0.14 : 0.20), location: 0.0),
-                    .init(color: frostTint.opacity(isDark ? 0.04 : 0.06), location: 0.42),
-                    .init(color: frostTint.opacity(isDark ? 0.28 : 0.34), location: 1.0),
+                    .init(color: frostTint.opacity(isDark ? 0.10 : 0.14), location: 0.0),
+                    .init(color: frostTint.opacity(isDark ? 0.04 : 0.06), location: 0.5),
+                    .init(color: frostTint.opacity(isDark ? 0.26 : 0.32), location: 1.0),
                 ]),
-                startPoint: CGPoint(x: 0, y: h * 0.35),
-                endPoint: CGPoint(x: w, y: 0)
+                startPoint: CGPoint(x: w * 0.4, y: 0),
+                endPoint: CGPoint(x: w * 0.6, y: h)
             ),
             lineWidth: 1.0
         )
     }
 
-    /// Draw one feathery dendritic ice crystal stem with ~60° side needles.
-    private func drawDendrite(in context: inout GraphicsContext, origin: CGPoint, angle: CGFloat, length: CGFloat,
-                              baseAlpha: Double, color: Color, rng: inout ChatSeasonalRNG) {
-        let end = CGPoint(x: origin.x + cos(angle) * length, y: origin.y + sin(angle) * length)
-        var mainPath = Path()
-        mainPath.move(to: origin)
-        mainPath.addLine(to: end)
-        context.stroke(mainPath, with: .color(color.opacity(baseAlpha)),
-                       style: StrokeStyle(lineWidth: 0.75, lineCap: .round))
+    /// One curling frost frond: a spine that bends by `curl` radians over its
+    /// length, with softly bowed needles, longer on the outside of the curve.
+    private func drawFrond(in context: inout GraphicsContext, origin: CGPoint, angle: CGFloat, length: CGFloat,
+                           curl: CGFloat, baseAlpha: Double, color: Color, rng: inout ChatSeasonalRNG) {
+        let segments = 12
+        let step = length / CGFloat(segments)
+        var points = [origin]
+        var headings = [angle]
+        var heading = angle
+        var point = origin
+        for i in 1...segments {
+            // The curl tightens toward the tip, like a fern unrolling.
+            let f = CGFloat(i) / CGFloat(segments)
+            heading += curl / CGFloat(segments) * (0.4 + 1.2 * f)
+            point = CGPoint(x: point.x + cos(heading) * step, y: point.y + sin(heading) * step)
+            points.append(point)
+            headings.append(heading)
+        }
+        var spine = Path()
+        spine.addLines(points)
+        context.stroke(spine, with: .color(color.opacity(baseAlpha)),
+                       style: StrokeStyle(lineWidth: 0.8, lineCap: .round, lineJoin: .round))
 
-        let fractions: [CGFloat] = [0.22, 0.38, 0.54, 0.70, 0.85]
-        for f in fractions {
-            let branchStart = CGPoint(x: origin.x + cos(angle) * length * f,
-                                      y: origin.y + sin(angle) * length * f)
-            let taper = 1.0 - f * 0.62
-            let branchLen = length * 0.34 * taper * rng.cgRange(0.78, 1.16)
-            let spread: CGFloat = .pi / 3.15
+        let curlSign: CGFloat = curl >= 0 ? 1 : -1
+        for i in stride(from: 2, to: segments, by: 1) {
+            let f = CGFloat(i) / CGFloat(segments)
+            let taper = 1.0 - f * 0.72
+            let base = points[i]
             for side in [-1.0 as CGFloat, 1.0 as CGFloat] {
-                let bAngle = angle + side * (spread + rng.cgRange(-0.10, 0.10))
-                let bEnd = CGPoint(x: branchStart.x + cos(bAngle) * branchLen,
-                                   y: branchStart.y + sin(bAngle) * branchLen)
-                var bPath = Path()
-                bPath.move(to: branchStart)
-                bPath.addLine(to: bEnd)
-                context.stroke(bPath, with: .color(color.opacity(baseAlpha * Double(0.72 * taper))),
-                               style: StrokeStyle(lineWidth: 0.52, lineCap: .round))
-
-                if branchLen > 8.5 {
-                    for tf in [0.42 as CGFloat, 0.72 as CGFloat] {
-                        let tStart = CGPoint(x: branchStart.x + cos(bAngle) * branchLen * tf,
-                                             y: branchStart.y + sin(bAngle) * branchLen * tf)
-                        let tLen = branchLen * 0.42 * (1.0 - tf * 0.4)
-                        for tSide in [-1.0 as CGFloat, 1.0 as CGFloat] {
-                            let tAngle = bAngle + tSide * 0.92
-                            var tPath = Path()
-                            tPath.move(to: tStart)
-                            tPath.addLine(to: CGPoint(x: tStart.x + cos(tAngle) * tLen, y: tStart.y + sin(tAngle) * tLen))
-                            context.stroke(tPath, with: .color(color.opacity(baseAlpha * 0.42)),
-                                           style: StrokeStyle(lineWidth: 0.36, lineCap: .round))
-                        }
-                    }
-                }
+                let outside = side != curlSign
+                let needle = length * (outside ? 0.27 : 0.15) * taper * rng.cgRange(0.80, 1.18)
+                guard needle > 1.2 else { continue }
+                let needleAngle = headings[i] + side * (.pi / 3.3 + rng.cgRange(-0.12, 0.12))
+                let end = CGPoint(x: base.x + cos(needleAngle) * needle, y: base.y + sin(needleAngle) * needle)
+                // Bow each needle slightly toward the tip.
+                let mid = CGPoint(x: (base.x + end.x) / 2 + cos(headings[i]) * needle * 0.22,
+                                  y: (base.y + end.y) / 2 + sin(headings[i]) * needle * 0.22)
+                var path = Path()
+                path.move(to: base)
+                path.addQuadCurve(to: end, control: mid)
+                context.stroke(path, with: .color(color.opacity(baseAlpha * Double(0.70 * taper))),
+                               style: StrokeStyle(lineWidth: 0.5, lineCap: .round))
             }
         }
+    }
+
+    /// A tiny six-armed ice crystal with a pair of barbs on each arm.
+    private func drawCrystal(in context: inout GraphicsContext, center: CGPoint, radius: CGFloat, turn: CGFloat,
+                             alpha: Double, color: Color) {
+        var path = Path()
+        for arm in 0..<6 {
+            let a = turn + CGFloat(arm) * .pi / 3
+            let tip = CGPoint(x: center.x + cos(a) * radius, y: center.y + sin(a) * radius)
+            path.move(to: center)
+            path.addLine(to: tip)
+            let barbBase = CGPoint(x: center.x + cos(a) * radius * 0.58, y: center.y + sin(a) * radius * 0.58)
+            for side in [-1.0 as CGFloat, 1.0 as CGFloat] {
+                let b = a + side * .pi / 4
+                path.move(to: barbBase)
+                path.addLine(to: CGPoint(x: barbBase.x + cos(b) * radius * 0.34, y: barbBase.y + sin(b) * radius * 0.34))
+            }
+        }
+        context.stroke(path, with: .color(color.opacity(alpha)), style: StrokeStyle(lineWidth: 0.55, lineCap: .round))
+        let dot = CGRect(x: center.x - 0.6, y: center.y - 0.6, width: 1.2, height: 1.2)
+        context.fill(Path(ellipseIn: dot), with: .color(color.opacity(alpha)))
     }
 
     private func drawSpringCorners(in context: inout GraphicsContext, size: CGSize, isDark: Bool) {
@@ -831,7 +887,7 @@ struct ChatSeasonalComposerCap: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appActive = NSApp?.isActive ?? true
 
-    private static let canvasHeight: CGFloat = 20
+    private static let canvasHeight: CGFloat = 25
     private static let rimY: CGFloat = 11
 
     var body: some View {
@@ -987,8 +1043,40 @@ struct ChatSeasonalComposerCap: View {
         context.stroke(crestPath, with: .color(Color.white.opacity(isDark ? 0.88 : 0.95)),
                        style: StrokeStyle(lineWidth: 0.8, lineCap: .round, lineJoin: .round))
 
-        // 4. Subtle ice-crystal glints twinkling gently along the settled snow ridge.
-        let glintPositions: [CGFloat] = [0.11, 0.27, 0.44, 0.63, 0.79, 0.90]
+        // 4. A few icicles hanging off the lip, clustered rather than evenly spaced.
+        let icicles: [(u: CGFloat, length: CGFloat, width: CGFloat, lean: CGFloat)] = [
+            (0.305, 10.0, 4.2, 0.5), (0.319, 5.4, 3.0, -0.2), (0.333, 7.6, 3.5, 0.3),
+            (0.555, 6.2, 3.2, -0.4),
+            (0.742, 11.0, 4.4, 0.4), (0.758, 6.6, 3.1, 0.6), (0.771, 4.0, 2.4, 0.1),
+        ]
+        let iceFill = isDark
+            ? [Color.white.opacity(0.92), Color(red: 0.74, green: 0.86, blue: 1.0).opacity(0.55)]
+            : [Color.white, Color(red: 0.66, green: 0.82, blue: 0.97).opacity(0.85)]
+        for (idx, icicle) in icicles.enumerated() {
+            let x = inset + icicle.u * span
+            let top = rimY + drop(x) + ChatSeasonalSnowGeometry.rimOverlap(u: icicle.u) - 0.6
+            let tipY = min(size.height - 0.5, top + icicle.length)
+            let tip = CGPoint(x: x + icicle.lean, y: tipY)
+            var spike = Path()
+            spike.move(to: CGPoint(x: x - icicle.width / 2, y: top))
+            spike.addQuadCurve(to: tip, control: CGPoint(x: x - icicle.width * 0.28, y: top + icicle.length * 0.55))
+            spike.addQuadCurve(to: CGPoint(x: x + icicle.width / 2, y: top),
+                               control: CGPoint(x: x + icicle.width * 0.30, y: top + icicle.length * 0.5))
+            spike.closeSubpath()
+            context.fill(spike, with: .linearGradient(Gradient(colors: iceFill),
+                                                      startPoint: CGPoint(x: x, y: top), endPoint: tip))
+            if !isDark {
+                context.stroke(spike, with: .color(Color(red: 0.54, green: 0.70, blue: 0.88).opacity(0.45)), lineWidth: 0.5)
+            }
+            // A slow drip of light at the tip.
+            let drip = pow(0.5 + 0.5 * sin(t * (0.7 + Double(idx) * 0.19) + Double(idx) * 2.3), 6)
+            let dr: CGFloat = 0.8
+            context.fill(Path(ellipseIn: CGRect(x: tip.x - dr, y: tip.y - dr - 0.4, width: dr * 2, height: dr * 2)),
+                         with: .color(Color.white.opacity(0.15 + 0.6 * drip)))
+        }
+
+        // 5. Subtle ice-crystal glints twinkling gently along the settled snow ridge.
+        let glintPositions: [CGFloat] = [0.09, 0.18, 0.40, 0.61, 0.70, 0.86]
         for (idx, u) in glintPositions.enumerated() {
             let pulse = 0.25 + 0.75 * pow(0.5 + 0.5 * sin(t * (1.1 + Double(idx) * 0.27) + Double(idx) * 1.9), 2.4)
             let gx = inset + u * span
@@ -1077,6 +1165,143 @@ struct ChatSeasonalComposerCap: View {
             layer.scaleBy(x: 1.25, y: 0.56)
             layer.fill(leaf, with: .color(palette[spot.tone].opacity(0.92)))
         }
+    }
+}
+
+// MARK: - Snowy Fir Peeking Over the Composer (Winter)
+
+/// A little cartoon fir standing in the deep end of the snow bed at the
+/// composer's top right. It sits beneath the snow cap in z-order so the drift
+/// buries its trunk. Static: it has no clock of its own.
+struct ChatSeasonalComposerTree: View {
+    @Environment(\.chatSeasonal) private var seasonal
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// Drawn on a 44 x 48 grid and scaled up to `size`.
+    private static let grid = CGSize(width: 44, height: 48)
+    static let size = CGSize(width: 50, height: 55)
+    /// How far the canvas bottom sits below the composer's top edge; the
+    /// drift covers the trunk and the bottom scallops.
+    static let sink: CGFloat = 2
+    static let trailingInset: CGFloat = 24
+
+    var body: some View {
+        if seasonal.activeSeason == .winter {
+            Canvas { context, size in
+                drawFir(in: &context, size: size, isDark: colorScheme == .dark)
+            }
+            .frame(width: Self.size.width, height: Self.size.height)
+            .padding(.trailing, Self.trailingInset)
+            .offset(y: -(Self.size.height - Self.sink))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .transition(.opacity)
+        }
+    }
+
+    private func drawFir(in context: inout GraphicsContext, size: CGSize, isDark: Bool) {
+        context.scaleBy(x: size.width / Self.grid.width, y: size.height / Self.grid.height)
+        let cx = Self.grid.width / 2
+        let base = Self.grid.height
+        // A slight lean for a hand-drawn feel.
+        context.translateBy(x: cx, y: base)
+        context.rotate(by: .radians(-0.05))
+        context.translateBy(x: -cx, y: -base)
+
+        let outline = isDark ? Color(red: 0.05, green: 0.17, blue: 0.12) : Color(red: 0.09, green: 0.27, blue: 0.18)
+        let needlesLight = isDark ? Color(red: 0.30, green: 0.66, blue: 0.45) : Color(red: 0.28, green: 0.62, blue: 0.40)
+        let needlesMid = isDark ? Color(red: 0.18, green: 0.50, blue: 0.34) : Color(red: 0.17, green: 0.48, blue: 0.31)
+        let needlesDeep = isDark ? Color(red: 0.11, green: 0.36, blue: 0.25) : Color(red: 0.11, green: 0.36, blue: 0.23)
+        let snowEdge = isDark ? Color(red: 0.70, green: 0.80, blue: 0.94) : Color(red: 0.58, green: 0.72, blue: 0.88)
+
+        // Trunk, mostly buried in the drift.
+        let trunk = Path(roundedRect: CGRect(x: cx - 2.4, y: base - 8, width: 4.8, height: 8), cornerRadius: 1.2)
+        context.fill(trunk, with: .color(isDark ? Color(red: 0.44, green: 0.29, blue: 0.19) : Color(red: 0.48, green: 0.31, blue: 0.19)))
+        context.stroke(trunk, with: .color(outline), lineWidth: 0.9)
+
+        func tier(top: CGFloat, bottom: CGFloat, halfWidth: CGFloat, scallops: Int) -> Path {
+            var p = Path()
+            let shelf = bottom - 1.5
+            p.move(to: CGPoint(x: cx, y: top))
+            p.addQuadCurve(to: CGPoint(x: cx + halfWidth, y: shelf),
+                           control: CGPoint(x: cx + halfWidth * 0.36, y: top + (bottom - top) * 0.64))
+            let step = 2 * halfWidth / CGFloat(scallops)
+            for i in 0..<scallops {
+                let x0 = cx + halfWidth - CGFloat(i) * step
+                let x1 = x0 - step
+                p.addQuadCurve(to: CGPoint(x: x1, y: shelf), control: CGPoint(x: (x0 + x1) / 2, y: bottom + 2.2))
+            }
+            p.addQuadCurve(to: CGPoint(x: cx, y: top),
+                           control: CGPoint(x: cx - halfWidth * 0.36, y: top + (bottom - top) * 0.64))
+            p.closeSubpath()
+            return p
+        }
+
+        func drape(top: CGFloat, drapeY: CGFloat, halfWidth: CGFloat) -> Path {
+            var p = Path()
+            let left = cx - halfWidth - 2, right = cx + halfWidth + 2
+            p.move(to: CGPoint(x: left, y: top - 3))
+            p.addLine(to: CGPoint(x: right, y: top - 3))
+            p.addLine(to: CGPoint(x: right, y: drapeY - 0.8))
+            // Lumpy drips along the bottom edge, alternating long and short.
+            let drips = 5
+            let step = (right - left) / CGFloat(drips)
+            for i in 0..<drips {
+                let x0 = right - CGFloat(i) * step
+                let x1 = x0 - step
+                let depth: CGFloat = i % 2 == 0 ? 2.6 : 1.4
+                p.addQuadCurve(to: CGPoint(x: x1, y: drapeY - 0.8), control: CGPoint(x: (x0 + x1) / 2, y: drapeY + depth))
+            }
+            p.closeSubpath()
+            return p
+        }
+
+        // Bottom tier up, so each tier's scallops rest on the snow of the one below.
+        let tiers: [(top: CGFloat, bottom: CGFloat, halfWidth: CGFloat, scallops: Int, drapeY: CGFloat)] = [
+            (21, base - 6, 15.5, 4, 37.2),
+            (12, 34, 12.0, 3, 27.2),
+            (4, 24, 8.5, 3, 13.0),
+        ]
+        for t in tiers {
+            let body = tier(top: t.top, bottom: t.bottom, halfWidth: t.halfWidth, scallops: t.scallops)
+            context.fill(body, with: .linearGradient(
+                Gradient(colors: [needlesLight, needlesMid, needlesDeep]),
+                startPoint: CGPoint(x: cx - t.halfWidth, y: t.top),
+                endPoint: CGPoint(x: cx + t.halfWidth, y: t.bottom)
+            ))
+            context.drawLayer { layer in
+                layer.clip(to: body)
+                let snow = drape(top: t.top, drapeY: t.drapeY, halfWidth: t.halfWidth)
+                layer.fill(snow, with: .linearGradient(
+                    Gradient(colors: [Color.white, isDark ? Color(red: 0.86, green: 0.92, blue: 1.0) : Color(red: 0.90, green: 0.95, blue: 1.0)]),
+                    startPoint: CGPoint(x: cx, y: t.top), endPoint: CGPoint(x: cx, y: t.drapeY + 2)
+                ))
+                layer.stroke(snow, with: .color(snowEdge.opacity(0.9)), lineWidth: 0.7)
+            }
+            context.stroke(body, with: .color(outline), style: StrokeStyle(lineWidth: 1.0, lineJoin: .round))
+        }
+
+        // A mound of snow the tree stands in; the snow cap's drift runs into it.
+        var mound = Path()
+        mound.move(to: CGPoint(x: cx - 21, y: base + 1))
+        mound.addCurve(to: CGPoint(x: cx + 2, y: base - 10),
+                       control1: CGPoint(x: cx - 14, y: base - 4), control2: CGPoint(x: cx - 9, y: base - 10))
+        mound.addCurve(to: CGPoint(x: cx + 21, y: base + 1),
+                       control1: CGPoint(x: cx + 10, y: base - 10), control2: CGPoint(x: cx + 15, y: base - 4))
+        mound.closeSubpath()
+        context.fill(mound, with: .linearGradient(
+            Gradient(colors: [Color.white, isDark ? Color(red: 0.82, green: 0.89, blue: 0.98) : Color(red: 0.86, green: 0.92, blue: 0.99)]),
+            startPoint: CGPoint(x: cx, y: base - 10), endPoint: CGPoint(x: cx, y: base)
+        ))
+        if !isDark {
+            context.stroke(mound, with: .color(Color(red: 0.54, green: 0.70, blue: 0.88).opacity(0.48)), lineWidth: 0.65)
+        }
+
+        // A puff of snow on the very top, and one glint.
+        let puff = Path(ellipseIn: CGRect(x: cx - 2.6, y: 2.4, width: 5.2, height: 4.2))
+        context.fill(puff, with: .color(.white))
+        context.stroke(puff, with: .color(outline.opacity(0.85)), lineWidth: 0.8)
+        context.fill(Path(ellipseIn: CGRect(x: cx - 5.2, y: 16.2, width: 1.6, height: 1.6)), with: .color(.white.opacity(0.95)))
     }
 }
 
