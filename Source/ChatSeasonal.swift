@@ -130,10 +130,10 @@ struct ChatSeasonal: Equatable, Sendable {
     /// Concise caption for the Appearance settings toggle row.
     static func settingsSubtitle(enabled: Bool, choice: ChatSeasonChoice, date: Date = Date(),
                                  calendar: Calendar = .autoupdatingCurrent) -> String {
-        let resolved = choice.pinnedSeason ?? season(for: date, calendar: calendar)
         guard enabled else {
-            return "Subtle seasonal touches, falling snow and composer frost."
+            return "Subtle seasonal touches across the chat window are off."
         }
+        let resolved = choice.pinnedSeason ?? season(for: date, calendar: calendar)
         let detail = resolved.summary.prefix(1).lowercased() + resolved.summary.dropFirst()
         if choice == .auto {
             return "\(resolved.title) active (Auto) — \(detail)."
@@ -320,10 +320,12 @@ enum ChatSeasonalParticles {
         if x < -14.0 { x += w + 28.0 }
         if x > w + 14.0 { x -= w + 28.0 }
 
-        // Smooth entry/exit fade so particles never pop at pane borders.
+        // Smooth entry/exit fade so particles never pop at any pane border:
+        // vertical fades mask the top/bottom wrap, a side fade the left/right one.
         let topFade = min(1.0, max(0.0, (y + 10.0) / 38.0))
         let bottomFade = min(1.0, max(0.0, (h - y + 6.0) / 48.0))
-        let edgeFade = topFade * bottomFade
+        let sideFade = min(1.0, max(0.0, (x + 14.0) / 30.0)) * min(1.0, max(0.0, (w + 14.0 - x) / 30.0))
+        let edgeFade = topFade * bottomFade * sideFade
         let envelope: Double
         if season == .summer {
             let pulse = 0.28 + 0.72 * pow(0.5 + 0.5 * sin(t * particle.spinSpeed + particle.phase), 1.8)
@@ -620,6 +622,7 @@ struct ChatSeasonalComposerFrost: View {
                     drawAutumnCorners(in: &context, size: size, isDark: isDark)
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: HubTheme.Radius.composer, style: .continuous))
             .opacity(focused ? 0.78 : 1.0)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: focused)
             .allowsHitTesting(false)

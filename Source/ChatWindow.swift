@@ -914,7 +914,7 @@ private struct ChatComposer: View {
         let shape = RoundedRectangle(cornerRadius: HubTheme.Radius.composer, style: .continuous)
         return shape.fill(hues.composerFill ?? Semantic.composerFill)
             .chatElevation()
-            .overlay { ChatSeasonalComposerFrost(focused: focused).clipShape(shape) }
+            .overlay { ChatSeasonalComposerFrost(focused: focused) }
             .overlay {
                 ChatComposerOutline(surface: shape, width: targeted ? 2 : 0.5)
                     .fill(targeted ? model.activeAccent : rim, style: FillStyle(eoFill: true))

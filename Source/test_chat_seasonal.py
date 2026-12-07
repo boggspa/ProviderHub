@@ -71,6 +71,11 @@ import SwiftUI
         let pinSub = ChatSeasonal.settingsSubtitle(enabled: true, choice: .winter, date: jul15, calendar: cal)
         check(!offSub.isEmpty && !autoSub.isEmpty && !pinSub.isEmpty, "Settings subtitles must be non-empty")
         check(autoSub.contains("Winter") && autoSub.contains("Auto"), "Auto winter subtitle missing context: \(autoSub)")
+        check(!offSub.localizedCaseInsensitiveContains("snow") && !offSub.localizedCaseInsensitiveContains("frost"),
+              "Off subtitle should be season-neutral: \(offSub)")
+        for choice in ChatSeasonChoice.allCases {
+            check((choice == .auto) == (choice.pinnedSeason == nil), "pinnedSeason mismatch for \(choice)")
+        }
 
         // Snowdrift contour math tapers cleanly at edges and stays bounded across the span.
         check(abs(ChatSeasonalSnowGeometry.frontCrestHeight(u: 0)) < 0.001, "Left front crest did not taper to 0")
@@ -96,6 +101,10 @@ import SwiftUI
         let rightDrop = ChatSeasonalSnowGeometry.cornerDrop(x: width - 8, width: width, radius: radius)
         check(leftDrop > 1.5 && leftDrop < 3.0, "Shoulder corner drop unexpected: \(leftDrop)")
         check(abs(leftDrop - rightDrop) < 0.0001, "Corner drop is not symmetric")
+        check(ChatSeasonalSnowGeometry.cornerDrop(x: 0, width: width, radius: radius) == radius,
+              "Leftmost point should drop the full radius")
+        check(ChatSeasonalSnowGeometry.cornerDrop(x: width, width: width, radius: radius) == radius,
+              "Rightmost point should drop the full radius")
 
         // Deterministic particle kinematics stay finite and bounded for every season.
         let pane = CGSize(width: 780, height: 600)
@@ -122,6 +131,25 @@ import SwiftUI
         let s0 = ChatSeasonalParticles.position(of: flake, at: 0, in: pane, season: .summer)
         let s1 = ChatSeasonalParticles.position(of: flake, at: 1, in: pane, season: .summer)
         check(s1.y < s0.y, "Summer firefly should drift upward")
+        // Position is a pure function of time: identical inputs give identical output.
+        let d0 = ChatSeasonalParticles.position(of: flake, at: 7.25, in: pane, season: .winter)
+        let d1 = ChatSeasonalParticles.position(of: flake, at: 7.25, in: pane, season: .winter)
+        check(d0.x == d1.x && d0.y == d1.y && d0.alphaEnvelope == d1.alphaEnvelope,
+              "Particle position is not deterministic")
+        // Side fade: a flake carried to the left/right wrap edge fades out, never pops.
+        var sawLeft = false, sawRight = false
+        for t in stride(from: 0.0, through: 120.0, by: 0.01) {
+            let p = ChatSeasonalParticles.position(of: flake, at: t, in: pane, season: .spring)
+            if p.x <= -13.5 {
+                sawLeft = true
+                check(p.alphaEnvelope < 0.05, "Left-edge flake not faded: \(p.alphaEnvelope) at x=\(p.x)")
+            }
+            if p.x >= pane.width + 13.5 {
+                sawRight = true
+                check(p.alphaEnvelope < 0.05, "Right-edge flake not faded: \(p.alphaEnvelope) at x=\(p.x)")
+            }
+        }
+        check(sawLeft && sawRight, "The spring breeze never carried the flake to a side edge")
 
         print("Seasonal logic and geometry checks passed")
     }
@@ -167,7 +195,7 @@ class ChatSeasonalWiringTests(unittest.TestCase):
 
         composer = window.split("private struct ChatComposer: View", 1)[1].split("private var editable: Bool", 1)[0]
         self.assertIn("ChatSeasonalComposerCap()", composer)
-        self.assertIn("ChatSeasonalComposerFrost(focused: focused).clipShape(shape)", composer)
+        self.assertIn("ChatSeasonalComposerFrost(focused: focused)", composer)
         # Snow cap sits beneath the @ mention menu so the popup always floats on top.
         self.assertLess(composer.index("ChatSeasonalComposerCap()"), composer.index("ChatMentionList("))
 
@@ -187,6 +215,22 @@ class ChatSeasonalWiringTests(unittest.TestCase):
         self.assertIn("NSApplication.didBecomeActiveNotification", seasonal)
         self.assertIn("NSApplication.didResignActiveNotification", seasonal)
         self.assertIn(".allowsHitTesting(false)", seasonal)
+
+    def test_reduce_motion_freezes_the_backdrop_clock(self):
+        seasonal = (SOURCE / "ChatSeasonal.swift").read_text()
+        self.assertIn("paused: paused", seasonal)
+        self.assertIn("reduceMotion ? 12.0 :", seasonal)
+
+    def test_frost_clips_itself_to_the_composer_shape(self):
+        seasonal = (SOURCE / "ChatSeasonal.swift").read_text()
+        frost = seasonal.split("struct ChatSeasonalComposerFrost: View", 1)[1].split("// MARK: - Settled Bed", 1)[0]
+        self.assertIn(".clipShape(", frost)
+
+    def test_hide_pill_persists_the_disable(self):
+        seasonal = (SOURCE / "ChatSeasonal.swift").read_text()
+        pill = seasonal.split("struct ChatSeasonalHidePill: View", 1)[1]
+        self.assertIn("@AppStorage(ChatSeasonal.enabledKey)", pill)
+        self.assertIn("enabled = false", pill)
 
     def test_build_script_compiles_chat_seasonal(self):
         build = (SOURCE / "build.sh").read_text()
