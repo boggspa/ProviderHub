@@ -699,6 +699,8 @@ public struct ChatToolDisplay: Equatable {
             return ChatToolDisplay(verb: verb("Delegated", "Delegating"), subject: after("Delegate:") ?? summary)
         case "team_status":
             return ChatToolDisplay(verb: "Team outcome", subject: after("Team:") ?? summary)
+        case "team_call":
+            return ChatToolDisplay(verb: verb("Called", "Calling"), subject: after("Team call:") ?? summary)
         default:
             return fallback(name, name, summary)
         }
@@ -723,6 +725,7 @@ public struct ChatToolDisplay: Equatable {
         case "todo_write", "todo_read": return "todo"
         case "delegate": return "delegate"
         case "team_status": return "team_status"
+        case "team_call": return "handoff"
         default: return "read_file"
         }
     }
@@ -734,7 +737,7 @@ public struct ChatToolDisplay: Equatable {
             "run_shell": ("command", "commands"), "apply_patch": ("edit", "edits"), "read_file": ("read", "reads"),
             "search_files": ("search", "searches"), "web_search": ("web search", "web searches"),
             "search_history": ("recall", "recalls"), "read_history": ("recall", "recalls"),
-            "record_decision": ("note", "notes"), "forget_decision": ("note", "notes"), "team_status": ("outcome", "outcomes"),
+            "record_decision": ("note", "notes"), "forget_decision": ("note", "notes"), "team_status": ("outcome", "outcomes"), "team_call": ("call", "calls"),
             "blackboard_post": ("pin", "pins"), "blackboard_remove": ("pin", "pins"), "blackboard_read": ("board read", "board reads"),
             "blackboard_attach": ("board file", "board files"),
             "todo_write": ("to-do update", "to-do updates"), "todo_read": ("to-do read", "to-do reads")]

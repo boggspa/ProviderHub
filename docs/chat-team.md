@@ -93,9 +93,48 @@ keep working. One that is paused for a question, a stop or a run limit stands
 by instead of holding back the tagged members, and so does one that asks a
 question after the update; the question stays its next step until a message
 addresses it. Tagging a peer in a reply does not schedule it; members use
-`team_status(waiting, member_id=...)` for a real dependency. A member standing
-by cannot be waited on, and a wait on one that later stands by resumes with
-that result.
+`team_status(waiting, member_id=...)` for a real dependency, or `team_call` (below)
+to put a peer to work. A member standing by cannot be waited on, and a wait on
+one that later stands by resumes with that result.
+
+## Calling a member back
+
+A member can call another member back to work with `team_call`: to rework or
+finish something that member owns when it is unfinished or not good enough, to
+check in on work it depends on, to hand over a piece, or to ask for a review. A
+call names the member (its ID or its name as typed), the request and one of the
+reasons `rework`, `check_in`, `handoff` or `review`. The call is a row in the
+transcript, under the caller, with the request in full.
+
+- A member that is **done**, **standing by** or **waiting** is queued for a new
+  contribution and reads the request first; its card says who called it and
+  why. A waiting member's wait is paused while it answers, and it is told so,
+  so it can declare the wait again if it still needs it.
+- A **queued** or **continuing** member keeps its place and reads the request
+  when it starts.
+- A **working** member reads the request at its next model round. Nothing it
+  is doing is cancelled. If its contribution ends before then, it is queued
+  again for the call.
+- A member that **failed**, was **stopped**, was **interrupted**, reached the
+  run's allowance or is waiting for the **user's answer** cannot be called:
+  only the user resumes those.
+
+With `wait: true` the caller's contribution ends there, as with
+`team_status(waiting, member_id=...)`. It resumes when the called member
+finishes, with that member's reply in the result. A wait that would close a
+loop is refused. Without it, the caller carries on and the reply joins the
+shared transcript. A member's dependency result now carries the peer's latest
+reply (up to 4,000 characters) for any member wait, not only after a call.
+
+A call is a teammate's request, never user input. The called member reads it
+labelled as such and acts only within the user's latest request, its
+responsibility and its permissions, saying so when the request conflicts with
+them. Calls cost contributions, so a run allows 16 in all, 6 per caller and 3
+from one caller to the same member; a new user message starts a new allowance.
+The Team's time and token limits apply to called contributions as to any
+other. While another member waits for the user's answer, a called member stays
+queued until that answer arrives. A call still pending when a run ends, for
+example after Stop, is read when that member next runs.
 
 A tag starts the message or follows a space, an opening bracket or quote, a
 comma, semicolon or asterisk, so an email address never addresses anyone. It

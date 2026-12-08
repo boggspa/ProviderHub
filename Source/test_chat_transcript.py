@@ -717,6 +717,9 @@ struct Item: ChatTranscriptItem {
         check(ChatToolDisplay.describe(tool: "apply_patch", summary: "Apply patch:\nAdd: a\nAdd: b\nAdd: c\nAdd: d\nAdd: e").subject == "a, b, c +2 more", "Many files")
         check(ChatToolDisplay.describe(tool: "apply_patch", summary: "Apply patch:\nAdd: new.py").verb == "Created", "Created")
         check(ChatToolDisplay.describe(tool: "apply_patch", summary: "apply_patch failed") == ChatToolDisplay(verb: "Edited files"), "Failed patch")
+        check(ChatToolDisplay.describe(tool: "team_call", summary: "Team call: Sol · rework") == ChatToolDisplay(verb: "Called", subject: "Sol · rework"), "Team call row")
+        check(ChatToolDisplay.describe(tool: "team_call", summary: "Team call: Sol · check-in", live: true).verb == "Calling", "Live team call")
+        check(ChatToolDisplay.activity(["team_call", "team_call", "run_shell"]) == "2 calls, 1 command", "Team call noun")
         let read = ChatToolDisplay.describe(tool: "read_file", summary: "Read tools/k.py (line 85, limit 175)")
         check(read.subject == "tools/k.py" && read.context == "lines 85–259", "Read range")
         check(ChatToolDisplay.describe(tool: "read_file", summary: "Read k.py (line 1, limit 500)").context == "", "Whole read")
@@ -798,7 +801,7 @@ struct Item: ChatTranscriptItem {
         // Every glyph a row can ask for exists, and the path parser reads the
         // catalogue's curve syntax, including relative curves.
         for name in ["run_shell", "apply_patch", "read_file", "search_files", "web_search", "search_history", "record_decision",
-                     "delegate", "team_status", "blackboard_post", "blackboard_read", "todo_write", "todo_read", nil] {
+                     "delegate", "team_status", "team_call", "blackboard_post", "blackboard_read", "todo_write", "todo_read", nil] {
             check(ChatToolGlyph.has(ChatToolDisplay.glyph(name)), "Missing glyph for \(name ?? "nil")")
         }
         check(ChatToolGlyph.has("handoff"), "Missing handoff glyph")

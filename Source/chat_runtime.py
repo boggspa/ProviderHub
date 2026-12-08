@@ -2449,6 +2449,8 @@ class ChatService:
         elif self.role == "team" and tools:
             tools.extend([*chat_memory.TOOL_DEFINITIONS, chat_team.STATUS_TOOL, *chat_blackboard.TOOL_DEFINITIONS,
                           *chat_reactions.TOOL_DEFINITIONS, *chat_todos.TEAM_TOOLS])
+            if len((self.team_parent.chat.get("team") or {}).get("members", [])) > 1:
+                tools.append(chat_team.CALL_TOOL)
             from chat_agents import delegate_definition, delegate_status_definition
             tools.extend([delegate_definition(self.models), delegate_status_definition()])
         if choice["supportsTools"]:
@@ -2512,6 +2514,8 @@ class ChatService:
         if self.role == "team":
             payload["system"] += "\n" + chat_team.GUIDANCE + "\nYour member name: " + self.team_member["name"]
             if tools: payload["system"] += "\n" + chat_blackboard.GUIDANCE + "\n" + chat_reactions.GUIDANCE
+            if any(tool["name"] == chat_team.CALL_TOOL["name"] for tool in tools):
+                payload["system"] += "\n" + chat_team.CALL_GUIDANCE
             payload["system"] += "\nTeam directory (use these exact IDs for member dependencies): " + json.dumps(
                 [{"id": member["id"], "name": member["name"]} for member in self.team_parent.chat["team"]["members"]])
             if chat_execution.task(self): payload["system"] += "\n" + chat_team.TASK_GUIDANCE
@@ -2965,6 +2969,8 @@ class ChatService:
                                 description = {"summary": "Check background helpers", "requires_approval": False}
                             elif name == "team_status" and self.role == "team":
                                 description = {"summary": "Team contribution outcome", "requires_approval": False}
+                            elif name == "team_call" and self.role == "team":
+                                description = {"summary": chat_team.call_summary(self, arguments), "requires_approval": False}
                             elif name in chat_memory.MEMORY_TOOLS:
                                 if self.role not in {"parent", "team"}:
                                     raise ValueError("Chat memory tools are available only in the main conversation.")
@@ -3030,6 +3036,8 @@ class ChatService:
                                         result = delegate_status(self, arguments)
                                     elif name == "team_status" and self.role == "team":
                                         result = chat_team.decide(self, arguments)
+                                    elif name == "team_call" and self.role == "team":
+                                        result = chat_team.call(self, arguments)
                                     elif name in chat_memory.MEMORY_TOOLS:
                                         result = chat_team.memory_tool(self, name, arguments)
                                     elif name in chat_blackboard.TOOLS:
