@@ -1172,6 +1172,11 @@ def prepare_request(
             "first_message": anthropic_payload["messages"][0],
         }, sort_keys=True).encode()).hexdigest()
         controls["requested_service_tier"] = body["service_tier"]
+    if provider_id == "codex":
+        # OpenAI's current chat models reject max_tokens with HTTP 400
+        # ("Use 'max_completion_tokens' instead"), so the same output budget
+        # goes under the key they accept.
+        body["max_completion_tokens"] = body.pop("max_tokens")
     return {
         "url": base + "/chat/completions",
         "headers": headers,

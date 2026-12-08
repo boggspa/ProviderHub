@@ -636,8 +636,11 @@ class Runtime:
         if cerebras_repair is not None and cerebras_repair.get("repaired"):
             plan.setdefault("compatibility", {})["cerebras_history_repair"] = cerebras_repair
         if type(context) is int and provider_id != "gemini":
-            allowed_output = min(plan["body"].get("max_tokens", 4096), max(1, context - estimate))
-            plan["body"]["max_tokens"] = allowed_output
+            # OpenAI bodies carry the budget as max_completion_tokens (see
+            # provider_requests.prepare_request); clamp whichever key is set.
+            budget_key = "max_completion_tokens" if "max_completion_tokens" in plan["body"] else "max_tokens"
+            allowed_output = min(plan["body"].get(budget_key, 4096), max(1, context - estimate))
+            plan["body"][budget_key] = allowed_output
             if allowed_output < wanted_output:
                 # Compaction could not free enough room (system/tools bound):
                 # record that the response was shrunk below the request so a
