@@ -374,6 +374,7 @@ def _text(value, label, maximum, *, empty=False):
 
 
 def validate_members(parent, specifications):
+    from chat_runtime import LazyMember
     if not isinstance(specifications, list) or not 1 <= len(specifications) <= MAX_MEMBERS:
         raise ValueError(f"A Team has one to {MAX_MEMBERS} members total, including the current chat model.")
     existing = {m["id"]: m for m in (parent.chat.get("team") or {}).get("members", [])}
@@ -401,11 +402,12 @@ def validate_members(parent, specifications):
         identity = (choice_id, choice["scope"], effort, responsibility, parent.chat["workspace"])
         previous = (old.get("choice"), old.get("scope"), old.get("effort"), old.get("responsibility"), old.get("workspace")) if old else None
         if old and identity == previous:
-            member = {**old}
+            member = old.copy()
         else:
             if old: archived.append(copy.deepcopy(old))
-            member = {"id": identifier or uuid.uuid4().hex, "messages": [], "cursor": 0,
-                      "contributions": 0, "usage": None, "repeats": 0}
+            # A LazyMember, so a save can put this member's history on disk while it is idle.
+            member = LazyMember({"id": identifier or uuid.uuid4().hex, "messages": [], "cursor": 0,
+                                 "contributions": 0, "usage": None, "repeats": 0})
         member.update(choice=choice_id, name=name, label=choice["label"], route=choice["route"],
                       account=choice["account"], scope=choice["scope"], effort=effort, speed=speed,
                       responsibility=responsibility, workspace=parent.chat["workspace"],
@@ -638,7 +640,7 @@ def handle(parent, command):
         else:
             if not enabled(parent.chat): raise ValueError("Enable Team before resuming it.")
             previous_team, previous_status = parent.chat["team"], parent.chat["status"]
-            parent.chat["team"] = {**previous_team, "members": [dict(m) for m in previous_team["members"]]}
+            parent.chat["team"] = {**previous_team, "members": [m.copy() for m in previous_team["members"]]}
             try:
                 start_run(parent, member_id=command.get("member"))
                 parent.chat["status"] = "working"
@@ -847,6 +849,18 @@ def journal_path(store, chat_id):
     return store.path(chat_id).with_suffix(".team-log")
 
 
+def _with_history(fields, holder):
+    """`fields` with the provider history `holder` has. A saved history that
+    nothing has read yet stays unread (`chat_runtime.LazyMember`)."""
+    member = holder.copy()
+    for key in [key for key in member if key != "messages"]:
+        del member[key]
+    member.update(fields)
+    if "messages" not in member:
+        member["messages"] = []
+    return member
+
+
 def load_journal(store, chat):
     path = journal_path(store, chat["id"])
     if path.is_symlink(): raise ValueError("Team checkpoint must not be a symbolic link.")
@@ -885,13 +899,13 @@ def load_journal(store, chat):
                     or not isinstance(record.get("updated"), str) or not isinstance(entries, list)
                     or any(not isinstance(e, dict) or not isinstance(e.get("id"), str) for e in entries)):
                 raise ValueError("Invalid Team checkpoint contents; the saved source has been preserved.")
-            for member in team["members"]:
+            for index, member in enumerate(members):
                 if member_messages is not None and member["id"] in member_messages:
                     member["messages"] = member_messages[member["id"]]
                 elif member["id"] == record.get("member"):
                     member["messages"] = record["messages"]
                 else:
-                    member["messages"] = previous[member["id"]].get("messages", [])
+                    members[index] = _with_history(member, previous[member["id"]])
             chat["team"] = team
             for item in record["entries"]:
                 if item["id"] in by_id: chat["entries"][by_id[item["id"]]] = item
@@ -917,7 +931,7 @@ def _checkpoint(parent, member=None, dirty=None, *, members=None):
     from chat_runtime import now
     chat["updated"] = now()
     team = {key: value for key, value in chat["team"].items() if key != "members"}
-    team["members"] = [{k: v for k, v in m.items() if k != "messages"} for m in chat["team"]["members"]]
+    team["members"] = [{k: m[k] for k in m if k != "messages"} for m in chat["team"]["members"]]
     seq = chat.get("teamJournalSequence", 0) + 1
     # Persist every new public row in append order, including peers' partial
     # rows. Otherwise replay can reorder interleaved entries and invalidate a
@@ -1471,7 +1485,7 @@ def configure_live(parent, command):
                              "Add the new member once it has left.")
         saved_team = copy.deepcopy({key: value for key, value in team.items() if key != "members"})
         saved_tasks = copy.deepcopy(chat.get("teamTasks"))
-        saved = ([(member, dict(member)) for member in team["members"]], list(team["members"]), len(chat["entries"]),
+        saved = ([(member, member.copy()) for member in team["members"]], list(team["members"]), len(chat["entries"]),
                  len(chat.get("archives", [])), {key: chat[key] for key in ("route", "account", "scope", "effort")})
         notes, order, leaving = [], [], []
         team["execution"] = execution  # Going forward; the running allowance is kept.

@@ -101,10 +101,11 @@ def _complete_rows(path, limit, rows=None):
         os.close(fd)
 
 
-class _InlineSource:
-    """An older transcript whose archive rows are inline. It stays open so those
-    rows can still be read and moved out after a save replaces the transcript,
-    and closes once no chat refers to it."""
+class TranscriptSource:
+    """A saved transcript held open so parts of it can be read when needed: an
+    older transcript's inline archive rows, a Team member's saved history. It
+    stays readable after a save replaces the transcript, and closes once
+    nothing refers to it."""
     __slots__ = ("fd", "__weakref__")
 
     def __init__(self, fd):
@@ -113,21 +114,31 @@ class _InlineSource:
 
     def read(self, offset, length):
         parts = []
-        while length > 0:
-            chunk = os.pread(self.fd, min(length, _CHUNK), offset)
-            if not chunk:
-                raise ValueError("A saved chat's archive row ends early.")
-            parts.append(chunk)
-            offset, length = offset + len(chunk), length - len(chunk)
+        self.copy(offset, length, parts.append)
         return b"".join(parts)
 
-    def copy(self, offset, length, out):
+    def copy(self, offset, length, write):
+        """Pass `length` bytes from `offset` to `write`, a chunk at a time."""
         while length > 0:
             chunk = os.pread(self.fd, min(length, _CHUNK), offset)
             if not chunk:
-                raise ValueError("A saved chat's archive row ends early.")
-            _write_all(out, chunk)
+                raise ValueError("A saved chat's transcript ends early.")
+            write(chunk)
             offset, length = offset + len(chunk), length - len(chunk)
+
+
+class SavedRange:
+    """Bytes of a saved transcript that are read only when something needs them."""
+    __slots__ = ("source", "offset", "length")
+
+    def __init__(self, source, offset, length):
+        self.source, self.offset, self.length = source, offset, length
+
+    def read(self):
+        return self.source.read(self.offset, self.length)
+
+    def copy(self, write):
+        self.source.copy(self.offset, self.length, write)
 
 
 class SavedArchives:
@@ -189,19 +200,19 @@ class SavedArchives:
                 os.close(fd)
             written += end
         for offset, length in self.inline[:max(0, keep - self.count)]:
-            self.source.copy(offset, length, out)
+            self.source.copy(offset, length, lambda data: _write_all(out, data))
             _write_all(out, b"\n")
             written += length + 1
         return written
 
 
-def from_transcript(directory, identifier, log, inline, fd):
-    """What a transcript just read records about its archives.
+def from_transcript(directory, identifier, log, inline, source):
+    """What a transcript just read records about its archives, or None when
+    it has none.
 
     `log` is its ``archiveLog`` (or None), `inline` the (offset, length) of each
-    archive row still inside it, and `fd` an open descriptor of that transcript.
-    Returns the saved archives (None when there are none) and whether they kept
-    `fd`, which they then close themselves.
+    archive row still inside it, and `source` that transcript held open (a
+    `TranscriptSource`), which `inline` needs.
     """
     file, count, size = None, 0, 0
     if log is not None:
@@ -225,9 +236,8 @@ def from_transcript(directory, identifier, log, inline, fd):
             # Cut short outside Provider Hub: keep the complete rows that remain.
             count, size = _complete_rows(Path(directory) / file, info.st_size)
     if file is None and not inline:
-        return None, False
-    source = _InlineSource(fd) if inline else None
-    return SavedArchives(directory, identifier, file, count, size, inline, source), source is not None
+        return None
+    return SavedArchives(directory, identifier, file, count, size, inline, source if inline else None)
 
 
 class ArchiveList:

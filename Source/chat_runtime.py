@@ -6,6 +6,7 @@ orchestration service, or additional third-party runtime is involved.
 """
 from __future__ import annotations
 
+from collections.abc import KeysView
 from concurrent.futures import Future
 import copy
 from datetime import datetime, timezone
@@ -588,11 +589,17 @@ class ChatStore:
 The file contains metadata, display entries, and provider history separately;
 opaque thinking/signatures are kept intact and are never rendered as text.
 Archived provider histories live in their own append-only file beside it
-(`chat_archives`), which the metadata line names.
+(`chat_archives`), which the metadata line names. A Team member's saved
+history stays in the transcript until something reads it (`LazyMember`).
 """
     _MESSAGE_PREFIX = b'{"type": "message", "value": '
+    # Recently opened chats stay decoded, so switching back is instant. The
+    # limits count what a cached chat holds in memory: Team members' histories
+    # and archives stay on disk, so their bytes are left out. Counting chats
+    # alone let eight 64 MiB transcripts sit in memory after they were closed.
     _CACHE_LIMIT = 8
-    _CACHE_MAX_BYTES = 64 * 1024 * 1024
+    _CACHE_MAX_BYTES = 32 * 1024 * 1024
+    _CACHE_TOTAL_BYTES = 96 * 1024 * 1024
 
     def __init__(self, root, *, lock=True):
         self.root = Path(root) / "chats"
@@ -601,6 +608,7 @@ Archived provider histories live in their own append-only file beside it
         private_directory(self.root)
         self._cache = {}
         self._cache_order = []
+        self._cache_held = {}
         self._cache_lock = threading.RLock()
         self._lock = None
         if lock:
@@ -637,12 +645,14 @@ Archived provider histories live in their own append-only file beside it
         head_rows += [{"type": "entry", "value": value} for value in chat["entries"]]
         message_rows = None if raw_messages is not None else [{"type": "message", "value": value} for value in chat["messages"]]
         tail_rows = [{"type": "agent", "value": value} for value in chat.get("agents", [])]
+        members = []
         if chat.get("team"):
             tail_rows.append({"type": "team", "value": {k: v for k, v in chat["team"].items() if k != "members"}})
-            tail_rows += [{"type": "team_member", "value": member} for member in chat["team"]["members"]]
+            members = list(chat["team"]["members"])
+        late_rows = []
         if chat.get("pending_update"):
-            tail_rows.append({"type": "pending_update", "value": chat["pending_update"]})
-        tail_rows += [{"type": "scheduled", "value": value} for value in chat.get("scheduled", [])]
+            late_rows.append({"type": "pending_update", "value": chat["pending_update"]})
+        late_rows += [{"type": "scheduled", "value": value} for value in chat.get("scheduled", [])]
         # Archives go to their own file first, never into the transcript, and
         # only new ones are written. The transcript then records how much of
         # that file is this chat's, so either file can be read without the other
@@ -652,37 +662,66 @@ Archived provider histories live in their own append-only file beside it
             metadata["archiveLog"] = archives.log
         temp = self.root / ("." + uuid.uuid4().hex + ".tmp")
         replaced = False
+        reader = -1
         try:
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                for row in head_rows:
+                def write_row(row):
                     stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                for row in head_rows:
+                    write_row(row)
                 if raw_messages is not None:
                     for line in raw_messages:
                         stream.write(line + "\n")
                 else:
                     for row in message_rows:
-                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                        write_row(row)
                 for row in tail_rows:
-                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    write_row(row)
+                placed = []
+                if members:
+                    # Member rows go to the bytes underneath, where each
+                    # history's position is known. (Writing every row as
+                    # bytes made saving a long chat a fifth slower.)
+                    stream.flush()
+                    placed = [_write_member(stream.buffer, member) for member in members]
+                for row in late_rows:
+                    write_row(row)
                 stream.flush(); os.fsync(stream.fileno())
+            if any(isinstance(member, LazyMember) and start is not None for member, start, _, _ in placed):
+                reader = os.open(temp, os.O_RDONLY | os.O_NOFOLLOW)
             os.replace(temp, target)
             replaced = True
             # The transcript on disk now names these archives: the chat keeps
             # them as saved rows, and files it no longer names go.
             archives.settle(chat)
+            if reader >= 0:
+                # Members' histories are now these bytes of the new transcript.
+                # An idle member's leaves memory until it is read again; a
+                # running member's stays, because its next step reads it.
+                source, reader = chat_archives.TranscriptSource(reader), -1
+                for member, start, length, written in placed:
+                    if isinstance(member, LazyMember) and start is not None:
+                        member.keep_on_disk(chat_archives.SavedRange(source, start, length), written,
+                                            release=member.get("status") not in LazyMember.ACTIVE)
             # A replayed sequence is durable in this snapshot before its
             # incremental Team log is removed. A crash between these steps
             # replays nothing twice, because old sequences are ignored.
             chat_team.journal_path(self, chat["id"]).unlink(missing_ok=True)
-            with self._cache_lock:
-                self._cache.pop(chat["id"], None)
-                if chat["id"] in self._cache_order:
-                    self._cache_order.remove(chat["id"])
+            self._forget_cached(chat["id"])
         finally:
+            if reader >= 0:
+                os.close(reader)
             temp.unlink(missing_ok=True)
             if not replaced:
                 archives.abandon()
+
+    def _forget_cached(self, identifier):
+        with self._cache_lock:
+            self._cache.pop(identifier, None)
+            self._cache_held.pop(identifier, None)
+            if identifier in self._cache_order:
+                self._cache_order.remove(identifier)
 
     def _stat_signature(self, target, identifier):
         info = target.stat()
@@ -708,12 +747,13 @@ Archived provider histories live in their own append-only file beside it
                 if eager_msgs is not None:
                     chat["messages"] = copy.deepcopy(eager_msgs)
                 return chat
-        raw_messages, inline_archives, rows = [], [], []
+        raw_messages, inline_archives, rows, deferred = [], [], [], []
         nonstandard_messages = False
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            # Read as bytes, so an older transcript's inline archive rows are
-            # noted by position and never held; `fd` keeps them readable.
+            # Read as bytes, so an older transcript's inline archive rows and
+            # Team members' histories are noted by position and never held;
+            # `fd` keeps them readable.
             with os.fdopen(os.dup(fd), "rb") as stream:
                 offset = 0
                 for raw in stream:
@@ -721,10 +761,15 @@ Archived provider histories live in their own append-only file beside it
                     stripped = raw.strip()
                     if not stripped:
                         continue
+                    lead = start + len(raw) - len(raw.lstrip())
                     if rows and not nonstandard_messages and stripped.startswith(self._MESSAGE_PREFIX) and stripped.endswith(b"}"):
                         raw_messages.append(stripped.decode("utf-8"))
                     elif rows and stripped.startswith(chat_archives.ROW_PREFIX) and stripped.endswith(b"}"):
-                        inline_archives.append((start + len(raw) - len(raw.lstrip()), len(stripped)))
+                        inline_archives.append((lead, len(stripped)))
+                    elif rows and (found := _member_history(stripped)) is not None:
+                        fields, at, length = found
+                        deferred.append((len(rows), lead + at, length))
+                        rows.append({"type": "team_member", "value": fields})
                     else:
                         parsed = json.loads(stripped)
                         kind = parsed.get("type") if isinstance(parsed, dict) else None
@@ -732,7 +777,7 @@ Archived provider histories live in their own append-only file beside it
                             nonstandard_messages = True
                             raw_messages.append(json.dumps({"type": "message", "value": parsed["value"]}, ensure_ascii=False))
                         elif rows and kind == "archive":
-                            inline_archives.append((start + len(raw) - len(raw.lstrip()), len(stripped)))
+                            inline_archives.append((lead, len(stripped)))
                         else:
                             rows.append(parsed)
             if not rows or rows[0].get("type") != "metadata":
@@ -740,13 +785,17 @@ Archived provider histories live in their own append-only file beside it
             base = rows[0]["value"]
             if base.get("id") != identifier:
                 raise ValueError("The saved chat's identity does not match its filename.")
-            saved_archives, kept = chat_archives.from_transcript(self.root, identifier, base.pop("archiveLog", None),
-                                                                 inline_archives, fd)
-            if kept:
-                fd = -1
+            source = None
+            if inline_archives or deferred:
+                source, fd = chat_archives.TranscriptSource(fd), -1
+            for index, at, length in deferred:
+                rows[index]["value"] = LazyMember(rows[index]["value"], chat_archives.SavedRange(source, at, length))
+            saved_archives = chat_archives.from_transcript(self.root, identifier, base.pop("archiveLog", None),
+                                                           inline_archives, source)
         finally:
             if fd >= 0:
                 os.close(fd)
+        held = byte_size - sum(length for _, _, length in deferred) - sum(length for _, length in inline_archives)
         if base.get("approvalMode") not in APPROVAL_MODES:
             base["approvalMode"] = "manual"
         entries = [row["value"] for row in rows[1:] if row.get("type") == "entry"]
@@ -766,7 +815,12 @@ Archived provider histories live in their own append-only file beside it
         chat = _LazyChat(base, entries=entries, raw_messages=tuple(raw_messages),
                          archives=chat_archives.ArchiveList(saved_archives), token=token)
         chat_team.load_journal(self, chat)
-        if byte_size <= self._CACHE_MAX_BYTES:
+        team = chat.get("team")
+        if isinstance(team, dict) and isinstance(team.get("members"), list):
+            # Members from an older row or the Team log hold their history in
+            # memory; as LazyMembers, the next save can put it back on disk.
+            team["members"] = [LazyMember(member) if type(member) is dict else member for member in team["members"]]
+        if held <= self._CACHE_MAX_BYTES:
             cache_base = {k: copy.deepcopy(chat[k]) for k in chat if k not in {"entries", "messages", "archives", "_transcriptToken"}}
             cache_entries = tuple(_copy_entry(e) for e in chat["entries"])
             eager_msgs = copy.deepcopy(super(_LazyChat, chat).__getitem__("messages")) if chat._raw_messages is None else None
@@ -774,10 +828,13 @@ Archived provider histories live in their own append-only file beside it
                 if identifier in self._cache_order:
                     self._cache_order.remove(identifier)
                 self._cache[identifier] = (sig, cache_base, cache_entries, chat._raw_messages, eager_msgs, saved_archives, token)
+                self._cache_held[identifier] = held
                 self._cache_order.append(identifier)
-                while len(self._cache_order) > self._CACHE_LIMIT:
+                while self._cache_order and (len(self._cache_order) > self._CACHE_LIMIT
+                                             or sum(self._cache_held.values()) > self._CACHE_TOTAL_BYTES):
                     oldest = self._cache_order.pop(0)
                     self._cache.pop(oldest, None)
+                    self._cache_held.pop(oldest, None)
         return chat
 
     def all(self):
@@ -811,10 +868,7 @@ Archived provider histories live in their own append-only file beside it
         chat_team.journal_path(self, identifier).unlink(missing_ok=True)
         for path in chat_archives.files(self.root, identifier):
             path.unlink(missing_ok=True)
-        with self._cache_lock:
-            self._cache.pop(identifier, None)
-            if identifier in self._cache_order:
-                self._cache_order.remove(identifier)
+        self._forget_cached(identifier)
         attachment_root = self.root / identifier
         if attachment_root.is_dir() and not attachment_root.is_symlink():
             shutil.rmtree(attachment_root)
@@ -910,6 +964,291 @@ access here ever loads them all."""
         result = {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in super().items()}
         memo[id(self)] = result
         return result
+
+
+# A Team member row written with its history last and that history's byte
+# length up front. Older loaders read it as an ordinary row.
+_MEMBER_ROW = re.compile(rb'\{"type": "team_member", "historyBytes": (\d{1,15}), "value": \{')
+_HISTORY_KEY = b'"messages": '
+
+
+def _member_history(line):
+    """(fields, offset of the history in `line`, its length) for a member row
+    whose history can stay unread, or None when the row must be decoded whole."""
+    match = _MEMBER_ROW.match(line)
+    if match is None or not line.endswith(b"]}}"):
+        return None
+    length = int(match.group(1))
+    start = len(line) - 2 - length
+    key = start - len(_HISTORY_KEY)
+    value = match.end() - 1
+    if key <= value or line[key:start] != _HISTORY_KEY or line[start:start + 1] != b"[":
+        return None
+    head = line[value:key].rstrip()
+    if head.endswith(b","):
+        head = head[:-1]
+    try:
+        fields = json.loads(head + b"}")
+    except ValueError:
+        return None
+    if not isinstance(fields, dict) or "messages" in fields:
+        return None
+    return fields, start, length
+
+
+def _write_member(stream, member):
+    """Write one Team member row, its history last and that history's length
+    first, so a loader can leave it unread. Returns (member, the history's
+    offset in the file or None, its length, what was written: the unread
+    history, or the history list and how many messages it had)."""
+    if isinstance(member, LazyMember):
+        fields, unread = member.saved_state()
+    else:
+        fields, unread = member, None
+    if unread is None and "messages" not in fields:
+        stream.write(json.dumps({"type": "team_member", "value": fields}, ensure_ascii=False).encode("utf-8"))
+        stream.write(b"\n")
+        return member, None, 0, None
+    written = unread if unread is not None else fields["messages"]
+    fields = {key: value for key, value in fields.items() if key != "messages"}
+    history = None if unread is not None else json.dumps(written, ensure_ascii=False).encode("utf-8")
+    length = unread.length if unread is not None else len(history)
+    head = json.dumps({"type": "team_member", "historyBytes": length, "value": fields}, ensure_ascii=False)
+    stream.write(head[:-2].encode("utf-8"))
+    stream.write(b', "messages": ' if fields else b'"messages": ')
+    start = stream.tell()
+    if unread is not None:
+        unread.copy(stream.write)
+    else:
+        stream.write(history)
+    stream.write(b"}}\n")
+    if unread is None:
+        written = (written, len(written) if isinstance(written, list) else None)
+    return member, start, length, written
+
+
+class LazyMember(dict):
+    """A Team member whose saved provider history stays in its transcript
+until something reads it. Member histories were a quarter of one real 9 GB
+chat store, and opening a Team chat used to decode every one.
+
+Whatever copies, compares or serialises a member sees the history as before,
+reading it first; `copy()`, deepcopy and `update()` from another member pass
+an unread history along instead. Histories are replaced, never edited in
+place. A save puts an idle member's history back on disk while other threads
+read members, so that switch, and every look at the history, holds one lock."""
+    __slots__ = ("_unread",)
+    # Members whose history the next step of a run reads: kept in memory.
+    ACTIVE = frozenset({"working", "continuing", "queued", "waiting"})
+    _switch = threading.RLock()
+
+    def __init__(self, fields=(), unread=None):
+        super().__init__(fields)
+        self._unread = unread
+
+    @property
+    def unread_history(self):
+        """The saved bytes of a history nothing has read yet, else None."""
+        return self._unread
+
+    def saved_state(self):
+        """(this member's fields as a plain dict, its unread history or None),
+        taken together."""
+        with self._switch:
+            return dict(dict.items(self)), self._unread
+
+    def _loaded(self, action):
+        """`action()` with the history in memory, read first if need be, and
+        with no save putting it back on disk in between."""
+        while True:
+            with self._switch:
+                unread = self._unread
+                if unread is None:
+                    return action()
+            value = json.loads(unread.read())
+            with self._switch:
+                if self._unread is unread:
+                    dict.__setitem__(self, "messages", value)
+                    self._unread = None
+                    return action()
+            # A save moved the history meanwhile, or something replaced it.
+
+    def keep_on_disk(self, saved, written, *, release):
+        """A save wrote this member's history as `saved`, from `written` (as
+        `_write_member` returns it). Hold those bytes instead, unless the
+        history changed meanwhile; one already read leaves memory only when
+        `release` is true, and only if it is still the list written, with
+        as many messages."""
+        with self._switch:
+            if self._unread is not None:
+                if self._unread is written:
+                    self._unread = saved
+            elif release and isinstance(written, tuple):
+                history, count = written
+                current = dict.get(self, "messages")
+                if current is history and count is not None and len(current) == count:
+                    dict.__delitem__(self, "messages")
+                    self._unread = saved
+
+    def _keys(self):
+        with self._switch:
+            keys = list(dict.__iter__(self))
+            if self._unread is not None:
+                keys.append("messages")
+            return keys
+
+    def __getitem__(self, key):
+        if key == "messages":
+            return self._loaded(lambda: dict.__getitem__(self, key))
+        return dict.__getitem__(self, key)
+
+    def get(self, key, default=None):
+        if key == "messages":
+            return self._loaded(lambda: dict.get(self, key, default))
+        return dict.get(self, key, default)
+
+    def __contains__(self, key):
+        with self._switch:
+            return dict.__contains__(self, key) or (key == "messages" and self._unread is not None)
+
+    def __iter__(self):
+        return iter(self._keys())
+
+    def __reversed__(self):
+        return reversed(self._keys())
+
+    def __len__(self):
+        with self._switch:
+            return dict.__len__(self) + (self._unread is not None)
+
+    def keys(self):
+        return KeysView(self)
+
+    def items(self):
+        return self._loaded(lambda: dict(dict.items(self))).items()
+
+    def values(self):
+        return self._loaded(lambda: dict(dict.items(self))).values()
+
+    def __setitem__(self, key, value):
+        if key == "messages":
+            with self._switch:
+                dict.__setitem__(self, key, value)
+                self._unread = None
+        else:
+            dict.__setitem__(self, key, value)
+
+    def __delitem__(self, key):
+        if key == "messages":
+            with self._switch:
+                if self._unread is not None:
+                    self._unread = None
+                    return
+                dict.__delitem__(self, key)
+        else:
+            dict.__delitem__(self, key)
+
+    def pop(self, key, *default):
+        if key == "messages":
+            return self._loaded(lambda: dict.pop(self, key, *default))
+        return dict.pop(self, key, *default)
+
+    def popitem(self):
+        return self._loaded(lambda: dict.popitem(self))
+
+    def setdefault(self, key, default=None):
+        if key == "messages":
+            return self._loaded(lambda: dict.setdefault(self, key, default))
+        return dict.setdefault(self, key, default)
+
+    def clear(self):
+        with self._switch:
+            self._unread = None
+            dict.clear(self)
+
+    def update(self, *args, **kwargs):
+        if len(args) > 1:
+            raise TypeError("update expected at most 1 argument, got %d" % len(args))
+        if args:
+            other = args[0]
+            if isinstance(other, LazyMember):
+                fields, unread = other.saved_state()
+                for key, value in fields.items():
+                    self[key] = value
+                if unread is not None:
+                    with self._switch:
+                        dict.pop(self, "messages", None)
+                        self._unread = unread
+            elif hasattr(other, "keys"):
+                for key in other.keys():
+                    self[key] = other[key]
+            else:
+                for key, value in other:
+                    self[key] = value
+        for key, value in kwargs.items():
+            self[key] = value
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __or__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        merged = self.copy()
+        merged.update(other)
+        return merged
+
+    def __ror__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        merged = other.copy() if isinstance(other, LazyMember) else LazyMember(other)
+        merged.update(self)
+        return merged
+
+    def copy(self):
+        fields, unread = self.saved_state()
+        return LazyMember(fields, unread)
+
+    __copy__ = copy
+
+    def __deepcopy__(self, memo):
+        fields, unread = self.saved_state()
+        twin = LazyMember((), unread)
+        memo[id(self)] = twin
+        for key, value in fields.items():
+            dict.__setitem__(twin, copy.deepcopy(key, memo), copy.deepcopy(value, memo))
+        return twin
+
+    def __eq__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        mine, theirs = self.saved_state(), other.saved_state() if isinstance(other, LazyMember) else None
+        if theirs is not None and mine[1] is not None and mine[1] is theirs[1]:
+            return mine[0] == theirs[0]
+        return dict(self.items()) == (dict(other.items()) if theirs is not None else other)
+
+    def __ne__(self, other):
+        equal = self.__eq__(other)
+        return equal if equal is NotImplemented else not equal
+
+    __hash__ = None
+
+    def __reduce__(self):
+        return (dict, (dict(self.items()),))
+
+    def __repr__(self):
+        fields, unread = self.saved_state()
+        if unread is None:
+            return "LazyMember(%r)" % fields
+        return "LazyMember(%r, unread history of %d bytes)" % (fields, unread.length)
+
+
+def _member_with(member, **fields):
+    """A copy of a Team member with `fields` changed; an unread history stays unread."""
+    copied = member.copy()
+    copied.update(fields)
+    return copied
 
 
 class GatewayClient:
@@ -1752,7 +2091,7 @@ class ChatService:
             team = self.chat.get("team") if chat_team.enabled(self.chat) else None
             previous_team = None
             if team:
-                previous_team = (list(team["queue"]), team["status"], [(m, dict(m)) for m in team["members"]])
+                previous_team = (list(team["queue"]), team["status"], [(m, m.copy()) for m in team["members"]])
                 chat_team.queue_update(team, chat_team.addressees(pending["entry"]))
             try: self.save()
             except Exception:
@@ -1944,7 +2283,7 @@ class ChatService:
                 else:
                     self.chat.pop("projectID", None)
                 if team and folder != previous["workspace"]:
-                    self.chat["team"] = {**team, "members": [{**member, "workspace": folder} for member in team["members"]]}
+                    self.chat["team"] = {**team, "members": [_member_with(member, workspace=folder) for member in team["members"]]}
                 if speed:
                     self.chat["speed"] = speed
                 else:
