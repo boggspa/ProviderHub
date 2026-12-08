@@ -111,6 +111,30 @@ class ChatRuntimeTests(unittest.TestCase):
             with self.subTest(**overrides):
                 self.assertEqual(service.payload({**base, **overrides})["max_tokens"], expected)
 
+    def test_local_model_output_is_the_room_its_window_has_left(self):
+        """An Ollama route publishes no output limit and bills nothing per token:
+        a long thinking pass gets the window's remaining room, not 4096."""
+        from protocol import compact_threshold, estimated_tokens
+        service, _ = self.service([])
+        service.chat["messages"] = [{"role": "user", "content": [{"type": "text", "text": "Think it through"}]}]
+        base = {**service.choice(), "route": "ollama/qwen3:32b", "source": "keychain", "max_output": None}
+        for context in (40960, 262144):
+            with self.subTest(context=context):
+                payload = service.payload({**base, "context": context})
+                room = int(context * .98) - estimated_tokens(payload)
+                self.assertEqual(payload["max_tokens"], min(131072, room))
+                self.assertGreater(payload["max_tokens"], 30000)
+                # The gateway reserves that output before it compacts: this request is not trimmed.
+                self.assertGreater(compact_threshold(context, reserve_output=payload["max_tokens"]), estimated_tokens(payload))
+        # Without a known window the ceiling goes as is; Ollama stops at the context it loaded.
+        self.assertEqual(service.payload({**base, "context": None})["max_tokens"], 131072)
+        # Never less than the share Chat's own compaction reserved.
+        service.chat["messages"] = [{"role": "user", "content": [{"type": "text", "text": "x " * 60000}]}]
+        self.assertEqual(service.payload({**base, "context": 40960})["max_tokens"], 40960 // 4)
+        # A published limit still wins, and hosted routes keep their budgets.
+        self.assertEqual(service.payload({**base, "context": 262144, "max_output": 8192})["max_tokens"], 8192)
+        self.assertEqual(service.payload({**base, "route": "deepseek/chat", "context": 262144})["max_tokens"], 4096)
+
     def test_invalid_tool_arguments_are_retried_with_a_correction_then_stopped(self):
         def fail(payload, cancel, delta):
             raise ModelRequestError(

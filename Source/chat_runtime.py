@@ -68,7 +68,14 @@ PUBLISHED_OUTPUT_CEILING = 32000
 # Without a published limit most providers reject an over-large max_tokens, so
 # 4096 stays the default. Mistral's API bounds max_tokens only by the context
 # window, and its rows carry no max_output, so 4096 was truncating its patches.
-UNPUBLISHED_OUTPUT = {"mistral": 16384}
+UNPUBLISHED_OUTPUT = {"mistral": 16384, "ollama": 16384}
+# A model on the user's own machine bills nothing per token, and Ollama bounds
+# a reply (num_predict, which counts thinking too) only by the context it has
+# loaded. Its rows publish no output limit, so the fixed fallback above stopped
+# long but coherent thinking passes with "reached its output limit". Such a
+# route reserves the usual share when Chat compacts, then asks for whatever
+# room the window still has after this request's input, up to this ceiling.
+LOCAL_OUTPUT = {"ollama": 131072}
 CHAT_ID = re.compile(r"[0-9a-f]{32}\Z")
 APPROVAL_MODES = {"manual", "accept_edits", "yolo"}
 SYSTEM = """You are a coding assistant in Provider Hub Chat.
@@ -2207,6 +2214,13 @@ class ChatService:
             # Projection only: never duplicate notebook text in saved provider
             # history. Reserve its budget before trimming complete tool cycles.
             payload = {**payload, "messages": [memory, *payload["messages"]]}
+        local = LOCAL_OUTPUT.get(choice.get("route", "").split("/", 1)[0]) if choice.get("source") != "cli" else None
+        if local and type(choice.get("max_output")) is not int:
+            # The gateway reserves the requested output before it compacts, so
+            # ask only for the room left (with a margin for its own additions),
+            # never less than the share compaction reserved above.
+            room = (int(context * .98) - estimated_tokens(payload)) if bounded else local
+            payload = {**payload, "max_tokens": max(payload["max_tokens"], min(local, room))}
         if choice.get("source") != "cli":
             payload["messages"] = [{key: value for key, value in message.items() if key != "_provider_hub_user_instruction"}
                                    if "_provider_hub_user_instruction" in message else message for message in payload["messages"]]
