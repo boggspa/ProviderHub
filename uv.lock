@@ -203,7 +203,7 @@ wheels = [
 
 [[package]]
 name = "provider-hub"
-version = "0.5.97"
+version = "0.5.98"
 source = { virtual = "." }
 dependencies = [
     { name = "cryptography" },
