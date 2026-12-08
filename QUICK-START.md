@@ -1,4 +1,4 @@
-# Provider Hub 0.5.96 (build 162)
+# Provider Hub 0.5.97 (build 163)
 
 Use your model accounts inside Claude Desktop, the Codex coding workspace, or Provider Hub's lightweight **Chat with Model…** window. See [Chat in Provider Hub](docs/chat.md) for its tools, attachments, approvals and model switching.
 
