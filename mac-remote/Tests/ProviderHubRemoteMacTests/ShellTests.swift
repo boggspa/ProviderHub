@@ -178,6 +178,30 @@ final class ShellTests: RemoteTestCase {
         XCTAssertEqual(model.selectedChatID, Fixtures.solo)
     }
 
+    /// The View menu validates Hide Sidebar along the responder chain, and
+    /// NSSplitView answers for `toggleSidebar:` by asking its delegate. A split
+    /// that is its own delegate asks itself for ever (a crash on Big Sur).
+    func testNoSplitIsItsOwnDelegateSoTheViewMenuCanValidate() throws {
+        let (model, _) = make("chat")
+        model.load([Fixtures.snapshot(Fixtures.solo, busy: false, extra: ["extensionVersion": 8])])
+        let controller = MainWindowController(model: model, preferences: defaults(), size: NSSize(width: 1600, height: 1000), fixed: true)
+        defer { controller.window?.close() }
+        let content = try XCTUnwrap(controller.window?.contentView)
+        controller.showChatPane(Fixtures.team, sideBySide: true)
+        controller.showChatPane(Fixtures.idle, sideBySide: false, splitting: 1)
+
+        let splits = views(NSSplitView.self, in: content)
+        XCTAssertGreaterThanOrEqual(splits.count, 3, "the window's split and one for each split chat")
+        for split in splits {
+            XCTAssertNotNil(split.delegate)
+            XCTAssertFalse(split.delegate === split, "\(type(of: split)) is its own delegate")
+            // Only safe to ask once the delegate is known to be another object.
+            if split.delegate !== split { _ = split.responds(to: #selector(MainWindowController.toggleSidebar(_:))) }
+        }
+        let item = NSMenuItem(title: "Hide Sidebar", action: #selector(MainWindowController.toggleSidebar(_:)), keyEquivalent: "")
+        XCTAssertTrue(controller.validateMenuItem(item))
+    }
+
     func testWorkspaceFooterAndComposerShowTheSelectedChat() {
         let (model, transport) = make("context")
         let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)

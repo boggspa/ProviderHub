@@ -11,16 +11,22 @@ private final class PaneSplitView: NSSplitView {
 
 /// One split between chat panes. It keeps the share its first pane has as
 /// the window resizes, and remembers where the reader drags its divider.
-private final class ChatPaneSplit: NSSplitView, NSSplitViewDelegate {
+private final class ChatPaneSplit: NSSplitView {
     let node: ChatPaneNode
     private var applying = false
+    /// The delegate is an object of its own. NSSplitView answers
+    /// `responds(to: toggleSidebar:)` by asking its delegate, so a split that
+    /// is its own delegate asks itself until the stack runs out: the crash the
+    /// View menu gave when it validated Hide Sidebar with a split chat focused.
+    private let dragging = Dragging()
 
     init(_ node: ChatPaneNode) {
         self.node = node
         super.init(frame: .zero)
         isVertical = node.vertical
         dividerStyle = .thin
-        delegate = self
+        dragging.split = self
+        delegate = dragging
     }
     required init?(coder: NSCoder) { nil }
     override var dividerThickness: CGFloat { 1 }
@@ -45,19 +51,31 @@ private final class ChatPaneSplit: NSSplitView, NSSplitViewDelegate {
         }
     }
 
-    func splitViewDidResizeSubviews(_ notification: Notification) {
+    private func dividerMoved() {
         guard !applying, arrangedSubviews.count == 2, length > dividerThickness else { return }
         let first = isVertical ? arrangedSubviews[0].frame.width : arrangedSubviews[0].frame.height
         node.ratio = min(0.8, max(0.2, first / (length - dividerThickness)))
     }
 
-    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposed: CGFloat, ofSubviewAt index: Int) -> CGFloat {
+    private func lowest(_ proposed: CGFloat) -> CGFloat {
         node.first.map { (isVertical ? $0.minimum.width : $0.minimum.height) } ?? proposed
     }
-    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposed: CGFloat, ofSubviewAt index: Int) -> CGFloat {
+    private var highest: CGFloat {
         length - dividerThickness - (node.second.map { isVertical ? $0.minimum.width : $0.minimum.height } ?? 0)
     }
-    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool { false }
+
+    private final class Dragging: NSObject, NSSplitViewDelegate {
+        weak var split: ChatPaneSplit?
+
+        func splitViewDidResizeSubviews(_ notification: Notification) { split?.dividerMoved() }
+        func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposed: CGFloat, ofSubviewAt index: Int) -> CGFloat {
+            split?.lowest(proposed) ?? proposed
+        }
+        func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposed: CGFloat, ofSubviewAt index: Int) -> CGFloat {
+            split?.highest ?? proposed
+        }
+        func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool { false }
+    }
 }
 
 /// The chat panes as a tree, as the Mac's split workspace keeps them: a pane
