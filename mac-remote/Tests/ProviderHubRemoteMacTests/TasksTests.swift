@@ -441,4 +441,135 @@ final class TasksTests: RemoteTestCase {
         let (whole, _) = make("tasks")
         XCTAssertTrue(boardView(whole).notes.isEmpty)
     }
+
+    // MARK: The Mac's smaller pieces (extension 10)
+
+    private var rightClick: NSEvent {
+        NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                           eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+
+    func testATeamsMenuOpensItSendsWhatItHoldsAndTakesItOff() throws {
+        let (model, transport) = make("tasks")
+        let window = controller(model)
+        defer { window.window?.close() }
+        window.setTasksMode(true)
+        let board = window.tasks.board
+        let parity = try XCTUnwrap(board.cards.first { $0.team.chat == Fixtures.parity })
+        let menu = try XCTUnwrap(parity.menu(for: rightClick))
+        XCTAssertEqual(menu.items.map(\.title), ["Open the Team", "Open in Code", "Send the waiting task now", "", "Remove from Board"])
+        menu.performActionForItem(at: 2)
+        XCTAssertEqual(control(transport, "task_send_now")?.arguments?["team"]?.text, Fixtures.parity)
+        menu.performActionForItem(at: 0)
+        XCTAssertEqual(board.expanded, Fixtures.parity, "Open the Team opens it out on the board")
+        // A Team holding nothing has no Send; opened out, the menu is the "…" button's.
+        board.expand(nil)
+        let kamino = try XCTUnwrap(board.cards.first { $0.team.chat == Fixtures.kamino })
+        XCTAssertEqual(kamino.menu(for: rightClick)?.items.map(\.title), ["Open the Team", "Open in Code", "", "Remove from Board"])
+        board.expand(Fixtures.kamino)
+        let more = try XCTUnwrap(board.identity?.moreMenu)
+        XCTAssertEqual(more.items.map(\.title), ["Open in Code", "", "Remove from Board"])
+        more.performActionForItem(at: 2)
+        XCTAssertEqual(control(transport, "board_remove")?.arguments?["team"]?.text, Fixtures.kamino)
+    }
+
+    func testTheRolesChipReadsEachMembersResponsibility() throws {
+        let (model, _) = make("tasks")
+        let board = try XCTUnwrap(model.board)
+        XCTAssertEqual(BoardRoles.label(try XCTUnwrap(board.team(Fixtures.kamino)).members), "2 writers · 1 reviewer")
+        XCTAssertEqual(BoardRoles.label(try XCTUnwrap(board.team(Fixtures.release)).members), "2 writers · 0 reviewers")
+        XCTAssertEqual(BoardRoles.label(try XCTUnwrap(board.team(Fixtures.gateway)).members), "1 writer · 1 reviewer",
+                       "verify is a review word")
+        XCTAssertFalse(BoardRoles.shows(try XCTUnwrap(board.team(Fixtures.water)).members), "a Team of one has no roles to show")
+        XCTAssertTrue(BoardRoles.shows(try XCTUnwrap(board.team(Fixtures.kamino)).members))
+        // A Mac before extension 10 sends no responsibilities, so the chip waits.
+        var older = try XCTUnwrap(board.team(Fixtures.kamino)).members
+        older[0].responsibility = nil
+        XCTAssertFalse(BoardRoles.shows(older))
+    }
+
+    func testTheKeyHeadsTheBoard() {
+        let (model, _) = make("tasks")
+        let view = boardView(model)
+        XCTAssertTrue(view.showsKey)
+        XCTAssertEqual(TasksKey.items.map(\.1), ["Done", "In progress", "Blocked or paused", "Waiting"])
+        XCTAssertGreaterThanOrEqual(view.cards.map(\.frame.minY).min() ?? 0, 40, "the cards start under the key")
+        view.expand(Fixtures.kamino)
+        XCTAssertFalse(view.showsKey, "an opened Team has its own lanes")
+    }
+
+    func testClearEmptiesTheArchiveOnAMacThatTakesIt() throws {
+        let (model, _) = make("tasks")
+        let view = TasksBoardView()
+        view.frame = NSRect(x: 0, y: 0, width: 860, height: 700)
+        var cleared = 0
+        view.onClearArchive = { cleared += 1 }
+        view.update(BoardState(board: model.board, models: model.models, connected: true, available: true, edits: true))
+        view.showArchive([], loading: true)
+        XCTAssertNil(view.clearButton, "nothing to clear while it loads")
+        view.showArchive(Fixtures.archiveRows())
+        let clear = try XCTUnwrap(view.clearButton)
+        XCTAssertEqual(clear.title, "Clear…")
+        clear.performClick(nil)
+        XCTAssertEqual(cleared, 1)
+        view.update(BoardState(board: model.board, models: model.models, connected: true, available: true, edits: false))
+        view.showArchive(Fixtures.archiveRows())
+        XCTAssertNil(view.clearButton, "a Mac before extension 10 keeps its archive to itself")
+        XCTAssertEqual(RemoteTasksCommand.archiveClear().action, "archive_clear")
+        XCTAssertNil(RemoteTasksCommand.archiveClear().chat)
+    }
+
+    func testOneOfATeamsOwnFoldersCanBeTakenAway() throws {
+        let (model, _) = make("tasks")
+        let view = TasksBoardView()
+        view.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
+        let host = NSWindow(contentRect: view.frame, styleMask: [.titled], backing: .buffered, defer: true)
+        host.isReleasedWhenClosed = false
+        host.contentView = view
+        defer { host.close() }
+        var asked: (String, [String])?
+        view.onTeamFolders = { team, folders in asked = (team.chat, folders) }
+        view.update(BoardState(board: model.board, models: model.models, connected: true, available: true, edits: true))
+        view.expand(Fixtures.kamino)
+        let identity = try XCTUnwrap(view.identity)
+        // The chips are drawn, so a draw tells the identity where they are.
+        if let bitmap = identity.bitmapImageRepForCachingDisplay(in: identity.bounds) { identity.cacheDisplay(in: identity.bounds, to: bitmap) }
+        XCTAssertEqual(identity.removableFolders, ["msh-tools"], "the primary folder stays")
+        XCTAssertNil(identity.folderMenu("BF2-Rework"))
+        let menu = try XCTUnwrap(identity.folderMenu("msh-tools"))
+        XCTAssertEqual(menu.items.map(\.title), ["Remove from this Team"])
+        menu.performActionForItem(at: 0)
+        XCTAssertEqual(asked?.0, Fixtures.kamino)
+        XCTAssertEqual(asked?.1, [], "what is left of the Team's own folders")
+        XCTAssertEqual(identity.accessibilityCustomActions()?.map(\.name), ["Remove msh-tools from this Team"])
+        let command = RemoteTasksCommand.teamFolders(team: Fixtures.kamino, folders: ["/Users/x/a"])
+        XCTAssertEqual(command.action, "team_folders")
+        XCTAssertEqual(command.arguments?["folders"]?.rows.map(\.text), ["/Users/x/a"])
+        // A Mac before extension 10 cannot take folders away.
+        view.update(BoardState(board: model.board, models: model.models, connected: true, available: true, edits: false))
+        view.expand(Fixtures.kamino)
+        XCTAssertEqual(view.identity?.removableFolders, [])
+    }
+
+    func testATaskDroppedOnAMemberCardInTheInspectorMovesToIt() throws {
+        let (model, _) = make("tasks-team-pane")
+        let pane = InspectorView()
+        pane.frame = NSRect(x: 0, y: 0, width: 320, height: 2400)
+        pane.show(.team)
+        pane.update(model)
+        pane.layoutSubtreeIfNeeded()
+        var moved: (String, String)?
+        pane.onMoveTeamTask = { moved = ($0.id, $1) }
+        let cards = views(MemberCard.self, in: pane)
+        XCTAssertEqual(cards.count, 3)
+        let task = try XCTUnwrap(model.teamTaskBoard?.unassigned.first)
+        let medium = cards[2]
+        XCTAssertTrue(medium.drops.accept(TaskDrag(task, team: Fixtures.team)))
+        XCTAssertEqual(moved?.0, task.id)
+        XCTAssertEqual(moved?.1, "m3")
+        // Its own task stays put, and another Team's never comes in.
+        let held = try XCTUnwrap(model.teamTaskBoard?.tasks.first { $0.owner == "m3" })
+        XCTAssertFalse(medium.drops.accept(TaskDrag(held, team: Fixtures.team)))
+        XCTAssertFalse(medium.drops.accept(TaskDrag(task: task.id, team: Fixtures.parity, owner: "")))
+    }
 }

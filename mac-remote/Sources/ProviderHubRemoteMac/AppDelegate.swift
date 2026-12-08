@@ -17,6 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = makeMenu()
         Glass.start(preferences: preferences)
         Effects.start(preferences: preferences)
+        Appearance.start(preferences: preferences)
+        Typography.start(preferences: preferences)
+        Hues.start(preferences: preferences)
         let controller = MainWindowController(model: model, preferences: preferences)
         self.controller = controller
         controller.showWindow(nil)
@@ -40,11 +43,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         To pair: in Provider Hub on that Mac choose Devices… from the settings menu, switch on an address this Mac can reach under Remote access (a LAN address works on the same network, even without Tailscale), click Enable, then Copy pairing text. Paste it here, click Connect, and once both Macs show the same six-digit code click Codes match · Pair on that Mac. This Mac tries every address the pairing names and keeps the first that answers.
 
-        Return sends a message and Shift-Return starts a new line. While a reply is running, sending a message steers it. ⌘Y allows a tool call once; ⌘D or Escape denies it.
+        Return sends a message and Shift-Return starts a new line. ⌘Return sends it and starts a new chat set up the same way, leaving the first one working. While a reply is running, sending a message steers it. ⌘Y allows a tool call once; ⌘D or Escape denies it.
         """
         alert.addButton(withTitle: "OK")
         if let window = controller?.window, window.attachedSheet == nil { alert.beginSheetModal(for: window) } else { alert.runModal() }
     }
+
+    /// Settings (⌘,): the Mac's Appearance settings that are this app's own.
+    @objc private func showSettings(_ sender: Any?) { SettingsWindowController.show() }
 
     // MARK: Menus
 
@@ -81,8 +87,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         servicesItem.submenu = services
         NSApp.servicesMenu = services
 
+        // Settings from macOS 13, Preferences before it, as each release names it.
+        let settingsTitle = ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 13, minorVersion: 0, patchVersion: 0))
+            ? "Settings…" : "Preferences…"
+        let settings = item(settingsTitle, #selector(showSettings(_:)), ",")
+        settings.target = self
         let app = menu(name, [
             item("About " + name, #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+            settings,
             item("Computers…", #selector(MainWindowController.chooseComputer(_:))),
             .separator(), servicesItem, .separator(),
             item("Hide " + name, #selector(NSApplication.hide(_:)), "h"),
@@ -126,15 +138,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Hide Sidebar", #selector(MainWindowController.toggleSidebar(_:)), "s", [.command, .control]),
             item("Hide Inspector", #selector(MainWindowController.toggleInspector(_:)), "i", [.command, .control]),
             .separator(),
-            item("Split Chat Right…", #selector(MainWindowController.splitChatRight(_:))),
-            item("Split Chat Below…", #selector(MainWindowController.splitChatBelow(_:))),
-            item("Close Split Chat", #selector(MainWindowController.closeChatPane(_:))),
+            // The Mac's pane keys (ChatPaneCommands): ⌥⌘D, ⇧⌥⌘D, ⌥⌘W, ⌃⌥⌘F, ⌥⌘] and ⌥⌘[.
+            item("Split Chat Right…", #selector(MainWindowController.splitChatRight(_:)), "d", [.command, .option]),
+            item("Split Chat Below…", #selector(MainWindowController.splitChatBelow(_:)), "d", [.command, .option, .shift]),
+            item("Close Split Chat", #selector(MainWindowController.closeChatPane(_:)), "w", [.command, .option]),
+            item("Maximize Pane", #selector(MainWindowController.toggleMaximizedPane(_:)), "f", [.command, .option, .control]),
+            item("Next Pane", #selector(MainWindowController.nextPane(_:)), "]", [.command, .option]),
+            item("Previous Pane", #selector(MainWindowController.previousPane(_:)), "[", [.command, .option]),
             .separator(),
             item("Zoom In", #selector(MainWindowController.zoomIn(_:)), "+"),
             hidden(item("Zoom In", #selector(MainWindowController.zoomIn(_:)), "=")),
             item("Zoom Out", #selector(MainWindowController.zoomOut(_:)), "-"),
             item("Actual Size", #selector(MainWindowController.actualSize(_:)), "0"),
             .separator(),
+            // The Mac's Appearance: follow macOS, or pin Light or Dark.
+            menu("Appearance", Appearance.Mode.allCases.enumerated().map { index, mode in
+                item(mode.title, #selector(MainWindowController.chooseAppearance(_:)), tag: index)
+            }),
             item("Glass Effects", #selector(MainWindowController.toggleGlass(_:))),
             item("Seasonal Touches", #selector(MainWindowController.toggleSeasonal(_:))),
             menu("Season", ChatSeasonChoice.allCases.enumerated().map { index, choice in

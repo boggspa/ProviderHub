@@ -10,6 +10,10 @@ struct HeaderState: Equatable {
     var inspectorVisible = true
     var connected = false
     var isAdditionalPane = false
+    /// Chat panes in the window, and whether one fills it (Maximize Pane):
+    /// with more than one, each pane's header offers to maximize it.
+    var panes = 1
+    var maximized = false
 }
 
 /// Window controls and the chat title sit above the transcript on glass.
@@ -18,6 +22,8 @@ final class HeaderView: FillView {
     var onNewChat: (() -> Void)?
     var onToggleInspector: (() -> Void)?
     var onActualSize: (() -> Void)?
+    /// Maximize Pane, or Show All Panes while one fills the window.
+    var onMaximize: (() -> Void)?
 
     /// The first row's height: the title bar's, so its buttons line up with the traffic lights.
     static let rowHeight: CGFloat = 28
@@ -29,6 +35,7 @@ final class HeaderView: FillView {
     private var railButton: GlyphButton!
     private var newChatButton: GlyphButton!
     private var inspectorButton: GlyphButton!
+    private var maximizeButton: GlyphButton!
     private let zoomBadge = ZoomBadge()
     init() {
         super.init(Theme.pane)
@@ -39,9 +46,12 @@ final class HeaderView: FillView {
         railButton = GlyphButton("sidebar.left", size: 13, weight: .regular, side: 24, label: "Hide saved chats", target: self, action: #selector(toggleSidebar(_:)))
         newChatButton = GlyphButton("square.and.pencil", size: 13, weight: .regular, side: 24, label: "New chat (⌘N)", target: self, action: #selector(newChat(_:)))
         inspectorButton = GlyphButton("sidebar.right", size: 13, weight: .regular, side: 24, label: "Inspector (⌃⌘I)", target: self, action: #selector(toggleInspector(_:)))
+        maximizeButton = GlyphButton("arrow.up.left.and.arrow.down.right", size: 11, weight: .regular, side: 24, label: "Maximize pane",
+                                     target: self, action: #selector(maximize(_:)))
+        maximizeButton.isHidden = true
         zoomBadge.target = self
         zoomBadge.action = #selector(actualSize(_:))
-        for view in [railButton!, newChatButton!, inspectorButton!, zoomBadge] as [NSView] {
+        for view in [railButton!, newChatButton!, inspectorButton!, maximizeButton!, zoomBadge] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
         }
@@ -68,6 +78,12 @@ final class HeaderView: FillView {
         inspectorButton.tint = next.inspectorVisible ? Theme.ink : Theme.secondaryInk
         newChatButton.isHidden = next.sidebarVisible || next.isAdditionalPane
         newChatButton.isEnabled = next.connected
+        // The Mac's pane header: maximize one pane, or show them all again (⌃⌥⌘F).
+        maximizeButton.isHidden = next.panes < 2 && !next.maximized
+        maximizeButton.symbol = next.maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+        let maximizeLabel = next.maximized ? "Show all panes" : "Maximize pane"
+        maximizeButton.setAccessibilityLabel(maximizeLabel)
+        maximizeButton.toolTip = maximizeLabel + " (⌃⌥⌘F)"
         zoomBadge.zoom = next.zoom
         zoomBadge.isHidden = abs(next.zoom - 1) < 0.01
         needsLayout = true
@@ -90,6 +106,10 @@ final class HeaderView: FillView {
         var right = bounds.maxX - 10
         inspectorButton.frame = NSRect(x: right - 24, y: y, width: 24, height: 22)
         right -= 30
+        if !maximizeButton.isHidden {
+            maximizeButton.frame = NSRect(x: right - 24, y: y, width: 24, height: 22)
+            right -= 28
+        }
         if !zoomBadge.isHidden {
             let width = zoomBadge.intrinsicContentSize.width
             zoomBadge.frame = NSRect(x: right - width, y: (Self.rowHeight - 18) / 2, width: width, height: 18)
@@ -100,7 +120,9 @@ final class HeaderView: FillView {
 
     private var leadingInset: CGFloat { state.sidebarVisible || state.isAdditionalPane ? 10 : 80 }
     private var leading: CGFloat { leadingInset + (newChatButton.isHidden ? 28 : 56) + 2 }
-    private var trailing: CGFloat { bounds.maxX - 10 - 30 - (zoomBadge.isHidden ? 0 : zoomBadge.intrinsicContentSize.width + 8) }
+    private var trailing: CGFloat {
+        bounds.maxX - 10 - 30 - (maximizeButton.isHidden ? 0 : 28) - (zoomBadge.isHidden ? 0 : zoomBadge.intrinsicContentSize.width + 8)
+    }
 
     fileprivate func drawContent() {
         canvas.removeAllToolTips()
@@ -145,11 +167,12 @@ final class HeaderView: FillView {
     @objc private func newChat(_ sender: Any?) { onNewChat?() }
     @objc private func toggleInspector(_ sender: Any?) { onToggleInspector?() }
     @objc private func actualSize(_ sender: Any?) { onActualSize?() }
+    @objc private func maximize(_ sender: Any?) { onMaximize?() }
 
     // MARK: Test access
 
     var shown: (title: String, buttons: [String], zoom: String?) {
-        (state.title, [railButton, newChatButton, inspectorButton].filter { !$0.isHidden }.compactMap { $0.accessibilityLabel() },
+        (state.title, [railButton, newChatButton, maximizeButton, inspectorButton].filter { !$0.isHidden }.compactMap { $0.accessibilityLabel() },
          zoomBadge.isHidden ? nil : zoomBadge.title)
     }
 }

@@ -49,6 +49,11 @@ final class CenterView: FillView {
     var onAnswer: ((RemoteQuestion, [String: [String]], Bool) -> Void)?
     var onFiles: (([URL]) -> Void)?
     var onImage: ((String, Data) -> Void)?
+    /// A chat dragged from the rail: whether this pane takes it at a zone, and
+    /// what it does with it there (beside or under this pane, or in its place).
+    var canDropChat: ((String, PaneDropZone) -> Bool)?
+    var onDropChat: ((String, PaneDropZone) -> Void)?
+    private let dropOverlay = PaneDropOverlay()
 
     /// The transcript's paper runs under the live line, the cards and the
     /// composer to the window's bottom edge, as on the Mac.
@@ -127,6 +132,10 @@ final class CenterView: FillView {
         emptyDetail.alignment = .center
         addSubview(emptyTitle)
         addSubview(emptyDetail)
+        // Over everything: where a chat dragged from the rail would go.
+        dropOverlay.frame = bounds
+        dropOverlay.autoresizingMask = [.width, .height]
+        addSubview(dropOverlay)
 
         columnWidth = column.widthAnchor.constraint(lessThanOrEqualToConstant: Theme.column)
         let wide = column.widthAnchor.constraint(equalTo: dock.widthAnchor, constant: -Theme.margin * 2)
@@ -193,7 +202,7 @@ final class CenterView: FillView {
         ])
         NotificationCenter.default.addObserver(self, selector: #selector(effectsChanged(_:)), name: Effects.changed, object: nil)
         effectsChanged(nil)
-        registerForDraggedTypes(ComposerDrop.types)
+        registerForDraggedTypes(ComposerDrop.types + [ChatDrag.type])
     }
 
     /// Seasonal touches or the sky draw behind the reading pane: the
@@ -283,17 +292,49 @@ final class CenterView: FillView {
         questionCards.forEach { $0.enabled = enabled }
     }
 
-    // MARK: Dropped files
+    // MARK: Dropped files, and chats from the rail
 
     private func accepts(_ sender: NSDraggingInfo) -> Bool {
         canAttach && !dock.isHidden && ComposerDrop.supports(sender.draggingPasteboard)
     }
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender) ? .copy : [] }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { accepts(sender) ? .copy : [] }
+
+    /// The zone a dragged chat would land in, or nil when this pane takes none.
+    func chatZone(_ chat: String, at point: NSPoint) -> PaneDropZone? {
+        guard let canDropChat else { return nil }
+        let zone = PaneDropZone.at(point, in: bounds.size) { canDropChat(chat, $0) }
+        return canDropChat(chat, zone) ? zone : nil
+    }
+
+    private func chatOperation(_ sender: NSDraggingInfo) -> NSDragOperation? {
+        guard let chat = ChatDrag.chat(sender.draggingPasteboard) else { return nil }
+        dropOverlay.zone = chatZone(chat, at: convert(sender.draggingLocation, from: nil))
+        return dropOverlay.zone == nil ? [] : .copy
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        chatOperation(sender) ?? (accepts(sender) ? .copy : [])
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        chatOperation(sender) ?? (accepts(sender) ? .copy : [])
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) { dropOverlay.zone = nil }
+    override func draggingEnded(_ sender: NSDraggingInfo) { dropOverlay.zone = nil }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let chat = ChatDrag.chat(sender.draggingPasteboard) {
+            let zone = chatZone(chat, at: convert(sender.draggingLocation, from: nil))
+            dropOverlay.zone = nil
+            guard let zone else { return false }
+            onDropChat?(chat, zone)
+            return true
+        }
         guard accepts(sender) else { return false }
         return ComposerDrop.receive(sender.draggingPasteboard,
             files: { urls in self.onFiles?(urls); return true },
             image: { name, data in self.onImage?(name, data); return true })
     }
+
+    /// For tests: the zone the overlay previews.
+    var previewedDrop: PaneDropZone? { dropOverlay.zone }
+    /// For snapshots: the preview as a chat held over `zone` shows it.
+    func showDropPreview(_ zone: PaneDropZone?) { dropOverlay.zone = zone }
 }

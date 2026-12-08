@@ -12,18 +12,25 @@ import Foundation
 
 /// The first `extensionVersion` whose Mac serves the Tasks board.
 public let companionTasksExtension = 7
+/// The first whose board clears its archive and takes a Team's own folders
+/// away for a companion, and whose `remote_create` takes the sent chat's setup.
+public let companionBoardEditsExtension = 10
 
 /// A Mac folder as `remote_options` sends it.
 public struct RemoteFolder: Equatable, Hashable, Identifiable {
     public var path: String
     public var name: String
+    /// One of a board Team's own folders, past its primary (extension 10):
+    /// the ones `RemoteTasksCommand.teamFolders` can take away.
+    public var own: Bool
     public var id: String { path }
-    public init(path: String, name: String) { self.path = path; self.name = name }
+    public init(path: String, name: String, own: Bool = false) { self.path = path; self.name = name; self.own = own }
     /// Nil for `null`, a missing value or an empty path.
     public init?(_ value: RemoteValue) {
         guard !value["path"].text.isEmpty else { return nil }
         path = value["path"].text
         name = value["name"].text.isEmpty ? (value["path"].text as NSString).lastPathComponent : value["name"].text
+        own = value["own"].flag
     }
 }
 
@@ -119,9 +126,13 @@ public struct RemoteBoardSeat: Equatable, Identifiable {
     public var status: String
     /// Why the member failed; "" otherwise (the inspector panel sends none).
     public var failure: String
+    /// The start of the member's responsibility, which the card's writers and
+    /// reviewers are read from; nil from a Mac before extension 10.
+    public var responsibility: String?
     public init(_ value: RemoteValue) {
         id = value["id"].text; name = value["name"].text; choice = value["choice"].text
         route = value["route"].text; status = value["status"].text; failure = value["failure"].text
+        if case .string(let text) = value["responsibility"] { responsibility = text }
     }
     public var isWorking: Bool { ["working", "continuing", "waiting"].contains(status) }
 }
@@ -498,6 +509,13 @@ public enum RemoteTasksCommand {
     }
     /// The archive, newest first. Result `{"rows": [...]}` (`RemoteArchivedTask.rows`).
     public static func archive() -> RemoteCommand { control("remote_tasks_archive") }
+    /// Empty the archive (extension 10); the Teams' own task boards keep what they have.
+    public static func archiveClear() -> RemoteCommand { control("archive_clear") }
+    /// A board Team's own folders past its primary, after one is taken away
+    /// (extension 10). The Mac refuses a list that adds a folder, and a running Team.
+    public static func teamFolders(team: String, folders: [String]) -> RemoteCommand {
+        control("team_folders", ["team": .string(team), "folders": .array(folders.map(RemoteValue.string))])
+    }
 
     /// The selected chat's inspector control: add a task (`title`, `detail`,
     /// `owner`), or change one (`task` + `expectedOwner` with any of `owner`,

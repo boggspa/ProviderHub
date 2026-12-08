@@ -47,7 +47,7 @@ public enum RemoteApp {
 /// The transcript's: `rows` (an error, a notice, a running call),
 /// `rows-team` (a parked member, a checkpoint), `history` (a chat far longer
 /// than one page) and `history-short` (the quiet row waiting for the page before).
-/// Tasks, from a Mac with Tasks (extension 7): `tasks` (the board),
+/// Tasks, from a Mac with Tasks and the board's edits (extension 10): `tasks` (the board),
 /// `tasks-expanded` (the Kamino Team opened out), `tasks-task` (an Inbox task
 /// being given to that Team), `tasks-new-team` (the New Team sheet),
 /// `tasks-team-pane` (Code's Team pane with the Team's task board),
@@ -57,6 +57,11 @@ public enum RemoteApp {
 /// the glass over a stand-in for the blurred desktop, since a window drawn off
 /// screen has no desktop behind it; `--glass flat` draws the glass's own
 /// layers on the solid colour a GPU without blur leaves.
+/// Appearance: `settings` and `colours` draw those windows alone (`--surface`
+/// picks the surface Custom Colours edits); `--hues transcript=205:0.7,bubble=12:0.6`
+/// paints custom colours, `--font inter` and `--text-size 15` set the reading
+/// font. Panes: `--maximized` fills the window with the first of `--panes`,
+/// and `--drop left|right|top|bottom|center` previews a chat held over it.
 enum Snapshot {
     static let usage = """
         usage: --snapshot <out.png> [--scenario chat|team|approval|pairing|connecting|welcome|connection|new-chat
@@ -64,9 +69,11 @@ enum Snapshot {
                                                 |sched-one|sched-three|sched-later|sched-list|context
                                                 |rows|rows-team|history|history-short|fresh|start
                                                 |tasks|tasks-expanded|tasks-task|tasks-new-team|tasks-team-pane
-                                                |tasks-archive|tasks-held|tasks-truncated]
+                                                |tasks-archive|tasks-held|tasks-truncated|settings|colours]
                [--appearance dark|light] [--size 1120x720] [--pane changes|team|todos|blackboard|files|side|processes|browser]
-               [--glass off|on|flat] [--season winter|spring|summer|autumn] [--sky on] [--panes 2|3|4]
+               [--glass off|on|flat] [--season winter|spring|summer|autumn] [--sky on] [--panes 2|3|4] [--maximized]
+               [--drop left|right|top|bottom|center] [--hues surface=hue:intensity,...] [--surface transcript|text|composer|bubble]
+               [--font system|monospaced|inter|source-serif|jetbrains-mono] [--text-size 10-32]
 
         """
 
@@ -84,8 +91,14 @@ enum Snapshot {
         let section = value("--pane").flatMap(InspectorSection.init(rawValue:))
         let pane = value("--pane").flatMap(InspectorPane.init(rawValue:)) ?? section.map { _ in .team }
         let composed = Fixtures.scenario(scenario)
-        guard ["chat", "team", "approval", "pairing", "connecting", "welcome"].contains(scenario) || sheets[scenario] != nil || composed != nil,
-              value("--pane") == nil || pane != nil else {
+        let windows = ["settings", "colours"]
+        let drop = value("--drop").map(dropZone)
+        guard ["chat", "team", "approval", "pairing", "connecting", "welcome"].contains(scenario) || sheets[scenario] != nil || composed != nil
+                || windows.contains(scenario),
+              value("--pane") == nil || pane != nil, drop == nil || drop! != nil,
+              value("--font").map({ font in Typography.choices.contains { $0.id == font } }) ?? true,
+              value("--text-size").map({ Double($0).map { (10...32).contains($0) } ?? false }) ?? true,
+              value("--surface").map({ ChatHueSurface(rawValue: $0) != nil }) ?? true else {
             FileHandle.standardError.write(Data(usage.utf8))
             return 2
         }
@@ -117,6 +130,24 @@ enum Snapshot {
         let suite = "com.mistralbridge.providerhub.remote.snapshot"
         UserDefaults.standard.removePersistentDomain(forName: suite)
         let preferences = UserDefaults(suiteName: suite) ?? .standard
+        // The switches read this run's own preferences, never the app's.
+        Glass.start(preferences: preferences)
+        Glass.preferred = glass != "off"
+        Effects.start(preferences: preferences)
+        if value("--season") != nil { preferences.set(true, forKey: Effects.seasonalKey) }
+        if value("--sky") == "on" { preferences.set(true, forKey: Effects.skyKey) }
+        if let font = value("--font") { preferences.set(font, forKey: Typography.choiceKey) }
+        if let points = value("--text-size").flatMap(Double.init) { preferences.set(points, forKey: Typography.sizeKey) }
+        Typography.start(preferences: preferences)
+        Hues.start(preferences: preferences)
+        if let spec = value("--hues") {
+            guard let hues = hues(spec) else {
+                FileHandle.standardError.write(Data(usage.utf8))
+                return 2
+            }
+            for surface in ChatHueSurface.allCases { Hues.set(hues[surface], for: surface) }
+        }
+        if windows.contains(scenario) { return window(scenario, surface: value("--surface"), glass: glass, to: path) }
         let model = RemoteModel(transport: NullTransport(), preferences: preferences)
         switch scenario {
         case "welcome": break
@@ -149,6 +180,8 @@ enum Snapshot {
                 pane.load([Fixtures.snapshot(chat, busy: chat == Fixtures.team, extra: ["extensionVersion": 8])])
             }
         }
+        if arguments.contains("--maximized") { controller.toggleMaximized(0) }
+        if let zone = drop ?? nil { controller.previewDrop(zone) }
         if scenario == "tasks-archive" { controller.tasks.board.showArchive(Fixtures.archiveRows()) }
         guard let window = controller.window else { return 1 }
         window.appearance = app.appearance
@@ -189,6 +222,38 @@ enum Snapshot {
             FileHandle.standardError.write(Data("no window to draw\n".utf8))
             return 1
         }
+        return write(frame, to: path)
+    }
+
+    /// `--drop`'s zone, or nil for a name that is none.
+    private static func dropZone(_ name: String) -> PaneDropZone? {
+        ["left": .left, "right": .right, "top": .top, "bottom": .bottom, "center": .center][name]
+    }
+
+    /// `--hues`: "surface=hue:intensity" pairs, comma-separated; nil when one is not.
+    static func hues(_ spec: String) -> ChatHues? {
+        var hues = ChatHues()
+        for part in spec.split(separator: ",") {
+            let pair = part.split(separator: "=")
+            guard pair.count == 2, let surface = ChatHueSurface(rawValue: String(pair[0])),
+                  let hue = ChatHue(stored: pair[1].replacingOccurrences(of: ":", with: ",")) else { return nil }
+            hues[surface] = hue
+        }
+        return hues.isDefault ? nil : hues
+    }
+
+    /// Settings or Custom Colours alone, in its own window.
+    private static func window(_ scenario: String, surface: String?, glass: String, to path: String) -> Int32 {
+        let settings = scenario == "settings" ? SettingsWindowController.make() : nil
+        let colours = scenario == "colours" ? ColoursWindowController.make() : nil
+        if let surface = surface.flatMap(ChatHueSurface.init(rawValue:)) { colours?.choose(surface) }
+        guard let window = settings?.window ?? colours?.window else { return 1 }
+        window.appearance = NSApp.appearance
+        window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        window.orderFrontRegardless()
+        if glass == "on", let view = window.contentView { SnapshotBackdrop.add(to: view) }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        guard let frame = window.contentView?.superview else { return 1 }
         return write(frame, to: path)
     }
 

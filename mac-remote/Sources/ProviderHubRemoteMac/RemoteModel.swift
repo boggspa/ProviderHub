@@ -590,6 +590,64 @@ public final class RemoteModel {
         changed()
     }
 
+    /// A Mac whose `remote_create` takes the sent chat's setup (extension 10).
+    var canStartFresh: Bool { isConnected && extensionVersion >= companionBoardEditsExtension }
+
+    /// ⌘Return, as on the Mac (ChatModel.send(thenStartFresh:)): sends the
+    /// draft, leaves that chat's turn running on the Mac, and moves this pane
+    /// to a new chat with the same model, reasoning, speed, approval mode,
+    /// folder and Team. During a run it steers, as Return does; a Mac without
+    /// extension 10 only sends.
+    public func sendDraftThenStartFresh() {
+        guard !runIsOpen, canStartFresh, canSend, let chat = selectedChatID, let setup = freshSetup() else { sendDraft(); return }
+        if !(attachmentDrafts[chat] ?? []).isEmpty {
+            // The files go up for this chat first: the Mac takes them only while it is selected.
+            sendWithAttachments(steer: false) { [weak self] in self?.startFresh(setup) }
+            return
+        }
+        sendDraft()
+        startFresh(setup)
+    }
+
+    /// The chat's setup as `remote_create` takes it, read from the Mac's own
+    /// panels: nil until the chat is bound and the Mac has said its model and folder.
+    func freshSetup() -> [String: RemoteValue]? {
+        guard selectionBound else { return nil }
+        let config = configuration
+        let choice = config["choice"].text, workspace = config["workspace"].text
+        guard !choice.isEmpty, !workspace.isEmpty else { return nil }
+        var setup: [String: RemoteValue] = ["choice": .string(choice), "workspace": .string(workspace),
+                                            "effort": .string(config["effort"].text), "approvalMode": .string(approvalMode)]
+        if !config["speed"].text.isEmpty { setup["speed"] = .string(config["speed"].text) }
+        if team["enabled"].flag, !members.isEmpty {
+            setup["team"] = .object(["enabled": .bool(true), "members": .array(members.map { member in
+                var spec: [String: RemoteValue] = ["choice": .string(member["choice"].text), "name": .string(member["name"].text),
+                                                   "effort": .string(member["effort"].text),
+                                                   "responsibility": .string(member["responsibility"].text)]
+                if !member["speed"].text.isEmpty { spec["speed"] = .string(member["speed"].text) }
+                return .object(spec)
+            })])
+        }
+        return setup
+    }
+
+    /// The new chat the Mac made selects itself here; a Team it could not
+    /// make is said in the new chat, which starts without it.
+    private func startFresh(_ setup: [String: RemoteValue]) {
+        performControl("remote_create", setup) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error): self.composeNotice = error.message; self.changed()
+            case .success(let value):
+                let id = value["chat"].text
+                guard !id.isEmpty else { self.composeNotice = "The Mac did not return a new chat"; self.changed(); return }
+                self.store.clearNotices()
+                self.select(id)
+                if !value["notice"].text.isEmpty { self.composeNotice = value["notice"].text; self.changed() }
+            }
+        }
+    }
+
     public func stop() {
         guard let chat = selectedChatID else { return }
         transport.send(RemoteCommand(method: "chat.stop", requestId: UUID().uuidString, chat: chat))
@@ -864,7 +922,8 @@ public final class RemoteModel {
         })
     }
 
-    private func sendWithAttachments(steer: Bool) {
+    /// `then` runs once the Mac has the message, for Send and Start Fresh.
+    private func sendWithAttachments(steer: Bool, then: (() -> Void)? = nil) {
         guard !attachmentSending, let chat = selectedChatID else { return }
         let files = attachmentDrafts[chat] ?? []
         guard !files.isEmpty else { return }
@@ -896,6 +955,7 @@ public final class RemoteModel {
                         self.attachmentDrafts[chat]?.removeAll { sent.contains($0.id) }
                         if self.drafts[chat] == text { self.drafts[chat] = "" }
                         finish(nil)
+                        if self.selectedChatID == chat { then?() }
                     }
                 }
                 return

@@ -111,13 +111,26 @@ class ProjectionTests(unittest.TestCase):
                                               {"id": "2f" * 16, "kind": "link", "name": "Issue", "url": "https://example.com/1"}])
         team = value["teams"][0]
         self.assertEqual(team["folders"], [{"path": "/work/app", "name": "app"}, {"path": "/work/lib", "name": "lib"}])
-        self.assertEqual(team["members"], [{"id": "m1", "name": "Sol", "choice": "codex/sol|acct", "route": "codex/sol", "status": "working", "failure": ""}])
+        self.assertEqual(team["members"], [{"id": "m1", "name": "Sol", "choice": "codex/sol|acct", "route": "codex/sol", "status": "working", "failure": "",
+                                            "responsibility": "lead"}])
         self.assertEqual(team["approval"], {"id": APPROVAL, "member": "Sol", "summary": "Run tests", "detail": "pytest"})
         self.assertEqual(team["tasks"], [{"id": "3f" * 16, "title": "Write docs", "owner": "m1", "ownerName": "Sol", "status": "pending",
                                           "source": "user", "delivery": "held"}])
         self.assertEqual((team["updated"], team["state"], team["held"], team["busy"]), (EPOCH, "needsApproval", 1, True))
         self.assertNotIn("/private", json.dumps(projected))
         self.assertNotIn("path\": \"/private", json.dumps(projected))
+
+    def test_board_marks_a_teams_own_folders_and_clips_responsibility(self):
+        event = board_event()
+        team = event["teams"][0]
+        team["own"] = ["/work/lib", "/elsewhere"]
+        team["members"][0]["responsibility"] = "Review " + "every change " * 20
+        value = project_event(event)["value"]["teams"][0]
+        # Only folders the Team works in carry the mark; the primary never does.
+        self.assertEqual(value["folders"], [{"path": "/work/app", "name": "app"}, {"path": "/work/lib", "name": "lib", "own": True}])
+        responsibility = value["members"][0]["responsibility"]
+        self.assertEqual(len(responsibility), 60)
+        self.assertTrue(responsibility.startswith("Review every change"))
 
     def test_tasks_panel_fits_its_frame_and_keeps_every_team_identity_first(self):
         huge = '\x00\\"😀' * 3000
@@ -249,6 +262,9 @@ class BridgeTests(unittest.TestCase):
              {"command": "remote_team_create", "name": "Crew", "folders": ["/w"], "approvalMode": "manual", "members": [{"choice": "a|b"}]}),
             ("task_upload_drop", {"upload": "ab" * 16}, {"command": "remote_task_upload_drop", "upload": "ab" * 16}),
             ("remote_tasks_archive", {}, {"command": "remote_tasks_archive"}),
+            ("archive_clear", {}, {"command": "archive_clear"}),
+            ("team_folders", {"team": TEAM, "folders": ["/work/lib"]},
+             {"command": "team_folders", "chat": TEAM, "folders": ["/work/lib"], "removeOnly": True}),
         ]
         for action, arguments, expected in cases:
             with self.subTest(action=action, arguments=arguments):
@@ -438,6 +454,33 @@ class HostTests(Fixture):
         self.assertEqual(self.control("task_give", {"task": TASK, "team": TEAM})["error"], "This task is no longer in the Inbox.")
         self.assertEqual(self.control("task_send_now", {"team": TEAM})["error"], "Choose a Team on the board.")
         self.assertEqual(self.control("task_create", {"title": "   "})["error"], "Give the task a title of at most 200 characters.")
+
+    def test_a_companion_takes_a_teams_own_folders_away_and_clears_the_archive(self):
+        self.ok("remote_tasks")
+        library = self.folder("lib")
+        self.host.workspaces.remember(library, require_available=False)
+        members = [{"choice": self.host.models[0]["id"], "name": "Sol", "responsibility": "Review the changes"},
+                   {"choice": self.host.models[1]["id"], "name": "Luna", "responsibility": "Write the code"}]
+        team = self.ok("team_create", {"name": "Crew", "folders": [self.workspace, library], "approvalMode": "manual", "members": members})["chat"]
+        row = next(item for item in self.panel()["teams"] if item["chat"] == team)
+        # The primary is the Team's place, not its own folder; the second is.
+        self.assertEqual([(item["path"], item.get("own", False)) for item in row["folders"]], [(self.workspace, False), (library, True)])
+        self.assertEqual([member["responsibility"] for member in row["members"]], ["Review the changes", "Write the code"])
+        # A companion may not add a folder, only take its own away.
+        other = self.folder("other")
+        self.assertEqual(self.control("team_folders", {"team": team, "folders": [library, other]})["error"],
+                         "Add folders to a Team in Provider Hub on your Mac.")
+        self.assertEqual(self.service(team).chat["folders"], [library])
+        self.assertEqual(self.ok("team_folders", {"team": team, "folders": []}), {})
+        self.assertNotIn("folders", self.service(team).chat)
+        row = next(item for item in self.panel()["teams"] if item["chat"] == team)
+        self.assertEqual([item["path"] for item in row["folders"]], [self.workspace])
+        # The archive's Clear empties it; the Team keeps its own tasks.
+        self.host.board.archive.append({"id": "done", "title": "Old", "team": "Crew", "completedAt": "2026-01-01T00:00:00+00:00"})
+        self.assertEqual(len(self.ok("remote_tasks_archive")["rows"]), 1)
+        self.assertEqual(self.ok("archive_clear"), {})
+        self.assertEqual(self.ok("remote_tasks_archive")["rows"], [])
+        self.assertEqual(self.panel()["archived"], 0)
 
 
 if __name__ == "__main__":

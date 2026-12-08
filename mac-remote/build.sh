@@ -98,6 +98,10 @@ xcrun actool "$CATALOG" --compile "$APP/Contents/Resources" --platform macosx --
   --output-partial-info-plist "$STAGE/assets.plist" --output-format human-readable-text > "$STAGE/actool.log"
 [ -f "$APP/Contents/Resources/Assets.car" ] || fail "actool made no Assets.car; see $STAGE/actool.log"
 cp "$SOURCE/provider_branding.json" "$SOURCE/AppIcon.icns" "$APP/Contents/Resources/"
+# The open reading fonts Settings offers (Appearance.swift), each with its
+# licence and the manifest that says where it came from.
+cp -R "$SOURCE/fonts" "$APP/Contents/Resources/"
+[ -f "$APP/Contents/Resources/fonts/inter/OFL.txt" ] || fail "the reading fonts were not copied"
 
 # UIDesignRequiresCompatibility keeps macOS 26 from restyling the window's
 # controls in its own Liquid Glass, so a new Mac shows the window Big Sur

@@ -73,7 +73,10 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_HOSTS = 8
 # Panels that belong to no chat and survive a change of selection.
 KEPT_CONTROLS = frozenset({"version", "extensionVersion", "models", "browserEnabled", "options", "tasks"})
-REMOTE_EXTENSION_VERSION = 9  # 9: rename and delete from the rail's menu, for any chat.
+REMOTE_EXTENSION_VERSION = 10  # 9: rename and delete from the rail's menu, for any chat.
+# 10: remote_create takes the sent chat's setup (approval mode, speed, Team) for
+# Send and Start Fresh; the board clears its archive and takes a Team's own
+# folders away; board seats carry their responsibility, folders their owner.
 MAX_REMOTE_PANES = 3  # Additional chat panes per authenticated connection.
 
 

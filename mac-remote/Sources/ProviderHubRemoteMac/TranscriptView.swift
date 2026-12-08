@@ -402,6 +402,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         textView.message = { [weak self] in self?.message(at: $0) }
 
         scroll.documentView = textView
+        scroll.verticalScroller = PaperScroller()
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
@@ -422,7 +423,11 @@ final class TranscriptView: NSView, NSTextViewDelegate {
                                                object: scroll)
         NotificationCenter.default.addObserver(self, selector: #selector(scrollEnded(_:)), name: NSScrollView.didEndLiveScrollNotification,
                                                object: scroll)
+        // Another reading font or size lays every row out again, as a new zoom does.
+        NotificationCenter.default.addObserver(self, selector: #selector(typographyChanged(_:)), name: Typography.changed, object: nil)
     }
+
+    @objc private func typographyChanged(_ note: Notification) { rebuild() }
     required init?(coder: NSCoder) { nil }
 
     var zoom: CGFloat {
@@ -858,4 +863,23 @@ final class TranscriptView: NSView, NSTextViewDelegate {
 
     /// The Find menu drives the transcript whatever has the keyboard focus.
     func performFind(_ sender: Any?) { textView.performFindPanelAction(sender) }
+}
+
+/// The transcript's scroll bar. With scroll bars always shown, the system
+/// draws their track in its own grey; on a custom background (Custom
+/// Colours) the track takes the paper instead, with the system's hairline
+/// edge, so the colour runs to the window's edge.
+final class PaperScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
+        guard scrollerStyle == .legacy, Hues.current.transcript != nil else {
+            super.drawKnobSlot(in: slotRect, highlight: flag)
+            return
+        }
+        Theme.paper.setFill()
+        bounds.fill()
+        Theme.hairline.setFill()
+        NSRect(x: bounds.minX, y: bounds.minY, width: 1, height: bounds.height).fill()
+    }
 }

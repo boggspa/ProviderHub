@@ -577,10 +577,22 @@ final class InspectorView: FillView {
                 add(text(TasksBoardView.truncatedNote, Theme.font(11), Theme.tertiaryInk), gap: 10)
             }
         }
+        let live = state.connected && state.ready
         for member in members {
-            add(MemberCard(member, brand: state.brand(member: member), width: width, canControl: control, needsInput: needsInput) { [weak self] start in
+            let card = MemberCard(member, brand: state.brand(member: member), width: width, canControl: control, needsInput: needsInput) { [weak self] start in
                 self?.onControl?(start ? "team_member_start" : "team_member_stop", ["member": member["id"]])
-            }, gap: 8)
+            }
+            // A task chip dropped on the member's card is assigned to it, as
+            // on the Mac, so a member with no tasks yet takes one too.
+            if let tasks {
+                let owner = member["id"].text
+                card.drops.accepts = { drag in live && !owner.isEmpty && drag.team == tasks.chat && drag.owner != owner }
+                card.drops.onDrop = { [weak self] drag in
+                    if let task = tasks.tasks.first(where: { $0.id == drag.task }) { self?.onMoveTeamTask?(task, owner) }
+                }
+                card.setAccessibilityHelp("Drop a task chip here to assign it to \(member["name"].text).")
+            }
+            add(card, gap: 8)
             if let tasks, let seat = tasks.members.first(where: { $0.id == member["id"].text }),
                TaskLane.height(.member(seat), team: tasks, width: width, bare: true) > 0 {
                 add(taskLane(.member(seat), tasks), gap: 6)
@@ -1217,6 +1229,15 @@ private func headerRow(_ mark: NSImage?, _ name: String, font: NSFont = Theme.fo
 /// it does next, and how full its context is.
 final class MemberCard: CardView {
     private let control: (Bool) -> Void
+    /// A Team task dropped on the card, once the pane says which it takes;
+    /// until then the card is no drop target at all.
+    private var dropState: TaskDropState?
+    var drops: TaskDropState {
+        if let dropState { return dropState }
+        let made = TaskDropState(self)
+        dropState = made
+        return made
+    }
 
     /// `control` starts (true) or stops this member; it is offered while the
     /// Team is on and this chat's controls reach the Mac.
@@ -1286,6 +1307,15 @@ final class MemberCard: CardView {
 
     @objc private func startMember(_ sender: Any?) { control(true) }
     @objc private func stopMember(_ sender: Any?) { control(false) }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dropState?.entered(sender) ?? [] }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropState?.entered(sender) ?? [] }
+    override func draggingExited(_ sender: NSDraggingInfo?) { dropState?.exited() }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { dropState?.perform(sender) ?? false }
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        dropState?.drawRing(in: bounds, radius: radius)
+    }
 }
 
 /// One to-do list: whose it is, how far along, and each item.

@@ -194,12 +194,12 @@ final class InlineGlyph: NSTextAttachment {
         cached("blank|\(size)|\(font.pointSize)", size: NSSize(width: size, height: size), font: font) { _, _ in }
     }
 
-    enum Tint: String { case failure, manual, secondary, ink }
+    enum Tint: String { case failure, manual, secondary, ink, warn }
 
     static func symbol(_ name: String, tint: Tint, size: CGFloat, beside font: NSFont) -> NSAttributedString {
         let color: NSColor
         switch tint { case .failure: color = Theme.failure; case .manual: color = Theme.approvalManual
-        case .secondary: color = Theme.secondaryInk; case .ink: color = Theme.ink }
+        case .secondary: color = Theme.secondaryInk; case .ink: color = Theme.ink; case .warn: color = Theme.contextWarn }
         let image = Symbols.tinted(name, size: size, color: color)
         return cached("symbol|\(name)|\(tint.rawValue)|\(size)|\(font.pointSize)", size: image.size,
                       font: font) { rect, _ in

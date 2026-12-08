@@ -354,12 +354,18 @@ final class TableMark: NSObject {
     override var hash: Int { id.hashValue }
 }
 
-/// The fonts for one zoom level, made once.
+/// The fonts for one zoom level and reading font, made once.
 final class TranscriptFonts {
     let zoom: CGFloat
-    /// The body size in points.
+    /// The rows' size in points: 13 at 100%, what tool rows, captions and
+    /// labels are measured from.
     let size: CGFloat
-    let body: NSFont, bold: NSFont, italic: NSFont, boldItalic: NSFont
+    /// The reading size: Settings' Text size (13 by default) at this zoom.
+    /// Prose, its code and the draft are set in it, in the reading font.
+    let reading: CGFloat
+    /// What the reading fonts were made from (Typography.signature).
+    let typography: String
+    let body: NSFont, bold: NSFont, semibold: NSFont, italic: NSFont, boldItalic: NSFont
     let inlineCode: NSFont, code: NSFont, codeLabel: NSFont
     let small: NSFont, smallMedium: NSFont, smallMono: NSFont, tiny: NSFont
     let speaker: NSFont, verb: NSFont
@@ -373,12 +379,15 @@ final class TranscriptFonts {
     init(zoom: CGFloat) {
         self.zoom = zoom
         size = (13 * zoom * 2).rounded() / 2
-        body = Theme.font(size)
-        bold = Theme.font(size, .bold)
+        reading = (Typography.size * zoom * 2).rounded() / 2
+        typography = Typography.signature
+        body = Typography.font(reading)
+        bold = Typography.font(reading, .bold)
+        semibold = Typography.font(reading, .semibold)
         italic = Theme.italic(body)
         boldItalic = Theme.italic(bold)
-        inlineCode = Theme.mono(size * 0.94)
-        code = Theme.mono(size * 0.92)
+        inlineCode = Theme.mono(reading * 0.94)
+        code = Theme.mono(reading * 0.92)
         codeLabel = Theme.font(size * 0.81)
         small = Theme.font(size * 0.885)
         smallMedium = Theme.font(size * 0.885, .medium)
@@ -390,7 +399,7 @@ final class TranscriptFonts {
         subjectMono = Theme.mono(size * 11.5 / 13)
         caption = Theme.font(size * 11 / 13)
         countMono = Theme.mono(size * 11 / 13, .medium)
-        headings = [Theme.font(size * 1.25, .semibold), Theme.font(size * 1.12, .semibold), Theme.font(size, .semibold)]
+        headings = [Typography.font(reading * 1.25, .semibold), Typography.font(reading * 1.12, .semibold), semibold]
     }
 
     /// One space as wide as `points` at 100% zoom, as the Mac's stacks space
@@ -425,9 +434,11 @@ final class TranscriptFonts {
 
     private static var last: TranscriptFonts?
     static func at(_ zoom: CGFloat) -> TranscriptFonts {
-        if let last, last.zoom == zoom { return last }
+        if let last, last.zoom == zoom, last.typography == Typography.signature { return last }
         let made = TranscriptFonts(zoom: zoom)
         last = made
         return made
     }
+    /// The reading font or size changed: the next set is made afresh.
+    static func reset() { last = nil }
 }

@@ -31,10 +31,43 @@ enum Theme {
         }
     }
     /// A tint for the transcript and its dock: opaque either way, composited
-    /// on the surface, or on glass on the paper the transcript becomes.
+    /// on the paper as it is now (a chosen background, glass's paper or the
+    /// surface), so chips and cards sit right on a custom colour too.
     private static func onPaper(_ tint: Pair) -> NSColor {
-        glass((blend(tint.light, paperPair.light), blend(tint.dark, paperPair.dark)),
-              off: (blend(tint.light, surfacePair.light), blend(tint.dark, surfacePair.dark)))
+        let made = (light: Composite(), dark: Composite())
+        return NSColor(name: nil) { appearance in
+            let dark = isDark(appearance), cache = dark ? made.dark : made.light
+            let key = paperKey(dark: dark)
+            if cache.key != key { cache.key = key; cache.colour = blend(dark ? tint.dark : tint.light, paperBase(dark: dark)) }
+            return cache.colour
+        }
+    }
+    /// One composited colour, kept until the paper under it changes.
+    private final class Composite { var key = ""; var colour = NSColor.clear }
+
+    static func isDark(_ appearance: NSAppearance) -> Bool { appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
+
+    /// What the paper is now, so composites made on another are made again.
+    private static func paperKey(dark: Bool) -> String {
+        (Hues.current.transcript?.stored ?? (Glass.isOn ? "glass" : "solid")) + (dark ? "|dark" : "|light")
+    }
+    /// The transcript's paper in one appearance: a chosen background is
+    /// opaque in both window styles (the Mac's ChatHues.transcriptFill);
+    /// otherwise glass's paper, or the surface while glass is off.
+    private static func paperBase(dark: Bool) -> NSColor {
+        if let hue = Hues.current.transcript { return chosen(.transcript, hue, dark: dark) }
+        let pair = Glass.isOn ? paperPair : surfacePair
+        return dark ? pair.dark : pair.light
+    }
+    /// A chosen surface colour, made once per choice and appearance.
+    private static var chosenColours: [String: NSColor] = [:]
+    private static func chosen(_ surface: ChatHueSurface, _ hue: ChatHue, dark: Bool) -> NSColor {
+        let key = surface.rawValue + "|" + hue.stored + (dark ? "|dark" : "|light")
+        if let made = chosenColours[key] { return made }
+        if chosenColours.count > 64 { chosenColours.removeAll() }
+        let made = surface.color(hue, dark: dark)
+        chosenColours[key] = made
+        return made
     }
     /// One colour while glass is on, another while it is off.
     private static func glass(_ on: Pair, off: Pair) -> NSColor {
@@ -69,8 +102,8 @@ enum Theme {
     static let pane = glass((rgb(0, 0, 0, 0), rgb(0, 0, 0, 0)), off: surfacePair)
     /// The transcript and the composer's dock. On glass it is paper, as the
     /// Mac's Glass style makes it (HubTheme.Glass.transcript): opaque #121212
-    /// on dark, #F4F4F6 on light.
-    static let paper = glass(paperPair, off: surfacePair)
+    /// on dark, #F4F4F6 on light. A chosen background replaces either.
+    static let paper = NSColor(name: nil) { paperBase(dark: isDark($0)) }
     /// Hover, chips and quiet wells.
     static let raised = onPaper(raisedTint)
     /// Code wells and cards.
@@ -90,6 +123,33 @@ enum Theme {
         static let rim = glassy(rimTint)
     }
     static let composerFill = dynamic(composerPair)
+    /// The composer's own card: a chosen composer colour, or the fill.
+    static let composerSurface = NSColor(name: nil) { appearance in
+        let dark = isDark(appearance)
+        if let hue = Hues.current.composer { return chosen(.composer, hue, dark: dark) }
+        return dark ? composerPair.dark : composerPair.light
+    }
+    /// The transcript's prose, and your words in your bubble: a chosen text
+    /// colour, or the ink. Tool rows, notices and chrome keep the ink.
+    static let prose = NSColor(name: nil) { appearance in
+        let dark = isDark(appearance)
+        if let hue = Hues.current.text { return chosen(.text, hue, dark: dark) }
+        return dark ? inkPair.dark : inkPair.light
+    }
+    /// Today's colours in one appearance, before any choice: what Custom
+    /// Colours previews and measures contrast against (ChatHueSettings.base).
+    static func hueBase(dark: Bool, glass: Bool) -> ChatHueBase {
+        let paper = glass ? paperPair : surfacePair
+        return ChatHueBase(transcript: dark ? paper.dark : paper.light, text: dark ? inkPair.dark : inkPair.light,
+                           bubble: dark ? selectionTint.dark : selectionTint.light, composer: dark ? composerPair.dark : composerPair.light)
+    }
+
+    /// Your message bubble: a chosen colour, or the selection tint on the paper.
+    static let bubble = NSColor(name: nil) { appearance in
+        let dark = isDark(appearance)
+        if let hue = Hues.current.bubble { return chosen(.bubble, hue, dark: dark) }
+        return blend(dark ? selectionTint.dark : selectionTint.light, paperBase(dark: dark))
+    }
     static let composerRim = over((black.withAlphaComponent(0.12), white.withAlphaComponent(0.14)), composerPair)
     /// The same edge while the draft has the keyboard: a step brighter, still neutral.
     static let composerRimFocused = over((black.withAlphaComponent(0.26), white.withAlphaComponent(0.30)), composerPair)
@@ -194,6 +254,7 @@ enum Symbols {
         "play.fill": "▶", "checkmark": "✓", "link": "∞", "questionmark.circle": "?",
         "clock": "◷", "bolt.fill": "ϟ", "ellipsis": "…", "minus.circle": "⊖", "chevron.left": "‹", "arrow.uturn.forward": "↷",
         "play.circle": "▷", "stop.circle": "◻︎",
+        "arrow.up.left.and.arrow.down.right": "⤢", "arrow.down.right.and.arrow.up.left": "⤡",
     ]
 
     /// A template image; tint it with the control's contentTintColor or `tinted`.

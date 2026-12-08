@@ -358,8 +358,11 @@ enum Fixtures {
     /// The Inbox task the `tasks-task` sheet edits.
     static let seamTask = hex("e1")
 
-    private static func seat(_ id: String, _ name: String, _ route: String, _ status: String, failure: String = "") -> [String: Any] {
-        ["id": id, "name": name, "choice": route + "|", "route": route, "status": status, "failure": failure]
+    /// A board seat as a Mac with extension 10 sends it: its responsibility
+    /// too, "" when it has none, which the card's roles chip reads.
+    private static func seat(_ id: String, _ name: String, _ route: String, _ status: String, failure: String = "",
+                             responsibility: String = "") -> [String: Any] {
+        ["id": id, "name": name, "choice": route + "|", "route": route, "status": status, "failure": failure, "responsibility": responsibility]
     }
     private static func row(_ id: String, _ title: String, owner: String = "", ownerName: String = "", status: String = "pending",
                             delivery: Any = "sent", detail: String = "", references: [[String: Any]] = [], updated: Double, pins: Int? = nil) -> [String: Any] {
@@ -370,6 +373,8 @@ enum Fixtures {
         return row
     }
     private static func folder(_ path: String) -> [String: Any] { ["path": path, "name": (path as NSString).lastPathComponent] }
+    /// One of a board Team's own folders past its primary, which the board can take away.
+    private static func ownFolder(_ path: String) -> [String: Any] { folder(path).merging(["own": true]) { $1 } }
 
     /// The board as the Tasks agent's mocks draw it: a Team waiting on an
     /// approval, one failed, two working, one queued behind the limit of
@@ -377,14 +382,17 @@ enum Fixtures {
     static func board(now: Date = Date()) -> [String: Any] {
         let t = now.timeIntervalSince1970
         let sol = "codex/gpt-6.1-sol", opus = "claude/opus", medium = "mistral/mistral-medium"
-        func team(_ chat: String, _ title: String, _ state: String, folders: [String], mode: String = "manual", members: [[String: Any]],
-                  tasks: [[String: Any]], approval: Any = NSNull(), failure: String = "", wait: String = "", updated: Double) -> [String: Any] {
+        func team(_ chat: String, _ title: String, _ state: String, folders: [String], own: [String] = [], mode: String = "manual",
+                  members: [[String: Any]], tasks: [[String: Any]], approval: Any = NSNull(), failure: String = "", wait: String = "",
+                  updated: Double) -> [String: Any] {
             ["chat": chat, "title": title, "state": state, "waitReason": wait, "failure": failure, "approvalMode": mode, "mode": "task",
              "enabled": true, "busy": state == "working", "held": tasks.filter { $0["delivery"] as? String == "held" }.count,
-             "folders": folders.map(folder), "members": members, "approval": approval, "counts": [String: Any](), "tasks": tasks, "updated": updated]
+             "folders": folders.map { own.contains($0) ? ownFolder($0) : folder($0) }, "members": members, "approval": approval,
+             "counts": [String: Any](), "tasks": tasks, "updated": updated]
         }
         let release = team(Self.release, "Release 0.5.72", "needsApproval", folders: [hubWorkspace],
-            members: [seat("r1", "Opus", opus, "needs_input"), seat("r2", "Sol", sol, "queued")],
+            members: [seat("r1", "Opus", opus, "needs_input", responsibility: "Build, notarise and ship"),
+                      seat("r2", "Sol", sol, "queued", responsibility: "Release notes")],
             tasks: [row(hex("a1"), "Notarise and staple the build", owner: "r1", ownerName: "Opus", status: "in_progress", updated: t - 120),
                     row(hex("a2"), "Write the release notes", owner: "r2", ownerName: "Sol", updated: t - 600),
                     row(hex("a3"), "Bump the version lines", owner: "r1", ownerName: "Opus", status: "completed", updated: t - 1800)],
@@ -392,12 +400,16 @@ enum Fixtures {
                        "detail": "Source/build.sh --release && xcrun notarytool submit build/ProviderHub.zip --wait", "member": "Opus"],
             updated: t - 60)
         let gateway = team(Self.gateway, "Gateway keepalives", "failed", folders: [hubWorkspace],
-            members: [seat("g1", "Sol", sol, "error", failure: "The provider refused the request (402): not enough balance."), seat("g2", "Medium", medium, "queued")],
+            members: [seat("g1", "Sol", sol, "error", failure: "The provider refused the request (402): not enough balance.", responsibility: "Keepalives"),
+                      seat("g2", "Medium", medium, "queued", responsibility: "Verify against Codex's idle watchdog")],
             tasks: [row(hex("b1"), "Send a comment keepalive every 15 s", owner: "g1", ownerName: "Sol", status: "blocked", updated: t - 900),
                     row(hex("b2"), "Run Codex's idle watchdog test", owner: "g2", ownerName: "Medium", updated: t - 900)],
             failure: "The provider refused the request (402): not enough balance.", updated: t - 900)
-        let kamino = team(Self.kamino, "Kamino renderer", "working", folders: [workspace, "/Users/x/Developer/msh-tools"], mode: "accept_edits",
-            members: [seat("m1", "Sol", sol, "working"), seat("m2", "Opus", opus, "working"), seat("m3", "Medium", medium, "queued")],
+        let kamino = team(Self.kamino, "Kamino renderer", "working", folders: [workspace, "/Users/x/Developer/msh-tools"],
+            own: ["/Users/x/Developer/msh-tools"], mode: "accept_edits",
+            members: [seat("m1", "Sol", sol, "working", responsibility: "Importer and renderer"),
+                      seat("m2", "Opus", opus, "working", responsibility: "Review"),
+                      seat("m3", "Medium", medium, "queued", responsibility: "Docs")],
             tasks: [row(hex("c1"), "Read the sun direction from the sky file", owner: "m1", ownerName: "Sol", status: "in_progress", detail: "The prototype hard-codes the light. Read it from the sky file, as the original does.", updated: t - 60),
                     row(hex("c2"), "Review the importer patch", owner: "m2", ownerName: "Opus", status: "in_progress", detail: "Check the quaternion order change against the msh readers.", updated: t - 90),
                     row(hex("c3"), "Document the msh rotation convention", owner: "m3", ownerName: "Medium", detail: "A short note in msh-tools for whoever touches the importer next.", updated: t - 300),
@@ -408,7 +420,8 @@ enum Fixtures {
                     row(hex("c8"), "Review the placement change", owner: "m2", ownerName: "Opus", status: "completed", updated: t - 3300)],
             updated: t - 60)
         let parity = team(Self.parity, "Remote client parity", "working", folders: [hubWorkspace], mode: "accept_edits",
-            members: [seat("p1", "Opus", opus, "working"), seat("p2", "Sol", sol, "queued")],
+            members: [seat("p1", "Opus", opus, "working", responsibility: "Port the Mac's panes"),
+                      seat("p2", "Sol", sol, "queued", responsibility: "Review each port on Big Sur")],
             tasks: [row(hex("d1"), "Match the Team pane on the 2008 MacBook Pro", owner: "p1", ownerName: "Opus", status: "in_progress", updated: t - 180),
                     row(hex("d2"), "Check Big Sur's text rendering in the transcript", delivery: "held", updated: t - 200),
                     row(hex("d3"), "Port the glass header", owner: "p2", ownerName: "Sol", status: "completed", updated: t - 4000),
@@ -420,7 +433,8 @@ enum Fixtures {
                     row(hex("e3"), "Add foam where the platforms meet the water", delivery: "held", updated: t - 700)],
             wait: "The board starts up to 3 Teams at once.", updated: t - 700)
         let docs = team(Self.docs, "Docs sweep", "idle", folders: [hubWorkspace],
-            members: [seat("s1", "Medium", medium, "done"), seat("s2", "Sol", sol, "done")],
+            members: [seat("s1", "Medium", medium, "done", responsibility: "Screenshots"),
+                      seat("s2", "Sol", sol, "done", responsibility: "Audit the links")],
             tasks: [row(hex("f1"), "Refresh the quick-start screenshots", owner: "s1", ownerName: "Medium", status: "completed", updated: t - 7200),
                     row(hex("f2"), "Check every link on providerhub.dev", owner: "s2", ownerName: "Sol", status: "completed", updated: t - 7000)],
             updated: t - 7000)
@@ -518,8 +532,9 @@ enum Fixtures {
         case "sched-one", "sched-later": return [snapshot(solo, busy: false, extra: ["scheduled": [three()[0]]])]
         case "sched-three", "sched-list": return [snapshot(solo, busy: true, extra: ["scheduled": three()])]
         case "tasks", "tasks-expanded", "tasks-task", "tasks-new-team", "tasks-team-pane", "tasks-archive", "tasks-held":
-            // A Mac with Tasks (extension 7): the board, and the Team chat's task board.
-            return [snapshot(team, busy: true, extra: ["extensionVersion": 7, "tasks": board(), "teamTasks": teamTasks()])]
+            // A Mac with Tasks and the board's edits (extension 10): the board,
+            // and the Team chat's task board.
+            return [snapshot(team, busy: true, extra: ["extensionVersion": 10, "tasks": board(), "teamTasks": teamTasks()])]
         case "tasks-truncated":
             // The Kamino Team's lists cut to fit the frame, as the Mac marks them.
             var cut = board()
@@ -527,7 +542,7 @@ enum Fixtures {
             if let index = teams.firstIndex(where: { $0["chat"] as? String == kamino }) { teams[index]["truncated"] = true }
             cut["teams"] = teams
             cut["truncated"] = true
-            return [snapshot(team, busy: true, extra: ["extensionVersion": 7, "tasks": cut, "teamTasks": teamTasks()])]
+            return [snapshot(team, busy: true, extra: ["extensionVersion": 10, "tasks": cut, "teamTasks": teamTasks()])]
         case "context":
             // The chat once the Mac sends its token use, which hosts so far
             // do not: the ring before the turn time, as the Mac draws it.

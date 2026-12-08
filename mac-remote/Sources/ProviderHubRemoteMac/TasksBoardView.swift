@@ -100,6 +100,23 @@ enum TaskPaint {
         return width
     }
 
+    /// How a Team's seats split between writers and reviewers, in one quiet
+    /// capsule (the Mac's ChatTasksRolesChip). Drawn ending at `right`;
+    /// returns its width.
+    @discardableResult
+    static func roles(_ seats: [RemoteBoardSeat], right: CGFloat, middle: CGFloat, draw: Bool = true) -> CGFloat {
+        let label = BoardRoles.label(seats), font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        let width = ceil(7 + TaskText.width(label, font) + 7)
+        guard draw else { return width }
+        let rect = NSRect(x: right - width, y: middle - 9, width: width, height: 18)
+        let capsule = NSBezierPath(roundedRect: rect.insetBy(dx: 0.25, dy: 0.25), xRadius: 9, yRadius: 9)
+        capsule.lineWidth = 0.5
+        Theme.rim.setStroke()
+        capsule.stroke()
+        TaskText.draw(label, font, Theme.secondaryInk, in: NSRect(x: rect.minX + 7, y: middle - 7, width: width - 12, height: 14))
+        return width
+    }
+
     /// A Team's marks as the composer's roster chip draws them: one plate per
     /// seat, a working seat ringed in its accent. Returns the width.
     @discardableResult
@@ -207,6 +224,60 @@ final class OpenInCodeButton: NSButton {
     }
 }
 
+/// How a Team's seats split between writers and reviewers (the Mac's
+/// ChatTasksRoles). A seat's responsibility is free text, so a seat reviews
+/// when its line opens with a review word and writes otherwise: a reading,
+/// not a setting.
+enum BoardRoles {
+    private static let reviewWords: Set<String> = ["review", "reviews", "reviewer", "reviewers", "reviewing", "audit", "auditor", "qa", "verify"]
+
+    static func counts(_ seats: [RemoteBoardSeat]) -> (writers: Int, reviewers: Int) {
+        var writers = 0, reviewers = 0
+        for seat in seats {
+            let first = (seat.responsibility ?? "").lowercased().split(whereSeparator: { !$0.isLetter }).first.map(String.init) ?? ""
+            if reviewWords.contains(first) { reviewers += 1 } else { writers += 1 }
+        }
+        return (writers, reviewers)
+    }
+
+    static func label(_ seats: [RemoteBoardSeat]) -> String {
+        let (writers, reviewers) = counts(seats)
+        return "\(writers) writer\(writers == 1 ? "" : "s") · \(reviewers) reviewer\(reviewers == 1 ? "" : "s")"
+    }
+
+    /// Shown for a Team of two or more, once the Mac sends each seat's
+    /// responsibility (extension 10); before that every seat would read as a writer.
+    static func shows(_ seats: [RemoteBoardSeat]) -> Bool { seats.count > 1 && seats.allSatisfy { $0.responsibility != nil } }
+}
+
+/// A Team's menu, as the Mac's ChatTasksTeamMenu: open it out (from its
+/// card), its thread in Code, the tasks it holds sent now, and off the board.
+enum TeamMenu {
+    static func make(_ team: RemoteBoardTeam, expand: (() -> Void)?, open: (() -> Void)?, sendNow: (() -> Void)?,
+                     remove: (() -> Void)?) -> NSMenu {
+        let menu = NSMenu(title: team.title)
+        func add(_ title: String, _ run: (() -> Void)?, tip: String? = nil) {
+            guard let run else { return }
+            let action = RailMenuAction(run)
+            let item = NSMenuItem(title: title, action: #selector(RailMenuAction.fire(_:)), keyEquivalent: "")
+            item.target = action
+            // The item keeps its action alive while the menu is up.
+            item.representedObject = action
+            item.toolTip = tip
+            menu.addItem(item)
+        }
+        add("Open the Team", expand)
+        add("Open in Code", open)
+        if team.held > 0 {
+            add(team.held == 1 ? "Send the waiting task now" : "Send the \(team.held) waiting tasks now", sendNow,
+                tip: "Post the tasks given from the board to the Team now, without waiting for the board to start it.")
+        }
+        if remove != nil, !menu.items.isEmpty { menu.addItem(.separator()) }
+        add("Remove from Board", remove, tip: "The chat and its tasks stay as they are in Code.")
+        return menu
+    }
+}
+
 // MARK: - A Team's card
 
 /// A Team on the board: its marks, name and state; its folders and approval
@@ -218,7 +289,8 @@ final class TeamCard: NSView {
     var onExpand: (() -> Void)?
     var onOpen: (() -> Void)?
     var onDecide: ((Bool) -> Void)?
-    /// Remove from Board, from the card's menu.
+    /// Send the waiting tasks now and Remove from Board, from the card's menu.
+    var onSendNow: (() -> Void)?
     var onRemove: (() -> Void)?
     /// An Inbox task dropped on the card is given to the Team.
     private(set) lazy var drops = TaskDropState(self)
@@ -250,15 +322,10 @@ final class TeamCard: NSView {
     override func draggingExited(_ sender: NSDraggingInfo?) { drops.exited() }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { drops.perform(sender) }
 
+    /// The Team's menu, as the Mac's card offers it on a right click.
     override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = NSMenu(title: team.title)
-        let remove = NSMenuItem(title: "Remove from Board", action: #selector(removePressed(_:)), keyEquivalent: "")
-        remove.target = self
-        remove.toolTip = "The chat and its tasks stay as they are in Code."
-        menu.addItem(remove)
-        return menu
+        TeamMenu.make(team, expand: onExpand, open: onOpen, sendNow: onSendNow, remove: onRemove)
     }
-    @objc private func removePressed(_ sender: Any?) { onRemove?() }
 
     private static let pad: CGFloat = 14
     private static func showsApproval(_ team: RemoteBoardTeam) -> Bool { team.state == .needsApproval && team.approval != nil }
@@ -313,12 +380,22 @@ final class TeamCard: NSView {
         TaskText.draw(team.title, Theme.font(13, .semibold), Theme.ink,
                       in: NSRect(x: pad + stackWidth + 8, y: y + 2, width: stateRect.minX - 6 - (pad + stackWidth + 8), height: 17))
         y += 28
-        // Folders, then the approval mode.
+        // Folders, then the roles and the approval mode; the roles give way
+        // where the first folder would not fit beside them.
         let approvalWidth = TaskPaint.approval(team.approvalMode, right: bounds.width - pad, middle: y + 10)
+        var trailing = approvalWidth
+        if BoardRoles.shows(team.members) {
+            let rolesWidth = TaskPaint.roles(team.members, right: 0, middle: 0, draw: false)
+            let first = team.folders.first.map { TaskPaint.folder($0.name, at: .zero, draw: false) } ?? 0
+            if pad + first + 10 + rolesWidth + 8 + approvalWidth <= bounds.width - pad {
+                TaskPaint.roles(team.members, right: bounds.width - pad - approvalWidth - 8, middle: y + 10)
+                trailing += 8 + rolesWidth
+            }
+        }
         var x = pad
         for (index, folder) in team.folders.prefix(2).enumerated() {
             let width = TaskPaint.folder(folder.name, at: .zero, draw: false)
-            guard x + width < bounds.width - pad - approvalWidth - 10 else { break }
+            guard x + width < bounds.width - pad - trailing - 10 else { break }
             TaskPaint.folder(folder.name, at: NSPoint(x: x, y: y))
             x += width + 6
             if index == 1, team.folders.count > 2 {
@@ -814,6 +891,9 @@ struct BoardState: Equatable {
     var connected = false
     var available = false
     var railVisible = true
+    /// The Mac takes extension 10's board edits: the archive's Clear, and a
+    /// Team's own folders taken away.
+    var edits = false
 }
 
 /// A chat's leading lane on the board, or all its lanes in the detail view.
@@ -883,6 +963,10 @@ final class TasksBoardView: FillView {
     var onRemove: ((RemoteBoardTeam) -> Void)?
     /// The archive asked for again (the header's back closes it).
     var onArchiveRefresh: (() -> Void)?
+    /// Clear… in the archive: the window asks first, then empties it.
+    var onClearArchive: (() -> Void)?
+    /// A Team's own folders after one is taken away (team_folders).
+    var onTeamFolders: ((RemoteBoardTeam, [String]) -> Void)?
     /// The Team opened out, if any.
     private(set) var expanded: String?
     /// The archive on show: nil while the board shows; empty rows while loading or empty.
@@ -997,9 +1081,12 @@ final class TasksBoardView: FillView {
             document.addSubview(label)
             return board.truncated ? addNote(Self.truncatedNote, y: 70, width: width) : 100
         }
+        // The key: each status's glyph and its word, over the cards.
+        let key = TasksKey(frame: NSRect(x: 20, y: 12, width: width - 40, height: 16))
+        document.addSubview(key)
         let columns = max(1, min(4, Int((width - 40 + 16) / (300 + 16))))
         let cardWidth = floor((width - 40 - CGFloat(columns - 1) * 16) / CGFloat(columns))
-        var heights = Array(repeating: CGFloat(20), count: columns)
+        var heights = Array(repeating: CGFloat(40), count: columns)
         for item in cards {
             let column = heights.indices.min { heights[$0] < heights[$1] } ?? 0
             let x = 20 + CGFloat(column) * (cardWidth + 16)
@@ -1017,6 +1104,7 @@ final class TasksBoardView: FillView {
             card.onExpand = { [weak self] in self?.expand(team.chat) }
             card.onOpen = { [weak self] in self?.onOpenInCode?(team.chat) }
             card.onDecide = { [weak self] in self?.onDecide?(team, $0) }
+            card.onSendNow = { [weak self] in self?.onSendNow?(team) }
             card.onRemove = { [weak self] in self?.onRemove?(team) }
             card.drops.accepts = { $0.team == nil }
             card.drops.onDrop = { [weak self] in self?.onGive?($0.task, team.chat, "") }
@@ -1057,15 +1145,28 @@ final class TasksBoardView: FillView {
     }
 
     /// The archive: finished tasks, newest first, each with its Team, who
-    /// finished it and when. Companions read it; the Mac keeps and clears it.
+    /// finished it and when. The Mac keeps it; from extension 10 Clear…
+    /// empties it from here, as on the Mac.
     private func layoutArchive(_ rows: [RemoteArchivedTask], loading: Bool, width: CGFloat) -> CGFloat {
         var y: CGFloat = 20
         let intro = rows.isEmpty
             ? (loading ? "Loading the archive…" : "Nothing finished yet. Tasks a Team completes come here.")
-            : "Finished tasks, newest first. Provider Hub on your Mac keeps the latest 500."
+            : (rows.count == 1 ? "1 finished task" : "\(rows.count) finished tasks") + ", newest first. Provider Hub on your Mac keeps the latest 500."
         let label = Make.label(intro, Theme.font(12), Theme.secondaryInk, lines: 0)
         label.translatesAutoresizingMaskIntoConstraints = true
-        label.frame = NSRect(x: 20, y: y, width: width - 40, height: 18)
+        let column = min(760, width - 40)
+        var labelWidth = column
+        if !rows.isEmpty, !loading, state.edits {
+            let clear = PillButton("Clear…", target: self, action: #selector(clearArchive(_:)))
+            clear.toolTip = "Empty the archive. The Teams’ own task boards keep what they have."
+            clear.setAccessibilityIdentifier("clear-archive")
+            clear.translatesAutoresizingMaskIntoConstraints = true
+            let size = clear.intrinsicContentSize
+            clear.frame = NSRect(x: 20 + column - size.width, y: y + 9 - size.height / 2, width: size.width, height: size.height)
+            document.addSubview(clear)
+            labelWidth -= size.width + 12
+        }
+        label.frame = NSRect(x: 20, y: y, width: labelWidth, height: 18)
         document.addSubview(label)
         y += 30
         for row in rows {
@@ -1077,10 +1178,20 @@ final class TasksBoardView: FillView {
         return y + 16
     }
 
+    @objc private func clearArchive(_ sender: Any?) { onClearArchive?() }
+
     private func layoutTeam(_ team: RemoteBoardTeam, width: CGFloat) -> CGFloat {
         let identity = TeamIdentity(team, models: state.models)
         identity.frame = NSRect(x: 20, y: 20, width: width - 40, height: TeamIdentity.height)
         identity.onOpen = { [weak self] in self?.onOpenInCode?(team.chat) }
+        identity.onSendNow = { [weak self] in self?.onSendNow?(team) }
+        identity.onRemove = { [weak self] in self?.onRemove?(team) }
+        // One of the Team's own folders taken away: the rest of them stay.
+        if state.edits {
+            identity.onRemoveFolder = { [weak self] path in
+                self?.onTeamFolders?(team, team.folders.filter { $0.own && $0.path != path }.map(\.path))
+            }
+        }
         document.addSubview(identity)
         let lanes: [TaskLane.Kind] = [.unassigned] + team.members.map { .member($0) }
         let columns = max(1, min(lanes.count, Int((width - 40 + 12) / (196 + 12))))
@@ -1117,6 +1228,11 @@ final class TasksBoardView: FillView {
     // MARK: Test access
 
     var cards: [TeamCard] { document.subviews.compactMap { $0 as? TeamCard } }
+    var identity: TeamIdentity? { document.subviews.lazy.compactMap { $0 as? TeamIdentity }.first }
+    var showsKey: Bool { document.subviews.contains { $0 is TasksKey } }
+    var clearButton: NSButton? {
+        document.subviews.first { $0.accessibilityIdentifier() == "clear-archive" } as? NSButton
+    }
     var archived: [String] { document.subviews.compactMap { ($0 as? ArchiveRow)?.row.title } }
     var notes: [String] { document.subviews.compactMap { $0.accessibilityIdentifier() == "truncated" ? ($0 as? NSTextField)?.stringValue : nil } }
     var lanes: [TaskLane] { document.subviews.compactMap { $0 as? TaskLane } }
@@ -1127,21 +1243,30 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// The opened-out Team's identity: marks, name, state, the way to Code; then
-/// its folders, approval mode, work mode and progress.
+/// The opened-out Team's identity: marks, name, state, the way to Code and
+/// the Team's menu; then its folders, roles, approval mode, work mode and
+/// progress. One of the Team's own folders takes a right click to take it away.
 final class TeamIdentity: NSView {
     static let height: CGFloat = 58
     private let team: RemoteBoardTeam
     private let models: [RemoteValue]
     var onOpen: (() -> Void)?
+    var onSendNow: (() -> Void)?
+    var onRemove: (() -> Void)?
+    /// Takes one of the Team's own folders away; nil where the Mac cannot.
+    var onRemoveFolder: ((String) -> Void)? { didSet { describeFolders() } }
     private lazy var open = OpenInCodeButton(team: team.title, target: self, action: #selector(openPressed(_:)))
+    private lazy var more = GlyphButton("ellipsis", size: 12, weight: .medium, side: 24, label: "More for \(team.title)",
+                                        target: self, action: #selector(morePressed(_:)))
     private var stateRect = NSRect.zero
+    /// Where each folder chip was drawn, for the right click.
+    private var folderRects: [(folder: RemoteFolder, rect: NSRect)] = []
 
     init(_ team: RemoteBoardTeam, models: [RemoteValue]) {
         self.team = team; self.models = models
         super.init(frame: .zero)
-        open.translatesAutoresizingMaskIntoConstraints = true
-        addSubview(open)
+        for view in [open, more] as [NSView] { view.translatesAutoresizingMaskIntoConstraints = true; addSubview(view) }
+        more.toolTip = "More for this Team"
         if team.state == .working { Spinner.shared.add(self) { [weak self] in self?.stateRect ?? .zero } }
     }
     required init?(coder: NSCoder) { nil }
@@ -1149,7 +1274,41 @@ final class TeamIdentity: NSView {
     override var isFlipped: Bool { true }
 
     override func resizeSubviews(withOldSize oldSize: NSSize) {
-        open.frame = NSRect(x: bounds.width - OpenInCodeButton.size.width + 6, y: 1, width: OpenInCodeButton.size.width, height: 22)
+        more.frame = NSRect(x: bounds.width - 24, y: 1, width: 24, height: 22)
+        open.frame = NSRect(x: more.frame.minX - 2 - OpenInCodeButton.size.width + 6, y: 1, width: OpenInCodeButton.size.width, height: 22)
+    }
+
+    /// The Team's own folders past its primary: the ones a right click takes away.
+    private var removable: [RemoteFolder] { onRemoveFolder == nil ? [] : Array(team.folders.dropFirst().filter(\.own)) }
+
+    /// VoiceOver reaches the drawn chips through actions on the identity.
+    private func describeFolders() {
+        setAccessibilityCustomActions(removable.map { folder in
+            NSAccessibilityCustomAction(name: "Remove \(folder.name) from this Team") { [weak self] in
+                self?.onRemoveFolder?(folder.path)
+                return true
+            }
+        })
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        guard let hit = folderRects.first(where: { $0.rect.contains(point) }), removable.contains(hit.folder) else { return nil }
+        let menu = NSMenu(title: hit.folder.name)
+        let item = NSMenuItem(title: "Remove from this Team", action: #selector(removeFolder(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = hit.folder.path
+        item.toolTip = "The Team stops working in \(hit.folder.path). The folder itself is untouched."
+        menu.addItem(item)
+        return menu
+    }
+    @objc private func removeFolder(_ sender: NSMenuItem) {
+        if let path = sender.representedObject as? String { onRemoveFolder?(path) }
+    }
+
+    @objc private func morePressed(_ sender: NSView) {
+        TeamMenu.make(team, expand: nil, open: onOpen, sendNow: onSendNow, remove: onRemove)
+            .popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1160,11 +1319,18 @@ final class TeamIdentity: NSView {
         let chip = TaskPaint.state(team, models: models, right: 0, middle: 12, draw: false)
         stateRect = TaskPaint.state(team, models: models, right: stackWidth + 10 + titleWidth + 10 + chip.width, middle: 12)
         var x: CGFloat = 0
+        let roles = BoardRoles.shows(team.members) ? TaskPaint.roles(team.members, right: 0, middle: 0, draw: false) : 0
+        folderRects = []
         for folder in team.folders {
             let width = TaskPaint.folder(folder.name, at: .zero, draw: false)
-            guard x + width < bounds.width - 260 else { break }
+            guard x + width < bounds.width - 260 - (roles > 0 ? roles + 6 : 0) else { break }
             TaskPaint.folder(folder.name, at: NSPoint(x: x, y: 36))
+            folderRects.append((folder, NSRect(x: x, y: 36, width: width, height: 20)))
             x += width + 6
+        }
+        if roles > 0 {
+            TaskPaint.roles(team.members, right: x + roles, middle: 46)
+            x += roles + 6
         }
         x += 4
         let mode = TaskPaint.approvalTitle(team.approvalMode)
@@ -1180,6 +1346,47 @@ final class TeamIdentity: NSView {
     }
 
     @objc private func openPressed(_ sender: Any?) { onOpen?() }
+
+    // MARK: Test access
+
+    /// The folders a right click takes away, by name.
+    var removableFolders: [String] { removable.map(\.name) }
+    func folderMenu(_ name: String) -> NSMenu? {
+        guard let hit = folderRects.first(where: { $0.folder.name == name }) else { return nil }
+        let point = NSPoint(x: hit.rect.midX, y: hit.rect.midY)
+        guard let window, let event = NSEvent.mouseEvent(with: .rightMouseDown, location: convert(point, to: nil), modifierFlags: [],
+                                                         timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                         eventNumber: 0, clickCount: 1, pressure: 1) else { return nil }
+        return menu(for: event)
+    }
+    var moreMenu: NSMenu { TeamMenu.make(team, expand: nil, open: onOpen, sendNow: onSendNow, remove: onRemove) }
+}
+
+/// The board's key: each status's glyph and its word, drawn with the glyphs
+/// the cards and lanes use, so the shapes read without colour (ChatTasksKey).
+final class TasksKey: NSView {
+    static let items = [("completed", "Done"), ("in_progress", "In progress"), ("blocked", "Blocked or paused"), ("pending", "Waiting")]
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel("Key: done, in progress, blocked or paused, waiting")
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        var x: CGFloat = 0
+        let font = Theme.font(11)
+        for (status, label) in Self.items {
+            TaskPaint.glyph(status, accent: Theme.approvalManual, centre: NSPoint(x: x + 6, y: bounds.midY))
+            x += 17
+            let width = ceil(TaskText.width(label, font))
+            TaskText.draw(label, font, Theme.secondaryInk, in: NSRect(x: x, y: bounds.midY - 7.5, width: width + 2, height: 15))
+            x += width + 14
+        }
+    }
 }
 
 /// The board's header, as Code's chat header: the rail toggle, the title or

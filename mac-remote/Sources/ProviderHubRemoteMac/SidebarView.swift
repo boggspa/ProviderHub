@@ -149,6 +149,8 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
     var onMode: ((Bool) -> Void)?
     /// The menu for a chat's row, as the Mac's rail offers it; nil for no menu.
     var chatMenu: ((String) -> NSMenu?)?
+    /// A chat's row drags onto a chat pane while the Mac can split chats.
+    var canDragChats = false
 
     /// Room at the top for the window's traffic lights.
     static let chromeTop: CGFloat = 38
@@ -206,6 +208,9 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
         table.menuForRow = { [weak self] index in self?.menu(forRow: index) }
         table.action = #selector(clicked(_:))
         table.setAccessibilityLabel("Chats")
+        // A chat's row drags onto a chat pane, as on the Mac: never out of the app.
+        table.setDraggingSourceOperationMask(.copy, forLocal: true)
+        table.setDraggingSourceOperationMask([], forLocal: false)
 
         scroll.documentView = table
         scroll.hasVerticalScroller = true
@@ -345,6 +350,13 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+
+    /// Dragging a chat's row: the chat, for a pane to open beside itself or
+    /// in its place (PaneDrops.swift). Headings and notes stay put.
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard canDragChats, items.indices.contains(row), case .chat(let id, _, _) = items[row] else { return nil }
+        return ChatDrag.item(id)
+    }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard items.indices.contains(row) else { return 30 }

@@ -248,11 +248,23 @@ def handle(host, command):
         host.prune()
         if len(host.sessions) >= 16 and all(host.active(s) for s in host.sessions.values()): raise ValueError("Stop an active chat before creating another")
         service = host.new_session()
-        service.create(command["choice"], workspace, effort=command.get("effort", ""))
+        # Extension 10: Send and Start Fresh starts the next chat set up as the
+        # sent one was (approval mode, speed and Team), as the Mac's Cmd+Return
+        # does (chat_sessions "create"); a plain New Chat sends none of them.
+        service.create(command["choice"], workspace, effort=command.get("effort", ""),
+                       approval_mode=command.get("approvalMode", "manual"), speed=command.get("speed", ""))
+        notice = ""
+        team = command.get("team")
+        if isinstance(team, dict) and team.get("enabled") is True:
+            try:
+                from chat_team import configure as configure_team
+                configure_team(service, {"command": "configure_team", "enabled": True, "members": team["members"]})
+            except ValueError as error:
+                notice = "The new chat started without its Team: " + str(error)
         identifier = service.chat["id"]
         host.sessions[identifier] = service
         host.publish_summaries()
-        return True, {"chat": identifier}
+        return True, {"chat": identifier, **({"notice": notice} if notice else {})}
     chat = command.get("chat")
     if chat not in host.headers: raise ValueError("Choose an existing chat")
     service = host.session(chat)

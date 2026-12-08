@@ -219,6 +219,33 @@ class RemoteParityTests(unittest.TestCase):
         denied = self.control("remote_create", {**args, "workspace": "/arbitrary/path"})
         self.assertFalse(denied["ok"])
 
+    def test_send_and_start_fresh_creates_the_next_chat_with_the_sent_setup(self):
+        self.assertTrue(self.control("remote_options")["ok"])
+        folder = self.mac.view["controls"]["options"]["workspaces"][0]["path"]
+        members = [{"choice": self.host.models[0]["id"], "name": "Sol", "effort": "", "responsibility": "Write the code"},
+                   {"choice": self.host.models[1]["id"], "name": "Luna", "responsibility": "Review the changes"}]
+        args = {"choice": self.host.models[0]["id"], "workspace": folder, "approvalMode": "accept_edits",
+                "team": {"enabled": True, "members": members}}
+        reply = self.control("remote_create", args)
+        self.assertTrue(reply["ok"], reply)
+        chat = self.host.sessions[reply["result"]["chat"]].chat
+        self.assertEqual(chat["approvalMode"], "accept_edits")
+        self.assertTrue(chat["team"]["enabled"])
+        self.assertEqual([(m["name"], m["responsibility"]) for m in chat["team"]["members"]],
+                         [("Sol", "Write the code"), ("Luna", "Review the changes")])
+        self.assertNotIn("notice", reply["result"])
+        # The roster is checked before the host sees it: settings only, known keys.
+        for team in ({"enabled": True, "members": [{"choice": self.host.models[0]["id"], "id": "m1"}]},
+                     {"enabled": True, "members": []}, {"enabled": False, "members": members}, ["Sol"]):
+            with self.subTest(team=team):
+                self.assertFalse(self.control("remote_create", {**args, "team": team})["ok"])
+        self.assertFalse(self.control("remote_create", {**args, "approvalMode": "anything"})["ok"])
+        # A Team the host cannot make leaves a plain chat and says why, as Cmd+Return does on the Mac.
+        broken = self.control("remote_create", {**args, "team": {"enabled": True, "members": [{"choice": "gone|nobody"}]}})
+        self.assertTrue(broken["ok"], broken)
+        self.assertTrue(broken["result"]["notice"].startswith("The new chat started without its Team"))
+        self.assertFalse((self.host.sessions[broken["result"]["chat"]].chat.get("team") or {}).get("enabled", False))
+
     def test_history_pages_are_contiguous_and_exclude_provider_messages(self):
         service = self.host.sessions[self.desktop]
         service.chat["entries"] = [entry("assistant", f"message {i}", "ollama/test", secret="provider-trace") for i in range(95)]

@@ -681,7 +681,7 @@ class ProjectionTests(Fixture):
         self.assertEqual(set(event), {"event", "version", "limit", "ceiling", "running", "archived", "inbox", "teams", "activity"})
         self.assertNotIn("chat", event)
         team = event["teams"][0]
-        self.assertEqual(set(team), {"chat", "title", "updated", "workspace", "folders", "approvalMode", "mode", "enabled",
+        self.assertEqual(set(team), {"chat", "title", "updated", "workspace", "folders", "own", "approvalMode", "mode", "enabled",
                                      "state", "waitReason", "failure", "busy", "active", "members", "approval", "held",
                                      "counts", "tasks"})
         self.assertEqual(set(team["counts"]), {"pending", "in_progress", "blocked", "paused", "completed", "unassigned"})

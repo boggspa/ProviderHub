@@ -28,21 +28,52 @@ on how many Teams the board runs at once and Open in Code to go to the Team's
 chat. Drag an Inbox task onto a Team's card or one of its lanes to give it to
 that Team, or a Team's task onto another lane to move it; a right click does
 the same from a menu, and on a task given but not yet posted also edits it,
-sends the Team's held tasks now, takes it back or deletes it. A card opens
-out into the Team's lanes; the rail's Archive lists finished tasks. New task (⌘N in Tasks) writes a task, with screenshots,
+sends the Team's held tasks now, takes it back or deletes it. A key over the
+cards names each status's mark, and a Team of two or more shows how many of its
+members write and how many review, read from each one's responsibility. A
+card's right click opens the Team out, opens it in Code, sends the tasks it
+holds now or takes it off the board; an opened Team has the same menu on its
+… button. A card opens out into the Team's lanes; the rail's Archive lists
+finished tasks. New task (⌘N in Tasks) writes a task, with screenshots,
 files and links, for the Inbox or straight to a Team and one of its members;
 New Team (⇧⌘N) makes a Team from the same roster picker, with its folders and
 approval mode. In Code, the inspector's Team section shows the chat's Team
 tasks: Unassigned with + Task, then each member's under its card, with each
-task's status and pins in its menu; Chat > Show on Tasks Board (or the Team
-section) puts the chat on the board or takes it off.
+task's status and pins in its menu; drop a task chip on a member's card to
+give it to that member, one with no tasks yet included. Chat > Show on Tasks
+Board (or the Team section) puts the chat on the board or takes it off. On a
+Mac with extension 10 (a Provider Hub build newer than 0.5.97 build 163) the
+archive's Clear… empties it after asking, a Team's roles show, and an opened
+Team's own folders past its primary take a right click to Remove from this
+Team; folders are still added on the Mac.
 
-View > Split Chat Right and Split Chat Below open another chat beside or
-under the pane you are working in, and that pane can be split again, up to
-four chats at once (the Mac binds three more to one remote). Each added pane
-has its own transcript and composer; its header's chevron swaps its chat and
-its × closes it, and View > Close Split Chat closes the focused one. Dividers
-keep their share as the window resizes.
+View > Split Chat Right (⌥⌘D) and Split Chat Below (⇧⌥⌘D) open another chat
+beside or under the pane you are working in, and that pane can be split again,
+up to four chats at once (the Mac binds three more to one remote). Dragging a
+chat from the rail onto a pane does the same, as on the Mac: near an edge it
+opens on that side, shown in blue while you hold it there, and in the middle it
+takes the pane's place. Each added pane has its own transcript and composer;
+its header's chevron swaps its chat and its × closes it, and View > Close Split
+Chat (⌥⌘W) closes the focused one. Maximize Pane (⌃⌥⌘F) lets one pane fill the
+window while the others wait, open; Next Pane (⌥⌘]) and Previous Pane (⌥⌘[)
+move the keyboard between panes, and bring the next one forward while one is
+maximized. Dividers keep their share as the window resizes.
+
+⌘Return sends the message and starts a new chat set up as that one was (model,
+reasoning, speed, approval mode, folder and Team), leaving the first one
+working on the Mac, which needs extension 10; on an older Mac, or while a reply
+runs, it sends or steers as Return does.
+
+Settings (⌘,; Preferences before macOS 13) holds the Mac's Appearance settings
+that are this app's own: the theme, following macOS or pinned Light or Dark
+(also View > Appearance); the window's glass; the seasonal touches and sky; the
+reading font (System, System Mono, Inter, Source Serif 4, JetBrains Mono, or
+any font from the font panel) and its size, which the zoom then scales; and
+Custom Colours, a hue for the transcript's background, its text, the composer
+and your bubble, previewed in Light and Dark, with a warning, never a fix,
+where text would be hard to read. Tool rows and the window's chrome keep the
+system font and ink. Each setting is kept under the Mac's own key, and the
+three open fonts ship in the app with their licences (`Source/fonts`).
 
 View > Seasonal Touches, Season and Sky Effects are the Mac's Appearance
 switches: falling snow, blossom, fireflies or leaves across the reading pane,
@@ -167,12 +198,18 @@ yet), and `--panes 2|3|4` opens that many chat panes, filled from the demo. The 
 Team), `tasks-new-team` (the New Team sheet), `tasks-team-pane` (Code's
 Team pane with the chat's Team tasks), `tasks-archive` (finished tasks),
 `tasks-held` (a held task's words being edited) and `tasks-truncated` (a
-board the Mac cut to fit).
+board the Mac cut to fit). `settings` and `colours` draw those windows alone
+(`--surface transcript|text|composer|bubble` picks the surface Custom
+Colours edits); `--hues transcript=205:0.7,bubble=12:0.6` paints chosen
+colours, `--font inter` and `--text-size 15` set the reading font,
+`--maximized` lets the first of `--panes` fill the window, and
+`--drop left|right|top|bottom|center` shows a chat held over it.
 
 The tests cover the Markdown reader, streamed edits against a full rebuild, the
 transcript's rows and the paging of earlier ones, the commands the app sends,
 the roster picker and its Team commands, scheduled messages, the rail, the
-header and the glass, how the pairing keeps its addresses current, and a live
+header and the glass, the panes' keys and drops, ⌘Return, the Appearance
+settings (Custom Colours held to the Mac's maths and contrast rules), how the pairing keeps its addresses current, and a live
 pairing and send against the real Python host listening on two loopback
 addresses (`Tests/remote_peer.py`, run with `uv`; it exits when the test
 process does, so a crash cannot leave `swift test` waiting), through the app's

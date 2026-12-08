@@ -235,12 +235,18 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
                 "approval": {"id": str(approval.get("id") or "")[:128], "member": clip(approval.get("member"), 120),
                              "summary": "", "detail": ""} if approval else None,
                 "waitReason": "", "failure": "", "folders": [], "members": [], "tasks": []}
+        # Extension 10: the start of each seat's responsibility, enough for the
+        # card's writers and reviewers (ChatTasksRoles reads its first word),
+        # and which folders are the Team's own, the ones a companion may take away.
+        own = {path for path in (team.get("own") or []) if isinstance(path, str)}
         extras = [("waitReason", clip(team.get("waitReason"), 240)), ("failure", clip(team.get("failure"), 240)),
                   ("members", [{"id": str(seat.get("id") or "")[:128], "name": clip(seat.get("name"), 120),
                                 "choice": str(seat.get("choice") or "")[:512], "route": str(seat.get("route") or "")[:160],
-                                "status": str(seat.get("status") or "")[:40], "failure": clip(seat.get("failure"), 240)}
+                                "status": str(seat.get("status") or "")[:40], "failure": clip(seat.get("failure"), 240),
+                                "responsibility": clip(seat.get("responsibility"), 60)}
                                for seat in (team.get("members") or [])[:MAX_MEMBERS] if isinstance(seat, dict)]),
-                  ("folders", [item for item in (folder(path) for path in (team.get("folders") or [])[:16]) if item]),
+                  ("folders", [{**item, **({"own": True} if item["path"] in own else {})}
+                               for item in (folder(path) for path in (team.get("folders") or [])[:16]) if item]),
                   ("tasks", [task_row(row, names) for row in rows])]
         cores.append(core)
         fulls.append((approval, extras))
@@ -557,7 +563,9 @@ def answered(event):
 
 COMMANDS = {
     "remote_workspace": ("workspace", "expectedWorkspace"),
-    "remote_options": (), "remote_models": ("offset",), "remote_create": ("choice", "workspace", "effort"),
+    # Extension 10: Send and Start Fresh carries the sent chat's setup.
+    "remote_options": (), "remote_models": ("offset",),
+    "remote_create": ("choice", "workspace", "effort", "approvalMode", "speed", "team"),
     "remote_history": ("before",), "remote_upload_begin": ("upload", "name", "size", "sha256"),
     "remote_attachment_read": ("attachment", "offset", "revision"),
     "remote_attachment_thumbnail": ("attachment",),
@@ -594,6 +602,8 @@ TASK_COMMANDS = {
     "team_create": ("name", "folders", "approvalMode", "members", "execution"),
     "board_add": ("team",), "board_remove": ("team",), "board_limit": ("limit",),
     "board_approve": ("team", "approval", "allow"),
+    # Extension 10: the archive's Clear, and a Team's own folders taken away.
+    "archive_clear": (), "team_folders": ("team", "folders"),
 }
 GLOBAL_ACTIONS = frozenset({"remote_options", "remote_models", "remote_create", *TASK_COMMANDS})
 HEX = re.compile(r"[0-9a-f]{32}\Z")
@@ -618,6 +628,27 @@ def _member(args, key):
     if value is None: value = ""
     if not isinstance(value, str) or len(value) > 128: raise ValueError("Choose a current Team member.")
     return value
+
+
+FRESH_MEMBER_KEYS = ("choice", "name", "effort", "speed", "responsibility")
+
+
+def _fresh_team(team):
+    """The Team a Send and Start Fresh chat starts with: the sent chat's
+    roster, each member's settings only, as the Mac's Cmd+Return sends it.
+    chat_team checks the choices themselves when the chat is made."""
+    if not isinstance(team, dict) or set(team) - {"enabled", "members"} or team.get("enabled") is not True:
+        raise ValueError("Invalid Team for the new chat.")
+    members = team.get("members")
+    if not isinstance(members, list) or not 1 <= len(members) <= MAX_MEMBERS:
+        raise ValueError(f"A Team has one to {MAX_MEMBERS} members total, including the current chat model.")
+    out = []
+    for member in members:
+        if not isinstance(member, dict) or set(member) - set(FRESH_MEMBER_KEYS) or not isinstance(member.get("choice"), str):
+            raise ValueError("Invalid Team member settings.")
+        if any(not isinstance(member[key], str) for key in member): raise ValueError("Invalid Team member settings.")
+        out.append({key: member[key] for key in FRESH_MEMBER_KEYS if key in member})
+    return {"enabled": True, "members": out}
 
 
 def task_command(action, args, request_id):
@@ -669,6 +700,14 @@ def task_command(action, args, request_id):
         if "execution" in args and args["execution"] is not None and not isinstance(args["execution"], dict): raise ValueError("Invalid Team run settings.")
         return {"command": "remote_team_create", **args, **request}
     if action in {"board_add", "board_remove"}: return {"command": action, "chat": _team(args), **request}
+    if action == "archive_clear": return {"command": "archive_clear", **request}
+    if action == "team_folders":
+        # A companion only takes folders away: the Mac checks what is left is
+        # some of the Team's own folders (chat_tasks._team_folders).
+        folders = args.get("folders")
+        if not isinstance(folders, list) or len(folders) > 8 or any(not isinstance(item, str) or not item or len(item) > 4096 for item in folders):
+            raise ValueError("Choose folders that exist.")
+        return {"command": "team_folders", "chat": _team(args), "folders": folders, "removeOnly": True, **request}
     if action == "board_limit":
         value = args.get("limit")
         if "limit" not in args or not (value is None or type(value) is int and 1 <= value <= 16): raise ValueError("Choose no limit or 1 to 16.")
@@ -693,6 +732,10 @@ def command(params, request_id):
     if action == "remote_workspace" and not all(isinstance(args.get(k), str) and 0 < len(args[k]) <= 4096 for k in ("workspace", "expectedWorkspace")):
         raise ValueError("Choose a workspace for the selected chat.")
     if action == "remote_create" and (not isinstance(args.get("choice"), str) or not isinstance(args.get("workspace"), str)): raise ValueError("Choose a model and Mac workspace")
+    if action == "remote_create":
+        if "approvalMode" in args and args["approvalMode"] not in ("manual", "accept_edits", "yolo"): raise ValueError("Invalid approval mode")
+        if "speed" in args and (not isinstance(args["speed"], str) or len(args["speed"]) > 40): raise ValueError("Invalid speed")
+        if "team" in args: args = {**args, "team": _fresh_team(args["team"])}
     if action == "remote_history" and (not isinstance(args.get("before"), str) or len(args["before"]) > 128): raise ValueError("History cursor required")
     if action in {"schedule_edit", "schedule_cancel", "schedule_send"} and (not isinstance(args.get("scheduled"), str) or not re.fullmatch(r"[0-9a-f]{32}", args["scheduled"])): raise ValueError("Exact scheduled message required")
     if action == "schedule_edit" and "mentions" in args:

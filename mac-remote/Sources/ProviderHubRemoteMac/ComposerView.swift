@@ -206,6 +206,9 @@ final class MentionListView: CardView {
 final class ComposerView: NSView, NSTextViewDelegate {
     var onDraft: ((String) -> Void)?
     var onSend: (() -> Void)?
+    /// ⌘Return: send, then start a new chat set up as this one (the Mac's
+    /// Send and Start Fresh). Nil sends as Return does.
+    var onSendFresh: (() -> Void)?
     var onStop: (() -> Void)?
     var onAttach: (() -> Void)?
     var onFiles: (([URL]) -> Void)?
@@ -257,12 +260,15 @@ final class ComposerView: NSView, NSTextViewDelegate {
         textView.importsGraphics = false
         textView.allowsUndo = true
         textView.drawsBackground = true
-        textView.backgroundColor = Theme.composerFill
+        textView.backgroundColor = Theme.composerSurface
         textView.textColor = Theme.ink
         textView.insertionPointColor = Theme.ink
         textView.textContainerInset = NSSize(width: 0, height: 3)
         textView.setAccessibilityLabel("Message")
-        textView.onCommandReturn = { [weak self] in self?.onSend?() }
+        textView.onCommandReturn = { [weak self] in
+            guard let self else { return }
+            if let fresh = self.onSendFresh { fresh() } else { self.onSend?() }
+        }
         textView.onFocus = { [weak self] in self?.focused = $0 }
         textView.onFiles = { [weak self] urls in
             guard let self, self.state.canAttach, self.state.enabled, !self.state.sendingFiles else { return false }
@@ -277,7 +283,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         scroll.drawsBackground = true
-        scroll.backgroundColor = Theme.composerFill
+        scroll.backgroundColor = Theme.composerSurface
         scroll.translatesAutoresizingMaskIntoConstraints = false
         addSubview(scroll)
 
@@ -322,6 +328,9 @@ final class ComposerView: NSView, NSTextViewDelegate {
         ])
         applyFont()
         NotificationCenter.default.addObserver(self, selector: #selector(effectsChanged(_:)), name: Effects.changed, object: nil)
+        // The reading font sets the draft; a chosen composer colour paints its card.
+        NotificationCenter.default.addObserver(self, selector: #selector(typographyChanged(_:)), name: Typography.changed, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(huesChanged(_:)), name: Hues.changed, object: nil)
         if Effects.season != nil { effectsChanged(Notification(name: Effects.changed)) }
     }
     required init?(coder: NSCoder) { nil }
@@ -330,6 +339,13 @@ final class ComposerView: NSView, NSTextViewDelegate {
 
     /// The season's frost, drawn once for the card's size and kept.
     private var frost: (key: String, image: CGImage?)?
+
+    @objc private func typographyChanged(_ note: Notification) { applyFont() }
+    @objc private func huesChanged(_ note: Notification) {
+        needsDisplay = true
+        textView.needsDisplay = true
+        scroll.needsDisplay = true
+    }
 
     @objc private func effectsChanged(_ note: Notification) {
         // The card's own paper stops at its edge, so the frost can show inside it.
@@ -348,7 +364,7 @@ final class ComposerView: NSView, NSTextViewDelegate {
     override func draw(_ dirtyRect: NSRect) {
         if !Effects.drawsBehind { dirtyRect.within(bounds).paint(Theme.paper) }
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.Radius.composer, yRadius: Theme.Radius.composer)
-        Theme.composerFill.setFill()
+        Theme.composerSurface.setFill()
         path.fill()
         if let season = Effects.season, let context = NSGraphicsContext.current?.cgContext {
             let card = bounds.insetBy(dx: 0.5, dy: 0.5)

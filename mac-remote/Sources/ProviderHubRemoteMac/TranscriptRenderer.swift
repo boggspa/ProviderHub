@@ -253,8 +253,8 @@ enum TranscriptRenderer {
         guard !entry.text.isEmpty else { return }
         let label = key.team ? "User: " : ""
         let text = NSMutableAttributedString()
-        if !label.isEmpty { text.append(NSAttributedString(string: label, attributes: [.font: fonts.bold, .foregroundColor: Theme.ink])) }
-        text.append(NSAttributedString(string: entry.text, attributes: [.font: fonts.body, .foregroundColor: Theme.ink]))
+        if !label.isEmpty { text.append(NSAttributedString(string: label, attributes: [.font: fonts.bold, .foregroundColor: Theme.prose])) }
+        text.append(NSAttributedString(string: entry.text, attributes: [.font: fonts.body, .foregroundColor: Theme.prose]))
         // A tag is marked only where the text still reads `@` and the name it
         // was recorded with, as the other shells draw it.
         let offset = (label as NSString).length, string = entry.text as NSString
@@ -266,7 +266,7 @@ enum TranscriptRenderer {
             var range = string.rangeOfComposedCharacterSequences(for: NSRange(location: mention.start, length: mention.length))
             range.location += offset
             let accent = Theme.accent(key.accents[index])
-            text.addAttributes([.font: Theme.font(fonts.size, .semibold), .foregroundColor: accent,
+            text.addAttributes([.font: fonts.semibold, .foregroundColor: accent,
                                 .chip: accent.withAlphaComponent(0.18)], range: range)
         }
         padChips(text)
@@ -684,7 +684,7 @@ struct MarkdownRenderer {
             let piece = NSMutableAttributedString()
             var renderer = MarkdownRenderer(fonts: fonts, id: sectionID, copied: key.copied, out: piece)
             renderer.previous = previous
-            renderer.emit(Markdown.parse(section, lenient: live), lead: index == 0 ? gap : nil, indent: 0, quotes: [], color: Theme.ink,
+            renderer.emit(Markdown.parse(section, lenient: live), lead: index == 0 ? gap : nil, indent: 0, quotes: [], color: Theme.prose,
                           marker: nil, depth: 0)
             TranscriptRenderer.fix(piece)
             previous = renderer.previous
@@ -708,7 +708,7 @@ struct MarkdownRenderer {
 
     /// The space above a block, from what it follows.
     private func spacing(before block: Markdown.Block) -> CGFloat {
-        let size = fonts.size, next = kind(block)
+        let size = fonts.reading, next = kind(block)
         if previous == .heading { return size * 0.5 }
         if case .heading(let level, _) = block { return size * (level <= 2 ? 1.3 : 1.05) }
         if next == .boxed || previous == .boxed { return size * 0.85 }
@@ -724,7 +724,7 @@ struct MarkdownRenderer {
             // A list item that opens with a block other than text still shows its marker.
             if let waiting = pending, !isText(block) {
                 paragraph([], font: fonts.body, color: color, before: before, indent: indent, quotes: quotes, marker: waiting)
-                pending = nil; before = fonts.size * 0.3
+                pending = nil; before = fonts.reading * 0.3
             }
             switch block {
             case .paragraph(let inlines):
@@ -736,24 +736,24 @@ struct MarkdownRenderer {
             case .quote(let inner):
                 let bar = indent + fonts.z(1)
                 previous = .none
-                emit(inner, lead: before, indent: indent + fonts.size * 0.95, quotes: quotes + [bar], color: Theme.secondaryInk, marker: nil, depth: depth)
+                emit(inner, lead: before, indent: indent + fonts.reading * 0.95, quotes: quotes + [bar], color: Theme.secondaryInk, marker: nil, depth: depth)
             case .list(let ordered, let start, let tight, let items):
-                var width = fonts.size * 1.5
+                var width = fonts.reading * 1.5
                 if ordered {
                     let widest = NSAttributedString(string: "\(start + items.count - 1).", attributes: [.font: fonts.body]).size().width
-                    width = max(fonts.size * 1.75, ceil(widest) + fonts.size * 0.6)
+                    width = max(fonts.reading * 1.75, ceil(widest) + fonts.reading * 0.6)
                 }
                 for (number, item) in items.enumerated() {
                     let text = ordered ? "\(start + number)." : Self.bullets[min(depth, Self.bullets.count - 1)]
                     previous = .none
-                    emit(item, lead: number == 0 ? before : fonts.size * (tight ? 0.3 : 0.65), indent: indent + width, quotes: quotes, color: color,
+                    emit(item, lead: number == 0 ? before : fonts.reading * (tight ? 0.3 : 0.65), indent: indent + width, quotes: quotes, color: color,
                          marker: Marker(text: text, column: indent, numbered: ordered), depth: depth + 1)
                 }
             case .table(let header, let alignments, let rows):
                 table(header: header, alignments: alignments, rows: rows, before: before, indent: indent, quotes: quotes, color: color)
             case .rule:
                 let start = out.length
-                out.append(NSAttributedString(string: " \n", attributes: [.font: Theme.font(fonts.size * 0.5)]))
+                out.append(NSAttributedString(string: " \n", attributes: [.font: Theme.font(fonts.reading * 0.5)]))
                 let range = NSRange(location: start, length: 2)
                 out.addAttribute(.paragraphStyle, value: TranscriptRenderer.paragraphStyle(before: before, first: indent, head: indent), range: range)
                 out.addAttribute(.rule, value: indent, range: range)
@@ -779,7 +779,7 @@ struct MarkdownRenderer {
         if let marker {
             // A right tab ends the marker just before the text, so "9." and
             // "10." line up on their full stops and the item hangs under its words.
-            let gap = fonts.size * 0.45
+            let gap = fonts.reading * 0.45
             style = TranscriptRenderer.paragraphStyle(before: before, first: marker.column, head: indent, lineSpacing: fonts.z(2.5),
                 tabs: [NSTextTab(textAlignment: .right, location: indent - gap, options: [:]),
                        NSTextTab(textAlignment: .left, location: indent, options: [:])])
@@ -843,7 +843,7 @@ struct MarkdownRenderer {
                                                                                     head: indent + padX, tail: -padX, alignment: .right),
                          range: NSRange(location: start, length: out.length - start))
         let body = out.length
-        out.append(NSAttributedString(string: text + "\n", attributes: [.font: fonts.code, .foregroundColor: Theme.ink]))
+        out.append(NSAttributedString(string: text + "\n", attributes: [.font: fonts.code, .foregroundColor: Theme.prose]))
         for token in ChatCodeHighlight.tokens(text, language: language) {
             if let colour = Theme.syntax[token.kind] {
                 out.addAttribute(.foregroundColor, value: colour, range: NSRange(location: body + token.range.location, length: token.range.length))
@@ -871,7 +871,7 @@ struct MarkdownRenderer {
         for (rowIndex, row) in ([header] + rows).enumerated() {
             for (column, cell) in row.enumerated() where column < header.count {
                 let cellStart = out.length
-                let font = rowIndex == 0 ? Theme.font(fonts.size, .semibold) : fonts.body
+                let font = rowIndex == 0 ? fonts.semibold : fonts.body
                 inline(cell, base: font, color: color)
                 TranscriptRenderer.padChips(out, from: cellStart)
                 out.append(NSAttributedString(string: "\n", attributes: [.font: font]))

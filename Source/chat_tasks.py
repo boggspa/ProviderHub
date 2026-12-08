@@ -84,6 +84,7 @@ NAME = "Name the Team (at most 120 characters)."
 FOLDERS = "Choose folders that exist."
 MODE = "Choose an approval mode."
 STOP_FOLDERS = "Stop this Team before changing its folders."
+ADD_FOLDERS = "Add folders to a Team in Provider Hub on your Mac."
 STOP_ADD = "Stop this chat before putting it on the board."
 CHAT = "Choose an existing chat."
 LIMIT = "Choose no limit or 1 to 16."
@@ -474,6 +475,9 @@ class Board:
         return {"chat": identifier, "service": service, "title": header_row.get("title") or "",
                 "updated": header_row.get("updated") or "", "workspace": workspace,
                 "folders": list(dict.fromkeys([workspace, *own, *attached])),
+                # The Team's own folders past its primary, as the Mac's board
+                # lets them be taken away: not the primary's attached project folders.
+                "own": [path for path in dict.fromkeys(own) if path != workspace and path not in attached],
                 "approvalMode": header_row.get("approvalMode") or "manual", "mode": board.get("mode") or "task",
                 "enabled": board.get("enabled") is True, "busy": busy, "active": active, "failed": failed,
                 "failure": failure, "approval": approval or None, "question": question,
@@ -535,7 +539,8 @@ class Board:
                      else "working" if view["active"] else "queued" if view["queued"] else "idle")
             names = view["names"]
             teams.append({"chat": view["chat"], "title": view["title"], "updated": view["updated"],
-                          "workspace": view["workspace"], "folders": view["folders"], "approvalMode": view["approvalMode"],
+                          "workspace": view["workspace"], "folders": view["folders"], "own": view["own"],
+                          "approvalMode": view["approvalMode"],
                           "mode": view["mode"], "enabled": view["enabled"], "state": state,
                           "waitReason": view["waitReason"] if state == "queued" else "",
                           "failure": view["failure"] if state == "failed" else "",
@@ -720,6 +725,9 @@ before its entry exists, the marks are put back.
         if chat not in self.teams or chat not in self.host.headers: raise ValueError(TEAM)
         service = self.host.session(chat)
         chosen = _folders(command.get("folders"), 0, exclude=service.chat["workspace"])
+        # A companion's change (chat_remote_controls) only takes folders away.
+        if command.get("removeOnly") is True and not set(chosen) <= set(service.chat.get("folders") or []):
+            raise ValueError(ADD_FOLDERS)
         if self.host.active(service): raise ValueError(STOP_FOLDERS)
         with service._mutex:
             previous = service.chat.get("folders")

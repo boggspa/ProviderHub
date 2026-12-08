@@ -214,7 +214,8 @@ final class TranscriptLayoutManager: NSLayoutManager {
         let radius = min(style.radius, rect.height / 2)
         switch style.fill {
         case .bubble:
-            Theme.selection.setFill()
+            // Your message: a chosen bubble colour, or the selection tint on the paper.
+            Theme.bubble.setFill()
             NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
         case .well:
             Theme.card.setFill()
