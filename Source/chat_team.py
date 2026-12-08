@@ -585,7 +585,7 @@ def _member_control_locked(parent, command):
         raise ValueError("That member is already running or waiting for a dependency.")
     if any(m["status"] == "needs_input" for m in team["members"]):
         raise ValueError("A Team member needs your answer. Send a message before continuing.")
-    if parent.busy and (parent.cancel.is_set() or parent.team_closing or parent._steering):
+    if parent.busy and (parent.cancel.is_set() or parent.team_closing):
         raise ValueError("Wait for the active work to stop.")
     if parent.busy and chat_execution.limit(team):
         raise ValueError("The Team's run allowance has ended. Wait for it to stop before starting a new allowance.")
@@ -1232,7 +1232,7 @@ class MemberChanged(Exception):
 
 
 def live_editable(service):
-    return service.busy and enabled(service.chat) and not service._steering and not service._branch_working
+    return service.busy and enabled(service.chat) and not service._branch_working
 
 
 def _changing(service):
@@ -1721,6 +1721,7 @@ def run(parent):
     parent.team_approvals = FifoGate()
     parent.team_saved_entries = len(chat["entries"])
     parent.team_fresh, parent.team_closing = set(), False
+    parent.team_update_after_close = False
     try:
         validate_roster(parent)
         while True:
@@ -1819,7 +1820,26 @@ def run(parent):
             except Exception:
                 team["status"] = "error"
                 parent.emit({"event": "error", "message": "Team could not checkpoint its result. Reopen Chat to recover recorded work."})
-            if not parent._steering:
-                parent._working = False
-                parent.emit({"event": "state", "busy": False, "interrupting": False,
-                             "status": {"done": "Team finished", "needs_input": "Team needs your input", "stopped": "Team stopped", "error": "Team needs attention", "limit_reached": team.get("limitReason", "Run limit reached")}.get(team["status"], "Ready")})
+            with parent._mutex:
+                # An update that arrived after the scheduler chose to stop
+                # queued its members into this closing run: start the next one
+                # rather than leave them queued with nothing running.
+                follow_up = (getattr(parent, "team_update_after_close", False) and not parent.cancel.is_set()
+                             and not parent.closing and any(m["status"] == "queued" for m in team["members"]))
+                parent.team_update_after_close = False
+                if follow_up:
+                    previous = chat["status"]
+                    chat["status"] = "working"
+                    try: parent.save()
+                    except Exception:
+                        chat["status"] = previous
+                        follow_up = False
+                if follow_up:
+                    parent._preserve_turn_head = True
+                    parent.thread = threading.Thread(target=parent.run, name="chat-team", daemon=True)
+                    parent.thread.start()
+                    parent.emit({"event": "state", "busy": True, "interrupting": False, "status": "Update sent · Team continuing"})
+                else:
+                    parent._working = False
+                    parent.emit({"event": "state", "busy": False, "interrupting": False,
+                                 "status": {"done": "Team finished", "needs_input": "Team needs your input", "stopped": "Team stopped", "error": "Team needs attention", "limit_reached": team.get("limitReason", "Run limit reached")}.get(team["status"], "Ready")})

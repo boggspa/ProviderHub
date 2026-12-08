@@ -213,6 +213,19 @@ class Registry:
                 if row["entry"]["question"]["status"] == "pending" and (service is self.root or row["requester"] == requester(service)):
                     self._settle(row, "cancelled", {})
 
+    def dismiss_waiting(self, service):
+        """The user wrote an update instead of answering the cards `service`
+        is blocked on: those cards close as dismissed and the turn reads the
+        update next. Cards nobody waits for stay open."""
+        dismissed = False
+        with self.root._mutex:
+            for row in list(self.requests.values()):
+                if (row["entry"]["question"]["status"] == "pending" and row["waiting"]
+                        and row["requester"] == requester(service)):
+                    self._settle(row, "dismissed", {})
+                    dismissed = True
+        return dismissed
+
 
 def execute(service, name, args):
     if name == "wait_for_user_input": return registry(service).wait(service, *validate(name, args))

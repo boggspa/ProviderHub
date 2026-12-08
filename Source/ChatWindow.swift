@@ -969,7 +969,7 @@ private struct ChatComposer: View {
                 ChatTurnTime(model: model)
                 if model.selectedID != nil { ChatScheduleButton(model: model) }
                 if model.busy {
-                    if hasDraft { interruptButton }
+                    if hasDraft { updateButton }
                     stopButton
                 } else { sendButton }
             }
@@ -993,18 +993,19 @@ private struct ChatComposer: View {
         .buttonStyle(.plain).keyboardShortcut(model.hasPaneFocus ? KeyboardShortcut(".", modifiers: .command) : nil)
         .accessibilityLabel("Stop").help("Stop and keep what has arrived (⌘.)")
     }
-    private var interruptButton: some View {
+    private var updateButton: some View {
         Button { model.send() } label: {
             Image(systemName: "arrow.uturn.forward").font(.system(size: 13, weight: .semibold)).foregroundStyle(model.activeAccent)
                 .frame(width: 28, height: 28).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(!model.canInterrupt)
-            .help("Interrupt and send this update (Return)").accessibilityLabel("Interrupt and send update")
+        }.buttonStyle(.plain).disabled(!model.canSteer)
+            .help("Send this update to the running turn (Return). Work in progress keeps going; Stop cancels it.")
+            .accessibilityLabel("Send update to the running turn")
     }
 
     /// A plain-styled menu, so the label keeps its dot and colour: AppKit's
     /// borderless menu flattens both to label grey. Approval mode stays
     /// adjustable during a turn and takes effect immediately or before the
-    /// next tool action. Only while disconnecting, interrupting, or changing
+    /// next tool action. Only while disconnecting, stopping, or changing
     /// branches does it show as a plain label in full colour.
     @ViewBuilder private func approvalModeMenu(_ labels: Bool) -> some View {
         let modes = [("manual", "Manual"), ("accept_edits", "Accept Edits"), ("yolo", "YOLO")]

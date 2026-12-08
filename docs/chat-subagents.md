@@ -50,9 +50,9 @@ Git counts already cover the workspace and need no separate child view.
 - Enforce depth, launch and output limits in the host. Omit delegation
   from the child catalogue and reject attempts anyway; prompts are not limits.
 - Stop cancels the active request and foreground local command, including a
-  child's. A steer cancels the child, waits for tool cleanup and a recorded
-  outcome, then restarts the parent with the user's update. No queued messages
-  or synthetic tool-result injection. A stopped tool may already have changed
+  child's. An update cancels nothing: the child keeps working, its recorded
+  result returns to the parent, and the parent reads the update at its next
+  round boundary as the user's own message. No synthetic tool-result injection. A stopped tool may already have changed
   files. Background processes a child started belong to the parent chat and
   keep running; see background shells in [Chat](chat.md#files-and-commands).
 - Child identity, visible entries, tool outcomes and opaque provider history
@@ -96,8 +96,9 @@ activity and open the existing inspector. There are no lane composers,
 mailboxes, queued messages, writable lanes or separate orchestration dashboard.
 The parent header's time/context remain its own.
 
-Stop and steering cancel every lane and wait for their cleanup before the next
-parent request. Registration is saved before dispatch, and each lane replaces
+Stop cancels every lane and waits for their cleanup before the next parent
+request. An update leaves the lanes running; the parent reads it after their
+results. Registration is saved before dispatch, and each lane replaces
 its own stored snapshot under the parent's persistence lock. Crash recovery
 settles incomplete calls without relaunching lanes. Retry continues from the
 recorded outcomes; another delegation is a new explicit model tool call.

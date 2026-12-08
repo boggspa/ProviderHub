@@ -103,19 +103,29 @@ class FanoutTests(unittest.TestCase):
         self.assertEqual(len(parent.chat["agents"]), 2)
         self.assertEqual([len(transport.requests) for transport in self.children], [1, 1])
 
-    def test_steer_waits_for_all_three_lanes_before_parent_restart(self):
+    def test_steer_lets_all_three_lanes_finish_before_the_parent_reads_it(self):
         starts, ends = [threading.Event() for _ in range(3)], [threading.Event() for _ in range(3)]
+        release = threading.Event(); self.addCleanup(release.set)
         def lane(index):
             def stream(payload, cancel, delta):
-                starts[index].set(); cancel.wait(2); ends[index].set(); raise InterruptedError("Stopped")
+                starts[index].set()
+                while not release.wait(.01):
+                    if cancel.is_set(): raise InterruptedError("Stopped")
+                ends[index].set(); return response(f"Lane {index} result")
             return stream
         def restarted(payload, cancel, delta):
             self.assertTrue(all(event.is_set() for event in ends)); return response("New direction")
         parent = self.service([fixtures.call("delegate", self.tasks(3)), restarted], [[lane(i)] for i in range(3)])
         self.send(parent); self.assertTrue(all(event.wait(2) for event in starts))
         parent.handle({"command": "steer", "id": parent.chat["id"], "text": "Change direction"})
+        self.assertFalse(any(child.cancel.is_set() for child in parent.lanes), "the update never stops a lane")
+        release.set()
         self.wait_for(lambda: not parent.busy)
         self.assertEqual(parent.chat["entries"][-1]["text"], "New direction")
+        self.assertEqual([record["status"] for record in parent.chat["agents"]], ["ready"] * 3)
+        messages = self.transport.requests[-1]["messages"]
+        self.assertIn("Lane 2 result", messages[-2]["content"][0]["content"][0]["text"])
+        self.assertEqual(messages[-1]["content"][0]["text"], "Change direction")
         self.assertFalse(parent.lanes)
 
     def test_parallel_lanes_work_past_the_old_round_limit_until_the_model_finishes(self):
@@ -146,9 +156,10 @@ class FanoutTests(unittest.TestCase):
 
     def test_batch_budget_survives_steering_and_allows_only_the_remaining_slot(self):
         starts = [threading.Event() for _ in range(3)]
+        release = threading.Event(); self.addCleanup(release.set)
         def lane(index):
             def stream(payload, cancel, delta):
-                starts[index].set(); cancel.wait(2); raise InterruptedError("Stopped")
+                starts[index].set(); release.wait(2); return response(f"Lane {index}")
             return stream
         replies = [fixtures.call("delegate", self.tasks(3), "first-batch"),
                    fixtures.call("delegate", self.tasks(), "excess-batch"),
@@ -156,6 +167,7 @@ class FanoutTests(unittest.TestCase):
         parent = self.service(replies, [[lane(i)] for i in range(3)] + [[response("Last result")]])
         self.send(parent); self.assertTrue(all(event.wait(2) for event in starts))
         parent.handle({"command":"steer", "id":parent.chat["id"], "text":"Change direction"})
+        release.set()
         self.wait_for(lambda: not parent.busy)
         self.assertEqual(parent.chat["entries"][-1]["text"], "Budget held")
         self.assertEqual(len(parent.chat["agents"]), 4)

@@ -696,7 +696,7 @@ class ChatHost:
         identifier = service.chat["id"] if service.chat else None
         side = self.sides.get(identifier)
         from chat_agents import background_running
-        return service.busy or service._steering or service._branch_working or bool(side and side.busy) or background_running(service)
+        return service.busy or service._branch_working or bool(side and side.busy) or background_running(service)
 
     def record(self, chat):
         # Headers contain no transcript, image payload, or provider reasoning.
@@ -744,7 +744,7 @@ class ChatHost:
         busy = started is not None
         status = "Needs approval" if service.approval else getattr(service, "display_status", "Thinking…") if busy else {
             "error": "Request failed", "stopped": "Stopped", "interrupted": "Interrupted"}.get(service.chat.get("status"), "Ready")
-        return {"busy": busy, "interrupting": service._steering or busy and service.cancel.is_set(), "status": status,
+        return {"busy": busy, "interrupting": busy and service.cancel.is_set(), "status": status,
                 "turnStartedAt": started, "approval": copy.deepcopy(service.approval), "usage": service.chat.get("usage")}
 
     def publish_remote_configuration(self, service):
@@ -926,7 +926,6 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         for identifier, service in list(self.sessions.items()):
             if (identifier not in {self.view_id, keep} | self.watched_chats() and not self.active(service) and identifier not in self.sides
                     and not service._git_working and not (service.thread and service.thread.is_alive())
-                    and not (service.restart_thread and service.restart_thread.is_alive())
                     and not any(item.get("question", {}).get("status") == "pending" for item in service.chat["entries"])
                     and not chat_schedule.waiting(service.chat)):
                 self.sessions.pop(identifier, None)
@@ -1004,14 +1003,14 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         if action in {"open_side", "side_send", "side_model", "side_stop", "close_side"}:
             from chat_agents import visible
             side = self.sides.get(identifier)
-            snapshot = visible(side.chat) | {"busy": side.busy, "interrupting": side._steering, "notice": str(error)} if side else None
+            snapshot = visible(side.chat) | {"busy": side.busy, "interrupting": side.busy and side.cancel.is_set(), "notice": str(error)} if side else None
             request = command.get("request") if action == "open_side" else side.side_request if side else command.get("request")
             self.emit({"event": "side", "chat": identifier, "request": request,
                        "sideID": command.get("side"), "side": snapshot, "notice": str(error)})
             return
         kind = "rejected" if action in {"send", "steer"} else "notice" if service and self.active(service) else "error"
         event = {"event": kind, "message": str(error), "busy": bool(service and service.busy),
-                 "interrupting": bool(service and service._steering)}
+                 "interrupting": bool(service and service.busy and service.cancel.is_set())}
         if identifier is not None and action not in {"select", "create", "refresh"}: event["chat"] = identifier
         with self._output: self.emit(event)
 
@@ -1372,7 +1371,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                     chat_todos.publish_tasks(service)
             return
         if action in {"send", "retry"} and service.busy:
-            raise ValueError("This chat is already running. Use an update to interrupt it.")
+            raise ValueError("This chat is already running. Send your message as an update to this turn.")
         if action in {"send", "retry", "steer", "team_resume", "team_member_start", "answer_question"} and not service.busy:
             if sum(current.busy for current in list(self.sessions.values())) >= self.max_active:
                 raise ValueError(f"{self.max_active} chats are already running. Send this draft after a chat finishes.")
@@ -1463,7 +1462,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             if hasattr(self, "remote_files"): self.remote_files.close()
         deadline = time.monotonic() + timeout
         for service in services:
-            for thread in (service.thread, service.restart_thread, service.branch_thread):
+            for thread in (service.thread, service.branch_thread):
                 if thread and thread is not threading.current_thread():
                     thread.join(max(0, deadline - time.monotonic()))
         self.peers.close()

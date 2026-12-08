@@ -118,14 +118,20 @@ member to attach a workspace image by name, for example “Attach the mockup in
 reply. Click a thumbnail on either Mac client to switch between **Fit** and
 **Actual Size**, or tap it on iPhone to zoom the original in Quick Look.
 
-There is no message queue. During a turn, type an update and press Return or
-**Interrupt and send update**. Chat cancels the active request, waits for local
-tool cleanup, records its real result, then starts a fresh request with the
-update as user input. Partial output stays visible. An update is never disguised
-as a tool result. A second update cannot queue behind an interruption; keep it in
-the composer until the new turn starts. Stop also cancels an impending restart.
-If the app closes during interruption, the saved update is recovered without
-automatically executing it.
+During a turn, type an update and press Return or **Send update to the running
+turn**. An update never cancels work in progress. A streaming reply, a running
+command and every helper, foreground or background, finish and record their
+real results. The update then joins the same turn at its next round boundary,
+as your own message right after those results; it is never disguised as a tool
+result. If the reply ends the turn first, the turn carries on with the update.
+Updates sent before the turn reads them reach the model together, in order.
+When the turn is waiting on you, the update is your answer: a pending approval
+for the chat's own action is declined, with the rest of that batch left
+unstarted, and a question card the turn is waiting on is dismissed. The model
+then reads your update instead of acting on what it asked before. A helper's
+approval stays with you. Stop is how to cancel work: an update the model has
+not read yet is kept as your latest message without running, and Retry runs
+it. An update saved when the app closes is recovered the same way.
 
 Sending an update while a Team is working keeps the Team running. Members
 receive the update after their current recorded work reaches a safe boundary.
@@ -365,8 +371,9 @@ toward the same four-helper limit. Set `background: true` to continue while
 helpers run, or choose **Run in background** beside a running delegate's activity
 row. **delegate_status** retrieves their status and recorded output.
 Read-only lanes have read/search local tools only,
-even in YOLO. Stop and steering cancel every lane and wait for cleanup before
-the parent continues. See [Subagents](chat-subagents.md). File
+even in YOLO. Stop cancels every lane and waits for cleanup before the parent
+continues; an update leaves lanes running and reaches the parent after their
+results. See [Subagents](chat-subagents.md). File
 tools stay inside the chosen workspace and reject symlink paths. A small menu
 below the composer selects one of three modes, saved per chat:
 
@@ -440,9 +447,9 @@ shows every working, continuing or waiting member in roster order; a solo
 chat shows its model. The line reads the speaker's newest row (a running tool
 in its live phrasing, a streaming reply as "Replying…", a model request in
 flight as "Thinking…"), so nothing is invented, and it disappears when the
-turn ends. After Stop, or while an update interrupts the turn, every line reads
-the turn's own status ("Stopping…", "Interrupting for your update…") until the
-cancelled work has finished. Clicking a line scrolls to that speaker's current
+turn ends. After Stop, every line reads "Stopping…" until the cancelled work
+has finished. An update cancels nothing, so the lines keep showing the work in
+progress. Clicking a line scrolls to that speaker's current
 row (or the fold holding it, which opens) and pauses following, like a manual
 scroll; the **Latest** button brings the view back.
 

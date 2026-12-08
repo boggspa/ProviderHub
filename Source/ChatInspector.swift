@@ -331,7 +331,7 @@ private struct ChatSidePane: View {
                                      maxHeight: 120) { model.sendSide() }
                         .frame(height: min(height, 120)).accessibilityLabel("Side Chat message")
                     if side.busy {
-                        if !model.sideDraft.isEmpty { sideSendButton("arrow.uturn.forward", label: "Interrupt Side Chat and send update") }
+                        if !model.sideDraft.isEmpty { sideSendButton("arrow.uturn.forward", label: "Send update to the running Side Chat") }
                         Button { model.stopSide() } label: { Image(systemName: "stop.fill").frame(width: 24, height: 24) }
                             .buttonStyle(.plain).accessibilityLabel("Stop Side Chat")
                     } else { sideSendButton("arrow.up", label: "Send to Side Chat") }

@@ -66,15 +66,19 @@ class RemoteParityTests(unittest.TestCase):
         service = self.host.sessions[self.desktop]
         first, steered, retried = (threading.Event() for _ in range(3))
 
-        def hold(opened):
+        finish_first = threading.Event()
+        self.addCleanup(finish_first.set)
+
+        def hold(opened, finish=None):
             def stream(payload, cancel, delta):
                 opened.set()
-                if not cancel.wait(10):
-                    raise AssertionError("Timed out waiting to interrupt the test turn")
-                raise InterruptedError("Stopped")
+                for _ in range(1000):
+                    if finish is not None and finish.is_set(): return response("First reply")
+                    if cancel.wait(.01): raise InterruptedError("Stopped")
+                raise AssertionError("Timed out waiting to end the test turn")
             return stream
 
-        service.transport.client.responses[:] = [hold(opened) for opened in (first, steered, retried)]
+        service.transport.client.responses[:] = [hold(first, finish_first), hold(steered), hold(retried)]
         self.host.handle({"command": "send", "chat": self.desktop, "text": "Open the turn"})
         self.assertTrue(first.wait(5))
         started = service.turn_started_at
@@ -89,6 +93,9 @@ class RemoteParityTests(unittest.TestCase):
         self.assertEqual(selected["turnStartedAt"], started)
 
         self.host.handle({"command": "steer", "chat": self.desktop, "text": "Keep going"})
+        self.assertFalse(service.cancel.is_set(), "an update joins the turn without interrupting it")
+        self.assertEqual(self.mac._snapshot()["selected"]["turnStartedAt"], started)
+        finish_first.set()
         self.assertTrue(steered.wait(5))
         self.assertEqual(self.mac._snapshot()["selected"]["turnStartedAt"], started)
 

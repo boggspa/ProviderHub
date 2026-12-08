@@ -491,6 +491,26 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(parent.chat["team"]["status"], "done")
         self.assertEqual([len(t.requests) for t in self.transports], [2, 2])
 
+    def test_update_as_the_team_run_closes_starts_the_next_run(self):
+        parent = self.service([[response("First done")], [response("Second done")],
+                               [response("First read the update")], [response("Second read the update")]])
+        first, second = self.configure(parent)
+        original, steered = parent.publish, []
+        def publish(*args, **kwargs):
+            # The run's closing save: the scheduler has chosen to stop, the chat is still busy.
+            if not steered and parent.busy and getattr(parent, "team_closing", False):
+                steered.append(True)
+                parent.handle({"command": "steer", "id": parent.chat["id"], "text": "One more thing"})
+            return original(*args, **kwargs)
+        parent.publish = publish
+        self.send(parent)
+        self.wait_for(lambda: bool(steered) and not parent.busy)
+        self.assertEqual([len(t.requests) for t in self.transports], [1, 1, 1, 1])
+        self.assertIn("One more thing", json.dumps(self.transports[2].requests[0]))
+        self.assertIn("One more thing", json.dumps(self.transports[3].requests[0]))
+        self.assertEqual([m["status"] for m in (first, second)], ["done", "done"])
+        self.assertFalse(parent.team_update_after_close)
+
     def test_shared_notebook_uses_main_transcript_source_ids(self):
         def remember(payload, cancel, delta):
             source = next(e["id"] for e in parent.chat["entries"] if e["kind"] == "user")

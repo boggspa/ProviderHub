@@ -729,7 +729,7 @@ def publish_side(parent, notice=None, *, side=None):
     side = side or parent.side
     if not side: return
     snapshot = visible(side.chat)
-    snapshot.update(busy=side.busy, interrupting=side._steering, notice=notice)
+    snapshot.update(busy=side.busy, interrupting=side.busy and side.cancel.is_set(), notice=notice)
     parent.emit({"event": "side", "chat": side.parent_id, "request": side.side_request, "side": snapshot})
 
 
@@ -836,7 +836,7 @@ def handle_auxiliary(parent, command):
             else: side_command(parent, command)
         except (ValueError, KeyError, TypeError, OSError) as exc:
             matches = parent.side and parent.side.parent_id == command.get("id") and action != "open_side" and command.get("side") == parent.side.chat["id"]
-            snapshot = visible(parent.side.chat) | {"busy": parent.side.busy, "interrupting": parent.side._steering, "notice": str(exc)} if matches else None
+            snapshot = visible(parent.side.chat) | {"busy": parent.side.busy, "interrupting": parent.side.busy and parent.side.cancel.is_set(), "notice": str(exc)} if matches else None
             request = parent.side.side_request if matches else command.get("request")
             parent.emit({"event": "side", "chat": command.get("id"), "request": request, "sideID": command.get("side"), "notice": str(exc), "side": snapshot})
         return True

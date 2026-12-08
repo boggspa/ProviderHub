@@ -57,9 +57,9 @@ struct ChatActivity: Identifiable, Equatable {
 
     /// The strip's rows for the current state, in Team roster order; a solo
     /// chat has one row for its model. Empty while nothing runs. While Stop
-    /// or an update is in flight, `transition` is the turn's own status
-    /// ("Stopping…", "Interrupting for your update…"): the newest rows still
-    /// show the work being cancelled, so each line says that instead.
+    /// is in flight, `transition` is the turn's own status ("Stopping…"): the
+    /// newest rows still show the work being cancelled, so each line says
+    /// that instead. An update cancels nothing, so it has no transition.
     static func current(entries: [ChatEntry], team: ChatTeamSnapshot?, busy: Bool, liveEntryIDs: Set<String>,
                         transition: String? = nil, label: (String) -> String) -> [ChatActivity] {
         guard busy else { return [] }
@@ -153,12 +153,10 @@ struct ChatActivityStrip: View {
         }
     }
 
-    /// The turn's status while Stop or an update is in flight. A reconnect
-    /// snapshot can carry a raw tool summary there, so anything else reads
-    /// as "Stopping…".
+    /// The turn's status while Stop is in flight. A reconnect snapshot can
+    /// carry a raw tool summary there, so it always reads "Stopping…".
     private var transition: String? {
-        guard model.interrupting else { return nil }
-        return ["Stopping…", "Interrupting for your update…"].contains(model.status) ? model.status : "Stopping…"
+        model.interrupting ? "Stopping…" : nil
     }
 
     private func summary(_ rows: [ChatActivity]) -> some View {

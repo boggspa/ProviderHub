@@ -486,7 +486,7 @@ class Board:
                 "names": names, "waitReason": "", "queued": False}
 
     def _blocked(self, view):
-        service = view["service"] or SimpleNamespace(_steering=False, _branch_working=False, busy=False,
+        service = view["service"] or SimpleNamespace(_branch_working=False, busy=False,
                                                      chat={"workspace": view["workspace"]})
         try:
             return chat_schedule.blocked(self.host, service)

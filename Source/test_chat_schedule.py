@@ -132,18 +132,16 @@ class DeliveryTests(Fixture):
 
     def test_due_message_steers_a_running_turn_as_the_composer_update(self):
         chat = self.create()
-        started, cancelled = threading.Event(), threading.Event()
-        def first(payload, cancel, delta):
-            delta("Partial"); started.set()
-            if cancel.wait(3): cancelled.set()
-            raise InterruptedError("Stopped")
+        first, started, release = self.blocked()
         service = self.send(chat, [first, response("Updated")])
         self.assertTrue(started.wait(2))
         self.schedule(chat, "Switch to plan B", due=30)
         self.assertTrue(service.busy)
-        self.assertFalse(cancelled.is_set(), "banking never touches the running turn")
         self.advance(30)
-        self.assertTrue(cancelled.wait(2), "a solo turn is interrupted for the update")
+        self.assertEqual(self.bank(chat), [], "the update is accepted at once")
+        self.assertFalse(service.cancel.is_set(), "a solo turn keeps working; the update joins it next")
+        self.assertEqual(len(service.transport.client.requests), 1)
+        release.set()
         self.wait(lambda: not service.busy)
         update = self.users(service)[-1]
         self.assertEqual((update["text"], update["scheduledFor"]), ("Switch to plan B", self.now))
@@ -208,7 +206,7 @@ class DeliveryTests(Fixture):
         self.now += 3 * 3600  # The Mac slept through both, or no Host ran.
         restarted.scheduler.deliver()
         service = restarted.sessions[chat]
-        self.wait(lambda: not service.busy and not service._steering)
+        self.wait(lambda: not service.busy)
         self.assertEqual([row["text"][:6] for row in self.users(service)], ["First", "Second"])
         self.assertTrue(all("scheduledFor" in row for row in self.users(service)))
         self.assertNotIn("scheduled", self.store.load(chat))
@@ -235,7 +233,7 @@ class DeliveryTests(Fixture):
         with patch.object(self.host, "handle", side_effect=record):
             self.advance(60)
         self.assertEqual(delivered, ["A1", "B1", "A2"])
-        for chat in (a, b): self.wait(lambda: not self.host.sessions[chat].busy and not self.host.sessions[chat]._steering)
+        for chat in (a, b): self.wait(lambda: not self.host.sessions[chat].busy)
 
     def test_nothing_but_the_user_or_deleting_the_chat_removes_a_banked_message(self):
         chat = self.create()
@@ -426,28 +424,22 @@ class WaitingTests(Fixture):
         self.wait(lambda: not service.busy)
         self.assertEqual(self.users(service)[0]["text"], "When there is room")
 
-    def test_update_waits_for_the_previous_update_to_finish_interrupting(self):
+    def test_updates_due_during_a_run_both_join_it_without_waiting(self):
         chat = self.create()
-        started, settled = threading.Event(), threading.Event()
-        self.addCleanup(settled.set)
-        def first(payload, cancel, delta):
-            started.set()
-            cancel.wait(3)
-            settled.wait(3)  # The old turn is still settling when the next message falls due.
-            raise InterruptedError("Stopped")
-        service = self.send(chat, [first, response("After one"), response("After two"), response("Spare")])
+        first, started, release = self.blocked()
+        service = self.send(chat, [first, response("After both"), response("Spare")])
         self.assertTrue(started.wait(2))
         self.schedule(chat, "First update", due=10)
         self.schedule(chat, "Second update", due=11)
         self.advance(11)
-        self.assertEqual([(item["text"], item["state"]) for item in self.bank(chat)], [("Second update", "waiting")])
-        self.assertIn("previous update", self.bank(chat)[0]["reason"])
-        settled.set()
-        # The restarted turn's state wakes the waiting message.
-        self.wait(lambda: not service._steering and not self.host.scheduler.retry)
-        self.host.scheduler.deliver()
-        self.wait(lambda: not service.busy and not service._steering)
+        self.assertEqual(self.bank(chat), [], "neither waits for the other")
+        self.assertFalse(service.cancel.is_set())
+        release.set()
+        self.wait(lambda: not service.busy)
         self.assertEqual([row["text"] for row in self.users(service)], ["Work", "First update", "Second update"])
+        requests = service.transport.client.requests
+        self.assertEqual(len(requests), 2)
+        self.assertEqual([block["text"] for block in requests[-1]["messages"][-1]["content"]], ["First update", "Second update"])
 
     def test_branch_operation_and_missing_catalogue_make_messages_wait(self):
         chat = self.create()

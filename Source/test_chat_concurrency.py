@@ -223,9 +223,9 @@ class ConcurrentChatTests(unittest.TestCase):
         second_id = self.create("secondary")
         first = self.host.session(first_id); second = self.host.session(second_id)
         self.host.workspaces.attach(first.chat["workspace"], second.chat["workspace"])
-        first._steering = True
+        first._working = True
         self.assertTrue(self.host.workspace_busy(second.chat["workspace"], excluding=second_id))
-        first._steering = False
+        first._working = False
         first._branch_working = True
         self.assertTrue(self.host.workspace_busy(second.chat["workspace"], branch_only=True))
         first._branch_working = False
@@ -818,7 +818,7 @@ class ConcurrentChatTests(unittest.TestCase):
         self.assertEqual(self.store.load(a)["status"], "interrupted")
         self.assertEqual(client.requests, [])
 
-    def test_shutdown_prevents_a_steered_request_from_restarting(self):
+    def test_shutdown_keeps_a_queued_update_without_running_it(self):
         identifier = self.create()
         started, canceled, cleanup = threading.Event(), threading.Event(), threading.Event()
         def run(payload, cancel, delta):
@@ -826,7 +826,8 @@ class ConcurrentChatTests(unittest.TestCase):
             raise InterruptedError("Stopped")
         service = self.send(identifier, [run, response("Must not run")]); self.assertTrue(started.wait(2))
         self.host.handle({"command": "steer", "chat": identifier, "text": "New direction", "request": "update"})
-        self.assertTrue(canceled.wait(2))
+        self.assertFalse(canceled.is_set(), "an update never cancels the request in flight")
+        self.assertEqual(self.store.load(identifier)["pending_update"]["entry"]["clientRequest"], "update")
         shutdown = threading.Thread(target=self.host.shutdown)
         shutdown.start(); self.wait(lambda: self.host.closing)
         cleanup.set(); shutdown.join(3)
@@ -835,6 +836,7 @@ class ConcurrentChatTests(unittest.TestCase):
         saved = self.store.load(identifier)
         self.assertNotIn("pending_update", saved)
         self.assertEqual(saved["entries"][-2]["clientRequest"], "update")
+        self.assertEqual(saved["messages"][-1]["content"][0]["text"], "New direction")
 
     def test_select_known_transcript_and_subscribe_known_skip_duplicate_payloads(self):
         a, b = self.create("a"), self.create("b")

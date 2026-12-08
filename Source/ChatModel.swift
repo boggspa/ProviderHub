@@ -990,7 +990,8 @@ final class ChatModel: ObservableObject {
     /// Permissions can be adjusted mid-turn and take effect immediately or before the next tool action.
     var canEditApprovalMode: Bool { connected && stateChatID != nil && !interrupting && !branchBusy }
     var canSend: Bool { connected && !busy && !branchBusy && teamRequest == nil && selectedRoute != nil && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
-    var canInterrupt: Bool { connected && busy && !interrupting && pendingSend == nil && selectedRoute != nil && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
+    /// A draft sent during a run joins it as an update; the run's work keeps going.
+    var canSteer: Bool { connected && busy && !interrupting && pendingSend == nil && selectedRoute != nil && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) }
     func accent(for route: String) -> Color { models.first { $0.route == route }?.accent ?? .secondary }
 
     func start() async {
@@ -1337,20 +1338,22 @@ final class ChatModel: ObservableObject {
     /// `thenStartFresh` (⌘Return) keeps the sent thread running and moves the
     /// pane to a new thread with the same model, settings, folder and Team.
     func send(thenStartFresh: Bool = false) {
-        guard canSend || canInterrupt, let selectedID else { return }
+        guard canSend || canSteer, let selectedID else { return }
         let command = busy ? "steer" : "send"
         let text = draft; draft = ""; notice = ""
         let files = attachments; attachments = []
         let request = UUID().uuidString
         pendingSend = (selectedID, request, text, files)
-        setBusy(true); interrupting = command == "steer"
-        status = interrupting ? "Interrupting for your update…" : "Connecting…"
+        // An update joins the running turn without stopping it, so the pane
+        // stays as it is: approvals, controls and the turn clock carry on.
+        setBusy(true)
+        status = command == "steer" ? "Sending your update…" : "Connecting…"
         // Every chip the composer drew is the routing record; the worker
         // refuses chips drawn from a roster it no longer has.
         let mentions = ChatMentions.resolve(text, members: mentionTargets).map(\.wire)
         if !write(["command": command, "commandId": request, "id": selectedID, "chat": selectedID, "request": request, "text": text,
                    "attachments": files.map(\.request), "mentions": mentions]) {
-            restorePendingSend(); setBusy(false); interrupting = false
+            restorePendingSend(); if command == "send" { setBusy(false) }
         } else if thenStartFresh, command == "send" {
             startNextThread()
         }
@@ -1689,8 +1692,8 @@ final class ChatModel: ObservableObject {
     func delete(_ id: String) { guard !isActive(id) else { return }; write(["command": "delete", "id": id, "chat": id]) }
 
     private func setBusy(_ value: Bool) {
-        // A steer cancels/restarts the provider request while the logical turn
-        // remains busy. Only the idle→working edge starts a new clock.
+        // An update joins the running turn, which stays busy. Only the
+        // idle→working edge starts a new clock.
         if value && !busy {
             turnStartedAt = uptime()
             // The last turn's closing line does not describe this one.

@@ -560,11 +560,38 @@ SOLO_NOT_STARTED = (
     "Not executed: the user changed this chat's model before this action started. "
     "Nothing ran; inspect current files before repeating it."
 )
+UPDATE_DENIED = (
+    "Not executed: the user sent an update instead of approving this action. "
+    "Read their update before deciding whether to repeat it."
+)
+UPDATE_NOT_STARTED = (
+    "Not started: the user sent an update while an earlier action in this batch waited for approval. "
+    "Nothing ran; read their update before repeating it."
+)
+
+
+def pending_entry_ids(pending):
+    """The transcript rows of a queued update, oldest first."""
+    if not isinstance(pending, dict):
+        return []
+    identifiers = pending.get("entryIDs")
+    if isinstance(identifiers, list):
+        return [value for value in identifiers if isinstance(value, str)]
+    row = pending.get("entry")
+    return [row["id"]] if isinstance(row, dict) and isinstance(row.get("id"), str) else []
+
+
+def merge_updates(queued, update):
+    """Updates sent before the turn reads them reach the model as one message, in order."""
+    if not queued:
+        return update
+    return {"entry": queued["entry"], "content": [*queued["content"], *update["content"]],
+            "entryIDs": [*pending_entry_ids(queued), update["entry"]["id"]]}
 
 
 def live_configure_allowed(service, command):
     """Whether `configure` may run while this chat has active work."""
-    if not service.chat or service._steering or service._branch_working:
+    if not service.chat or service._branch_working:
         return False
     if "workspace" in command:
         return False
@@ -1553,16 +1580,17 @@ class ChatService:
         self.thread = None
         self.turn_started_at = None
         self._git_working = False
-        self._steering = False
-        self._resume_after_interrupt = False
         self._preserve_turn_head = False
         self.turn_heads = {}
         self.closing = False
-        self.restart_thread = None
         self.branch_thread = None
         self.approval = None
         self.approval_event = threading.Event()
         self.approval_allowed = False
+        # The id of the approval this conversation's own turn is waiting on
+        # (not a helper's or a Team member's), and whether an update answered it.
+        self._own_approval = None
+        self._update_answered_approval = False
         self._pending_approval_check = None
         self._current_approval_check = None
         self._live_lock = threading.Lock()
@@ -2076,6 +2104,14 @@ class ChatService:
         return pending
 
     def interrupt_with_update(self, command):
+        """Add the user's message to the running turn without stopping its work.
+
+        A solo or Side Chat update waits in the saved chat and joins the turn
+        at its next round boundary: a streaming reply, a running command, a
+        foreground or background helper all finish and record their real
+        results first. Only what the turn itself is blocked on, its own
+        approval or question, is answered by the update. A Team reads it at
+        each member's boundary. Stop is the way to cancel work."""
         if not self.chat or command.get("id") != self.chat["id"]:
             raise ValueError("Select the active chat before sending an update.")
         if not self.busy:
@@ -2083,10 +2119,9 @@ class ChatService:
         with self._mutex:
             if not self.busy:
                 return self.handle({**command, "command": "send"})
-            if self._steering:
-                raise ValueError("The previous update is interrupting the turn. Keep the next draft in the composer.")
             pending = self.prepare_update(command)
-            self.chat["pending_update"] = pending
+            queued = self.chat.get("pending_update")
+            self.chat["pending_update"] = merge_updates(queued, pending)
             self.chat["entries"].append(pending["entry"])
             team = self.chat.get("team") if chat_team.enabled(self.chat) else None
             previous_team = None
@@ -2095,7 +2130,8 @@ class ChatService:
                 chat_team.queue_update(team, chat_team.addressees(pending["entry"]))
             try: self.save()
             except Exception:
-                self.chat.pop("pending_update", None)
+                if queued: self.chat["pending_update"] = queued
+                else: self.chat.pop("pending_update", None)
                 self.chat["entries"] = [row for row in self.chat["entries"] if row["id"] != pending["entry"]["id"]]
                 if previous_team:
                     team["queue"], team["status"], saved = previous_team
@@ -2107,51 +2143,59 @@ class ChatService:
                 # Team input is consumed at a durable member boundary. Do not
                 # cancel tools or rebuild the scheduler for a deliberate steer.
                 self.apply_pending_update(self.chat)
+                if getattr(self, "team_closing", False):
+                    # The scheduler has already chosen to end this run; its
+                    # closing step starts the next one for these members.
+                    self.team_update_after_close = True
                 self.emit({"event": "entry", "chat": self.chat["id"], "entry": pending["entry"]})
                 chat_team.publish(self)
                 self.team_wake.set()
                 self.emit({"event": "state", "busy": True, "interrupting": False, "status": "Update sent · Team continuing"})
                 return
-            self._steering = True; self._working = True; self._resume_after_interrupt = True
-            previous = self.thread
-            self.cancel.set(); self.transport.cancel(); self.approval_event.set()
-            from chat_agents import cancel_background
-            cancel_background(self)
-            if self.child:
-                self.child.cancel.set(); self.child.transport.cancel(); self.child.approval_event.set()
-            chat_team.cancel_children(self)
-            for lane in self.lanes:
-                lane.cancel.set(); lane.transport.cancel(); lane.approval_event.set()
             self.emit({"event": "entry", "chat": self.chat["id"], "entry": pending["entry"]})
-            self.emit({"event": "state", "busy": True, "interrupting": True, "status": "Interrupting for your update…"})
-        # The old turn must finish cleanup and record real tool outcomes before
-        # the next request starts. This one interruption is never a task queue.
-        def restart():
-            if previous is not None: previous.join()
-            with self._mutex:
-                self.apply_pending_update(self.chat)
-                resume = self._resume_after_interrupt and not self.closing
-                if resume and chat_team.enabled(self.chat):
-                    try: chat_team.start_run(self, new_input=True)
-                    except (ValueError, KeyError) as exc:
-                        resume = False
-                        self.emit({"event": "notice", "message": str(exc)})
-                self._steering = False; self._resume_after_interrupt = False
-                self.chat["status"] = "working" if resume else "stopped"
-                try: self.save(); self.publish()
-                except Exception:
-                    resume = False
-                    self.emit({"event": "error", "message": "The update was saved but Chat could not restart. Reopen Chat to recover it."})
-                if resume:
-                    self.cancel.clear(); self.approval_event.clear()
-                    self._preserve_turn_head = True
-                    self.thread = threading.Thread(target=self.run, name="provider-hub-chat", daemon=True)
-                    self.thread.start()
-                else:
-                    self._working = False
-                    self.emit({"event": "state", "busy": False, "interrupting": False, "status": "Stopped"})
-        self.restart_thread = threading.Thread(target=restart, name="chat-interrupt", daemon=True)
-        self.restart_thread.start()
+            answered = self._answer_with_update()
+            self.emit({"event": "state", "busy": True, "interrupting": False,
+                       "status": "Update sent · reading it now" if answered else "Update queued · current work continues"})
+
+    def _answer_with_update(self):
+        """The update answers the approval or question this turn itself waits on.
+
+        Nothing has run for either, so the turn reads the update instead of
+        acting on what it asked before. A helper's or Team member's approval,
+        and questions the turn is not waiting for, stay with the user."""
+        answered = False
+        if (self.approval is not None and self.approval.get("id") == self._own_approval
+                and not self.approval_event.is_set()):
+            self._update_answered_approval = True
+            self.approval_allowed = False
+            self.approval_event.set()
+            self.emit({"event": "approval", "approval": None})
+            answered = True
+        if hasattr(chat_questions.owner(self), "questions"):
+            answered = chat_questions.registry(self).dismiss_waiting(self) or answered
+        return answered
+
+    def _take_update_answer(self):
+        with self._mutex:
+            answered, self._update_answered_approval = self._update_answered_approval, False
+        return answered
+
+    def _deliver_update(self):
+        """At a round boundary, the queued update joins the turn as the user's words."""
+        if self.role not in {"parent", "side"}:
+            return False
+        with self._mutex:
+            if not self.chat.get("pending_update"):
+                return False
+            self.apply_pending_update(self.chat)
+            self.save()
+        return True
+
+    def _update_waiting(self):
+        if self.role not in {"parent", "side"}:
+            return False
+        with self._mutex:
+            return bool(self.chat.get("pending_update"))
 
     def handle(self, command):
         action = command.get("command")
@@ -2200,7 +2244,6 @@ class ChatService:
         if action == "stop":
             with self._mutex:
                 if hasattr(chat_questions.owner(self), "questions"): chat_questions.registry(self).cancel(self)
-                self._resume_after_interrupt = False
                 self.cancel.set(); self.transport.cancel(); self.approval_event.set()
                 from chat_agents import cancel_background
                 cancel_background(self)
@@ -2601,11 +2644,15 @@ class ChatService:
             self.approval = {"id": uuid.uuid4().hex, "summary": summary, "workspace": self.chat["workspace"], "detail": detail}
             self._pending_approval_check = check
             if member: self.approval.update(memberID=member["id"], memberName=member["name"])
+            # Helpers ask through _await_approval and members carry `member`,
+            # so this is the conversation's own action.
+            self._own_approval = None if member else self.approval["id"]
             self.emit({"event": "approval", "approval": self.approval})
         self.approval_event.wait()
         with self._mutex:
             allowed = self.approval_allowed and not self.cancel.is_set(); self.approval = None
             self._pending_approval_check = None
+            self._own_approval = None
         return allowed
 
     def attachment_root(self):
@@ -2742,6 +2789,7 @@ class ChatService:
         current = None
         used = chat.get("delegationsThisTurn", 0)
         self._delegations = min(4, max(0, used)) if type(used) is int else 4
+        self._update_answered_approval = False
         try:
             choice = self.choice()
             grok_chat = choice.get("source") == "cli" and chat["route"].split("/", 1)[0] == "grok"
@@ -2759,6 +2807,9 @@ class ChatService:
             reused_entry = None
             for round_index in itertools.count():
                 if self.cancel.is_set(): raise InterruptedError("Stopped")
+                # Before a model switch rebuilds history from the transcript,
+                # so the update is carried once, as an ordinary user row.
+                self._deliver_update()
                 if self.role == "parent" and self._apply_pending_solo_config(mid_turn=True):
                     choice = self.choice()
                     grok_chat = choice.get("source") == "cli" and chat["route"].split("/", 1)[0] == "grok"
@@ -2866,6 +2917,9 @@ class ChatService:
                     if chat_questions.consume(self):
                         self.save()
                         continue
+                    if self._update_waiting():
+                        # The reply is complete; the turn goes on with the update.
+                        continue
                     if message.get("stop_reason") == "max_tokens":
                         self.add(entry("notice", "The response reached its output limit. Send Continue to carry on.", chat["route"]))
                         if self.role == "team":
@@ -2891,6 +2945,7 @@ class ChatService:
                     # Provider call IDs belong to that provider context and may
                     # repeat after switching routes. Visible row identity is local.
                     display_id = uuid.uuid4().hex
+                    superseded = False
                     try:
                         if not isinstance(arguments, dict): raise ValueError("Tool arguments must be an object.")
                         if self.role == "team" and name != "team_status":
@@ -2952,6 +3007,7 @@ class ChatService:
                                     allowed = self.approved(description["summary"], description.get("detail", arguments.get("patch")))
                                 finally:
                                     self._current_approval_check = None
+                                superseded = not allowed and self._take_update_answer()
                             else:
                                 allowed = True
                             chat_team.start_tool(self, results, calls[position:])
@@ -3006,7 +3062,8 @@ class ChatService:
                                         with self._live_lock:
                                             self._live_phase = None
                             else:
-                                result = {"content": [{"type": "text", "text": "The user denied this action. It was not executed."}],
+                                result = {"content": [{"type": "text", "text": UPDATE_DENIED if superseded else
+                                                       "The user denied this action. It was not executed."}],
                                           "is_error": True, "summary": description["summary"], "changed_files": []}
                     except InterruptedError:
                         raise
@@ -3043,8 +3100,16 @@ class ChatService:
                     index = next((i for i, item in enumerate(chat["entries"]) if item["id"] == display_id), None)
                     if index is not None: chat["entries"][index] = visible; self.emit({"event": "entry", "chat": chat["id"], "entry": visible})
                     else: self.add(visible)
+                    if superseded:
+                        # The user redirected the batch at its approval: the
+                        # rest of it waits for the model to read the update.
+                        done = {block.get("tool_use_id") for block in results["content"]}
+                        results["content"].extend({"type": "tool_result", "tool_use_id": later["id"], "is_error": True,
+                                                   "content": [{"type": "text", "text": UPDATE_NOT_STARTED}]}
+                                                  for later in calls[position + 1:] if later["id"] not in done)
                     self.save()
                     chat_team.end_tool(self)
+                    if superseded: break
                 current = None
                 if self.role == "team" and chat["teamDecision"]["state"] == "waiting":
                     chat["status"] = "yielded"
@@ -3102,10 +3167,8 @@ class ChatService:
                 chat_questions.registry(self).cancel(self)
             if self.role == "parent":
                 try:
-                    exclude = set()
-                    pending_update = chat.get("pending_update")
-                    if isinstance(pending_update, dict) and isinstance(pending_update.get("entry"), dict):
-                        exclude.add(pending_update["entry"].get("id"))
+                    # A queued update is appended after the rebuilt history.
+                    exclude = set(pending_entry_ids(chat.get("pending_update")))
                     self._apply_pending_solo_config(mid_turn=False, preserve_status=True, exclude_entry_ids=exclude)
                 except Exception:
                     pass
@@ -3116,10 +3179,39 @@ class ChatService:
                 self.emit({"event": "error", "message": "Chat could not save its latest result. Inspect the workspace before retrying."})
             status = {"stopped": "Stopped", "error": "Request failed"}.get(chat["status"], "Ready")
             with self._mutex:
-                if not self._steering:
+                # Same lock as interrupt_with_update: an update is either queued
+                # while this turn still counts as busy, and read here, or it
+                # arrives after and starts its own turn.
+                follow_up = (self._update_waiting() and not self.cancel.is_set() and not self.closing
+                             and self._continue_with_update())
+                if not follow_up:
+                    if chat.get("pending_update"):
+                        # Stop keeps an update the model never read as the
+                        # user's latest words, without running it.
+                        self.apply_pending_update(chat)
+                        try: self.save()
+                        except Exception: pass
                     self._working = False
                     self.emit({"event": "state", "busy": False, "interrupting": False, "status": status, "usage": chat.get("usage")})
-            chat_questions.finish(self)
+            if not follow_up: chat_questions.finish(self)
+
+    def _continue_with_update(self):
+        """The reply or failure that ended this turn came before a queued
+        update was read: the same logical turn goes on with it."""
+        previous = self.chat["status"]
+        self.apply_pending_update(self.chat)
+        self.chat["status"] = "working"
+        try: self.save()
+        except Exception:
+            self.chat["status"] = previous
+            return False
+        # approval_event is left alone: a background helper may be waiting on
+        # an answer the user just gave, and every new approval clears it first.
+        self._preserve_turn_head = True
+        self.thread = threading.Thread(target=self.run, name="provider-hub-chat", daemon=True)
+        self.thread.start()
+        self.emit({"event": "state", "busy": True, "interrupting": False, "status": "Reading your update…"})
+        return True
 
     def _note_turn_head(self):
         """Remember this workspace's HEAD so later commits stay visible for the turn."""

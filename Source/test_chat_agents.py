@@ -176,18 +176,54 @@ class AgentTests(unittest.TestCase):
         self.assertEqual((self.root / "approved-later.txt").read_text(), "saved\n")
         self.assertFalse((self.root / "never.txt").exists())
 
-    def test_steer_waits_for_child_cleanup(self):
-        started, cleaned = threading.Event(), threading.Event()
+    def test_steer_leaves_a_running_helper_working_and_follows_its_result(self):
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
         def streaming(payload, cancel, delta):
-            started.set(); cancel.wait(2); cleaned.set(); raise InterruptedError("Stopped")
+            started.set()
+            while not release.wait(.01):
+                if cancel.is_set(): raise InterruptedError("Stopped")
+            finished.set(); return response("Helper finished its task")
         def resumed(payload, cancel, delta):
-            self.assertTrue(cleaned.is_set()); return response("Updated")
+            self.assertTrue(finished.is_set()); return response("Updated")
         parent = self.service([call("delegate", {"task": "Task"}), resumed], [[streaming]])
         self.send(parent); self.assertTrue(started.wait(2))
         parent.handle({"command": "steer", "id": parent.chat["id"], "text": "New direction"})
+        self.assertFalse(parent.child.cancel.is_set(), "the update never stops the helper")
+        self.assertEqual(len(self.transport.requests), 1)
+        release.set()
         self.wait_for(lambda: not parent.busy)
-        self.assertEqual(parent.chat["agents"][0]["status"], "stopped")
+        self.assertEqual(parent.chat["agents"][0]["status"], "ready")
         self.assertEqual(parent.chat["entries"][-1]["text"], "Updated")
+        messages = self.transport.requests[-1]["messages"]
+        self.assertIn("Helper finished its task", messages[-2]["content"][0]["content"][0]["text"])
+        self.assertEqual(messages[-1]["content"][0]["text"], "New direction")
+
+    def test_steer_leaves_background_helpers_running(self):
+        started, release = threading.Event(), threading.Event()
+        parent_waiting, parent_release = threading.Event(), threading.Event()
+        self.addCleanup(release.set); self.addCleanup(parent_release.set)
+        def helper(payload, cancel, delta):
+            started.set()
+            while not release.wait(.01):
+                if cancel.is_set(): raise InterruptedError("Stopped")
+            return response("Background done")
+        def carrying_on(payload, cancel, delta):
+            parent_waiting.set(); parent_release.wait(2); return response("Carrying on")
+        parent = self.service([call("delegate", {"task": "Long task", "background": True}), carrying_on,
+                               response("Read your update")], [[helper]])
+        self.send(parent); self.assertTrue(started.wait(2)); self.assertTrue(parent_waiting.wait(2))
+        self.assertTrue(parent.busy)
+        parent.handle({"command": "steer", "id": parent.chat["id"], "text": "Also check the logs"})
+        helper_service = next(iter(background_agents(parent).values()))["child"]
+        self.assertFalse(helper_service.cancel.is_set(), "the update never stops a shelved helper")
+        parent_release.set()
+        self.wait_for(lambda: not parent.busy)
+        self.assertEqual(self.transport.requests[-1]["messages"][-1]["content"][0]["text"], "Also check the logs")
+        self.assertTrue(background_running(parent))
+        release.set()
+        self.wait_for(lambda: not background_running(parent))
+        self.assertEqual(parent.chat["agents"][0]["status"], "ready")
 
     def test_crash_recovery_marks_child_and_settles_unanswered_call(self):
         parent = self.service([], [])
@@ -302,9 +338,13 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(any(e.get("branches", {}).get("current") == "topic" for e in self.events))
 
     def test_side_direct_steer_keeps_busy_and_parent_can_finish_independently(self):
-        started, ended = threading.Event(), threading.Event()
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
         def streaming(payload, cancel, delta):
-            started.set(); cancel.wait(2); ended.set(); raise InterruptedError("Stopped")
+            delta("Side draft"); started.set()
+            while not release.wait(.01):
+                if cancel.is_set(): raise InterruptedError("Stopped")
+            return response("Side draft")
         parent = self.service([response("Parent finished")], [[streaming, response("Side updated")]])
         side = self.open_side(parent)
         command = {"command": "side_send", "id": parent.chat["id"], "side": side.chat["id"], "text": "Discuss"}
@@ -313,11 +353,13 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(side.busy)
         start = len(self.events)
         parent.handle({**command, "text": "Change direction"})
+        self.assertTrue(side.busy); self.assertFalse(side.cancel.is_set())
+        release.set()
         self.wait_for(lambda: not side.busy)
-        self.assertTrue(ended.is_set())
         snapshots = [event["side"] for event in self.events[start:] if event.get("event") == "side" and event.get("side")]
-        self.assertTrue(any(row["interrupting"] and row["busy"] for row in snapshots))
-        self.assertEqual(side.chat["entries"][-1]["text"], "Side updated")
+        self.assertFalse(any(row["interrupting"] for row in snapshots))
+        self.assertEqual([item["text"] for item in side.chat["entries"] if item["kind"] == "assistant"], ["Side draft", "Side updated"])
+        self.assertEqual(side.chat["messages"][-2]["content"][0]["text"], "Change direction")
         self.assertEqual(parent.chat["entries"][-1]["text"], "Parent finished")
 
     def test_child_rounds_are_not_capped(self):
@@ -674,15 +716,17 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(all(e["request"] == "switch-1" for e in states))
 
     def test_steering_preserves_budget_and_new_user_turn_resets_it(self):
-        waiting = threading.Event()
+        waiting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
         def paused(payload, cancel, delta):
-            waiting.set(); cancel.wait(2); raise InterruptedError("Steered")
+            waiting.set(); release.wait(2); return response("Before the update")
         replies = [call("delegate", {"task":str(i)}, f"helper-{i}") for i in range(4)]
         replies += [paused, call("delegate", {"task":"Fifth"}, "helper-5"), response("Budget held"),
                     call("delegate", {"task":"Fresh turn"}, "fresh"), response("New turn done")]
         parent = self.service(replies, [[response("Done")] for _ in range(5)])
         self.send(parent); self.assertTrue(waiting.wait(2))
         parent.handle({"command":"steer", "id":parent.chat["id"], "text":"Refocus"})
+        release.set()
         self.wait_for(lambda: not parent.busy)
         self.assertEqual(parent.chat["entries"][-1]["text"], "Budget held")
         self.assertEqual(len(parent.chat["agents"]), 4)

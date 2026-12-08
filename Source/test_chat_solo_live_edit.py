@@ -374,26 +374,28 @@ class SoloLiveEditTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
-        class CancelAwareRunner(ChatToolRunner):
+        class HeldRunner(ChatToolRunner):
             def execute(inner, name, args):
                 entered.set()
-                inner.cancel_event.wait(4)
                 release.wait(4)
-                return {"content": [{"type": "text", "text": "cancelled tool"}],
-                        "is_error": True, "summary": "Shell", "changed_files": []}
+                return {"content": [{"type": "text", "text": "work finished"}],
+                        "is_error": False, "summary": "Shell", "changed_files": []}
 
         service = self.host.session(chat_id)
-        service.runner_type = CancelAwareRunner
+        service.runner_type = HeldRunner
         service, transport = self.send(chat_id, [tool_response([("c1", "run_shell", {"command": "work"})]),
                                                  response("Beta took the steer")])
         self.assertTrue(entered.wait(3))
         self.host.handle({"command": "configure", "chat": chat_id, "id": chat_id, "choice": self.models[1]["id"]})
         self.host.handle({"command": "steer", "chat": chat_id, "id": chat_id, "text": "Pivot to Beta"})
+        self.assertFalse(service.cancel.is_set(), "the running tool finishes; the update follows it")
         release.set()
         self.wait(lambda: not service.busy)
+        self.assertEqual(len(transport.requests), 2)
         self.assertEqual(transport.requests[-1]["model"], "ollama/other")
         serialized = str(transport.requests[-1]["messages"])
         self.assertEqual(serialized.count("Pivot to Beta"), 1)
+        self.assertIn("work finished", serialized)
         self.assertEqual(service.chat["route"], "ollama/other")
 
 
