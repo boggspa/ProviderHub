@@ -296,6 +296,22 @@ class RenderPromptTests(unittest.TestCase):
         self.assertIn('<turn role="user">', prompt)
         self.assertIn('<turn role="assistant">', prompt)
 
+    @mock.patch.object(m, "_resolve_binary", return_value="/fake/claude")
+    def test_host_execution_note_is_sent_once(self, _binary):
+        # The tools note in --append-system-prompt and the transcript header
+        # both carried it, so Chat models read the paragraph twice.
+        from cli_tool_call import HOST_EXECUTION_NOTE
+        tools = [{"name": "read_file", "description": "Read.", "input_schema": {"type": "object"}}]
+        history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"},
+                   {"role": "user", "content": "again"}]
+        for mode, request_tools in (("mcp", tools), ("envelope", tools), (None, None)):
+            with self.subTest(mode=mode):
+                plan = m._plan_turn({"model": "opus", "messages": history, "system": "Desktop policy",
+                                     **({"tools": request_tools} if request_tools else {})})
+                argv, prompt = m._turn_argv(plan, mode)
+                self.assertEqual(("\n".join(argv) + prompt).count(HOST_EXECUTION_NOTE), 1)
+                self.assertIn("You are answering through an external host application.", prompt)
+
     def test_system_block_when_present(self):
         prompt = m.render_prompt([{"role": "user", "content": "hi"}],
                                  system="be nice")

@@ -127,12 +127,14 @@ def hosted_search_note(budget: int) -> str:
             "you will need again.")
 
 
-TRANSCRIPT_HEADER = (
-    "You are answering through an external host application. "
-    + HOST_EXECUTION_NOTE + " The transcript below is conversation history. "
-    "Respond to its final user turn using text or the host tool-call protocol "
-    "when host tools are provided."
-)
+_TRANSCRIPT_INTRO = "You are answering through an external host application."
+_TRANSCRIPT_TASK = ("The transcript below is conversation history. "
+                    "Respond to its final user turn using text or the host tool-call protocol "
+                    "when host tools are provided.")
+TRANSCRIPT_HEADER = f"{_TRANSCRIPT_INTRO} {HOST_EXECUTION_NOTE} {_TRANSCRIPT_TASK}"
+#: The header for a prompt whose system text already carries HOST_EXECUTION_NOTE
+#: (an MCP tools note or a tool manifest), so the model reads the note once.
+TRANSCRIPT_HEADER_WITHOUT_NOTE = f"{_TRANSCRIPT_INTRO} {_TRANSCRIPT_TASK}"
 
 #: Transcript closing lines. A final user turn that only carries host tool
 #: results is the host answering a call, not a new request; "Respond now"

@@ -280,6 +280,19 @@ class TestPromptRendering(unittest.TestCase):
         self.assertIn(module._TRANSCRIPT_HEADER, prompt)
         self.assertIn(TRANSCRIPT_FOOTER, prompt)
 
+    def test_host_execution_note_is_sent_once(self):
+        # The use_tool manifest and the transcript header both carried it.
+        from cli_tool_call import HOST_EXECUTION_NOTE
+        tools = [{"name": "read_file", "description": "Read.", "input_schema": {"type": "object"}}]
+        history = [{"role": "user", "content": "Q1"}, {"role": "assistant", "content": "A1"},
+                   {"role": "user", "content": "Q2"}]
+        for mode, request_tools in (("use_tool", tools), ("envelope", tools), (None, None)):
+            with self.subTest(mode=mode):
+                plan = module._plan_turn({"model": "grok-4.7", "messages": history, "system": "Desktop policy",
+                                          **({"tools": request_tools} if request_tools else {})})
+                surface = module._surface(plan, mode)
+                self.assertEqual((surface["system"] + surface["prompt"]).count(HOST_EXECUTION_NOTE), 1)
+
     def test_no_user_message_raises(self):
         messages = [{"role": "assistant", "content": "Hello"}]
         with self.assertRaises(module.GrokCliAgentError) as ctx:

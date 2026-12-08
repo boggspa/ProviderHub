@@ -99,7 +99,8 @@ from cli_session import CliSessionError, StdioSession, minimal_env, resolve_bina
 from cli_lifecycle import cleanup_after_exit
 from cli_host_bridge import HostBridgeError, HostCallBridge
 from cli_host_mcp import SERVER_NAME, HostToolset, server_command, tools_note
-from cli_tool_call import (MAX_ENVELOPE_BYTES, TOOL_RESULTS_KEY, TRANSCRIPT_HEADER, ToolCallError, transcript_footer,
+from cli_tool_call import (HOST_EXECUTION_NOTE, MAX_ENVELOPE_BYTES, TOOL_RESULTS_KEY, TRANSCRIPT_HEADER,
+                           TRANSCRIPT_HEADER_WITHOUT_NOTE, ToolCallError, transcript_footer,
                            normalize_tools, render_tool_anchor, render_tool_manifest,
                            validate_host_call)
 import cli_live_session as live_session
@@ -612,7 +613,7 @@ def _coerce_messages(messages: Any) -> list[dict]:
     return normalized
 
 
-def render_prompt(messages, *, system=None) -> str:
+def render_prompt(messages, *, system=None, host_note=True) -> str:
     """Render the whole stateless conversation into one stdin prompt.
 
     Order is system, then user/assistant turns in the order given. A single
@@ -626,7 +627,8 @@ def render_prompt(messages, *, system=None) -> str:
         if only["role"] == "user":
             return only["content"]
 
-    blocks = [_TRANSCRIPT_HEADER]
+    # host_note=False when the system text already carries HOST_EXECUTION_NOTE.
+    blocks = [_TRANSCRIPT_HEADER if host_note else TRANSCRIPT_HEADER_WITHOUT_NOTE]
     if system_text:
         blocks.append(f"<system>\n{system_text}\n</system>")
     for message in normalized:
@@ -1365,7 +1367,7 @@ def _turn_argv(plan, mode, *, mcp_config=None, run_host_tools=False) -> tuple[li
     system, messages = _surface(plan, mode)
     # The system prompt travels as a flag, so it is not also rendered into
     # the prompt; duplicating it would double-charge and could conflict.
-    prompt = render_prompt(messages)
+    prompt = render_prompt(messages, host_note=HOST_EXECUTION_NOTE not in (system or ""))
     argv = build_argv(plan["model"], effort=plan["effort"], system=system, stream=True,
                       search=plan["search"], fast_mode=plan["fast_mode"], mcp_config=mcp_config,
                       run_host_tools=run_host_tools, lean_harness=plan["lean_harness"])

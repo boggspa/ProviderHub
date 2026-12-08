@@ -118,7 +118,8 @@ from cli_lifecycle import cleanup_after_exit
 from cli_host_bridge import HostBridgeError, HostCallBridge
 from cli_host_mcp import SERVER_NAME, HostToolset, server_command
 import cli_live_session as live_session
-from cli_tool_call import (MAX_ENVELOPE_BYTES, TOOL_RESULTS_KEY, TRANSCRIPT_HEADER, ToolCallError, transcript_footer,
+from cli_tool_call import (HOST_EXECUTION_NOTE, MAX_ENVELOPE_BYTES, TOOL_RESULTS_KEY, TRANSCRIPT_HEADER,
+                           TRANSCRIPT_HEADER_WITHOUT_NOTE, ToolCallError, transcript_footer,
                            normalize_tools, render_tool_anchor, render_tool_manifest,
                            render_use_tool_manifest, validate_host_call)
 from cli_images import prompt_content
@@ -605,7 +606,7 @@ def _coerce_messages(messages: Any) -> list[dict]:
     return normalized
 
 
-def render_prompt(messages, *, system=None) -> str:
+def render_prompt(messages, *, system=None, host_note=True) -> str:
     """Render the whole stateless conversation into one prompt string.
 
     Order is system, then user/assistant turns in the order given.
@@ -619,7 +620,8 @@ def render_prompt(messages, *, system=None) -> str:
         if only["role"] == "user":
             return only["content"]
 
-    blocks = [_TRANSCRIPT_HEADER]
+    # host_note=False when the system text already carries HOST_EXECUTION_NOTE.
+    blocks = [_TRANSCRIPT_HEADER if host_note else TRANSCRIPT_HEADER_WITHOUT_NOTE]
     if system_text:
         blocks.append(f"<system>\n{system_text}\n</system>")
     for message in normalized:
@@ -1364,7 +1366,7 @@ def _surface(plan, mode) -> dict:
         # Chat only: its host offers search_history/read_history for what is cut.
         budget = max(0, PROMPT_EXCERPT_BUDGET - len(system.encode("utf-8")))
         messages = bounded_transcript(messages, budget, recall=plan.get("recall"))
-    prompt = render_prompt(messages)
+    prompt = render_prompt(messages, host_note=HOST_EXECUTION_NOTE not in (system or ""))
     if bounded:
         prompt = with_current_turn(prompt, messages)
     argv_bytes = len(prompt.encode("utf-8")) + len(system.encode("utf-8"))
