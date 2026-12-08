@@ -325,6 +325,15 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     var onThumbnail: ((RemoteAttachment, String, @escaping (Data?) -> Void) -> Void)?
     var onImage: ((RemoteAttachment, String) -> Void)?
     private var thumbnails: [String: Data] = [:]
+    /// Seasonal touches or the sky show through: no paper of its own.
+    var seeThrough = false {
+        didSet {
+            guard seeThrough != oldValue else { return }
+            textView.drawsBackground = !seeThrough
+            scroll.drawsBackground = !seeThrough
+            textView.needsDisplay = true
+        }
+    }
     private var attempted = Set<String>()
     private var loading = Set<String>()
     private var previewSession = UUID()

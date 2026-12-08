@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
         Glass.start(preferences: preferences)
+        Effects.start(preferences: preferences)
         let controller = MainWindowController(model: model, preferences: preferences)
         self.controller = controller
         controller.showWindow(nil)
@@ -135,6 +136,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Actual Size", #selector(MainWindowController.actualSize(_:)), "0"),
             .separator(),
             item("Glass Effects", #selector(MainWindowController.toggleGlass(_:))),
+            item("Seasonal Touches", #selector(MainWindowController.toggleSeasonal(_:))),
+            menu("Season", ChatSeasonChoice.allCases.enumerated().map { index, choice in
+                item(choice.title, #selector(MainWindowController.chooseSeason(_:)), tag: index)
+            }),
+            item("Sky Effects", #selector(MainWindowController.toggleSky(_:))),
             .separator(),
             item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ])

@@ -177,7 +177,17 @@ final class InspectorView: FillView {
     /// Show on Tasks Board (true) or Remove from Board (false), for this chat.
     var onBoardChange: ((Bool) -> Void)?
     var onViewInTasks: ((String) -> Void)?
+    /// Asks the Mac for an image attachment's thumbnail (JPEG bytes, or nil
+    /// when it has none) by attachment ID and chat.
+    var onThumbnail: ((String, String, @escaping (Data?) -> Void) -> Void)?
+    /// Opens a Blackboard attachment: an image in the viewer, a link in the browser.
+    var onOpenAttachment: ((RemoteValue, String) -> Void)?
     private(set) var pane = InspectorPane.changes
+    /// Thumbnails already fetched, by chat and attachment, and those on their
+    /// way; a rebuilt pane reuses them instead of asking again.
+    private var thumbnails: [String: NSImage] = [:]
+    private var fetching = Set<String>()
+    private var tiles: [String: AttachmentTile] = [:]
 
     private let tabs = InspectorTabs()
     private let summary = Make.label("", Theme.font(11.5), Theme.secondaryInk)
@@ -695,11 +705,46 @@ final class InspectorView: FillView {
             add(text("Images and files pinned on your Mac, and message attachments, appear here.", Theme.font(11.5), Theme.secondaryInk), gap: 8)
             return
         }
-        let names = files.map { file -> String in
-            let name = file["name"].text.isEmpty ? file["url"].text : file["name"].text
-            return file["authorName"].text.isEmpty ? name : name + " · " + file["authorName"].text
+        // Tiles as the Mac's inspector draws them: the image itself once its
+        // thumbnail arrives, a kind glyph until then (and for other files).
+        let chat = state.chatID
+        let shown = Array(files.prefix(AttachmentGrid.limit))
+        tiles.removeAll()
+        let grid = AttachmentGrid(width: width)
+        for file in shown {
+            let key = chat + "|" + file["id"].text
+            let tile = AttachmentTile(file)
+            tile.image = thumbnails[key]
+            tile.onOpen = { [weak self] in self?.onOpenAttachment?(file, chat) }
+            tiles[key] = tile
+            grid.add(tile)
+            thumbnail(file, chat: chat, key: key)
         }
-        add(text(names.joined(separator: "\n"), Theme.font(11.5), Theme.ink, selectable: true), gap: 8)
+        add(grid, gap: 8)
+        if files.count > shown.count {
+            add(text("\(files.count - shown.count) more on the Blackboard in Provider Hub on your Mac.", Theme.font(11), Theme.tertiaryInk), gap: 6)
+        }
+    }
+
+    /// Asks once for an image's thumbnail; it lands on whichever tile shows
+    /// that attachment when it arrives, without rebuilding the pane.
+    private func thumbnail(_ file: RemoteValue, chat: String, key: String) {
+        guard file["kind"].text == "image", file["url"].text.isEmpty, thumbnails[key] == nil, !fetching.contains(key),
+              let onThumbnail, state.connected else { return }
+        fetching.insert(key)
+        onThumbnail(file["id"].text, chat) { [weak self] data in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.fetching.remove(key)
+                guard let data, let image = NSImage(data: data), image.size.width > 0, image.size.height > 0 else {
+                    self.tiles[key]?.failed = true
+                    return
+                }
+                if self.thumbnails.count >= 96, let victim = self.thumbnails.keys.first { self.thumbnails.removeValue(forKey: victim) }
+                self.thumbnails[key] = image
+                self.tiles[key]?.image = image
+            }
+        }
     }
 
     // MARK: Processes
@@ -1463,4 +1508,154 @@ private final class PassThrough: NSView {
 
 private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+// MARK: - Attachments
+
+/// The Blackboard's files as tiles in rows, as many to a row as the pane's
+/// width takes: the Mac's inspector tiles, which scroll there and wrap here.
+final class AttachmentGrid: NSView {
+    static let limit = 32
+    private static let gap: CGFloat = 8, rowGap: CGFloat = 10, narrowest: CGFloat = 80
+    private let width: CGFloat
+    private var tiles: [AttachmentTile] = []
+
+    init(width: CGFloat) {
+        self.width = width
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Images and attachments")
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+
+    func add(_ tile: AttachmentTile) {
+        tiles.append(tile)
+        addSubview(tile)
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    /// As many tiles to a row as fit at the Mac's size or a little under,
+    /// then widened to fill the row.
+    private var perRow: Int { max(1, Int((width + Self.gap) / (Self.narrowest + Self.gap))) }
+    private var tileWidth: CGFloat { min(AttachmentTile.widest, floor((width - CGFloat(perRow - 1) * Self.gap) / CGFloat(perRow))) }
+
+    override var intrinsicContentSize: NSSize {
+        let rows = (tiles.count + perRow - 1) / perRow
+        return NSSize(width: NSView.noIntrinsicMetric,
+                      height: rows == 0 ? 0 : CGFloat(rows) * AttachmentTile.height(for: tileWidth) + CGFloat(rows - 1) * Self.rowGap)
+    }
+
+    override func layout() {
+        super.layout()
+        let size = NSSize(width: tileWidth, height: AttachmentTile.height(for: tileWidth))
+        for (index, tile) in tiles.enumerated() {
+            let column = index % perRow, row = index / perRow
+            tile.frame = NSRect(x: CGFloat(column) * (size.width + Self.gap), y: CGFloat(row) * (size.height + Self.rowGap),
+                                width: size.width, height: size.height)
+        }
+    }
+}
+
+/// One Blackboard file: its picture (or a glyph for its kind), its name, and
+/// who added it with its size. A click opens it.
+final class AttachmentTile: NSView {
+    /// The Mac's inspector tile is 92 by 54; a tile here keeps that shape.
+    static let widest: CGFloat = 140
+    static func previewHeight(for width: CGFloat) -> CGFloat { (width * 54 / 92).rounded() }
+    static func height(for width: CGFloat) -> CGFloat { previewHeight(for: width) + 34 }
+    private var preview: NSRect { NSRect(x: 0, y: 0, width: bounds.width, height: Self.previewHeight(for: bounds.width)) }
+    var onOpen: (() -> Void)?
+    var image: NSImage? { didSet { needsDisplay = true; spin() } }
+    /// The Mac had no thumbnail: the glyph stays.
+    var failed = false { didSet { needsDisplay = true; spin() } }
+    private var spinnerRect: NSRect { NSRect(x: preview.maxX - 16, y: preview.maxY - 16, width: 10, height: 10) }
+    /// An image still on its way from the Mac turns a small spinner.
+    private var loading: Bool { file["kind"].text == "image" && file["url"].text.isEmpty && image == nil && !failed }
+    private func spin() {
+        if window != nil, loading { Spinner.shared.add(self) { [weak self] in self?.spinnerRect ?? .zero } } else { Spinner.shared.remove(self) }
+    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); spin() }
+    private let file: RemoteValue
+    private let name: NSTextField
+    private let detail: NSTextField
+
+    init(_ file: RemoteValue) {
+        self.file = file
+        let title = file["name"].text.isEmpty ? (URL(string: file["url"].text)?.host ?? "Link") : file["name"].text
+        name = Make.label(title, Theme.font(10.5), Theme.ink)
+        name.lineBreakMode = .byTruncatingMiddle
+        var parts: [String] = []
+        if !file["authorName"].text.isEmpty, file["authorName"].text != "You" { parts.append(file["authorName"].text) }
+        if file["kind"].text == "url" { parts.append(URL(string: file["url"].text)?.host ?? "Link") }
+        else {
+            parts.append(Theme.bytes(file["size"].int))
+            if file["source"].text == "message" { parts.append("message") }
+        }
+        detail = Make.label(parts.joined(separator: " · "), Theme.font(9.5), Theme.secondaryInk)
+        detail.lineBreakMode = .byTruncatingTail
+        super.init(frame: .zero)
+        for label in [name, detail] {
+            label.translatesAutoresizingMaskIntoConstraints = true
+            addSubview(label)
+        }
+        toolTip = file["url"].text.isEmpty ? title : file["url"].text
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Blackboard \(file["kind"].text): \(title)")
+    }
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+
+    override func layout() {
+        super.layout()
+        name.frame = NSRect(x: 0, y: preview.maxY + 3, width: bounds.width, height: 14)
+        detail.frame = NSRect(x: 0, y: preview.maxY + 18, width: bounds.width, height: 13)
+    }
+
+    private var glyph: String {
+        switch file["kind"].text {
+        case "url": return "link"
+        case "video": return "film"
+        case "audio": return "waveform"
+        case "image": return "photo"
+        case "pdf": return "doc.richtext"
+        default: return "doc"
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let frame = preview
+        let path = NSBezierPath(roundedRect: frame.insetBy(dx: 0.25, dy: 0.25), xRadius: Theme.Radius.row, yRadius: Theme.Radius.row)
+        Theme.Pane.card.setFill()
+        path.fill()
+        if let image {
+            NSGraphicsContext.saveGraphicsState()
+            path.addClip()
+            // Fill the tile, cropping the longer side, as the Mac's aspect-fill does.
+            let scale = max(frame.width / image.size.width, frame.height / image.size.height)
+            let drawn = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+            image.draw(in: NSRect(x: frame.midX - drawn.width / 2, y: frame.midY - drawn.height / 2, width: drawn.width, height: drawn.height),
+                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            let mark = Symbols.tinted(glyph, size: 16, color: Theme.secondaryInk)
+            mark.draw(in: NSRect(x: frame.midX - mark.size.width / 2, y: frame.midY - mark.size.height / 2,
+                                 width: mark.size.width, height: mark.size.height),
+                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            if loading { Spinner.draw(in: spinnerRect, color: Theme.tertiaryInk) }
+        }
+        Theme.Pane.rim.setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
+    }
+
+    override func resetCursorRects() { addCursorRect(preview, cursor: .pointingHand) }
+    override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if bounds.contains(point) { onOpen?() }
+    }
+    override func accessibilityPerformPress() -> Bool { onOpen?(); return true }
 }

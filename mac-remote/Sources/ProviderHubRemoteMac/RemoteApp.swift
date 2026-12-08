@@ -62,11 +62,11 @@ enum Snapshot {
         usage: --snapshot <out.png> [--scenario chat|team|approval|pairing|connecting|welcome|connection|new-chat
                                                 |picker-solo|picker-team|picker-six|picker-off|picker-error|picker-run
                                                 |sched-one|sched-three|sched-later|sched-list|context
-                                                |rows|rows-team|history|history-short
+                                                |rows|rows-team|history|history-short|fresh
                                                 |tasks|tasks-expanded|tasks-task|tasks-new-team|tasks-team-pane
                                                 |tasks-archive|tasks-held|tasks-truncated]
                [--appearance dark|light] [--size 1120x720] [--pane changes|team|todos|blackboard|files|side|processes|browser]
-               [--glass off|on|flat]
+               [--glass off|on|flat] [--season winter|spring|summer|autumn] [--sky on] [--panes 2|3|4]
 
         """
 
@@ -104,6 +104,15 @@ enum Snapshot {
         }
         Glass.render = glass == "flat" ? .flat : .backdrop
         Glass.forced = glass != "off"
+        // --season winter|spring|summer|autumn draws seasonal touches; --sky on the sky.
+        if let name = value("--season") {
+            guard let season = ChatSeason(rawValue: name) else {
+                FileHandle.standardError.write(Data(usage.utf8))
+                return 2
+            }
+            Effects.forcedSeason = .some(season)
+        } else { Effects.forcedSeason = .some(nil) }
+        Effects.forcedSky = value("--sky") == "on"
 
         let suite = "com.mistralbridge.providerhub.remote.snapshot"
         UserDefaults.standard.removePersistentDomain(forName: suite)
@@ -124,10 +133,22 @@ enum Snapshot {
         }
         if scenario == "sched-later" { model.setDraft(Fixtures.laterDraft) }
         let controller = MainWindowController(model: model, preferences: preferences, size: size, fixed: true)
+        controller.answerThumbnails(DemoHost.thumbnail)
         if let section { controller.reveal(section) } else if let pane { controller.show(pane) }
         else if scenario == "tasks-team-pane" { controller.show(.team) }
         if scenario.hasPrefix("tasks"), scenario != "tasks-team-pane" { controller.setTasksMode(true) }
         if scenario == "tasks-expanded" || scenario == "tasks-truncated" { controller.tasks.board.expand(Fixtures.kamino) }
+        // --panes 2|3|4: the chat beside others, the last two below the second, each pane filled from the demo.
+        if let count = value("--panes").flatMap(Int.init), (2...4).contains(count) {
+            model.load([Fixtures.snapshot(model.selectedChatID ?? Fixtures.solo, busy: false, extra: ["extensionVersion": 8])])
+            let others: [String] = [Fixtures.team, Fixtures.idle, Fixtures.other].filter { $0 != model.selectedChatID }
+            controller.showChatPane(others[0], sideBySide: true)
+            if count >= 3 { controller.showChatPane(others[1], sideBySide: false, splitting: 1) }
+            if count >= 4 { controller.showChatPane(others[2], sideBySide: false, splitting: 0) }
+            for (pane, chat) in zip(controller.paneModels, others) {
+                pane.load([Fixtures.snapshot(chat, busy: chat == Fixtures.team, extra: ["extensionVersion": 8])])
+            }
+        }
         if scenario == "tasks-archive" { controller.tasks.board.showArchive(Fixtures.archiveRows()) }
         guard let window = controller.window else { return 1 }
         window.appearance = app.appearance

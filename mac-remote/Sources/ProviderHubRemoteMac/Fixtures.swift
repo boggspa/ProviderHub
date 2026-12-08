@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import ProviderHubRemoteCore
 
 /// Recorded chats in the Mac host's own wire format, for --demo, --snapshot,
@@ -203,7 +203,14 @@ enum Fixtures {
                  "quote": ["excerpt": "water_height: float", "author": "tools/level.py", "kind": "file"]],
                 ["id": "post3", "key": "no-sky-rewrite", "author": "user", "authorName": "You", "category": "do-not-repeat",
                  "body": "Do not rewrite the sky loader; it is shared with the other maps.", "updated": "2026-12-01T15:02:00Z"]],
-                "attachments": [], "limits": ["posts": 48, "bodyBytes": 1500]],
+                "attachments": [
+                    ["id": "shot1", "name": "kamino-before.png", "kind": "image", "size": 412_000, "authorName": "Sol", "source": "board"],
+                    ["id": "shot2", "name": "kamino-after.png", "kind": "image", "size": 398_000, "authorName": "Opus", "source": "board"],
+                    ["id": "shot3", "name": "water-plane.png", "kind": "image", "size": 256_000, "authorName": "You", "source": "message"],
+                    ["id": "spec", "name": "level-format.pdf", "kind": "pdf", "size": 1_204_000, "authorName": "Opus", "source": "board"],
+                    ["id": "link", "name": "", "kind": "url", "url": "https://github.com/PrismaticFlower/SWBF-msh-Blender-IO", "size": 0,
+                     "authorName": "Sol", "source": "board"]],
+                "limits": ["posts": 48, "bodyBytes": 1500]],
         ]
         if isTeam {
             panels["team"] = ["enabled": true, "status": "working", "activeMemberID": "m2", "members": members,
@@ -488,6 +495,16 @@ enum Fixtures {
         case "picker-run":
             return [snapshot(team, busy: true, extra: ["team": teamPanel(trio, execution: ["mode": "task", "contextTokens": 200_000, "processes": 8,
                                                                                             "minutes": 60, "tokens": 4_000_000])])]
+        case "fresh":
+            // A new chat with nothing in it yet: the room the Mac's sky fills.
+            var fresh = snapshot(idle, busy: false)
+            if var params = fresh["params"] as? [String: Any], var selected = params["selected"] as? [String: Any] {
+                selected["entries"] = [Any]()
+                selected["hasMore"] = false
+                params["selected"] = selected
+                fresh["params"] = params
+            }
+            return [fresh]
         case "sched-one", "sched-later": return [snapshot(solo, busy: false, extra: ["scheduled": [three()[0]]])]
         case "sched-three", "sched-list": return [snapshot(solo, busy: true, extra: ["scheduled": three()])]
         case "tasks", "tasks-expanded", "tasks-task", "tasks-new-team", "tasks-team-pane", "tasks-archive", "tasks-held":
@@ -715,6 +732,11 @@ final class DemoHost: RemoteTransport {
         case "git_status": control("git", chat); ack(command)
         case "processes": control("processes", chat); ack(command)
         case "blackboard": control("blackboard", chat); ack(command)
+        case "remote_attachment_thumbnail":
+            // A stand-in screenshot: a small sky over a horizon, tinted per file.
+            if let data = Self.thumbnail(arguments["attachment"]?.text ?? "") {
+                ack(command, result: ["id": arguments["attachment"]?.text ?? "", "data": data.base64EncodedString(), "mime": "image/jpeg"])
+            } else { ack(command, error: "No thumbnail available") }
         case "remote_options": ack(command, result: ["version": 2])
         case "configure":
             var setting = settings[chat] ?? (nil, "high", chat == Fixtures.idle ? "accept_edits" : "manual")
@@ -738,6 +760,29 @@ final class DemoHost: RemoteTransport {
         case "remote_create": ack(command, error: "The demo host has no workspaces to create a chat in.")
         default: ack(command)
         }
+    }
+
+    /// A JPEG thumbnail for the demo's Blackboard images.
+    static func thumbnail(_ id: String) -> Data? {
+        let hues: [String: CGFloat] = ["shot1": 0.58, "shot2": 0.08, "shot3": 0.52, "file": 0.62]
+        guard let hue = hues[id],
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 184, pixelsHigh: 108, bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        let sky = NSGradient(starting: NSColor(hue: hue, saturation: 0.55, brightness: 0.95, alpha: 1),
+                             ending: NSColor(hue: hue, saturation: 0.75, brightness: 0.45, alpha: 1))
+        sky?.draw(in: NSRect(x: 0, y: 0, width: 184, height: 108), angle: 90)
+        NSColor(hue: hue + 0.1, saturation: 0.5, brightness: 0.3, alpha: 1).setFill()
+        let land = NSBezierPath()
+        land.move(to: NSPoint(x: 0, y: 0)); land.line(to: NSPoint(x: 0, y: 34))
+        land.curve(to: NSPoint(x: 184, y: 40), controlPoint1: NSPoint(x: 60, y: 58), controlPoint2: NSPoint(x: 120, y: 22))
+        land.line(to: NSPoint(x: 184, y: 0)); land.close(); land.fill()
+        NSColor.white.withAlphaComponent(0.85).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 128, y: 66, width: 22, height: 22)).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.8])
     }
 
     // MARK: Tasks

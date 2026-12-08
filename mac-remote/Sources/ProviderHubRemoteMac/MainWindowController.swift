@@ -9,6 +9,127 @@ private final class PaneSplitView: NSSplitView {
     override func drawDivider(in rect: NSRect) { rect.paint(Theme.Pane.hairline) }
 }
 
+/// One split between chat panes. It keeps the share its first pane has as
+/// the window resizes, and remembers where the reader drags its divider.
+private final class ChatPaneSplit: NSSplitView, NSSplitViewDelegate {
+    let node: ChatPaneNode
+    private var applying = false
+
+    init(_ node: ChatPaneNode) {
+        self.node = node
+        super.init(frame: .zero)
+        isVertical = node.vertical
+        dividerStyle = .thin
+        delegate = self
+    }
+    required init?(coder: NSCoder) { nil }
+    override var dividerThickness: CGFloat { 1 }
+    override var dividerColor: NSColor { Theme.Pane.hairline }
+    override var isOpaque: Bool { !Glass.isOn }
+    override func drawDivider(in rect: NSRect) { rect.paint(Theme.Pane.hairline) }
+
+    private var length: CGFloat { isVertical ? bounds.width : bounds.height }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        guard arrangedSubviews.count == 2 else { return super.resizeSubviews(withOldSize: oldSize) }
+        applying = true
+        defer { applying = false }
+        let first = ((length - dividerThickness) * node.ratio).rounded()
+        let a = arrangedSubviews[0], b = arrangedSubviews[1]
+        if isVertical {
+            a.frame = NSRect(x: 0, y: 0, width: first, height: bounds.height)
+            b.frame = NSRect(x: first + dividerThickness, y: 0, width: max(0, bounds.width - first - dividerThickness), height: bounds.height)
+        } else {
+            a.frame = NSRect(x: 0, y: 0, width: bounds.width, height: first)
+            b.frame = NSRect(x: 0, y: first + dividerThickness, width: bounds.width, height: max(0, bounds.height - first - dividerThickness))
+        }
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        guard !applying, arrangedSubviews.count == 2, length > dividerThickness else { return }
+        let first = isVertical ? arrangedSubviews[0].frame.width : arrangedSubviews[0].frame.height
+        node.ratio = min(0.8, max(0.2, first / (length - dividerThickness)))
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposed: CGFloat, ofSubviewAt index: Int) -> CGFloat {
+        node.first.map { (isVertical ? $0.minimum.width : $0.minimum.height) } ?? proposed
+    }
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposed: CGFloat, ofSubviewAt index: Int) -> CGFloat {
+        length - dividerThickness - (node.second.map { isVertical ? $0.minimum.width : $0.minimum.height } ?? 0)
+    }
+    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool { false }
+}
+
+/// The chat panes as a tree, as the Mac's split workspace keeps them: a pane
+/// (0 is the window's own chat) or a split of two nodes, side by side or one
+/// above the other, with the first one's share.
+final class ChatPaneNode {
+    var pane: Int?
+    var vertical = true
+    var ratio: CGFloat = 0.5
+    var first: ChatPaneNode?
+    var second: ChatPaneNode?
+    weak var parent: ChatPaneNode?
+
+    static let paneMinimum = NSSize(width: 300, height: 220)
+
+    init(pane: Int) { self.pane = pane }
+
+    var panes: [Int] { pane.map { [$0] } ?? (first?.panes ?? []) + (second?.panes ?? []) }
+
+    func find(_ id: Int) -> ChatPaneNode? {
+        if pane == id { return self }
+        return first?.find(id) ?? second?.find(id)
+    }
+
+    /// The least room this node needs: panes side by side add their widths.
+    var minimum: NSSize {
+        guard let first, let second else { return Self.paneMinimum }
+        let a = first.minimum, b = second.minimum
+        return vertical ? NSSize(width: a.width + b.width + 1, height: max(a.height, b.height))
+                        : NSSize(width: max(a.width, b.width), height: a.height + b.height + 1)
+    }
+
+    /// The least room the tree would need with the leaf `id` split in two.
+    func minimum(splitting id: Int, vertical split: Bool) -> NSSize {
+        if pane == id {
+            let one = Self.paneMinimum
+            return split ? NSSize(width: 2 * one.width + 1, height: one.height) : NSSize(width: one.width, height: 2 * one.height + 1)
+        }
+        guard let first, let second else { return Self.paneMinimum }
+        let a = first.find(id) != nil ? first.minimum(splitting: id, vertical: split) : first.minimum
+        let b = second.find(id) != nil ? second.minimum(splitting: id, vertical: split) : second.minimum
+        return vertical ? NSSize(width: a.width + b.width + 1, height: max(a.height, b.height))
+                        : NSSize(width: max(a.width, b.width), height: a.height + b.height + 1)
+    }
+
+    /// This leaf becomes a split of itself and `id`, which comes after it.
+    func split(adding id: Int, vertical: Bool) {
+        let kept = ChatPaneNode(pane: pane ?? 0), added = ChatPaneNode(pane: id)
+        kept.parent = self; added.parent = self
+        pane = nil
+        self.vertical = vertical
+        ratio = 0.5
+        first = kept
+        second = added
+    }
+
+    /// Takes the leaf `id` out; its sibling takes the parent's place. False
+    /// for the last pane.
+    @discardableResult func remove(_ id: Int) -> Bool {
+        guard let leaf = find(id), let parent = leaf.parent else { return false }
+        let sibling = parent.first === leaf ? parent.second! : parent.first!
+        parent.pane = sibling.pane
+        parent.vertical = sibling.vertical
+        parent.ratio = sibling.ratio
+        parent.first = sibling.first
+        parent.second = sibling.second
+        parent.first?.parent = parent
+        parent.second?.parent = parent
+        return true
+    }
+}
+
 /// The window's content, under a title bar it shares: the panes, or the
 /// pairing view. The traffic lights sit over the rail, or over the header's
 /// leading end while the rail is hidden.
@@ -54,7 +175,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private let split = PaneSplitView()
     private let sidebar = SidebarView()
     private let center = CenterView()
-    private let chatSplit = PaneSplitView()
+    /// Holds the chat panes' tree of splits.
+    private let chatArea = NSView()
+    private let paneTree = ChatPaneNode(pane: 0)
+    private var nextPaneID = 1
     private final class AdditionalPane {
         let model: RemoteModel
         let center = CenterView()
@@ -66,12 +190,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             schedule = SchedulePopover(model: model)
         }
     }
-    private var additionalPane: AdditionalPane?
-    private var focusedPane: AdditionalPane? {
-        guard let pane = additionalPane, let view = window?.firstResponder as? NSView,
-              view.isDescendant(of: pane.center) else { return nil }
-        return pane
+    /// Panes beside the window's own chat, by their place in `paneTree`; the
+    /// Mac binds at most three more chats to one remote.
+    private var additionalPanes: [Int: AdditionalPane] = [:]
+    static let maxAdditionalPanes = 3
+    /// The pane the reader last worked in: where Split Right and Below split.
+    private var lastPane = 0
+    private var focusedPaneID: Int {
+        if let view = window?.firstResponder as? NSView {
+            if view.isDescendant(of: center) { return 0 }
+            if let id = additionalPanes.first(where: { view.isDescendant(of: $0.value.center) })?.key { return id }
+        }
+        return paneTree.find(lastPane) == nil ? 0 : lastPane
     }
+    private var focusedPane: AdditionalPane? { additionalPanes[focusedPaneID] }
     private var focusedChatModel: RemoteModel { focusedPane?.model ?? model }
     private let inspector = InspectorView()
     private let pairing = PairingView()
@@ -142,9 +274,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         split.dividerStyle = .thin
         split.delegate = self
         split.addSubview(sidebar)
-        chatSplit.dividerStyle = .thin
-        chatSplit.addArrangedSubview(center)
-        split.addSubview(chatSplit)
+        split.addSubview(chatArea)
+        buildPanes()
         split.addSubview(inspector)
         root.addSubview(split)
         root.addSubview(tasks)
@@ -214,6 +345,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         center.transcript.onEscape = { [weak self] in _ = self?.escape() }
         center.approval.onDecide = { [weak self] in self?.model.decide($0) }
         inspector.onStopTeam = { [weak self] in self?.model.stop() }
+        inspector.onThumbnail = { [weak self] id, chat, completion in
+            self?.model.performControl("remote_attachment_thumbnail", ["attachment": .string(id)], chat: chat) { result in
+                let data = (try? result.get()).flatMap { Data(base64Encoded: $0["data"].text) }
+                completion(data.flatMap { $0.count <= 100_000 ? $0 : nil })
+            }
+        }
+        inspector.onOpenAttachment = { [weak self] file, chat in self?.openBlackboardFile(file, chat: chat) }
         center.notice.onClose = { [weak self] in
             self?.localNotice = ""
             self?.model.clearNotices()
@@ -416,7 +554,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     /// with what it shows, so a refresh that changes nothing draws nothing.
     private func refresh() {
         guard let window else { return }
-        if let pane = additionalPane, !model.ownsPane(pane.model) { closeChatPane(nil) }
+        for (id, pane) in additionalPanes where !model.ownsPane(pane.model) { closePane(id) }
         let state = PairingState(model)
         // The pairing view stays up until this pairing has reached its Mac
         // once. After that a wait is a reconnect and the chats stay on screen,
@@ -461,10 +599,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         teamSheet?.update()
         teamTask.update()
         center.update(centerState(chat, model: model), header: headerState(chat))
-        if let pane = additionalPane { refresh(pane) }
+        for pane in additionalPanes.values { refresh(pane) }
         let host = model.store.controls["options"]?["host"]["name"].text ?? ""
         let name = computerName ?? (host.isEmpty ? model.address ?? "Paired Mac" : host)
         center.workspaceFooter.showHost(name, canPick: model.configurable && model.store.controls["options"]?["workspaceSelection"].flag == true)
+        // Added panes run on the same Mac; only the window's own chat picks another.
+        for pane in additionalPanes.values { pane.center.workspaceFooter.showHost(name, canPick: false) }
         if let computerName { window.title = computerName + " · " + (chat?.title ?? "Remote computer") }
         followGit()
         inspector.update(model)
@@ -615,59 +755,135 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     // MARK: Panes
 
-    @objc func splitChatRight(_ sender: Any?) { showChatPanePicker(sideBySide: true) }
-    @objc func splitChatBelow(_ sender: Any?) { showChatPanePicker(sideBySide: false) }
+    @objc func splitChatRight(_ sender: Any?) { showChatPanePicker(.split(focusedPaneID, sideBySide: true)) }
+    @objc func splitChatBelow(_ sender: Any?) { showChatPanePicker(.split(focusedPaneID, sideBySide: false)) }
 
-    private func showChatPanePicker(sideBySide: Bool) {
+    /// What a chosen chat does: open in a new pane split off `pane`, or take
+    /// the place of what an added pane shows.
+    private enum PanePick { case split(Int, sideBySide: Bool), replace(Int) }
+    private var panePick: PanePick?
+
+    /// The chats every pane shows, so a split offers the others.
+    private var chatsOnScreen: Set<String> {
+        Set([model.selectedChatID].compactMap { $0} + additionalPanes.values.compactMap { $0.model.selectedChatID })
+    }
+
+    private func showChatPanePicker(_ pick: PanePick) {
         guard model.canSplitChats, !split.isHidden else { return }
+        panePick = pick
         let menu = NSMenu()
-        for chat in model.store.chats where chat.id != model.selectedChatID {
+        let shown = chatsOnScreen
+        let anchor: Int
+        switch pick {
+        case .split(let pane, _): anchor = pane
+        case .replace(let pane): anchor = pane
+        }
+        let current = anchor == 0 ? model.selectedChatID : additionalPanes[anchor]?.model.selectedChatID
+        for chat in model.store.chats where !shown.contains(chat.id) || chat.id == current {
             let item = NSMenuItem(title: chat.title, action: #selector(chooseChatPane(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = chat.id
-            item.tag = sideBySide ? 1 : 0
-            item.state = chat.id == additionalPane?.model.selectedChatID ? .on : .off
+            item.state = chat.id == current ? .on : .off
+            item.isEnabled = chat.id != current
             menu.addItem(item)
         }
-        let header = additionalPane?.center.header ?? center.header
+        guard !menu.items.isEmpty else { return }
+        let header = (additionalPanes[anchor]?.center ?? center).header
         menu.popUp(positioning: nil, at: NSPoint(x: 10, y: header.bounds.maxY - HeaderView.rowHeight), in: header)
     }
 
     @objc private func chooseChatPane(_ sender: NSMenuItem) {
-        guard let chat = sender.representedObject as? String else { return }
-        showChatPane(chat, sideBySide: sender.tag == 1)
+        guard let chat = sender.representedObject as? String, let pick = panePick else { return }
+        panePick = nil
+        switch pick {
+        case .split(let pane, let sideBySide): showChatPane(chat, sideBySide: sideBySide, splitting: pane)
+        case .replace(let pane):
+            additionalPanes[pane]?.model.select(chat)
+            lastPane = pane
+            refresh()
+        }
     }
 
-    func showChatPane(_ chat: String, sideBySide: Bool) {
+    /// Whether the window has room for the pane `id` split in two that way.
+    /// The inspector stands aside for chats when it must, as for one pane;
+    /// the rail does not.
+    private func canSplit(_ id: Int, sideBySide: Bool) -> Bool {
+        guard additionalPanes.count < Self.maxAdditionalPanes, paneTree.find(id) != nil else { return false }
+        let need = paneTree.minimum(splitting: id, vertical: sideBySide)
+        let rail = sidebarHidden ? 0 : Self.sidebarRange.lowerBound + split.dividerThickness
+        let room = NSSize(width: split.bounds.width - rail, height: split.bounds.height - HeaderView.rowHeight)
+        return split.bounds.width == 0 || need.width <= room.width && need.height <= room.height
+    }
+
+    /// Opens `chat` in a new pane beside (or below) the pane `splitting`, the
+    /// focused one by default. A chat already in an added pane stays where
+    /// it is, and its split turns to the direction asked for.
+    func showChatPane(_ chat: String, sideBySide: Bool, splitting target: Int? = nil) {
         guard model.canSplitChats, chat != model.selectedChatID, model.store.chatForCode(chat) != nil else { return }
-        chatSplit.isVertical = sideBySide
-        if let pane = additionalPane {
-            pane.model.select(chat)
-        } else if let model = model.openPane(chat: chat) {
-            let pane = AdditionalPane(model: model, preferences: preferences)
-            additionalPane = pane
-            wire(pane)
-            chatSplit.addArrangedSubview(pane.center)
-            model.onChange = { [weak self] in self?.refresher.signal() }
-        } else { return }
-        arrange()
-        chatSplit.adjustSubviews()
-        let length = chatSplit.isVertical ? chatSplit.bounds.width : chatSplit.bounds.height
-        chatSplit.setPosition((length - chatSplit.dividerThickness) / 2, ofDividerAt: 0)
+        if let (id, _) = additionalPanes.first(where: { $0.value.model.selectedChatID == chat }) {
+            if let parent = paneTree.find(id)?.parent, parent.vertical != sideBySide {
+                parent.vertical = sideBySide
+                buildPanes()
+            }
+            lastPane = id
+            refresh()
+            return
+        }
+        let target = target.flatMap { paneTree.find($0) == nil ? nil : $0 } ?? focusedPaneID
+        guard canSplit(target, sideBySide: sideBySide), let leaf = paneTree.find(target), let paneModel = model.openPane(chat: chat) else { return }
+        let id = nextPaneID
+        nextPaneID += 1
+        let pane = AdditionalPane(model: paneModel, preferences: preferences)
+        pane.center.isAdditionalPane = true
+        additionalPanes[id] = pane
+        wire(pane, id: id)
+        paneModel.onChange = { [weak self] in self?.refresher.signal() }
+        leaf.split(adding: id, vertical: sideBySide)
+        lastPane = id
+        buildPanes()
         refresh()
     }
 
+    /// View ▸ Close Split Chat: the focused added pane, or the newest one.
     @objc func closeChatPane(_ sender: Any?) {
-        guard let pane = additionalPane else { return }
-        additionalPane = nil
+        let focused = focusedPaneID
+        guard let id = additionalPanes[focused] != nil ? focused : additionalPanes.keys.max() else { return }
+        closePane(id)
+    }
+
+    private func closePane(_ id: Int) {
+        guard let pane = additionalPanes.removeValue(forKey: id) else { return }
         pane.model.onChange = nil
         pane.roster.close()
         pane.schedule.close()
         model.closePane(pane.model)
-        chatSplit.removeArrangedSubview(pane.center)
+        paneTree.remove(id)
+        if lastPane == id { lastPane = 0 }
         pane.center.removeFromSuperview()
+        buildPanes()
+    }
+
+    /// Lays the panes out as the tree has them: nested splits, each keeping its share.
+    private func buildPanes() {
+        func view(_ node: ChatPaneNode) -> NSView {
+            if let id = node.pane { return id == 0 ? center : additionalPanes[id]?.center ?? NSView() }
+            let split = ChatPaneSplit(node)
+            if let first = node.first { split.addArrangedSubview(view(first)) }
+            if let second = node.second { split.addArrangedSubview(view(second)) }
+            return split
+        }
+        // The old splits go first; the panes themselves are kept, and move
+        // into the new ones.
+        let focus = window?.firstResponder
+        chatArea.subviews.forEach { $0.removeFromSuperview() }
+        let root = view(paneTree)
+        root.frame = chatArea.bounds
+        root.autoresizingMask = [.width, .height]
+        chatArea.addSubview(root)
         arrange()
-        chatSplit.adjustSubviews()
+        root.needsLayout = true
+        chatArea.layoutSubtreeIfNeeded()
+        if let view = focus as? NSView, view.window != nil { window?.makeFirstResponder(view) }
     }
 
     private func refresh(_ pane: AdditionalPane) {
@@ -681,11 +897,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         pane.schedule.update()
     }
 
-    private func wire(_ pane: AdditionalPane) {
+    private func wire(_ pane: AdditionalPane, id: Int) {
         let view = pane.center
         let model = pane.model
-        view.header.onToggleSidebar = { [weak self] in self?.showChatPanePicker(sideBySide: self?.chatSplit.isVertical == true) }
-        view.header.onToggleInspector = { [weak self] in self?.closeChatPane(nil) }
+        view.header.onToggleSidebar = { [weak self] in self?.showChatPanePicker(.replace(id)) }
+        view.header.onToggleInspector = { [weak self] in self?.closePane(id) }
         view.header.onActualSize = { [weak self] in self?.actualSize(nil) }
         view.transcript.onThumbnail = { [weak model] file, chat, completion in
             model?.performControl("remote_attachment_thumbnail", ["attachment": .string(file.id)], chat: chat) { result in
@@ -753,14 +969,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         tasks.railWidth = sidebarHidden ? tasks.railWidth : min(max(sidebarWidth, Self.sidebarRange.lowerBound), Self.sidebarRange.upperBound)
         inspector.isHidden = !showsInspector
         sidebar.frame = NSRect(x: 0, y: 0, width: side, height: height)
-        chatSplit.frame = NSRect(x: side + sideDivider, y: 0, width: max(0, total - side - sideDivider - info - infoDivider), height: height)
+        chatArea.frame = NSRect(x: side + sideDivider, y: 0, width: max(0, total - side - sideDivider - info - infoDivider), height: height)
         inspector.frame = NSRect(x: total - info, y: 0, width: info, height: height)
         split.needsDisplay = true
     }
 
-    private var centerMinimum: CGFloat {
-        additionalPane != nil && chatSplit.isVertical ? 2 * Self.centerMinimum + chatSplit.dividerThickness : Self.centerMinimum
-    }
+    private var centerMinimum: CGFloat { max(Self.centerMinimum, paneTree.minimum.width) }
 
     func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) { arrange() }
     func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool { false }
@@ -768,12 +982,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
         if dividerIndex == 0 { return Self.sidebarRange.lowerBound }
-        return max(chatSplit.frame.minX + centerMinimum, splitView.bounds.width - Self.inspectorRange.upperBound - splitView.dividerThickness)
+        return max(chatArea.frame.minX + centerMinimum, splitView.bounds.width - Self.inspectorRange.upperBound - splitView.dividerThickness)
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
         if dividerIndex == 0 {
-            return max(Self.sidebarRange.lowerBound, min(Self.sidebarRange.upperBound, chatSplit.frame.maxX - centerMinimum - splitView.dividerThickness))
+            return max(Self.sidebarRange.lowerBound, min(Self.sidebarRange.upperBound, chatArea.frame.maxX - centerMinimum - splitView.dividerThickness))
         }
         return splitView.bounds.width - Self.inspectorRange.lowerBound - splitView.dividerThickness
     }
@@ -801,6 +1015,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         inspector.reveal(section)
     }
 
+    /// The added panes' sessions, in the order they were opened: snapshots fill them.
+    var paneModels: [RemoteModel] { additionalPanes.sorted { $0.key < $1.key }.map(\.value.model) }
+
+    /// Snapshots have no Mac to ask: thumbnails come from `answer` instead.
+    func answerThumbnails(_ answer: @escaping (String) -> Data?) {
+        inspector.onThumbnail = { id, _, done in done(answer(id)) }
+        center.transcript.onThumbnail = { file, _, done in done(answer(file.id)) }
+    }
+
+    /// A Blackboard tile clicked: a link opens in the browser, a file comes
+    /// from the Mac and opens here.
+    private func openBlackboardFile(_ file: RemoteValue, chat: String) {
+        if !file["url"].text.isEmpty {
+            guard let url = URL(string: file["url"].text), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+            NSWorkspace.shared.open(url)
+            return
+        }
+        model.openAttachment(id: file["id"].text, name: file["name"].text, kind: file["kind"].text, chat: chat)
+    }
+
     /// Asks the Mac for what a pane shows; it answers with control events.
     private func ask(for pane: InspectorPane) {
         guard !inspector.isHidden, model.isConnected, model.selectionBound else { return }
@@ -825,6 +1059,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         case #selector(showTasks(_:)): menuItem.state = tasksMode ? .on : .off
         case #selector(newChat(_:)): menuItem.title = tasksMode ? "New Task…" : "New Chat…"
         case #selector(toggleBoard(_:)): menuItem.title = model.selectedOnBoard == true ? "Remove from Tasks Board" : "Show on Tasks Board"
+        case #selector(toggleSeasonal(_:)):
+            menuItem.state = Effects.seasonalEnabled ? .on : .off
+            menuItem.toolTip = Effects.season.map { $0.summary } ?? "Falling snow, petals, fireflies or leaves, following the calendar"
+        case #selector(chooseSeason(_:)):
+            let choice = ChatSeasonChoice.allCases.indices.contains(menuItem.tag) ? ChatSeasonChoice.allCases[menuItem.tag] : .auto
+            menuItem.state = Effects.seasonalEnabled && Effects.choice == choice ? .on : .off
+            if choice == .auto { menuItem.title = "Auto (" + Effects.calendarSeason().title + ")" }
+        case #selector(toggleSky(_:)):
+            menuItem.state = Effects.skyEnabled ? .on : .off
+            menuItem.toolTip = "Sun, moon, stars and drifting cloud behind a new chat, following your clock"
         case #selector(toggleGlass(_:)):
             menuItem.state = Glass.isOn ? .on : .off
             // Reduce Transparency turns glass off for as long as it is on.
@@ -838,8 +1082,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         let showsChats = !split.isHidden, showsTasks = !tasks.isHidden
         switch action {
         case #selector(splitChatRight(_:)), #selector(splitChatBelow(_:)):
-            return showsChats && model.canSplitChats && model.store.chats.contains { $0.id != model.selectedChatID }
-        case #selector(closeChatPane(_:)): return showsChats && additionalPane != nil
+            let shown = chatsOnScreen
+            return showsChats && model.canSplitChats && model.store.chats.contains { !shown.contains($0.id) }
+                && canSplit(focusedPaneID, sideBySide: action == #selector(splitChatRight(_:)))
+        case #selector(closeChatPane(_:)): return showsChats && !additionalPanes.isEmpty
         case #selector(toggleSidebar(_:)): return showsChats || showsTasks
         case #selector(toggleInspector(_:)): return showsChats
         case #selector(showCode(_:)), #selector(showTasks(_:)): return (showsChats || showsTasks) && model.tasksAvailable
@@ -946,6 +1192,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     /// View ▸ Glass Effects.
     @objc func toggleGlass(_ sender: Any?) { Glass.preferred = !Glass.preferred }
+    /// View ▸ Seasonal Touches, Season and Sky Effects: the Mac's Appearance switches.
+    @objc func toggleSeasonal(_ sender: Any?) { Effects.seasonalEnabled = !Effects.seasonalEnabled }
+    @objc func chooseSeason(_ sender: NSMenuItem) {
+        guard ChatSeasonChoice.allCases.indices.contains(sender.tag) else { return }
+        Effects.choice = ChatSeasonChoice.allCases[sender.tag]
+        Effects.seasonalEnabled = true
+    }
+    @objc func toggleSky(_ sender: Any?) { Effects.skyEnabled = !Effects.skyEnabled }
 
     @objc func attachFiles(_ sender: Any?) {
         attachFiles(to: focusedChatModel)

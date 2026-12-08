@@ -321,16 +321,54 @@ final class ComposerView: NSView, NSTextViewDelegate {
             bar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
         ])
         applyFont()
+        NotificationCenter.default.addObserver(self, selector: #selector(effectsChanged(_:)), name: Effects.changed, object: nil)
+        if Effects.season != nil { effectsChanged(Notification(name: Effects.changed)) }
     }
     required init?(coder: NSCoder) { nil }
 
-    override var isOpaque: Bool { true }
+    override var isOpaque: Bool { !Effects.drawsBehind }
+
+    /// The season's frost, drawn once for the card's size and kept.
+    private var frost: (key: String, image: CGImage?)?
+
+    @objc private func effectsChanged(_ note: Notification) {
+        // The card's own paper stops at its edge, so the frost can show inside it.
+        let frosted = Effects.season != nil
+        textView.drawsBackground = !frosted
+        scroll.drawsBackground = !frosted
+        frost = nil
+        needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        frost = nil
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        dirtyRect.within(bounds).paint(Theme.paper)
+        if !Effects.drawsBehind { dirtyRect.within(bounds).paint(Theme.paper) }
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.Radius.composer, yRadius: Theme.Radius.composer)
         Theme.composerFill.setFill()
         path.fill()
+        if let season = Effects.season, let context = NSGraphicsContext.current?.cgContext {
+            let card = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let scale = window?.backingScaleFactor ?? 2
+            let key = "\(season)|\(Theme.isDark)|\(card.size)|\(scale)"
+            if frost?.key != key {
+                frost = (key, SeasonPainter.frost(size: card.size, season: season, dark: Theme.isDark, radius: Theme.Radius.composer, scale: scale))
+            }
+            if let image = frost?.image {
+                context.saveGState()
+                path.addClip()
+                // Softer while typing, as on the Mac.
+                context.setAlpha(focused ? 0.78 : 1)
+                // The picture's rows run up; this view runs down.
+                context.translateBy(x: card.minX, y: card.maxY)
+                context.scaleBy(x: 1, y: -1)
+                context.draw(image, in: CGRect(origin: .zero, size: card.size))
+                context.restoreGState()
+            }
+        }
         // On glass too the card is the Mac's opaque writing surface
         // (HubTheme.Semantic.composerFill) on the transcript's paper: a blur
         // here would punch through the paper, and the Mac draws none.

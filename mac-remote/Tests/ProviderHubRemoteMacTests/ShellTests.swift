@@ -139,6 +139,45 @@ final class ShellTests: RemoteTestCase {
         XCTAssertEqual(model.selectedChatID, Fixtures.solo)
     }
 
+    func testChatPanesSplitAgainUpToFourAndCloseBackToOne() throws {
+        let (model, transport) = make("chat")
+        model.load([Fixtures.snapshot(Fixtures.solo, busy: false, extra: ["extensionVersion": 8])])
+        let controller = MainWindowController(model: model, preferences: defaults(), size: NSSize(width: 1600, height: 1000), fixed: true)
+        defer { controller.window?.close() }
+        let content = try XCTUnwrap(controller.window?.contentView)
+        controller.toggleSidebar(nil)
+        controller.toggleInspector(nil)
+
+        // Right of the chat, then below that new pane, then below the chat:
+        // a two by two grid, the Mac's limit of three chats beside the window's own.
+        controller.showChatPane(Fixtures.team, sideBySide: true)
+        controller.showChatPane(Fixtures.idle, sideBySide: false, splitting: 1)
+        let three = views(CenterView.self, in: content)
+        XCTAssertEqual(three.count, 3)
+        let frames = three.map { $0.convert($0.bounds, to: content) }
+        for (index, a) in frames.enumerated() {
+            XCTAssertGreaterThan(a.width, 290)
+            XCTAssertGreaterThan(a.height, 200)
+            for b in frames[(index + 1)...] { XCTAssertFalse(a.insetBy(dx: 1, dy: 1).intersects(b), "panes overlap") }
+        }
+        let opened = transport.sent.filter { $0.method == "pane.open" || ($0.pane != nil && $0.chat != nil) }
+        XCTAssertFalse(opened.isEmpty)
+        XCTAssertEqual(Set(transport.sent.compactMap { $0.pane }).count, 2, "two more chats, each in a pane of its own")
+
+        // A chat already in a pane is not opened twice.
+        controller.showChatPane(Fixtures.idle, sideBySide: false)
+        XCTAssertEqual(views(CenterView.self, in: content).count, 3)
+
+        // Closing the middle pane gives its room back to the others.
+        controller.closeChatPane(nil)
+        XCTAssertEqual(views(CenterView.self, in: content).count, 2)
+        controller.closeChatPane(nil)
+        XCTAssertEqual(views(CenterView.self, in: content).count, 1)
+        let only = try XCTUnwrap(views(CenterView.self, in: content).first)
+        XCTAssertGreaterThan(only.frame.width, 1000, "the window's own chat fills the area again")
+        XCTAssertEqual(model.selectedChatID, Fixtures.solo)
+    }
+
     func testWorkspaceFooterAndComposerShowTheSelectedChat() {
         let (model, transport) = make("context")
         let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)

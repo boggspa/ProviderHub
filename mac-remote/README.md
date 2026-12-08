@@ -34,6 +34,29 @@ tasks: Unassigned with + Task, then each member's under its card, with each
 task's status and pins in its menu; Chat > Show on Tasks Board (or the Team
 section) puts the chat on the board or takes it off.
 
+View > Split Chat Right and Split Chat Below open another chat beside or
+under the pane you are working in, and that pane can be split again, up to
+four chats at once (the Mac binds three more to one remote). Each added pane
+has its own transcript and composer; its header's chevron swaps its chat and
+its × closes it, and View > Close Split Chat closes the focused one. Dividers
+keep their share as the window resizes.
+
+View > Seasonal Touches, Season and Sky Effects are the Mac's Appearance
+switches: falling snow, blossom, fireflies or leaves across the reading pane,
+frost in the composer and settled snow (with a little fir) on its top edge,
+following the calendar or a season you pin; and the sun, moon, stars and
+drifting cloud behind a chat with nothing in it yet, following your clock.
+Both start off. They are drawn with Core Graphics on this Mac's processor (Big
+Sur has no SwiftUI Canvas), at a few frames a second for the sky and 24 for
+the particles, only while the window shows and the app is in front, and stand
+still under Reduce Motion. The scene maths is the Mac's, copied into
+`SkyModel.swift`; `EffectsTests` keeps it to the Mac's reference values.
+
+Images on the Blackboard (and message attachments) show in the inspector's
+Images & attachments section as tiles, the picture itself once its thumbnail
+arrives from the Mac; a click opens an image in the viewer, a file in the app
+for its kind, and a link in the browser.
+
 It is written for a 2008 MacBook Pro running macOS 11 Big Sur through OpenCore
 Legacy Patcher, and runs on any Mac from Big Sur on, Intel or Apple silicon.
 
@@ -127,7 +150,9 @@ rows on screen while the quiet row waits for the page before). `--glass off`
 (the default) draws the opaque window; `--glass on` draws the glass over a
 stand-in for the desktop, which a window drawn off screen does not have; and
 `--glass flat` draws the glass as it looks where the blur comes out as one
-solid colour. The Tasks scenarios are a Mac with Tasks: `tasks` (the board),
+solid colour. `--season winter|spring|summer|autumn` draws seasonal touches,
+`--sky on` the sky (it shows in the `fresh` scenario, a chat with nothing in it
+yet), and `--panes 2|3|4` opens that many chat panes, filled from the demo. The Tasks scenarios are a Mac with Tasks: `tasks` (the board),
 `tasks-expanded` (one Team opened out), `tasks-task` (an Inbox task given to a
 Team), `tasks-new-team` (the New Team sheet), `tasks-team-pane` (Code's
 Team pane with the chat's Team tasks), `tasks-archive` (finished tasks),

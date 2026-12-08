@@ -632,21 +632,44 @@ public final class RemoteModel {
     private var previewRequest: UUID?
 
     func openTranscriptImage(_ file: RemoteAttachment, chat: String) {
+        openAttachment(id: file.id, name: file.name, kind: file.kind, chat: chat)
+    }
+
+    /// Fetches an attachment the chat owns from the Mac and opens it: an
+    /// image in the viewer, any other file as a private temporary copy in the
+    /// app that opens its kind. A newer request supersedes an older one.
+    func openAttachment(id: String, name: String, kind: String, chat: String) {
         let request = UUID()
         previewRequest = request
-        var download = RemoteFileDownload(id: file.id)
+        var download = RemoteFileDownload(id: id)
         func next() {
             performControl("remote_attachment_read", download.arguments, chat: chat) { [weak self] result in
                 guard let self, self.previewRequest == request, self.selectedChatID == chat else { return }
                 do {
                     if try download.append(result.get()) {
-                        guard let image = NSImage(data: download.bytes) else { throw CocoaError(.fileReadCorruptFile) }
-                        DispatchQueue.main.async { ChatImageViewer.shared.show(image, named: file.name) }
+                        if kind == "image" {
+                            guard let image = NSImage(data: download.bytes) else { throw CocoaError(.fileReadCorruptFile) }
+                            DispatchQueue.main.async { ChatImageViewer.shared.show(image, named: name) }
+                        } else {
+                            let url = try Self.temporaryCopy(download.bytes, named: name, id: id)
+                            DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+                        }
                     } else { next() }
                 } catch { self.fail(error.localizedDescription) }
             }
         }
         next()
+    }
+
+    /// A copy under the app's own temporary folder, kept under the file's
+    /// own name (its last path component only) so the right app opens it.
+    private static func temporaryCopy(_ bytes: Data, named name: String, id: String) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ProviderHubRemote/" + id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let leaf = (name as NSString).lastPathComponent
+        let url = folder.appendingPathComponent(leaf.isEmpty || leaf == "." || leaf == ".." ? "attachment" : leaf)
+        try bytes.write(to: url, options: .atomic)
+        return url
     }
 
     public func refreshInspector(_ tab: RemoteInspectorTab) {

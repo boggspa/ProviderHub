@@ -29,7 +29,7 @@ final class InspectorTests: RemoteTestCase {
         deliver(model, ["event": "control", "chat": Fixtures.team, "panel": "blackboard", "value": Fixtures.panels(Fixtures.team, busy: true)["blackboard"] ?? NSNull()])
         let pane = inspector(model)
         // The Team and its files start open; To-dos and the Blackboard closed.
-        XCTAssertEqual(headers(pane), ["v Team", "> To-dos 3/7", "> Blackboard 3/48", "v Images & attachments 0"])
+        XCTAssertEqual(headers(pane), ["v Team", "> To-dos 3/7", "> Blackboard 3/48", "v Images & attachments 5"])
         XCTAssertEqual(views(LaneCard.self, in: pane).count, 0)
         XCTAssertTrue(views(NSTextField.self, in: pane).contains { $0.stringValue == "One contribution each." })
         views(SectionHeader.self, in: pane)[1].performClick(nil)

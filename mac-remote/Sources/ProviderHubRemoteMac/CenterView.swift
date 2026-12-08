@@ -53,6 +53,14 @@ final class CenterView: FillView {
     private var questionCards: [QuestionCard] = []
     private var columnWidth: NSLayoutConstraint!
     private var canAttach = false
+    /// The Mac's seasonal touches and New Thread sky, behind the reading
+    /// pane; the composer's trim over it; the pill that hides them.
+    private let sky = SkyBackdropView(frame: .zero)
+    private let season = SeasonalBackdropView(frame: .zero)
+    private let trim = ComposerTrimView(frame: .zero)
+    private let hidePill = SeasonHidePill()
+    /// An added chat pane: the window's own pane carries the Hide snow pill.
+    var isAdditionalPane = false { didSet { hidePill.allowed = !isAdditionalPane } }
 
     init() {
         super.init(Theme.paper)
@@ -60,9 +68,17 @@ final class CenterView: FillView {
         transcript.translatesAutoresizingMaskIntoConstraints = false
         dock.translatesAutoresizingMaskIntoConstraints = false
         addSubview(header)
+        for effect in [sky, season] as [NSView] {
+            effect.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(effect)
+        }
         addSubview(transcript)
         addSubview(dock)
         dock.addSubview(column)
+        trim.translatesAutoresizingMaskIntoConstraints = false
+        trim.composer = composer
+        addSubview(trim)
+        addSubview(hidePill)
 
         // The cards take the height they need, up to half the pane; past that
         // they scroll, so a long question never squeezes the transcript out.
@@ -128,7 +144,35 @@ final class CenterView: FillView {
             emptyDetail.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
             emptyDetail.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -40),
         ])
+        for effect in [sky, season, trim] as [NSView] {
+            NSLayoutConstraint.activate([
+                effect.topAnchor.constraint(equalTo: header.bottomAnchor),
+                effect.leadingAnchor.constraint(equalTo: leadingAnchor),
+                effect.trailingAnchor.constraint(equalTo: trailingAnchor),
+                effect.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+        }
+        NSLayoutConstraint.activate([
+            hidePill.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10),
+            hidePill.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+        ])
+        NotificationCenter.default.addObserver(self, selector: #selector(effectsChanged(_:)), name: Effects.changed, object: nil)
+        effectsChanged(nil)
         registerForDraggedTypes(ComposerDrop.types)
+    }
+
+    /// Seasonal touches or the sky draw behind the reading pane: the
+    /// transcript and the dock let them through, over this view's paper.
+    @objc private func effectsChanged(_ note: Notification?) {
+        let through = Effects.drawsBehind
+        transcript.seeThrough = through
+        dock.fill = through ? .clear : Theme.paper
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        trim.needsDisplay = true
     }
     required init?(coder: NSCoder) { nil }
 
@@ -145,6 +189,9 @@ final class CenterView: FillView {
         let chosen = state.transcript != nil
         transcript.isHidden = !chosen
         dock.isHidden = !chosen
+        trim.isHidden = !chosen
+        // The Mac shows its sky in the New Thread room: a chat with nothing in it yet.
+        sky.room = state.transcript.map { $0.entries.isEmpty && !$0.hasOlder && !$0.loadingOlder } ?? false
         emptyTitle.isHidden = chosen
         emptyDetail.isHidden = chosen
         emptyTitle.stringValue = state.emptyTitle
