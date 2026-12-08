@@ -289,3 +289,24 @@ def ollama_effort_modes(identifier: str, reasoning: bool | None) -> list[str]:
 
 def ollama_effort_aliases(identifier: str) -> dict[str, str]:
     return DEEPSEEK_EFFORT_ALIASES if "deepseek" in identifier.casefold() else OLLAMA_EFFORT_ALIASES
+
+
+_OPENAI_REASONING_MODEL = re.compile(r"(?:gpt-[56]|o[1-9])[\w.-]*")
+_OPENAI_NONE_TIER = re.compile(r"gpt-6(?:\.\d+)?-(?:sol|luna)")
+
+
+def openai_effort_modes(identifier: str) -> list[str]:
+    """Reasoning ladder for an OpenAI API chat model; [] when it does not reason.
+
+    Deliberately conservative: the classic low/medium/high set, plus ``none``
+    only for the GPT-6 Sol and Luna tiers, where OpenAI documents it as the way
+    to keep function tools on Chat Completions. Confirm against live requests.
+    A value the API refuses is reported as an error by the translator, never
+    silently rounded to another rank.
+    """
+    name = identifier.casefold()
+    if not _OPENAI_REASONING_MODEL.fullmatch(name):
+        return []
+    if _OPENAI_NONE_TIER.fullmatch(name):
+        return ["none", "low", "medium", "high"]
+    return ["low", "medium", "high"]

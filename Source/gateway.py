@@ -55,6 +55,7 @@ from protocol import (StreamTranslator, apply_mapping_options, apply_mistral_pre
                       ultracode_active, with_ultracode_note, with_identity_note, without_reasoning_controls, mask_effort_rejection,
                       translate_response, _effective_context)
 from responses_native import ResponseOwnership, handle_responses, NATIVE_PROVIDERS
+from openai_responses import ResponsesStreamToChat, ResponsesTranslationError, responses_to_chat
 from codex_accent import bridge_command as codex_accent_bridge
 from codex_catalogue import catalogue_digest, choices as codex_choices, launch_settings as codex_launch_settings
 from vibe_catalogue import catalogue_digest as vibe_catalogue_digest, choices as vibe_choices, launch_settings as vibe_launch_settings
@@ -636,9 +637,11 @@ class Runtime:
         if cerebras_repair is not None and cerebras_repair.get("repaired"):
             plan.setdefault("compatibility", {})["cerebras_history_repair"] = cerebras_repair
         if type(context) is int and provider_id != "gemini":
-            # OpenAI bodies carry the budget as max_completion_tokens (see
-            # provider_requests.prepare_request); clamp whichever key is set.
-            budget_key = "max_completion_tokens" if "max_completion_tokens" in plan["body"] else "max_tokens"
+            # The budget key depends on the upstream API: Responses bodies carry
+            # max_output_tokens (see openai_responses.chat_body_to_responses).
+            budget_key = next((key for key in ("max_output_tokens", "max_completion_tokens", "max_tokens")
+                               if key in plan["body"]),
+                              "max_output_tokens" if plan.get("upstream_api") == "responses" else "max_tokens")
             allowed_output = min(plan["body"].get(budget_key, 4096), max(1, context - estimate))
             plan["body"][budget_key] = allowed_output
             if allowed_output < wanted_output:
@@ -650,7 +653,12 @@ class Runtime:
         # The only override is an explicit in-process test-harness argument,
         # never a client request field or persisted provider setting.
         if self.upstream_url is not None and not plan.get("cli"):
-            endpoint = "/v1/messages" if plan["protocol"] == "anthropic" else "/chat/completions"
+            if plan["protocol"] == "anthropic":
+                endpoint = "/v1/messages"
+            elif plan.get("upstream_api") == "responses":
+                endpoint = "/responses"
+            else:
+                endpoint = "/chat/completions"
             plan["url"] = self.upstream_url.rstrip("/") + endpoint
         return plan
 
@@ -1485,6 +1493,11 @@ they exit or restart, so none of them can interrupt another's requests.
                     result = translate_gemini_response(decoded, payload["model"], names, plan["upstream_model"],
                                                        plan["replay_scope"], self.runtime.replay_key, model_spec=plan["model_spec"])
                 else:
+                    if plan.get("upstream_api") == "responses":
+                        try:
+                            decoded = responses_to_chat(decoded)
+                        except ResponsesTranslationError as exc:
+                            raise BridgeError(str(exc)) from exc
                     result = (translate_response(decoded, payload["model"], names) if plan["protocol"] == "chat_completions"
                               else normalize_native_message(decoded))
                 if not isinstance(result, dict) or result.get("type") != "message" or not isinstance(result.get("content"), list):
@@ -1509,6 +1522,7 @@ they exit or restart, so none of them can interrupt another's requests.
                 display_reasoning = plan.get("surface") == "chat"
                 display_activity = (display_reasoning and plan["protocol"] == "chat_completions"
                                     and uses_provider_activity(plan["route"]))
+                responses_stream = ResponsesStreamToChat() if plan.get("upstream_api") == "responses" else None
                 if plan["provider_id"] == "gemini":
                     translator = GeminiStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"],
                                                      self.runtime.replay_key, model_spec=plan["model_spec"],
@@ -1576,11 +1590,22 @@ they exit or restart, so none of them can interrupt another's requests.
                             if chunk.get("error") or chunk.get("type") == "error":
                                 raise BridgeError("The provider reported an error during generation.")
                             if translator:
-                                if display_activity:
-                                    for event in completion_activity_events(chunk):
+                                if responses_stream is not None:
+                                    try:
+                                        chat_chunks = responses_stream.feed(chunk)
+                                    except ResponsesTranslationError as exc:
+                                        raise BridgeError(str(exc)) from exc
+                                else:
+                                    chat_chunks = [chunk]
+                                for part in chat_chunks:
+                                    if display_activity:
+                                        for event in completion_activity_events(part):
+                                            emit(event)
+                                    for event in translator.feed(part):
                                         emit(event)
-                                for event in translator.feed(chunk):
-                                    emit(event)
+                                if responses_stream is not None and responses_stream.done:
+                                    done = True
+                                    break
                             else:
                                 kind = chunk.get("type")
                                 if kind not in {"message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop", "ping"}:

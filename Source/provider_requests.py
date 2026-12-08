@@ -24,6 +24,7 @@ from chat_tool_order import repair_openai_tool_order
 from effort_map import CEREBRAS_EFFORT_ALIASES, DEEPSEEK_EFFORT_ALIASES, EFFORT_ORDER, MISTRAL_EFFORT_ALIASES, cap_high_end, map_effort, mistral_effort_modes, mistral_wire_effort, nearest_effort, ollama_effort_aliases
 from fast_models import CLAUDE_FAST_BETA, OPENAI_ULTRAFAST_MODELS, requested_speed, supports_fast_toggle
 from gemini_provider import GeminiError, prepare_request as gemini_prepare_request
+from openai_responses import ResponsesTranslationError, chat_body_to_responses
 from openrouter_provider import OpenRouterError, finalize as openrouter_finalize, normalize_messages as openrouter_controls
 from qwen_provider import QwenError, normalize_controls as qwen_controls
 from minimax_provider import MiniMaxError, normalize_controls as minimax_controls
@@ -759,6 +760,21 @@ def _chat_effort(provider_id: str, payload: dict, model_spec: dict, upstream_mod
         raise ProviderError("Thinking and output_config must be objects.")
     disabled = thinking.get("type") == "disabled"
     requested = output_config.get("effort")
+    if provider_id == "codex":
+        # OpenAI API ladder, as published by discovery. Only this model's own
+        # ladder is consulted, so nothing carries over from another selection.
+        supported = model_spec.get("effort_modes") or []
+        if disabled:
+            requested = "none"
+        if requested is None or not supported:
+            return None
+        if requested in supported:
+            return requested
+        if requested == "none":
+            # Reasoning cannot be switched off on this model; leave the
+            # field to the model's own default instead of sending a refused value.
+            return None
+        return nearest_effort(requested, supported)
     if provider_id == "mistral":
         supported = list(model_spec.get("effort_modes") or []) or mistral_effort_modes(upstream_model or "", model_spec.get("reasoning"))
         normalized = mistral_wire_effort(requested, supported, disabled=disabled)
@@ -1172,16 +1188,25 @@ def prepare_request(
             "first_message": anthropic_payload["messages"][0],
         }, sort_keys=True).encode()).hexdigest()
         controls["requested_service_tier"] = body["service_tier"]
+    url = base + "/chat/completions"
+    upstream_api = "chat_completions"
     if provider_id == "codex":
-        # OpenAI's current chat models reject max_tokens with HTTP 400
-        # ("Use 'max_completion_tokens' instead"), so the same output budget
-        # goes under the key they accept.
-        body["max_completion_tokens"] = body.pop("max_tokens")
+        # OpenAI API route. Function tools with reasoning on the GPT-6 models
+        # are refused on Chat Completions, so the same request goes to
+        # /v1/responses. The translator is local to this route; the Codex CLI
+        # route never reaches this function.
+        try:
+            body = chat_body_to_responses(body)
+        except ResponsesTranslationError as exc:
+            raise ProviderError(str(exc)) from exc
+        url = base + "/responses"
+        upstream_api = "responses"
     return {
-        "url": base + "/chat/completions",
+        "url": url,
         "headers": headers,
         "body": body,
         "protocol": "chat_completions",
+        "upstream_api": upstream_api,
         "tool_name_map": name_map,
         "compatibility": {
             "complete_tool_cycles": True,

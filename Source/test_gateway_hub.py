@@ -252,7 +252,26 @@ class MockProvider(BaseHTTPRequestHandler):
         if self.path == "/chat/completions":
             self.handle_cerebras(body)
             return
+        if self.path == "/responses":
+            self.handle_responses(body)
+            return
         self.send_json(404, {"error": {"message": "unexpected mock path"}})
+
+    def handle_responses(self, body):
+        # The OpenAI API route sends its requests to /responses. This mock
+        # answers only the completion-activity case the codex test drives.
+        if self.mode != "completion_activity":
+            self.send_json(404, {"error": {"message": "unexpected mock responses mode"}})
+            return
+        self.send_sse([
+            {"type": "response.reasoning_text.delta", "delta": "Private detail"},
+            {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": "Reading "},
+            {"type": "response.reasoning_summary_text.delta", "summary_index": 0, "delta": "the fixture."},
+            {"type": "response.reasoning_summary_text.delta", "summary_index": 1, "delta": "Running checks."},
+            {"type": "response.output_text.delta", "delta": "Done."},
+            {"type": "response.completed", "response": {"status": "completed",
+                                                       "usage": {"input_tokens": 9, "output_tokens": 3}}},
+        ])
 
     def handle_native(self, body):
         second = has_native_tool_result(body)

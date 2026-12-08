@@ -34,7 +34,7 @@ from provider_registry import (
     validate_connection,
 )
 from devin_agent import catalogue as devin_catalogue
-from effort_map import mistral_effort_modes, ollama_effort_modes
+from effort_map import mistral_effort_modes, ollama_effort_modes, openai_effort_modes
 from fast_models import speed_options, supports_fast_toggle
 from gemini_provider import GeminiError, discover as gemini_discover
 from openrouter_provider import OpenRouterError, discover as openrouter_discover
@@ -738,8 +738,11 @@ def _models_from_api(provider_id: str, raw: dict, evidence: str, *, enriched=Non
             # realtime and embedding families; keep only chat-capable ids.
             if not _CODEX_CHAT_MODEL.fullmatch(identifier):
                 continue
+            ladder = openai_effort_modes(identifier)
             models.append(_catalogue_entry(
                 identifier,
+                reasoning=bool(ladder),
+                effort_modes=ladder,
                 fast_mode=supports_fast_toggle(provider_id, identifier),
                 **({"speed_options": speed_options(provider_id, identifier)}
                    if speed_options(provider_id, identifier) else {}),
