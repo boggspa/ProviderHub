@@ -481,9 +481,11 @@ class FailedHandoffTests(unittest.TestCase):
         self.assertIn("do not perform that work again", correction)
         self.assertIn("tool-call delimiters", correction)
 
-    def test_vibe_history_spells_past_calls_in_the_envelope_it_must_write(self):
+    def test_envelope_history_spells_past_calls_in_the_envelope_it_must_write(self):
         # 7 Dec 2026: Mistral through Vibe copied "[tool call: ...]" history
-        # lines into its replies, so no call reached the host.
+        # lines into its replies, so no call reached the host. Vibe now calls
+        # host tools natively; Muse on the Responses surface still writes the
+        # envelope.
         from cli_tool_call import HISTORY_ARGUMENT_CHARS, ToolCallParser
         long_text = "x" * (HISTORY_ARGUMENT_CHARS + 50)
         payload = {"tools": TOOLS, "messages": [
@@ -492,7 +494,8 @@ class FailedHandoffTests(unittest.TestCase):
                                               {"type": "tool_use", "id": "c1", "name": "write_file",
                                                "input": {"path": "a.txt", "text": long_text}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]}]}
-        plan = cli_routes.plan_turn("mistral", "mistral-large", payload, {}, wanted_output=64)
+        plan = cli_routes.plan_turn("muse", "muse-spark", {**payload, "_provider_hub_surface": "responses"}, {},
+                                    wanted_output=64)
         assistant = plan["body"]["messages"][1]["content"]
         self.assertNotIn("[tool call:", assistant)
         parser = ToolCallParser()
@@ -504,8 +507,11 @@ class FailedHandoffTests(unittest.TestCase):
         self.assertIn('"id": "c1"', assistant)
         self.assertIn("[tool result for c1]", plan["body"]["messages"][2]["content"])
         # A native-tool route keeps the bracket spelling; its calls never come from text.
-        claude = cli_routes.plan_turn("claude", "sonnet", payload, {}, wanted_output=64)
-        self.assertIn("[tool call: write_file (c1)", claude["body"]["messages"][1]["content"])
+        for provider, model in (("claude", "sonnet"), ("mistral", "mistral-large-4-0")):
+            with self.subTest(provider=provider):
+                native = cli_routes.plan_turn(provider, model, payload, {}, wanted_output=64)
+                self.assertIn("[tool call: write_file (c1)", native["body"]["messages"][1]["content"])
+                self.assertNotIn("<<<tool_call>>>", native["body"]["system"] or "")
 
     def test_a_call_written_as_bracket_text_gets_one_correction_then_stands(self):
         bracket = '[tool call: read_file (vibe_1) with {"path": "a.txt"}]'

@@ -497,8 +497,8 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
                   and payload.get("_provider_hub_surface") == "chat"
                   and any(isinstance(tool, dict) and tool.get("name") == "read_history"
                           for tool in payload.get("tools") or []) else history)
-        # Only where the text manifest below carries the tools: Vibe, and Muse
-        # on the Responses surface.
+        # Only where the text manifest below carries the tools: Muse on the
+        # Responses surface.
         envelope_history = bool(tools) and not structured_surface and not native_surface \
             and transport != "dynamic"
         messages, system = _messages_for_cli(replay, system, images=images,
@@ -580,7 +580,7 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
         request["host_retries"] = request["lean_harness"] and payload.get("_provider_hub_host_retries") is True
         if request["lean_harness"]:
             request["conversation"] = payload.get("_provider_hub_conversation")
-    if provider_id in {"grok", "antigravity", "devin-cli"} and payload.get("_provider_hub_surface") == "chat":
+    if provider_id in {"grok", "antigravity", "devin-cli", "mistral"} and payload.get("_provider_hub_surface") == "chat":
         request["conversation"] = payload.get("_provider_hub_conversation")
         request["connection"] = payload.get("_provider_hub_connection")
         if provider_id == "grok":
@@ -798,8 +798,7 @@ def _tool_turn(adapter, request, *, timeout):
                     restart = "runaway"
                     redirect_detail = event.get("message", "")
                     break
-                if event.get("code") in {"cli_native_approval", "devin_native_tool_redirect",
-                                         "vibe_native_tool_redirect"} and approval_redirects \
+                if event.get("code") in {"cli_native_approval", "devin_native_tool_redirect"} and approval_redirects \
                         and time.monotonic() < deadline:
                     restart = event["code"]
                     redirect_detail = event.get("message", "")
@@ -870,7 +869,7 @@ def _tool_turn(adapter, request, *, timeout):
             corrections -= 1
             note = redirect_detail + (" Every host tool result already in this conversation is real "
                                       "and complete. Never simulate a result.")
-        elif restart in {"devin_native_tool_redirect", "vibe_native_tool_redirect"}:
+        elif restart == "devin_native_tool_redirect":
             approval_redirects -= 1
             note = redirect_detail
         elif restart == "cli_native_approval":

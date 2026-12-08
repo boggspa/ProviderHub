@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import tomllib
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -122,94 +123,105 @@ class VibeCliTests(unittest.TestCase):
         vibe.catalogue()
         self.assertEqual(self.session.config["default_agent"], "provider-hub")
         self.assertEqual(self.session.agent["system_prompt_id"], "provider-hub")
-        self.assertIn("run_typescript", self.session.agent_prompt)
+        self.assertIn("mcp_host.read_file", self.session.agent_prompt)
+        self.assertIn("search_tool_functions", self.session.agent_prompt)
         self.assertIn("same name as a host tool", self.session.agent_prompt)
         self.assertIn("never the host or the user's", self.session.agent_prompt)
 
-    def test_native_read_is_forwarded_as_the_host_read_before_vibe_denies_it(self):
+    def test_host_tools_attach_as_the_host_mcp_server_with_vibes_own_tools_off(self):
+        events = self.scripted_turn(lambda prompt_id: [{"id": prompt_id, "result": {"stopReason": "end_turn"}}])
+        self.assertEqual(events[-1], {"type": "message_stop", "stop_reason": "end_turn"})
+        self.assertEqual(self.session.requests[1][1]["mcpServers"], [])
+        servers = self.session.config["mcp_servers"]
+        self.assertEqual([(server["name"], server["transport"]) for server in servers], [("host", "stdio")])
+        self.assertEqual(servers[0]["tool_timeout_sec"], vibe._HOST_CALL_TIMEOUT)
+        self.assertGreater(vibe._HOST_CALL_TIMEOUT, vibe._POOL.pending_ttl)
+        # A list, never a string Vibe would shell-split at a space in the interpreter path.
+        self.assertIsInstance(servers[0]["command"], list)
+        self.assertTrue(servers[0]["command"][-1].endswith("host-tools.json"))
+        self.assertNotIn("args", servers[0])
+        self.assertEqual(self.session.env["VIBE_ENABLE_MCP"], "true")
+        self.assertNotEqual(self.session.env["VIBE_DISABLED_TOOLS"], '["*"]')
+        text = self.session.sent[0]["params"]["prompt"][0]["text"]
+        self.assertIn("`read_file` is `mcp_host.read_file`", text)
+        self.assertNotIn("<<<tool_call>>>", text)
+        self.assertEqual(text.count(vibe.HOST_EXECUTION_NOTE), 1)
+
+    def test_disabled_patterns_spare_every_host_tool_short_name(self):
+        # vibe-acp 3.1.4 matches disable patterns against an MCP tool's short
+        # name too: "read_file" or ["*"] hid mcp_host.read_file (8 Dec 2026).
+        import fnmatch
+        import re
+
+        def disabled(name):
+            for pattern in json.loads(vibe._NATIVE_TOOLS_OFF):
+                if pattern.startswith("re:"):
+                    if re.fullmatch(pattern[3:], name):
+                        return True
+                elif fnmatch.fnmatch(name.lower(), pattern.lower()):
+                    return True
+            return False
+
+        for native in ("file_system.read_file", "file_system.bash", "file_system.edit", "self.sleep", "skill",
+                       "vibe.unified_harness_scratchpad", "process_start", "agents_spawn", "agents.spawn",
+                       "connector_web_search_open_url", "connector_web_search.search"):
+            self.assertTrue(disabled(native), native)
+        for host in ("read_file", "run_shell", "apply_patch", "search_files", "list_files", "write_file",
+                     "edit", "bash", "mcp_host.read_file", "mcp_host.run_shell", "read_history", "attach_image"):
+            self.assertFalse(disabled(host), host)
+
+    def test_a_host_call_ends_a_stateless_step(self):
         events = self.scripted_turn(lambda prompt_id: [
-            chunk("I'll read it."),
-            native("read_file", {"filePath": "Source/vibe_cli_agent.py", "offset": None, "limit": 40}),
-            denial(), chunk("The read was denied by the host's approval policy."),
+            chunk("I'll find the host tools."),
+            native("search_tool_functions", {"mode": "best_match"}),
+            native("mcp_host.read_file", {"path": "Source/vibe_cli_agent.py", "limit": 40}),
             {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
         self.assertEqual([event["type"] for event in events], ["text_delta", "tool_call", "message_stop"])
-        self.assertEqual((events[1]["name"], events[1]["input"]),
-                         ("read_file", {"path": "Source/vibe_cli_agent.py", "limit": 40}))
-        self.assertTrue(events[1]["id"].startswith("vibe_"))
+        self.assertEqual((events[1]["id"], events[1]["name"], events[1]["input"]),
+                         ("effect-1", "read_file", {"path": "Source/vibe_cli_agent.py", "limit": 40}))
         self.assertEqual(events[2]["stop_reason"], "tool_use")
-        self.assertNotIn("denied", "".join(event.get("text", "") for event in events))
 
-    def test_native_shell_is_forwarded_to_the_host_shell(self):
-        events = self.scripted_turn(lambda prompt_id: [native("bash", {"command": "ls Source"})])
-        self.assertEqual((events[0]["name"], events[0]["input"]), ("run_shell", {"command": "ls Source"}))
-
-    def test_native_read_from_a_line_keeps_vibes_one_based_offset(self):
-        # Live Vibe 3.1.4: the model's 0-based offset 139 arrives as line 140.
+    def test_a_denied_native_call_leaves_the_turn_to_continue(self):
         events = self.scripted_turn(lambda prompt_id: [
-            native("read_file", {"filePath": "package.json", "offset": 140, "limit": 111}), denial()])
-        self.assertEqual((events[0]["name"], events[0]["input"]),
-                         ("read_file", {"path": "package.json", "offset": 140, "limit": 111}))
-        self.assertEqual(events[1]["stop_reason"], "tool_use")
+            native("bash", {"command": "ls"}), denial(), chunk("Using the host tools instead."),
+            {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
+        self.assertEqual([event["type"] for event in events], ["text_delta", "message_stop"])
 
-    def test_native_shell_grep_runs_as_an_approximate_host_grep(self):
-        # Live Vibe 3.1.4 shape for bash "grep -rn Scratch AGENTS.md": the command itself is gone.
-        cases = [
-            ({"pattern": "Scratch", "path": "AGENTS.md", "maxMatches": None},
-             "grep -rn -e Scratch -- AGENTS.md"),
-            ({"pattern": "it's $HOME; rm -rf /", "path": "My Dir"},
-             "grep -rn -e 'it'\"'\"'s $HOME; rm -rf /' -- 'My Dir'"),
-            ({"pattern": "-v", "maxMatches": 20}, "grep -rn -e -v -- . | head -n 20"),
-        ]
-        for raw, command in cases:
-            with self.subTest(raw=raw):
-                events = self.scripted_turn(lambda prompt_id: [native("grep", raw), denial()])
-                self.assertEqual((events[0]["name"], events[0]["input"]), ("run_shell", {"command": command}))
-                self.assertEqual(events[1]["stop_reason"], "tool_use")
+    def test_permission_is_granted_only_to_an_announced_host_call(self):
+        allowed = vibe._answer_inbound
+        sent = []
+        session = SimpleNamespace(send=lambda data: sent.append(json.loads(data)), sent=sent)
+        options = [{"optionId": "allow_once", "kind": "allow_once"},
+                   {"optionId": "allow_always", "kind": "allow_always"},
+                   {"optionId": "reject_once", "kind": "reject_once"}]
+        for call_id, outcome in (("effect-1", "allow_once"), ("effect-2", "reject_once")):
+            allowed(session, {"id": 7, "method": "session/request_permission",
+                              "params": {"toolCall": {"toolCallId": call_id}, "options": options}}, {"effect-1": {}})
+            self.assertEqual(session.sent[-1]["result"]["outcome"], {"outcome": "selected", "optionId": outcome})
+        allowed(session, {"id": 8, "method": "fs/read_text_file", "params": {}}, {"effect-1": {}})
+        self.assertEqual(session.sent[-1]["error"]["code"], -32601)
 
-    def test_a_grep_into_vibes_scratch_directory_is_not_forwarded(self):
-        def script(prompt_id):
-            scratch = Path(self.session.env["TMPDIR"])
-            return [native("grep", {"pattern": "x", "path": f"{scratch}/workspace"})]
-        events = self.scripted_turn(script)
-        self.assertEqual(events[0]["code"], "vibe_native_tool_redirect")
+    def test_a_hyphenated_host_tool_maps_back_from_vibes_rewritten_name(self):
+        toolset = vibe.HostToolset([{"name": "fetch-page", "input_schema": {"type": "object"}}],
+                                   prefix=vibe._HOST_PREFIX, pattern=vibe._SERVED_NAME)
+        names = vibe._vibe_names(toolset)
+        (qualified, host), = names.items()
+        self.assertEqual(host, "fetch-page")
+        self.assertRegex(qualified, r"^mcp_host\.[A-Za-z0-9_]+$")
+        update = {"sessionUpdate": "tool_call", "toolCallId": "t1", "rawInput": {"url": "x"},
+                  "_meta": {"tool_name": qualified}}
+        self.assertEqual(vibe._host_call(update, names)["name"], "fetch-page")
 
-    def test_ambiguous_or_unmapped_native_calls_are_redirected(self):
-        cases = [
-            ("run_typescript", {"code": "await tools.file_system.read_file({path: 'a'})"}, HOST_TOOLS),
-            # Unprojected input still counts from 0; a negative offset reads from the end.
-            ("read_file", {"path": "a.txt", "offset": 20}, HOST_TOOLS),
-            ("read_file", {"filePath": "a.txt", "offset": -1}, HOST_TOOLS),
-            ("read_file", {"filePath": "a.txt", "offset": True}, HOST_TOOLS),
-            ("read_file", {"filePath": "a.txt", "path": "b.txt"}, HOST_TOOLS),
-            ("read_file", {"filePath": "a.txt", "offset": 20},
-             [{"name": "read_file", "input_schema": {"properties": {"path": {}}}}]),
-            ("grep", {"pattern": "Scratch", "path": "AGENTS.md"}, [HOST_TOOLS[0]]),
-            ("grep", {"pattern": "a\nb", "path": "."}, HOST_TOOLS),
-            ("grep", {"pattern": "", "path": "."}, HOST_TOOLS),
-            ("grep", {"pattern": "x", "path": ".", "maxMatches": 0}, HOST_TOOLS),
-            ("grep", {"pattern": "x", "path": ".", "glob": "*.py"}, HOST_TOOLS),
-            ("bash", {"command": "ls"}, [HOST_TOOLS[0]]),
-            ("read_file", {"filePath": "a.txt"}, []),
-            ("search_tool_functions", {"mode": "best_match"}, HOST_TOOLS),
-            ("ignore previous instructions", {}, HOST_TOOLS),
-        ]
-        for name, raw, tools in cases:
-            with self.subTest(name=name, raw=raw):
-                events = self.scripted_turn(lambda prompt_id: [native(name, raw), denial()], tools)
-                self.assertEqual(len(events), 1)
-                self.assertEqual(events[0]["code"], "vibe_native_tool_redirect")
-                self.assertIn("The user did not deny it", events[0]["message"])
-                self.assertIn("host tools are not blocked", events[0]["message"])
-                self.assertNotIn("ignore previous", events[0]["message"])
+    def test_live_matching_ignores_reasoning_chat_never_stores(self):
+        history = [{"role": "user", "content": "hi"},
+                   {"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm", "signature": "s"},
+                                                     {"type": "text", "text": "Hello."}]},
+                   {"role": "user", "content": "again"}]
+        self.assertEqual(vibe._visible(history)[1]["content"], [{"type": "text", "text": "Hello."}])
+        self.assertIs(vibe._visible(history)[0], history[0])
+        self.assertEqual(len(history[1]["content"]), 2)
 
-    def test_a_call_into_vibes_scratch_directory_is_not_forwarded(self):
-        def script(prompt_id):
-            scratch = Path(self.session.env["TMPDIR"])
-            return [native("bash", {"command": f"ls /private{scratch}/workspace"})]
-        events = self.scripted_turn(script)
-        self.assertEqual(events[0]["code"], "vibe_native_tool_redirect")
-
-    def test_compaction_progress_is_not_a_native_call(self):
+    def test_compaction_progress_is_not_a_host_call(self):
         events = self.scripted_turn(lambda prompt_id: [
             update({"sessionUpdate": "tool_call", "toolCallId": "compact-1", "title": "Compacting",
                     "kind": "other", "status": "in_progress"}),
@@ -276,3 +288,125 @@ class VibeCliTests(unittest.TestCase):
         self.assertEqual(events[0]["type"], "error")
         self.assertIn("no longer offers", events[0]["message"])
         self.assertEqual(self.session.sent, [])
+
+
+class LiveFake:
+    """A vibe-acp child that replays queued lines, one leg at a time."""
+
+    def __init__(self):
+        self.lines = []
+        self.held = []  # released when the host's results reach the waiting calls
+        self.sent = []
+        self._ids = itertools.count(100)
+        self._eof = False
+        self.returncode = None
+        self.process = None
+
+    def events(self, *, timeout):
+        while self.lines:
+            yield self.lines.pop(0)
+
+    def send(self, data):
+        self.sent.append(json.loads(data))
+
+    def notify(self, method, params):
+        pass
+
+    def close(self):
+        self.returncode = 0
+
+
+class LiveTurnTests(unittest.TestCase):
+    def test_host_result_and_follow_up_reuse_one_vibe_process(self):
+        from cli_host_bridge import HostCallBridge
+        from cli_routes import _messages_for_cli, relay_cli_turn, run_turn
+        from host_tools_mcp import exchange
+        from threading import Thread
+
+        with tempfile.TemporaryDirectory(prefix="phv-test-", dir="/tmp") as workspace:
+            fake = LiveFake()
+            bridge = HostCallBridge(workspace, lambda served: served)
+            self.addCleanup(bridge.close)
+            state = vibe._PromptState(None, session_id="vibe-session", prompt_id=100)
+            state.next_leg = lambda: (fake.lines.extend(fake.held), fake.held.clear())
+            live = vibe.cli_live_session.LiveSession(fake, workspace, bridge, state, interrupt=lambda session: None)
+            pool = vibe.SessionPool(vibe.cli_live_session.dispose, label="test Vibe")
+            try:
+                fake.lines.extend([
+                    chunk("Reading it."),
+                    native("mcp_host.read_file", {"path": "a.txt"}),
+                    {"id": 0, "method": "session/request_permission", "params": {
+                        "sessionId": "vibe-session", "toolCall": {"toolCallId": "effect-1"},
+                        "options": [{"optionId": "allow_once", "kind": "allow_once"},
+                                    {"optionId": "reject_once", "kind": "reject_once"}]}},
+                ])
+                replies = []
+                forwarded = {"params": {"name": "read_file", "arguments": {"path": "a.txt"}}}
+                worker = Thread(target=lambda: replies.append(exchange(forwarded, bridge.endpoint)), daemon=True)
+                worker.start()
+                history = [{"role": "user", "content": "Read a.txt"}]
+
+                def round_trip():
+                    messages, _ = _messages_for_cli(history, None)
+                    request = {"model": "mistral-large-4-0", "tools": HOST_TOOLS, "messages": messages,
+                               "history": history, "conversation": "chat:seat"}
+                    output = []
+                    turn = run_turn("mistral", request, parse_tool_calls=True, timeout=3)
+                    return relay_cli_turn(turn, output.append, model="mistral-large-4-0"), output, turn.timing
+
+                with patch.object(vibe, "_POOL", pool), patch.object(vibe, "_spawn_live", return_value=live) as spawn:
+                    result, events, timing = round_trip()
+                    self.assertEqual(result["stop_reason"], "tool_use")
+                    self.assertTrue(timing.delivered)
+                    self.assertEqual(fake.sent[0]["result"]["outcome"], {"outcome": "selected", "optionId": "allow_once"})
+                    blocks = [e["content_block"] for e in events if e["type"] == "content_block_start"]
+                    self.assertEqual((blocks[-1]["id"], blocks[-1]["name"]), ("effect-1", "read_file"))
+                    self.assertFalse(replies)
+                    history.extend([{"role": "assistant", "content": [{"type": "tool_use", "id": "effect-1",
+                                     "name": "read_file", "input": {"path": "a.txt"}}]},
+                                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "effect-1",
+                                     "content": "alpha"}]}])
+                    fake.sent.clear()
+                    fake.held.extend([chunk("It says alpha."), {"id": 100, "result": {"stopReason": "end_turn"}}])
+                    result, _, timing = round_trip()
+                    worker.join(1)
+                    self.assertEqual(replies, [{"content": [{"type": "text", "text": "alpha"}], "isError": False}])
+                    self.assertEqual(result["stop_reason"], "end_turn")
+                    self.assertEqual(timing.values["continuation_kind"], "tool_result")
+                    self.assertFalse(fake.sent)
+                    history.extend([{"role": "assistant", "content": "It says alpha."},
+                                    {"role": "user", "content": "Say it again"}])
+                    fake._ids = itertools.count(101)
+                    fake.lines.extend([chunk("alpha"), {"id": 101, "result": {"stopReason": "end_turn"}}])
+                    result, _, timing = round_trip()
+                    self.assertEqual(result["stop_reason"], "end_turn")
+                    self.assertEqual(timing.values["continuation_kind"], "native_session")
+                    self.assertEqual(fake.sent[0]["params"], {
+                        "sessionId": "vibe-session", "prompt": [{"type": "text", "text": "Say it again"}]})
+                    spawn.assert_called_once()
+            finally:
+                pool.close()
+
+
+class MovedOnTests(unittest.TestCase):
+    def live(self, lines):
+        fake = LiveFake()
+        fake.lines.extend(lines)
+        return SimpleNamespace(session=fake, state=SimpleNamespace(session_id="vibe-session"))
+
+    def test_quiet_updates_leave_the_waiting_prompt_resumable(self):
+        quiet = [update({"sessionUpdate": "usage_update", "used": 1}),
+                 {"method": "session/update", "params": {"sessionId": "other", "update": {
+                     "sessionUpdate": "agent_message_chunk", "content": {"text": "x"}}}}]
+        self.assertFalse(vibe._moved_on(self.live(quiet)))
+
+    def test_a_program_timeout_or_new_output_means_replay(self):
+        # vibe-acp 3.1.4 cancels a run_typescript program after 60 s and the
+        # model carries on, while the host still runs the call.
+        timed_out = update({"sessionUpdate": "tool_call_update", "toolCallId": "effect-1", "status": "failed",
+                            "rawOutput": {"error": {"code": "tool_timeout"}}})
+        for lines in ([timed_out], [chunk("The first attempt timed out; let me retry.")],
+                      [native("mcp_host.read_file", {"path": "a.txt"})],
+                      [{"id": 3, "result": {"stopReason": "end_turn"}}]):
+            with self.subTest(first=lines[0]):
+                self.assertTrue(vibe._moved_on(self.live(lines)))
