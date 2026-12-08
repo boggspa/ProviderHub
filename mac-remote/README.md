@@ -2,7 +2,10 @@
 
 A native Mac client for the chats running in Provider Hub on another Mac. Its
 rail lists recent chats, scheduled messages and host workspaces.
-Search (⇧⌘F) and New chat (⌘N) sit above the list. Under the composer,
+Search (⇧⌘F) and New chat (⌘N) sit above the list. Right-click a chat for the Mac's menu: Open in
+(Split View or Split View Below), Rename, Show on Tasks board and Delete. Rename
+and Delete need the Mac to run extension 9 of Provider Hub's remote control
+(a Provider Hub build newer than 0.5.95 build 161); on an older Mac they show greyed out. Under the composer,
 the workspace footer shows the folder, branch and Git changes. The context
 ring beside the roster opens usage for the model or each Team member. The app
 shows a chat's transcript as it streams and lets you reply, steer a running turn, stop it, allow or deny a tool call, answer a

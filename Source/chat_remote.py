@@ -73,7 +73,7 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_HOSTS = 8
 # Panels that belong to no chat and survive a change of selection.
 KEPT_CONTROLS = frozenset({"version", "extensionVersion", "models", "browserEnabled", "options", "tasks"})
-REMOTE_EXTENSION_VERSION = 8
+REMOTE_EXTENSION_VERSION = 9  # 9: rename and delete from the rail's menu, for any chat.
 MAX_REMOTE_PANES = 3  # Additional chat panes per authenticated connection.
 
 
@@ -949,9 +949,9 @@ class MacBridge:
             from chat_remote_controls import command
             try: control = command(params, request_id)
             except (ValueError, TypeError) as exc: raise RemoteError(str(exc)) from exc
-            from chat_remote_controls import GLOBAL_ACTIONS
+            from chat_remote_controls import GLOBAL_ACTIONS, CHAT_LIST_ACTIONS
             action = control["command"]
-            if params.get("action") not in GLOBAL_ACTIONS and params.get("chat") != self.selected_chat: raise RemoteError("Select this chat before using its controls")
+            if params.get("action") not in GLOBAL_ACTIONS | CHAT_LIST_ACTIONS and params.get("chat") != self.selected_chat: raise RemoteError("Select this chat before using its controls")
             if params.get("action") == "board_approve":
                 return self._board_approve(peer, control, request_id)
             result = self._execute(control) or {}

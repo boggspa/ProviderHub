@@ -147,6 +147,8 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
     var onNewChat: ((String?) -> Void)?
     /// The Code / Tasks switch was used: true for Tasks.
     var onMode: ((Bool) -> Void)?
+    /// The menu for a chat's row, as the Mac's rail offers it; nil for no menu.
+    var chatMenu: ((String) -> NSMenu?)?
 
     /// Room at the top for the window's traffic lights.
     static let chromeTop: CGFloat = 38
@@ -201,6 +203,7 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
         table.dataSource = self
         table.delegate = self
         table.target = self
+        table.menuForRow = { [weak self] index in self?.menu(forRow: index) }
         table.action = #selector(clicked(_:))
         table.setAccessibilityLabel("Chats")
 
@@ -306,6 +309,13 @@ final class SidebarView: FillView, NSTableViewDataSource, NSTableViewDelegate {
     // MARK: Table
 
     @objc private func connection(_ sender: Any?) { onConnection?() }
+
+    /// A right click on a chat's row: the owner's menu for that chat. Folder
+    /// headings and notes have none.
+    fileprivate func menu(forRow index: Int) -> NSMenu? {
+        guard items.indices.contains(index), case .chat(let id, _, _) = items[index] else { return nil }
+        return chatMenu?(id)
+    }
     @objc private func scrolled(_ note: Notification) { table.trackHover() }
 
     @objc private func clicked(_ sender: Any?) {
@@ -420,6 +430,13 @@ private final class ChatTable: NSTableView {
     override func mouseMoved(with event: NSEvent) { trackHover() }
     override func mouseEntered(with event: NSEvent) { trackHover() }
     override func mouseExited(with event: NSEvent) { setHovered(-1) }
+
+    /// The menu of the row under a right click (or Control-click), if it has one.
+    var menuForRow: ((Int) -> NSMenu?)?
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let index = row(at: convert(event.locationInWindow, from: nil))
+        return index >= 0 ? menuForRow?(index) : nil
+    }
 
     /// Nothing under the rows: the pane, or its glass, shows.
     override func drawBackground(inClipRect clipRect: NSRect) {}
@@ -807,4 +824,12 @@ final class ConnectionButton: NSButton {
                                 width: chevron.size.width, height: chevron.size.height),
                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
+}
+
+/// A menu item's action as a closure. The item keeps it alive, since an
+/// NSMenuItem holds its target weakly.
+final class RailMenuAction: NSObject {
+    private let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func fire(_ sender: Any?) { run() }
 }

@@ -169,6 +169,24 @@ public final class RemoteModel {
     public var workspaces: [RemoteValue] { store.controls["options"]?["workspaces"].rows ?? [] }
     var extensionVersion: Int { store.controls["extensionVersion"]?.int ?? 0 }
     var canSplitChats: Bool { isConnected && extensionVersion >= 8 && !(transport is PaneTransport) }
+    /// Rename and delete from the rail's menu reach any chat; the Mac needs extension 9 for them.
+    var canChangeChatsFromRail: Bool { isConnected && extensionVersion >= 9 }
+
+    /// Renames a chat from the rail's menu; `done` gets the Mac's refusal, if any.
+    func renameChat(_ chat: String, title: String, done: @escaping (String?) -> Void = { _ in }) {
+        guard canChangeChatsFromRail else { done("Update Provider Hub on your Mac to rename chats from here."); return }
+        perform(RemoteChatRailCommand.rename(chat: chat, title: title)) { result in
+            if case .failure(let error) = result { done(error.message) } else { done(nil) }
+        }
+    }
+
+    /// Deletes a chat from the rail's menu, after the user confirms; `done` gets the Mac's refusal, if any.
+    func deleteChat(_ chat: String, done: @escaping (String?) -> Void = { _ in }) {
+        guard canChangeChatsFromRail else { done("Update Provider Hub on your Mac to delete chats from here."); return }
+        perform(RemoteChatRailCommand.delete(chat: chat)) { result in
+            if case .failure(let error) = result { done(error.message) } else { done(nil) }
+        }
+    }
 
     func openPane(chat: String) -> RemoteModel? {
         guard canSplitChats, panes.count < 3, store.chatForCode(chat) != nil else { return nil }

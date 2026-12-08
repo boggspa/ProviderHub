@@ -84,6 +84,37 @@ class ControlTests(unittest.TestCase):
             with self.subTest(action=action, args=args), self.assertRaises(ValueError):
                 command({"action": action, "arguments": args, "chat": CHAT}, "request")
 
+    def test_rail_menu_rename_and_delete_name_their_chat_and_nothing_else(self):
+        # Extension 9: the rail's menu may rename or delete any chat, so the
+        # command carries that chat's exact id and a checked title, no more.
+        self.assertEqual(command({"action": "rename", "arguments": {"title": "Renamed"}, "chat": CHAT}, "r"),
+                         {"command": "rename", "id": CHAT, "chat": CHAT, "request": "r", "title": "Renamed"})
+        self.assertEqual(command({"action": "delete", "arguments": {}, "chat": CHAT}, "d"),
+                         {"command": "delete", "id": CHAT, "chat": CHAT, "request": "d"})
+        bad = [({"action": "rename", "arguments": {"title": "   "}, "chat": CHAT}),
+               ({"action": "rename", "arguments": {"title": "x" * 121}, "chat": CHAT}),
+               ({"action": "rename", "arguments": {"title": 7}, "chat": CHAT}),
+               ({"action": "rename", "arguments": {}, "chat": CHAT}),
+               ({"action": "rename", "arguments": {"title": "ok", "workspace": "/x"}, "chat": CHAT}),
+               ({"action": "delete", "arguments": {"title": "ok"}, "chat": CHAT}),
+               ({"action": "delete", "arguments": {}, "chat": "not-a-chat"})]
+        for params in bad:
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                command(params, "request")
+
+    def test_rail_menu_renames_a_chat_that_is_not_selected(self):
+        host, mac, phone = pair()
+        other = "cd" * 16
+        phone.select(CHAT, "select"); exchange(mac, phone)
+        phone._send("chat.control", {"chat": other, "action": "rename", "arguments": {"title": "Renamed"}, "requestId": "rename-other"})
+        exchange(mac, phone)
+        self.assertTrue(phone.acks["rename-other"]["ok"])
+        self.assertEqual(host.commands[-1], {"command": "rename", "id": other, "chat": other, "request": "rename-other", "title": "Renamed"})
+        # Other controls still need the selected chat.
+        phone._send("chat.control", {"chat": other, "action": "configure", "arguments": {"expectedWorkspace": "/work"}, "requestId": "config-other"})
+        exchange(mac, phone)
+        self.assertFalse(phone.acks["config-other"]["ok"])
+
     def test_snapshots_keep_controls_and_selection_clears_owned_panels(self):
         host, mac, phone = pair()
         phone.select(CHAT, "select"); exchange(mac, phone)

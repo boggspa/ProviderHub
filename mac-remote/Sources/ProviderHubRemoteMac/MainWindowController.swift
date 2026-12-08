@@ -311,6 +311,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
 
     private func wire() {
         sidebar.onSelect = { [weak self] in self?.model.select($0) }
+        sidebar.chatMenu = { [weak self] in self?.chatMenu($0) }
         sidebar.onSchedule = { [weak self] chat in
             guard let self else { return }
             if !self.model.scheduleAvailable || !self.model.isConnected { self.model.select(chat); return }
@@ -484,6 +485,78 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
     private func setOnBoard(_ on: Bool) {
         guard let chat = model.selectedChatID else { return }
         model.setOnBoard(on, chat: chat) { [weak self] refusal in if let refusal { self?.say(refusal) } }
+    }
+
+    // MARK: The rail's menu
+
+    /// A chat's menu in the rail, as the Mac's rail offers it: Open in (split
+    /// views), Rename, the Tasks board and Delete. Rename and Delete reach any
+    /// chat and need extension 9 on the Mac; the rest work on extension 8.
+    func chatMenu(_ id: String) -> NSMenu? {
+        guard let chat = model.store.chats.first(where: { $0.id == id }) else { return nil }
+        let busy = chat.busy || chat.active == true
+        let menu = NSMenu()
+        let open = NSMenu(title: "Open in")
+        let openItem = NSMenuItem(title: "Open in", action: nil, keyEquivalent: "")
+        openItem.submenu = open
+        let canSplit = model.canSplitChats && id != model.selectedChatID
+        open.addItem(railItem("Split View", enabled: canSplit) { [weak self] in self?.showChatPane(id, sideBySide: true) })
+        open.addItem(railItem("Split View Below", enabled: canSplit) { [weak self] in self?.showChatPane(id, sideBySide: false) })
+        menu.addItem(openItem)
+        menu.addItem(.separator())
+        menu.addItem(railItem("Rename", enabled: model.canChangeChatsFromRail && !busy) { [weak self] in self?.renameChat(chat) })
+        if model.tasksAvailable {
+            let onBoard = model.isOnBoard(id)
+            menu.addItem(railItem(onBoard ? "Remove from Tasks board" : "Show on Tasks board", enabled: model.isConnected) { [weak self] in
+                self?.model.setOnBoard(!onBoard, chat: id) { refusal in if let refusal { self?.say(refusal) } }
+            })
+        }
+        menu.addItem(railItem("Delete…", enabled: model.canChangeChatsFromRail && !busy) { [weak self] in self?.confirmDelete(chat) })
+        return menu
+    }
+
+    private func railItem(_ title: String, enabled: Bool, _ action: @escaping () -> Void) -> NSMenuItem {
+        let handler = RailMenuAction(action)
+        let item = NSMenuItem(title: title, action: #selector(RailMenuAction.fire(_:)), keyEquivalent: "")
+        item.target = handler
+        item.representedObject = handler
+        item.isEnabled = enabled
+        return item
+    }
+
+    /// Rename from the rail: a sheet with the title in a field, as the Mac's row edits it.
+    private func renameChat(_ chat: RemoteChat) {
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename chat"
+        let field = NSTextField(string: chat.title)
+        field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let title = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, title != chat.title else { return }
+            guard title.count <= 120 else { self?.say("Use a chat title of at most 120 characters."); return }
+            self?.model.renameChat(chat.id, title: title) { refusal in if let refusal { self?.say(refusal) } }
+        }
+    }
+
+    /// Delete from the rail, after the same confirmation the Mac asks for.
+    private func confirmDelete(_ chat: RemoteChat) {
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Delete “\(chat.title.isEmpty ? "New chat" : chat.title)”?"
+        alert.informativeText = "The saved transcript is removed from this Mac."
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.model.deleteChat(chat.id) { refusal in if let refusal { self?.say(refusal) } }
+        }
     }
 
     /// Chat ▸ Show on Tasks Board / Remove from Tasks Board.

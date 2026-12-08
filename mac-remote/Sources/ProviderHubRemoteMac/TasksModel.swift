@@ -169,6 +169,9 @@ extension RemoteModel {
         perform(RemoteTasksCommand.archive()) { result in done(result.map(RemoteArchivedTask.rows)) }
     }
 
+    /// Whether any chat is a Team on the board, for the rail's menu.
+    func isOnBoard(_ chat: String) -> Bool { board?.team(chat) != nil }
+
     /// Whether the chat on screen is a Team on the board; nil until the board is known.
     var selectedOnBoard: Bool? {
         guard let board, let chat = selectedChatID else { return nil }

@@ -577,7 +577,10 @@ COMMANDS = {
     "remote_browser": ("tool", "arguments"),
     # The selected chat's Team task board (the inspector's), as the Mac inspector sends it.
     "team_task_user": ("title", "detail", "task", "expectedOwner", "owner", "status", "pin", "unpin"),
+    # Extension 9: the rail's menu renames or deletes any chat, not only the selected one.
+    "rename": ("title",), "delete": (),
 }
+CHAT_LIST_ACTIONS = frozenset({"rename", "delete"})
 
 # Extension 7: the Tasks board. Global: no chat; a Team is the `team` argument.
 TASK_COMMANDS = {
@@ -707,6 +710,8 @@ def command(params, request_id):
         if not isinstance(args.get("side"), str) or not re.fullmatch(r"[0-9a-f]{32}", args["side"]): raise ValueError("Exact Side Chat required")
     if action in {"team_member_start", "team_member_stop"} and not isinstance(args.get("member"), str): raise ValueError("Exact member required")
     if action == "stop_process" and not isinstance(args.get("process"), str): raise ValueError("Exact process required")
+    if action == "rename" and (not isinstance(args.get("title"), str) or not args["title"].strip() or len(args["title"]) > 120):
+        raise ValueError("Use a chat title of at most 120 characters.")
     if action == "side_send" and (not isinstance(args.get("text"), str) or not args["text"].strip()): raise ValueError("Message required")
     if action == "remote_browser":
         if args.get("tool") not in {"browser_new", "browser_open", "browser_navigate", "browser_list", "browser_select", "browser_observe", "browser_act", "browser_close", "browser_remote_preview"}: raise ValueError("Unsupported browser action")
