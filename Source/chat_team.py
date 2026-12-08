@@ -14,6 +14,7 @@ import unicodedata
 import uuid
 import weakref
 
+import chat_archives
 import chat_execution
 import chat_team_mentions
 import chat_todos
@@ -429,8 +430,11 @@ def configure(parent, command):
     for member in members:
         member["modelContext"] = parent.choice(member["choice"]).get("context")
         member["context"] = chat_execution.context({"execution": execution}, parent.choice(member["choice"]))
-    candidate = {**previous, "archives": [*previous.get("archives", []),
-                 *({"kind": "team_member", "member": old} for old in archived)]}
+    # A forked list: saved archives stay on disk, and `previous` keeps its own
+    # in case this save fails and the chat goes back to it.
+    archives = chat_archives.fork(previous.get("archives"))
+    archives.extend({"kind": "team_member", "member": old} for old in archived)
+    candidate = {**previous, "archives": archives}
     if previous["messages"]:
         candidate["archives"].append(old_history)
     candidate.update(route=primary["route"], account=primary["account"], scope=primary["scope"], effort=primary["effort"])

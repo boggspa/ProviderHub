@@ -105,9 +105,11 @@ class ChatStartupTests(unittest.TestCase):
         chat["archives"] = [{"route": "ollama/old", "messages": [{"role": "user", "content": [{"type": "text", "text": "Old"}]}]}]
         self.store.save(chat)
         loaded = self.store.load(chat["id"])
-        # Display selection reads entries without decoding provider messages or archives.
+        # Display selection reads entries without decoding provider messages,
+        # and archives stay on disk: none is held in memory.
         self.assertIsNotNone(loaded._raw_messages)
-        self.assertIsNotNone(loaded._raw_archives)
+        self.assertEqual(loaded["archives"].held, 0)
+        self.assertEqual(len(loaded["archives"]), 1)
         self.assertEqual([e["text"] for e in loaded["entries"]], ["Hello", "World"])
         # Saving an unmaterialized chat (e.g. rename) keeps raw provider messages/archives intact.
         loaded["title"] = "Renamed"
@@ -121,7 +123,7 @@ class ChatStartupTests(unittest.TestCase):
         warm["entries"][0]["text"] = "Mutated in memory"
         again = self.store.load(chat["id"])
         self.assertEqual(again["entries"][0]["text"], "Hello")
-        # Accessing messages/archives materializes them transparently.
+        # Accessing messages materializes them; reading an archive loads that row from disk.
         self.assertEqual(len(again["messages"]), 2)
         self.assertEqual(again["archives"][0]["route"], "ollama/old")
 

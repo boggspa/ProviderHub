@@ -36,6 +36,7 @@ from chat_attachments import (MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, prepar
                               prepare_tool_content, bound_image_history)
 from cli_images import normalize_image
 from chat_history import attachment_content, portable_history
+import chat_archives
 import chat_blackboard
 import chat_memory
 import chat_execution
@@ -586,9 +587,10 @@ class ChatStore:
 
 The file contains metadata, display entries, and provider history separately;
 opaque thinking/signatures are kept intact and are never rendered as text.
+Archived provider histories live in their own append-only file beside it
+(`chat_archives`), which the metadata line names.
 """
-    _MESSAGE_PREFIX = '{"type": "message", "value": '
-    _ARCHIVE_PREFIX = '{"type": "archive", "value": '
+    _MESSAGE_PREFIX = b'{"type": "message", "value": '
     _CACHE_LIMIT = 8
     _CACHE_MAX_BYTES = 64 * 1024 * 1024
 
@@ -622,7 +624,8 @@ opaque thinking/signatures are kept intact and are never rendered as text.
     def save(self, chat):
         target = self.path(chat["id"])
         chat["_transcriptToken"] = uuid.uuid4().hex
-        excluded = {"entries", "messages", "archives", "pending_update", "agents", "team", "scheduled", "board", "_transcriptToken"}
+        excluded = {"entries", "messages", "archives", "archiveLog", "pending_update", "agents", "team", "scheduled",
+                    "board", "_transcriptToken"}
         metadata = {key: chat[key] for key in chat if key not in excluded}
         # Scheduled messages are rows of their own; the first line keeps only
         # their count and next due time, which is all a starting Host reads.
@@ -630,11 +633,9 @@ opaque thinking/signatures are kept intact and are never rendered as text.
         # A Team's seats for the Tasks board, likewise read without the transcript.
         metadata.update(chat_tasks.header(chat))
         raw_messages = chat._raw_messages if isinstance(chat, _LazyChat) else None
-        raw_archives = chat._raw_archives if isinstance(chat, _LazyChat) else None
         head_rows = [{"type": "metadata", "value": metadata}]
         head_rows += [{"type": "entry", "value": value} for value in chat["entries"]]
         message_rows = None if raw_messages is not None else [{"type": "message", "value": value} for value in chat["messages"]]
-        archive_rows = None if raw_archives is not None else [{"type": "archive", "value": value} for value in chat.get("archives", [])]
         tail_rows = [{"type": "agent", "value": value} for value in chat.get("agents", [])]
         if chat.get("team"):
             tail_rows.append({"type": "team", "value": {k: v for k, v in chat["team"].items() if k != "members"}})
@@ -642,7 +643,15 @@ opaque thinking/signatures are kept intact and are never rendered as text.
         if chat.get("pending_update"):
             tail_rows.append({"type": "pending_update", "value": chat["pending_update"]})
         tail_rows += [{"type": "scheduled", "value": value} for value in chat.get("scheduled", [])]
+        # Archives go to their own file first, never into the transcript, and
+        # only new ones are written. The transcript then records how much of
+        # that file is this chat's, so either file can be read without the other
+        # being rewritten. Reading the stored value never loads saved archives.
+        archives = chat_archives.write(dict.get(chat, "archives"), self.root, chat["id"])
+        if archives.log:
+            metadata["archiveLog"] = archives.log
         temp = self.root / ("." + uuid.uuid4().hex + ".tmp")
+        replaced = False
         try:
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -654,16 +663,14 @@ opaque thinking/signatures are kept intact and are never rendered as text.
                 else:
                     for row in message_rows:
                         stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-                if raw_archives is not None:
-                    for line in raw_archives:
-                        stream.write(line + "\n")
-                else:
-                    for row in archive_rows:
-                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                 for row in tail_rows:
                     stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                 stream.flush(); os.fsync(stream.fileno())
             os.replace(temp, target)
+            replaced = True
+            # The transcript on disk now names these archives: the chat keeps
+            # them as saved rows, and files it no longer names go.
+            archives.settle(chat)
             # A replayed sequence is durable in this snapshot before its
             # incremental Team log is removed. A crash between these steps
             # replays nothing twice, because old sequences are ignored.
@@ -674,6 +681,8 @@ opaque thinking/signatures are kept intact and are never rendered as text.
                     self._cache_order.remove(chat["id"])
         finally:
             temp.unlink(missing_ok=True)
+            if not replaced:
+                archives.abandon()
 
     def _stat_signature(self, target, identifier):
         info = target.stat()
@@ -693,43 +702,53 @@ opaque thinking/signatures are kept intact and are never rendered as text.
             if cached is not None and cached[0] == sig:
                 self._cache_order.remove(identifier)
                 self._cache_order.append(identifier)
-                _, base_cached, entries_cached, raw_msgs, raw_arcs, eager_msgs, eager_arcs, token = cached
+                _, base_cached, entries_cached, raw_msgs, eager_msgs, saved_archives, token = cached
                 chat = _LazyChat(copy.deepcopy(base_cached), entries=[_copy_entry(e) for e in entries_cached],
-                                 raw_messages=raw_msgs, raw_archives=raw_arcs, token=token)
+                                 raw_messages=raw_msgs, archives=chat_archives.ArchiveList(saved_archives), token=token)
                 if eager_msgs is not None:
                     chat["messages"] = copy.deepcopy(eager_msgs)
-                if eager_arcs is not None:
-                    chat["archives"] = copy.deepcopy(eager_arcs)
                 return chat
-        raw_messages, raw_archives, rows = [], [], []
-        nonstandard_messages = nonstandard_archives = False
-        with target.open(encoding="utf-8") as stream:
-            for raw in stream:
-                stripped = raw.strip()
-                if not stripped:
-                    continue
-                if rows and not nonstandard_messages and stripped.startswith(self._MESSAGE_PREFIX) and stripped.endswith("}"):
-                    raw_messages.append(stripped)
-                elif rows and not nonstandard_archives and stripped.startswith(self._ARCHIVE_PREFIX) and stripped.endswith("}"):
-                    raw_archives.append(stripped)
-                else:
-                    parsed = json.loads(stripped)
-                    kind = parsed.get("type") if isinstance(parsed, dict) else None
-                    if rows and kind == "message":
-                        nonstandard_messages = True
-                        raw_messages.append(json.dumps({"type": "message", "value": parsed["value"]}, ensure_ascii=False))
-                    elif rows and kind == "archive":
-                        nonstandard_archives = True
-                        raw_archives.append(json.dumps({"type": "archive", "value": parsed["value"]}, ensure_ascii=False))
+        raw_messages, inline_archives, rows = [], [], []
+        nonstandard_messages = False
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            # Read as bytes, so an older transcript's inline archive rows are
+            # noted by position and never held; `fd` keeps them readable.
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                offset = 0
+                for raw in stream:
+                    start, offset = offset, offset + len(raw)
+                    stripped = raw.strip()
+                    if not stripped:
+                        continue
+                    if rows and not nonstandard_messages and stripped.startswith(self._MESSAGE_PREFIX) and stripped.endswith(b"}"):
+                        raw_messages.append(stripped.decode("utf-8"))
+                    elif rows and stripped.startswith(chat_archives.ROW_PREFIX) and stripped.endswith(b"}"):
+                        inline_archives.append((start + len(raw) - len(raw.lstrip()), len(stripped)))
                     else:
-                        rows.append(parsed)
-        if not rows or rows[0].get("type") != "metadata":
-            raise ValueError("This saved chat is incomplete.")
-        base = rows[0]["value"]
+                        parsed = json.loads(stripped)
+                        kind = parsed.get("type") if isinstance(parsed, dict) else None
+                        if rows and kind == "message":
+                            nonstandard_messages = True
+                            raw_messages.append(json.dumps({"type": "message", "value": parsed["value"]}, ensure_ascii=False))
+                        elif rows and kind == "archive":
+                            inline_archives.append((start + len(raw) - len(raw.lstrip()), len(stripped)))
+                        else:
+                            rows.append(parsed)
+            if not rows or rows[0].get("type") != "metadata":
+                raise ValueError("This saved chat is incomplete.")
+            base = rows[0]["value"]
+            if base.get("id") != identifier:
+                raise ValueError("The saved chat's identity does not match its filename.")
+            saved_archives, kept = chat_archives.from_transcript(self.root, identifier, base.pop("archiveLog", None),
+                                                                 inline_archives, fd)
+            if kept:
+                fd = -1
+        finally:
+            if fd >= 0:
+                os.close(fd)
         if base.get("approvalMode") not in APPROVAL_MODES:
             base["approvalMode"] = "manual"
-        if base.get("id") != identifier:
-            raise ValueError("The saved chat's identity does not match its filename.")
         entries = [row["value"] for row in rows[1:] if row.get("type") == "entry"]
         base["agents"] = [row["value"] for row in rows[1:] if row.get("type") == "agent"] or base.get("agents", [])
         teams = [row["value"] for row in rows[1:] if row.get("type") == "team"]
@@ -745,17 +764,16 @@ opaque thinking/signatures are kept intact and are never rendered as text.
         if scheduled: base["scheduled"] = scheduled
         token = uuid.uuid4().hex
         chat = _LazyChat(base, entries=entries, raw_messages=tuple(raw_messages),
-                         raw_archives=tuple(raw_archives), token=token)
+                         archives=chat_archives.ArchiveList(saved_archives), token=token)
         chat_team.load_journal(self, chat)
         if byte_size <= self._CACHE_MAX_BYTES:
             cache_base = {k: copy.deepcopy(chat[k]) for k in chat if k not in {"entries", "messages", "archives", "_transcriptToken"}}
             cache_entries = tuple(_copy_entry(e) for e in chat["entries"])
             eager_msgs = copy.deepcopy(super(_LazyChat, chat).__getitem__("messages")) if chat._raw_messages is None else None
-            eager_arcs = copy.deepcopy(super(_LazyChat, chat).__getitem__("archives")) if chat._raw_archives is None else None
             with self._cache_lock:
                 if identifier in self._cache_order:
                     self._cache_order.remove(identifier)
-                self._cache[identifier] = (sig, cache_base, cache_entries, chat._raw_messages, chat._raw_archives, eager_msgs, eager_arcs, token)
+                self._cache[identifier] = (sig, cache_base, cache_entries, chat._raw_messages, eager_msgs, saved_archives, token)
                 self._cache_order.append(identifier)
                 while len(self._cache_order) > self._CACHE_LIMIT:
                     oldest = self._cache_order.pop(0)
@@ -791,6 +809,8 @@ opaque thinking/signatures are kept intact and are never rendered as text.
     def delete(self, identifier):
         self.path(identifier).unlink()
         chat_team.journal_path(self, identifier).unlink(missing_ok=True)
+        for path in chat_archives.files(self.root, identifier):
+            path.unlink(missing_ok=True)
         with self._cache_lock:
             self._cache.pop(identifier, None)
             if identifier in self._cache_order:
@@ -816,49 +836,52 @@ def _copy_entry(item):
 
 
 class _LazyChat(dict):
-    """Defers JSON decoding of saved provider messages/archives until accessed."""
-    def __init__(self, base, *, entries, raw_messages, raw_archives, token):
+    """Defers JSON decoding of saved provider messages until accessed.
+
+Archives are a `chat_archives.ArchiveList`: saved ones stay on disk, so no
+access here ever loads them all."""
+    def __init__(self, base, *, entries, raw_messages, archives, token):
         super().__init__(base)
         super().__setitem__("entries", entries)
         super().__setitem__("_transcriptToken", token)
         super().__setitem__("messages", [])
-        super().__setitem__("archives", [])
+        super().__setitem__("archives", archives)
         self._raw_messages = raw_messages
-        self._raw_archives = raw_archives
 
-    def _materialize(self, key):
+    def _materialize(self, key="messages"):
         if key == "messages" and self._raw_messages is not None:
             raw, self._raw_messages = self._raw_messages, None
             super().__setitem__("messages", [json.loads(line)["value"] for line in raw])
-        elif key == "archives" and self._raw_archives is not None:
-            raw, self._raw_archives = self._raw_archives, None
-            super().__setitem__("archives", [json.loads(line)["value"] for line in raw])
 
     def __getitem__(self, key):
-        if key in ("messages", "archives"):
-            self._materialize(key)
+        if key == "messages":
+            self._materialize()
         return super().__getitem__(key)
 
     def get(self, key, default=None):
-        if key in ("messages", "archives"):
-            self._materialize(key)
+        if key == "messages":
+            self._materialize()
         return super().get(key, default)
 
     def __setitem__(self, key, value):
         if key == "messages":
             self._raw_messages = None
-        elif key == "archives":
-            self._raw_archives = None
+        elif key == "archives" and not isinstance(value, chat_archives.ArchiveList):
+            # Assigning a list makes it all of the chat's archives; saved ones
+            # it leaves out are dropped at the next save.
+            current = super().get("archives")
+            value = (current.replaced(value or []) if isinstance(current, chat_archives.ArchiveList)
+                     else chat_archives.ArchiveList(pending=value or []))
         return super().__setitem__(key, value)
 
     def pop(self, key, *args):
-        if key in ("messages", "archives"):
-            self._materialize(key)
+        if key == "messages":
+            self._materialize()
         return super().pop(key, *args)
 
     def setdefault(self, key, default=None):
-        if key in ("messages", "archives"):
-            self._materialize(key)
+        if key == "messages":
+            self._materialize()
         return super().setdefault(key, default)
 
     def update(self, *args, **kwargs):
@@ -871,23 +894,19 @@ class _LazyChat(dict):
             self[key] = value
 
     def values(self):
-        self._materialize("messages")
-        self._materialize("archives")
+        self._materialize()
         return super().values()
 
     def items(self):
-        self._materialize("messages")
-        self._materialize("archives")
+        self._materialize()
         return super().items()
 
     def copy(self):
-        self._materialize("messages")
-        self._materialize("archives")
+        self._materialize()
         return dict(super().items())
 
     def __deepcopy__(self, memo):
-        self._materialize("messages")
-        self._materialize("archives")
+        self._materialize()
         result = {copy.deepcopy(k, memo): copy.deepcopy(v, memo) for k, v in super().items()}
         memo[id(self)] = result
         return result

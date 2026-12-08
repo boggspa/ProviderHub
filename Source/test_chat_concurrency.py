@@ -646,7 +646,8 @@ class ConcurrentChatTests(unittest.TestCase):
             self.wait(lambda: not first.busy and not solo.busy)
             self.assertEqual(first.chat["team"]["status"], "done")
             self.assertEqual([m["status"] for m in second.chat["team"]["members"]], ["stopped", "stopped"])
-            self.assertNotIn("Update only Team A", json.dumps(second.chat))
+            # default=list reads saved archives back from disk, so they are checked too.
+            self.assertNotIn("Update only Team A", json.dumps(second.chat, default=list))
             self.assertNotIn("Update only Team A", json.dumps(solo.chat))
             self.assertEqual(self.host.view_id, solo_id)
         finally:
