@@ -43,6 +43,7 @@ SWIFT_SOURCES=(
   "$SOURCE_DIR/ChatSharedTime.swift"
   "$SOURCE_DIR/ChatSharedActivity.swift"
   "$SOURCE_DIR/ChatSharedHexColor.swift"
+  "$SOURCE_DIR/DigitOdometerModel.swift" "$SOURCE_DIR/DigitOdometer.swift"
   "$SOURCE_DIR/ChatCodeHighlight.swift"
   "$SOURCE_DIR/ChatNotifications.swift"
 )
