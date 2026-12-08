@@ -1324,7 +1324,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             if choice == .auto { menuItem.title = "Auto (" + Effects.calendarSeason().title + ")" }
         case #selector(toggleSky(_:)):
             menuItem.state = Effects.skyEnabled ? .on : .off
-            menuItem.toolTip = "Sun, moon, stars and drifting cloud behind a new chat, following your clock"
+            menuItem.toolTip = "Sun, moon, stars and drifting cloud behind your chats, following your clock"
         case #selector(chooseAppearance(_:)):
             let mode = Appearance.Mode.allCases.indices.contains(menuItem.tag) ? Appearance.Mode.allCases[menuItem.tag] : .system
             menuItem.state = Appearance.mode == mode ? .on : .off

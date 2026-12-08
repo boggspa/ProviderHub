@@ -245,7 +245,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         season.selectedSegment = ChatSeasonChoice.allCases.firstIndex(of: Effects.choice) ?? 0
         seasonRows.forEach { $0.isHidden = !Effects.seasonalEnabled }
         sky.state = Effects.skyEnabled ? .on : .off
-        skyDetail.stringValue = "Sun, moon, stars and drifting cloud behind a new chat, following your clock."
+        skyDetail.stringValue = "Sun, moon, stars and drifting cloud behind your chats, following your clock."
         let selection = Typography.selection
         for chip in chips { chip.on = chip.identifier?.rawValue == selection }
         custom.on = selection == "custom"

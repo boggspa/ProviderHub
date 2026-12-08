@@ -103,6 +103,53 @@ final class EffectsTests: RemoteTestCase {
         Effects.forcedSeason = .some(nil)
         XCTAssertTrue(view.transcript.textView.drawsBackground, "the paper is back once they are off")
     }
+
+    /// The sky stays part of the chat's pane once its thread starts, rather
+    /// than leaving with the New Thread room as the Mac's does.
+    func testTheSkyStaysBehindTheThread() throws {
+        Effects.forcedSky = true
+        let (model, _) = make("chat")
+        let controller = MainWindowController(model: model, preferences: defaults(), fixed: true)
+        defer { controller.window?.close() }
+        let pane = try XCTUnwrap(views(CenterView.self, in: controller.window!.contentView!).first)
+        XCTAssertTrue(pane.skyPlacement.chat && pane.skyPlacement.thread && pane.skyPlacement.showing, "a chat with a thread keeps its sky")
+        XCTAssertFalse(pane.transcript.textView.drawsBackground, "the transcript lets it through")
+
+        let (fresh, _) = make("fresh")
+        let room = MainWindowController(model: fresh, preferences: defaults(), fixed: true)
+        defer { room.window?.close() }
+        let roomPane = try XCTUnwrap(views(CenterView.self, in: room.window!.contentView!).first)
+        XCTAssertTrue(roomPane.skyPlacement.chat && roomPane.skyPlacement.showing)
+        XCTAssertFalse(roomPane.skyPlacement.thread, "the New Thread room keeps the sky as the Mac draws it")
+
+        Effects.forcedSky = false
+        XCTAssertFalse(pane.skyPlacement.showing, "Sky Effects off takes it away")
+    }
+
+    /// Behind a thread the sky takes only as much of the paper as keeps the
+    /// text at 4.5:1 on every band of its gradient, in either appearance.
+    func testTheSkyBehindAThreadKeepsItsTextReadable() {
+        let night = ChatSkyScene.compute(at: Date(timeIntervalSince1970: 1797813000), calendar: utc)
+        let day = ChatSkyScene.compute(at: Date(timeIntervalSince1970: 1782043200), calendar: utc)
+        XCTAssertEqual(night.phase, .night)
+        XCTAssertEqual(day.phase, .day)
+        let darkInk = NSColor(srgbRed: 0.93, green: 0.93, blue: 0.93, alpha: 1), darkPaper = NSColor(srgbRed: 0.095, green: 0.098, blue: 0.102, alpha: 1)
+        let lightInk = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.11, alpha: 1), lightPaper = NSColor(srgbRed: 0.965, green: 0.965, blue: 0.97, alpha: 1)
+        let darkNight = SkyWash.alpha(night, ink: darkInk, paper: darkPaper)
+        let lightNight = SkyWash.alpha(night, ink: lightInk, paper: lightPaper)
+        let darkDay = SkyWash.alpha(day, ink: darkInk, paper: darkPaper)
+        XCTAssertLessThanOrEqual(darkNight, 0.15, "a night sky behind Dark's light ink shows nearly as it is")
+        XCTAssertGreaterThanOrEqual(lightNight, 0.5, "the same sky behind Light's dark ink becomes a wash")
+        XCTAssertGreaterThan(darkDay, darkNight, "a daytime sky behind Dark's light ink takes more paper than the night's")
+        for (scene, ink, paper) in [(night, darkInk, darkPaper), (night, lightInk, lightPaper), (day, darkInk, darkPaper), (day, lightInk, lightPaper)] {
+            let alpha = SkyWash.alpha(scene, ink: ink, paper: paper)
+            for band in [scene.top, scene.upper, scene.mid, scene.horizon] {
+                let colour = NSColor(srgbRed: CGFloat(band.r / 255), green: CGFloat(band.g / 255), blue: CGFloat(band.b / 255), alpha: 1)
+                let washed = ChatContrast.composite(paper.withAlphaComponent(CGFloat(alpha)), over: colour)
+                XCTAssertGreaterThanOrEqual(ChatContrast.ratio(ink, washed), ChatContrast.minimum, "\(scene.phase) band \(rgb(band)) at \(alpha)")
+            }
+        }
+    }
 }
 
 /// The Blackboard's images in the inspector, as tiles that fetch their thumbnails.

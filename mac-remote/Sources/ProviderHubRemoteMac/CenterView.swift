@@ -66,8 +66,8 @@ final class CenterView: FillView {
     private var questionCards: [QuestionCard] = []
     private var columnWidth: NSLayoutConstraint!
     private var canAttach = false
-    /// The Mac's seasonal touches and New Thread sky, behind the reading
-    /// pane; the composer's trim over it; the pill that hides them.
+    /// The Mac's seasonal touches and its sky, behind the reading pane; the
+    /// composer's trim over it; the pill that hides them.
     private let sky = SkyBackdropView(frame: .zero)
     private let season = SeasonalBackdropView(frame: .zero)
     private let trim = ComposerTrimView(frame: .zero)
@@ -241,8 +241,10 @@ final class CenterView: FillView {
         transcript.isHidden = !chosen || fresh
         dock.isHidden = !chosen
         trim.isHidden = !chosen
-        // The Mac shows its sky in the New Thread room, behind the greeting.
-        sky.room = fresh
+        // The sky stays with the chat: behind the New Thread room's greeting,
+        // then behind its thread once the first turn brings the transcript back.
+        sky.behindChat = chosen
+        sky.behindThread = chosen && !fresh
         emptyTitle.isHidden = chosen || showsWelcome
         emptyDetail.isHidden = chosen || showsWelcome
         emptyTitle.stringValue = state.emptyTitle
@@ -335,6 +337,8 @@ final class CenterView: FillView {
 
     /// For tests: the zone the overlay previews.
     var previewedDrop: PaneDropZone? { dropOverlay.zone }
+    /// For tests: whether the sky sits behind the chat, and behind its thread.
+    var skyPlacement: (chat: Bool, thread: Bool, showing: Bool) { (sky.behindChat, sky.behindThread, sky.isShowing) }
     /// For snapshots: the preview as a chat held over `zone` shows it.
     func showDropPreview(_ zone: PaneDropZone?) { dropOverlay.zone = zone }
 }

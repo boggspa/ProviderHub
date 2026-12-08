@@ -873,7 +873,8 @@ final class PaperScroller: NSScroller {
     override class var isCompatibleWithOverlayScrollers: Bool { true }
 
     override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {
-        guard scrollerStyle == .legacy, Hues.current.transcript != nil else {
+        // While the sky or seasonal touches show through, the track is the system's, as before.
+        guard scrollerStyle == .legacy, Hues.current.transcript != nil, !Effects.drawsBehind else {
             super.drawKnobSlot(in: slotRect, highlight: flag)
             return
         }

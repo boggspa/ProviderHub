@@ -109,11 +109,19 @@ class AnimatedEffectView: NSView {
     }
 }
 
-/// The sky behind a chat with nothing in it yet, under the seasonal particles.
+/// The sky behind the chat on screen, under the seasonal particles: from the
+/// New Thread room on through its thread, where the transcript lets it show.
 final class SkyBackdropView: AnimatedEffectView {
-    /// The chat on show is new: the Mac shows its sky only in the New Thread room.
-    var room = false { didSet { if room != oldValue { needsDisplay = true; schedule() } } }
-    private var shows: Bool { room && Effects.skyEnabled }
+    /// A chat is on show, new or under way. The Mac keeps its sky to the New
+    /// Thread room; here it stays part of the thread's pane once the chat starts.
+    var behindChat = false { didSet { if behindChat != oldValue { needsDisplay = true; schedule() } } }
+    /// The chat has a thread on screen (past the New Thread room): text sits
+    /// over the sky, so the sky takes a wash of the paper where it would
+    /// otherwise make that text hard to read.
+    var behindThread = false { didSet { if behindThread != oldValue { needsDisplay = true } } }
+    private var shows: Bool { behindChat && Effects.skyEnabled }
+    /// For tests: whether the sky draws now.
+    var isShowing: Bool { shows }
     // The sky moves slowly; a few frames a second is smooth enough and spares an old processor.
     override var fps: Double { 8 }
     override var animates: Bool { shows }
@@ -121,7 +129,35 @@ final class SkyBackdropView: AnimatedEffectView {
     override func draw(_ dirtyRect: NSRect) {
         guard shows, let context = NSGraphicsContext.current?.cgContext else { return }
         let date = Theme.reducesMotion ? (Calendar.autoupdatingCurrent.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()) : Date()
-        SkyPainter.paint(context, size: bounds.size, scene: ChatSkyScene.compute(at: date), elapsed: date.timeIntervalSinceReferenceDate)
+        let scene = ChatSkyScene.compute(at: date)
+        SkyPainter.paint(context, size: bounds.size, scene: scene, elapsed: date.timeIntervalSinceReferenceDate)
+        guard behindThread, let ink = Theme.prose.usingColorSpace(.sRGB), let paper = Theme.paper.usingColorSpace(.sRGB) else { return }
+        let wash = SkyWash.alpha(scene, ink: ink, paper: paper)
+        guard wash > 0 else { return }
+        paper.withAlphaComponent(CGFloat(wash)).setFill()
+        bounds.fill(using: .sourceOver)
+    }
+}
+
+/// How much of the paper a thread lays over the sky, so its text keeps
+/// 4.5:1 against every band of the sky's gradient. The sky follows the
+/// clock and the text the appearance: a night sky behind Dark's light ink
+/// needs almost none, the same sky behind Light's dark ink most of it.
+enum SkyWash {
+    static func alpha(_ scene: ChatSkyScene, ink: NSColor, paper: NSColor, minimum: Double = ChatContrast.minimum) -> Double {
+        let bands: [NSColor] = [scene.top, scene.upper, scene.mid, scene.horizon].map(color)
+        // The least paper that lifts the worst band to the minimum, in steps of 5%.
+        for step in 0...20 {
+            let alpha = Double(step) / 20
+            let washed = bands.map { ChatContrast.composite(paper.withAlphaComponent(CGFloat(alpha)), over: $0) }
+            if washed.allSatisfy({ ChatContrast.ratio(ink, $0) >= minimum }) { return alpha }
+        }
+        return 1
+    }
+
+    private static func color(_ rgb: ChatSkyRGB) -> NSColor {
+        let red = CGFloat(rgb.r / 255), green = CGFloat(rgb.g / 255), blue = CGFloat(rgb.b / 255)
+        return NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
     }
 }
 

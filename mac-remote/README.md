@@ -79,8 +79,9 @@ View > Seasonal Touches, Season and Sky Effects are the Mac's Appearance
 switches: falling snow, blossom, fireflies or leaves across the reading pane,
 frost in the composer and settled snow (with a little fir) on its top edge,
 following the calendar or a season you pin; and the sun, moon, stars and
-drifting cloud behind a chat with nothing in it yet, following your clock.
-Both start off. They are drawn with Core Graphics on this Mac's processor (Big
+drifting cloud behind the chat on screen, following your clock. The Mac keeps
+its sky to the New Thread room; here it stays behind the thread once the chat
+starts, under the transcript, which lets it show through. Both start off. They are drawn with Core Graphics on this Mac's processor (Big
 Sur has no SwiftUI Canvas), at a few frames a second for the sky and 24 for
 the particles, only while the window shows and the app is in front, and stand
 still under Reduce Motion. The scene maths is the Mac's, copied into
@@ -90,7 +91,7 @@ The welcome is the Mac's too. A chat with nothing said in it is the New Thread
 room: a greeting names the folder the next prompt works in and the model or
 Team that will answer, the composer sits centred beneath it, and the sky shows
 behind both; the first prompt moves the composer to the bottom and brings the
-transcript back. With no chat open the pane lists the newest chats and starts
+transcript back over the same sky. With no chat open the pane lists the newest chats and starts
 one with New chat. The usage strip under the Mac's room is not on the remote.
 
 Images on the Blackboard (and message attachments) show in the inspector's
