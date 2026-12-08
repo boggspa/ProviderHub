@@ -322,8 +322,10 @@ import Combine
         scheduledChats[0].scheduledCount = 1; scheduledChats[0].scheduledNext = 100
         scheduledChats[8].scheduledCount = 2; scheduledChats[8].scheduledNext = 200
         scheduledChats[13].scheduledCount = 1
+        scheduledChats[5].scheduledCount = 1; scheduledChats[5].scheduledAfter = 1
         let scheduledRail = ChatWorkspaceGroup.rail(chats: scheduledChats, folders: [])
-        check(scheduledRail.scheduled.map(\.id) == ["c0", "c8", "c13"], "Scheduled should include older chats and put failed-only chats last")
+        check(scheduledRail.scheduled.map(\.id) == ["c0", "c8", "c5", "c13"],
+              "Scheduled should include older chats, list chats waiting on work after timed ones, and put failed-only chats last")
         check(scheduledRail.recents.map(\.id) == capped.recents.map(\.id) && scheduledRail.workspaces[0].chats.count == many.count,
               "Scheduled membership must leave both other placements intact")
 

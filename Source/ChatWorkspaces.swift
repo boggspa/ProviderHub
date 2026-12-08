@@ -62,9 +62,13 @@ struct ChatWorkspaceGroup: Identifiable {
         }
         // Legacy attached workspaces still demote when their last folder disconnects.
         let recentFirst = chats.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }
-        let scheduled = recentFirst.filter { ($0.scheduledCount ?? 0) > 0 }.sorted {
-            ($0.scheduledNext ?? .infinity) < ($1.scheduledNext ?? .infinity)
+        // Timed messages by their next time, then chats whose messages wait
+        // on work (a turn, a member or a task), then those that only failed.
+        func rank(_ chat: ChatSummary) -> (Int, Double) {
+            if let next = chat.scheduledNext { return (0, next) }
+            return ((chat.scheduledAfter ?? 0) > 0 ? 1 : 2, 0)
         }
+        let scheduled = recentFirst.filter { ($0.scheduledCount ?? 0) > 0 }.sorted { rank($0) < rank($1) }
         return ChatRailGroups(projects: all.filter { $0.project != nil || !$0.secondaries.isEmpty },
                               workspaces: all.filter { $0.project == nil && $0.secondaries.isEmpty },
                               recents: Array(recentFirst.prefix(10)), scheduled: scheduled)
@@ -487,7 +491,9 @@ private struct ChatRailRow: View {
 
     private func scheduleButton(_ count: Int, route: ChatRoute?) -> some View {
         let label = count == 1 ? "1 scheduled message" : "\(count) scheduled messages"
-        let timing = chat.scheduledNext.map { "Next " + ChatScheduleTime.label(Date(timeIntervalSince1970: $0)) } ?? "Failed"
+        // No next time: the rest wait on work rather than a clock, or failed.
+        let timing = chat.scheduledNext.map { "Next " + ChatScheduleTime.label(Date(timeIntervalSince1970: $0)) }
+            ?? ((chat.scheduledAfter ?? 0) > 0 ? "Waiting on work" : "Failed")
         return Button { showingSchedule = true } label: {
             HStack(spacing: 2) {
                 Image(systemName: "clock").font(.system(size: 12, weight: .medium))
