@@ -343,6 +343,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         center.transcript.onImage = { [weak self] file, chat in self?.model.openTranscriptImage(file, chat: chat) }
         center.transcript.onLoadOlder = { [weak self] in self?.model.loadOlder() }
         center.transcript.onEscape = { [weak self] in _ = self?.escape() }
+        // The welcome's recents open a chat as the sidebar does; its button starts one as ⌘N does.
+        center.welcome.onOpen = { [weak self] in self?.model.select($0) }
+        center.welcome.onNewChat = { [weak self] in self?.openNewChat(in: nil) }
         center.approval.onDecide = { [weak self] in self?.model.decide($0) }
         inspector.onStopTeam = { [weak self] in self?.model.stop() }
         inspector.onThumbnail = { [weak self] id, chat, completion in
@@ -627,6 +630,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             if model.isConnected {
                 state.emptyTitle = model.store.chats.isEmpty ? "No chats yet" : "No chat selected"
                 state.emptyDetail = model.store.chats.isEmpty ? "Start a chat in Provider Hub on your Mac and it appears here." : "Choose a chat from the list."
+                state.welcome = WelcomeState.chooseChat(chats: model.store.chats, canCreate: model.extendedControlsAvailable, models: model.models)
             } else {
                 state.emptyTitle = model.connectionPhase == "Connecting" ? "Connecting to your Mac…" : "Your Mac is offline"
                 state.emptyDetail = model.status
@@ -663,6 +667,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             state.notice = model.status
         } else if model.isConnected, let notice = model.store.notices.last {
             state.notice = notice; state.noticeClosable = true
+        }
+        // The New Thread room: a chat with nothing said in it, running or banked.
+        if let transcript = state.transcript {
+            state.freshChat = WelcomeState.isFresh(entries: transcript.entries.count, hasOlder: transcript.hasOlder,
+                                                   loadingOlder: transcript.loadingOlder, runIsOpen: transcript.runIsOpen,
+                                                   opening: transcript.opening, scheduled: state.scheduled.count)
+            if state.freshChat {
+                state.welcome = WelcomeState.newThread(workspace: chat.workspace ?? transcript.workspace, chip: state.composer.chip)
+            }
         }
         return state
     }

@@ -23,7 +23,15 @@ struct CenterState {
     /// Shown instead of a transcript when no chat is selected.
     var emptyTitle = ""
     var emptyDetail = ""
+    /// The welcome: the pane with no chat open, or the New Thread room's greeting.
+    var welcome = WelcomeState()
+    /// The chat on show has nothing in it yet: the New Thread room.
+    var freshChat = false
 }
+
+/// How far the New Thread room's composer sits below the middle of the pane,
+/// so the greeting above it centres with the composer.
+private let freshColumnOffset: CGFloat = 40
 
 /// The middle pane: the transcript, then the live activity line, whatever is
 /// waiting on the user, what is banked for later, and the composer. The lines,
@@ -59,6 +67,17 @@ final class CenterView: FillView {
     private let season = SeasonalBackdropView(frame: .zero)
     private let trim = ComposerTrimView(frame: .zero)
     private let hidePill = SeasonHidePill()
+    /// The welcome over the sky: the pane with no chat open, or the New Thread room's greeting.
+    let welcome = WelcomeView()
+    private var roomy: NSLayoutConstraint!
+    private var columnTop: NSLayoutConstraint!
+    private var columnBottom: NSLayoutConstraint!
+    private var columnCentred: NSLayoutConstraint!
+    private var dockUnderHeader: NSLayoutConstraint!
+    private var welcomeAbove: NSLayoutConstraint!
+    private var welcomeCentred: NSLayoutConstraint!
+    /// Whether the pane is laid out as the New Thread room (see `setFreshLayout`).
+    private var freshLayout = false
     /// An added chat pane: the window's own pane carries the Hide snow pill.
     var isAdditionalPane = false { didSet { hidePill.allowed = !isAdditionalPane } }
 
@@ -72,6 +91,8 @@ final class CenterView: FillView {
             effect.translatesAutoresizingMaskIntoConstraints = false
             addSubview(effect)
         }
+        welcome.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(welcome)
         addSubview(transcript)
         addSubview(dock)
         dock.addSubview(column)
@@ -112,8 +133,17 @@ final class CenterView: FillView {
         wide.priority = .defaultHigh
         let natural = cardScroll.heightAnchor.constraint(equalTo: cards.heightAnchor)
         natural.priority = .defaultHigh
-        let roomy = transcript.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        roomy = transcript.heightAnchor.constraint(greaterThanOrEqualToConstant: 80)
         roomy.priority = NSLayoutConstraint.Priority(900)
+        // The column's top and bottom are pinned to the dock, except in the New
+        // Thread room, where the column centres and the greeting sits above it.
+        columnTop = column.topAnchor.constraint(equalTo: dock.topAnchor, constant: 6)
+        columnBottom = column.bottomAnchor.constraint(equalTo: dock.bottomAnchor, constant: -14)
+        columnCentred = column.centerYAnchor.constraint(equalTo: dock.centerYAnchor, constant: freshColumnOffset)
+        columnCentred.priority = .defaultHigh
+        dockUnderHeader = dock.topAnchor.constraint(equalTo: header.bottomAnchor)
+        welcomeAbove = welcome.bottomAnchor.constraint(equalTo: column.topAnchor, constant: -22)
+        welcomeCentred = welcome.centerYAnchor.constraint(equalTo: centerYAnchor)
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -128,9 +158,14 @@ final class CenterView: FillView {
             dock.trailingAnchor.constraint(equalTo: trailingAnchor),
             dock.bottomAnchor.constraint(equalTo: bottomAnchor),
             column.centerXAnchor.constraint(equalTo: dock.centerXAnchor),
-            column.topAnchor.constraint(equalTo: dock.topAnchor, constant: 6),
-            column.bottomAnchor.constraint(equalTo: dock.bottomAnchor, constant: -14),
+            columnTop, columnBottom,
+            column.topAnchor.constraint(greaterThanOrEqualTo: dock.topAnchor, constant: 6),
             columnWidth, wide,
+            welcome.centerXAnchor.constraint(equalTo: centerXAnchor),
+            welcome.topAnchor.constraint(greaterThanOrEqualTo: header.bottomAnchor, constant: 12),
+            welcome.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 20),
+            welcome.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -20),
+            welcomeCentred,
             cards.topAnchor.constraint(equalTo: cardScroll.contentView.topAnchor),
             cards.leadingAnchor.constraint(equalTo: cardScroll.contentView.leadingAnchor),
             cards.trailingAnchor.constraint(equalTo: cardScroll.contentView.trailingAnchor),
@@ -187,13 +222,20 @@ final class CenterView: FillView {
     func update(_ state: CenterState, header next: HeaderState) {
         header.update(next)
         let chosen = state.transcript != nil
-        transcript.isHidden = !chosen
+        // The New Thread room is a chat with nothing in it yet. The pane with no
+        // chat open shows its welcome too, except in an added pane.
+        let fresh = chosen && state.freshChat
+        let showsWelcome = fresh || (!chosen && state.welcome.kind == .chooseChat && !isAdditionalPane)
+        welcome.isHidden = !showsWelcome
+        welcome.update(showsWelcome ? state.welcome : WelcomeState())
+        setFreshLayout(fresh)
+        transcript.isHidden = !chosen || fresh
         dock.isHidden = !chosen
         trim.isHidden = !chosen
-        // The Mac shows its sky in the New Thread room: a chat with nothing in it yet.
-        sky.room = state.transcript.map { $0.entries.isEmpty && !$0.hasOlder && !$0.loadingOlder } ?? false
-        emptyTitle.isHidden = chosen
-        emptyDetail.isHidden = chosen
+        // The Mac shows its sky in the New Thread room, behind the greeting.
+        sky.room = fresh
+        emptyTitle.isHidden = chosen || showsWelcome
+        emptyDetail.isHidden = chosen || showsWelcome
         emptyTitle.stringValue = state.emptyTitle
         emptyDetail.stringValue = state.emptyDetail
         transcript.show(state.transcript)
@@ -207,6 +249,22 @@ final class CenterView: FillView {
         notice.update(state.notice, failure: state.noticeIsFailure, closable: state.noticeClosable)
         show(state.questions, accent: state.accent, enabled: state.connected)
         cardScroll.isHidden = cards.arrangedSubviews.allSatisfy(\.isHidden)
+    }
+
+    /// The New Thread room lays the greeting and the composer out in the pane's
+    /// middle with the transcript gone; the first turn settles the composer to
+    /// the bottom and brings the transcript back, as the Mac's room does.
+    private func setFreshLayout(_ fresh: Bool) {
+        guard fresh != freshLayout else { return }
+        freshLayout = fresh
+        roomy.isActive = !fresh
+        dockUnderHeader.isActive = fresh
+        columnTop.isActive = !fresh
+        columnBottom.isActive = !fresh
+        columnCentred.isActive = fresh
+        welcomeAbove.isActive = fresh
+        welcomeCentred.isActive = !fresh
+        needsLayout = true
     }
 
     /// One card per pending question, between the approval and the notice.

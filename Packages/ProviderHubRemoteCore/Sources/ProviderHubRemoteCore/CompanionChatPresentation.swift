@@ -122,16 +122,19 @@ public extension RemoteChat {
         }
     }
 
+    /// The New Thread greeting ahead of the folder's name, as the Mac writes it.
+    static func newThreadGreeting(at date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> String {
+        switch calendar.component(.hour, from: date) {
+        case 5..<12: "Good morning. Let’s work in "
+        case 12..<17: "Good afternoon. Let’s work in "
+        case 17..<22: "Good evening. Let’s work in "
+        default: "Working late? Let’s work in "
+        }
+    }
+
     func invitation(workspace: String, team: Bool, at date: Date = Date(), calendar: Calendar = .autoupdatingCurrent) -> String {
         let folder = workspace == RemoteWorkspaceChoice.noFolder ? "" : (workspace as NSString).lastPathComponent
         guard !folder.isEmpty else { return "Message " + (team ? "the Team" : modelLabel ?? "your model") + "." }
-        let greeting: String
-        switch calendar.component(.hour, from: date) {
-        case 5..<12: greeting = "Good morning. Let’s work in "
-        case 12..<17: greeting = "Good afternoon. Let’s work in "
-        case 17..<22: greeting = "Good evening. Let’s work in "
-        default: greeting = "Working late? Let’s work in "
-        }
-        return greeting + folder + "."
+        return RemoteChat.newThreadGreeting(at: date, calendar: calendar) + folder + "."
     }
 }

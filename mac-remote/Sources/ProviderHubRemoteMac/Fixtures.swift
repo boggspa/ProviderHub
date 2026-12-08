@@ -495,6 +495,16 @@ enum Fixtures {
         case "picker-run":
             return [snapshot(team, busy: true, extra: ["team": teamPanel(trio, execution: ["mode": "task", "contextTokens": 200_000, "processes": 8,
                                                                                             "minutes": 60, "tokens": 4_000_000])])]
+        case "start":
+            // Connected with no chats yet and none open: the Mac's welcome with its New chat button.
+            // (The remote opens the first chat it is sent, so recents never show over a live list.)
+            var start = snapshot(idle, busy: false)
+            if var params = start["params"] as? [String: Any] {
+                params["selected"] = nil
+                params["chats"] = [Any]()
+                start["params"] = params
+            }
+            return [start]
         case "fresh":
             // A new chat with nothing in it yet: the room the Mac's sky fills.
             var fresh = snapshot(idle, busy: false)

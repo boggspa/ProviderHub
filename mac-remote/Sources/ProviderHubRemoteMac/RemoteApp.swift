@@ -62,7 +62,7 @@ enum Snapshot {
         usage: --snapshot <out.png> [--scenario chat|team|approval|pairing|connecting|welcome|connection|new-chat
                                                 |picker-solo|picker-team|picker-six|picker-off|picker-error|picker-run
                                                 |sched-one|sched-three|sched-later|sched-list|context
-                                                |rows|rows-team|history|history-short|fresh
+                                                |rows|rows-team|history|history-short|fresh|start
                                                 |tasks|tasks-expanded|tasks-task|tasks-new-team|tasks-team-pane
                                                 |tasks-archive|tasks-held|tasks-truncated]
                [--appearance dark|light] [--size 1120x720] [--pane changes|team|todos|blackboard|files|side|processes|browser]

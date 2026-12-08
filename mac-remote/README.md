@@ -52,6 +52,13 @@ the particles, only while the window shows and the app is in front, and stand
 still under Reduce Motion. The scene maths is the Mac's, copied into
 `SkyModel.swift`; `EffectsTests` keeps it to the Mac's reference values.
 
+The welcome is the Mac's too. A chat with nothing said in it is the New Thread
+room: a greeting names the folder the next prompt works in and the model or
+Team that will answer, the composer sits centred beneath it, and the sky shows
+behind both; the first prompt moves the composer to the bottom and brings the
+transcript back. With no chat open the pane lists the newest chats and starts
+one with New chat. The usage strip under the Mac's room is not on the remote.
+
 Images on the Blackboard (and message attachments) show in the inspector's
 Images & attachments section as tiles, the picture itself once its thumbnail
 arrives from the Mac; a click opens an image in the viewer, a file in the app
