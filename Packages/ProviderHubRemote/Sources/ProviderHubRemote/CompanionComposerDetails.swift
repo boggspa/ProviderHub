@@ -143,8 +143,8 @@ struct CompanionGitPill: View {
         if hasDiff {
             HStack(spacing: 7) {
                 Text(git.files == 1 ? "1 file" : "\(git.files) files").foregroundStyle(CompanionTheme.secondary)
-                Text("+\(git.added)").foregroundStyle(ChatSharedPatchText.added)
-                Text("−\(git.deleted)").foregroundStyle(ChatSharedPatchText.removed)
+                DigitOdometer(value: git.added, sign: "+", size: 11, weight: .semibold, color: ChatSharedPatchText.added)
+                DigitOdometer(value: git.deleted, sign: "−", size: 11, weight: .semibold, color: ChatSharedPatchText.removed)
             }.lineLimit(1).minimumScaleFactor(0.75)
         }
     }

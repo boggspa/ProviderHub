@@ -337,9 +337,9 @@ struct ChatSharedLineCounts: View {
     var secondary: Color = .secondary
     var body: some View {
         HStack(spacing: 4) {
-            Text("+\(added)").foregroundStyle(added > 0 ? ChatSharedPatchText.added : secondary.opacity(0.6))
-            Text("−\(deleted)").foregroundStyle(deleted > 0 ? ChatSharedPatchText.removed : secondary.opacity(0.6))
-        }.font(.system(size: 11)).monospacedDigit().fixedSize()
+            DigitOdometer(value: added, sign: "+", size: 11, color: added > 0 ? ChatSharedPatchText.added : secondary.opacity(0.6))
+            DigitOdometer(value: deleted, sign: "−", size: 11, color: deleted > 0 ? ChatSharedPatchText.removed : secondary.opacity(0.6))
+        }.fixedSize()
             .accessibilityElement(children: .ignore).accessibilityLabel("\(added) added, \(deleted) removed")
     }
 }
