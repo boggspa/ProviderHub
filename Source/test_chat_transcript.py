@@ -718,6 +718,8 @@ struct Item: ChatTranscriptItem {
         check(ChatToolDisplay.describe(tool: "apply_patch", summary: "Apply patch:\nAdd: new.py").verb == "Created", "Created")
         check(ChatToolDisplay.describe(tool: "apply_patch", summary: "apply_patch failed") == ChatToolDisplay(verb: "Edited files"), "Failed patch")
         check(ChatToolDisplay.describe(tool: "team_call", summary: "Team call: Sol · rework") == ChatToolDisplay(verb: "Called", subject: "Sol · rework"), "Team call row")
+        check(ChatToolDisplay.describe(tool: "delegate", summary: "Continue helper: Add the edge cases") == ChatToolDisplay(verb: "Continued a helper", subject: "Add the edge cases"), "Continued helper row")
+        check(ChatToolDisplay.describe(tool: "delegate", summary: "Delegate: Write the parser", live: true) == ChatToolDisplay(verb: "Delegating", subject: "Write the parser"), "Delegate row")
         check(ChatToolDisplay.describe(tool: "team_call", summary: "Team call: Sol · check-in", live: true).verb == "Calling", "Live team call")
         check(ChatToolDisplay.activity(["team_call", "team_call", "run_shell"]) == "2 calls, 1 command", "Team call noun")
         let read = ChatToolDisplay.describe(tool: "read_file", summary: "Read tools/k.py (line 85, limit 175)")

@@ -12,14 +12,21 @@ from chat_history import portable_history
 BACKGROUND_LIMIT = 8
 BACKGROUND_WAIT_LIMIT = 120
 SHELF_POLL = 0.05
-DELEGATE_FIELDS = {"task", "choice", "effort", "background"}
+DELEGATE_FIELDS = {"task", "choice", "effort", "background", "agent_id"}
 # Codex models reach for helpers unprompted; other families (Claude, Gemini,
 # Mistral) treat an undescribed tool as opt-in and almost never call it. So the
 # offer is spelled out wherever delegate is in the tool list.
 GUIDANCE = ("Delegate unprompted when work splits cleanly: 2-3 independent read-only investigations "
             "as parallel tasks, or one self-contained subtask as a serial helper. Give each helper "
             "the paths, constraints and expected output (it cannot see this chat). Use background:true "
-            "when you have independent work meanwhile; skip delegation for quick lookups.")
+            "when you have independent work meanwhile; skip delegation for quick lookups. When a finished "
+            "helper's work is incomplete or wrong, or needs a follow-up, continue that helper with agent_id "
+            "and the new task: it keeps its own history, so do not redo its work or brief a new helper from scratch.")
+# What a continued helper reads before its next task; the task itself follows.
+CONTINUE_NOTE = ("[Follow-up from the conversation that delegated your earlier task. Your earlier work is above; "
+                 "build on it rather than starting over.]\n\n")
+UNFINISHED = {"error": "failed", "stopped": "was stopped", "interrupted": "was interrupted",
+              "limit_reached": "reached its run limit"}
 
 
 class MemoryStore:
@@ -41,9 +48,11 @@ def delegate_definition(models=None):
         "choice": {"type": "string", "description": "Optional enabled route ID; omit to inherit."},
         "effort": {"type": "string"},
         "background": {"type": "boolean", "description": "Run in background; collect via delegate_status."}}, "required": ["task"]}
-    return {"name": "delegate", "description": "Run one serial helper via task (inherits tools/approvals) OR 2–3 parallel read-only helpers via tasks (read_file/search_files only); never mix forms. Set background:true to continue immediately and read results with delegate_status. Optional choice selects another enabled route. Max 4 helpers/turn.",
+    return {"name": "delegate", "description": "Run one serial helper via task (inherits tools/approvals) OR 2–3 parallel read-only helpers via tasks (read_file/search_files only); never mix forms. agent_id with task continues a finished helper (its ID from an earlier result) with its own history and model, for incomplete or wrong work or a follow-up; not with choice, effort or tasks. Set background:true to continue immediately and read results with delegate_status. Optional choice selects another enabled route. Max 4 helper runs/turn, new or continued.",
             "input_schema": {"type": "object", "additionalProperties": False,
-                "properties": {**task["properties"], "tasks": {"type": "array", "minItems": 2, "maxItems": 3, "items": task}}}}
+                "properties": {**task["properties"],
+                               "agent_id": {"type": "string", "description": "A finished helper to continue with task."},
+                               "tasks": {"type": "array", "minItems": 2, "maxItems": 3, "items": task}}}}
 
 
 def delegate_status_definition():
@@ -122,6 +131,8 @@ def validate_delegate(parent, args):
             raise ValueError("This turn has insufficient helper slots for every lane. No lane was launched.")
         if any(not isinstance(task, dict) or "tasks" in task for task in tasks):
             raise ValueError("Each lane must be a single task; nested fan-out is not supported.")
+        if any("agent_id" in task for task in tasks):
+            raise ValueError("Lanes are always new helpers; continue a finished helper in a call of its own.")
         lanes = [validate_delegate(parent, task) for task in tasks]
         if "background" in args:
             if {background_flag(task) for task in tasks if "background" in task} - {background_flag(args)}:
@@ -134,6 +145,20 @@ def validate_delegate(parent, args):
     background_flag(args)
     if not isinstance(args.get("task"), str) or not args["task"].strip() or len(args["task"]) > 100_000:
         raise ValueError("Provide a self-contained task of at most 100,000 characters.")
+    if "agent_id" in args:
+        if "choice" in args or "effort" in args:
+            raise ValueError("A continued helper keeps its own model and effort; omit choice and effort.")
+        record = continuable(parent, args["agent_id"])
+        try:
+            choice = parent.choice(record["route"] + "|" + record["account"])
+        except ValueError:
+            raise ValueError("That helper's model is no longer enabled; delegate a new helper instead.") from None
+        if choice["scope"] != record.get("scope") or not choice["supportsTools"]:
+            raise ValueError("That helper's model connection changed; delegate a new helper instead.")
+        if parent._delegations >= 4:
+            raise ValueError("This turn has reached its four-helper limit.")
+        effort = record.get("effort") or ""
+        return choice, effort if effort in choice["efforts"] else ""
     if "choice" in args and (not isinstance(args["choice"], str) or not args["choice"]):
         raise ValueError("Use an exact enabled model/account choice ID.")
     try:
@@ -153,6 +178,36 @@ def validate_delegate(parent, args):
     if parent._delegations >= 4:
         raise ValueError("This turn has reached its four-helper limit.")
     return choice, effort
+
+
+def continuable(parent, agent_id):
+    """A copy of the saved helper `parent` may continue, or a refusal.
+
+    Only a helper that finished normally continues. One that failed, was
+    stopped or interrupted, or hit a limit may have left uncertain work, so
+    it stays for inspection, as recovery leaves it. A Team member continues
+    only its own helpers, in the chat's current folder."""
+    owner = root_owner(parent) or parent
+    if not isinstance(agent_id, str) or not agent_id:
+        raise ValueError("Use the exact ID of a helper this chat started.")
+    with owner._mutex:
+        record = next((agent for agent in (owner.chat or {}).get("agents", []) if agent.get("id") == agent_id), None)
+        if record is None:
+            raise ValueError("No helper with that ID belongs to this chat.")
+        member = parent.team_member["id"] if parent.role == "team" and getattr(parent, "team_member", None) else None
+        if record.get("memberID") != member:
+            raise ValueError("That helper belongs to another Team member; delegate a new helper instead.")
+        live = (background_registry(owner).get(agent_id, {}).get("status") == "working"
+                or any(agent_id in run.get("agentIds", ()) and not run["done"].is_set() for run in active_runs(owner).values()))
+        status = record.get("status")
+        if status == "working" or live:
+            raise ValueError("That helper is still working. Read it with delegate_status; continue it once it has finished.")
+        if status != "ready":
+            raise ValueError(f"That helper {UNFINISHED.get(status, 'did not finish')} before finishing, so its last actions "
+                             "are uncertain. Delegate a new helper instead.")
+        if record.get("workspace") != parent.chat["workspace"]:
+            raise ValueError("That helper worked in another folder; delegate a new helper here.")
+        return copy.deepcopy(record)
 
 
 def visible(chat):
@@ -332,7 +387,9 @@ def _await_approval(owner, summary, detail, member=None, helper=None):
     return allowed
 
 
-def _helper(parent, args, choice, effort, call_id, *, parallel, owner=None):
+def _helper(parent, args, choice, effort, call_id, *, parallel, owner=None, resume=None):
+    """A helper service ready to run `args["task"]`: a new one, or the saved
+    helper `resume` taking its next task with everything it said and did."""
     from chat_runtime import entry
     owner = owner or root_owner(parent) or parent
     owner_chat_id = owner.chat["id"] if owner.chat else None
@@ -342,11 +399,24 @@ def _helper(parent, args, choice, effort, call_id, *, parallel, owner=None):
                          "id": event["id"], "text": event["text"], **({"offset": event["offset"]} if "offset" in event else {})})
         elif event["event"] == "entry":
             owner.emit({"event": "agent_entry", "chat": owner_chat_id, "agent": child.chat["id"], "entry": event["entry"]})
-    child = make_child(parent, choice, effort, "lane" if parallel else "delegate", emit)
-    child.max_rounds = 8 if parallel else 12
-    child.chat.update(task=args["task"], status="working", parentCall=call_id, readOnly=parallel)
+    read_only = parallel if resume is None else bool(resume.get("readOnly"))
+    child = make_child(parent, choice, effort, "lane" if read_only else "delegate", emit)
+    child.max_rounds = 8 if read_only else 12
+    if resume is not None:
+        # Same identity and provider history. Model, effort, folder and
+        # approval mode come from make_child: today's, never the saved ones.
+        child.chat.update({key: copy.deepcopy(resume[key]) for key in ("id", "title", "entries", "messages", "usage")
+                           if key in resume})
+        child.chat["continuations"] = resume.get("continuations", 0) + 1
+    # This run's own rows start here; its result and changed files are read
+    # from here on, so a continuation never returns the earlier answer.
+    child.entry_floor = len(child.chat["entries"])
+    child.chat.update(task=args["task"], status="working", parentCall=call_id, readOnly=read_only)
+    if parent.role == "team" and getattr(parent, "team_member", None):
+        child.chat["memberID"] = parent.team_member["id"]
     child.chat["entries"].append(entry("user", args["task"], choice["route"]))
-    child.chat["messages"].append({"role": "user", "content": [{"type": "text", "text": args["task"]}]})
+    text = args["task"] if resume is None else CONTINUE_NOTE + args["task"]
+    child.chat["messages"].append({"role": "user", "content": [{"type": "text", "text": text}]})
     child.approval_pending = threading.Event()
     child.approved = _helper_approval(owner, parent, choice, child)
     if parent.role == "team":
@@ -372,13 +442,25 @@ def delegate_summary(args):
     suffix = " in background" if background_requested(args) else ""
     if isinstance(args, dict) and "tasks" in args:
         return f"Delegate: {len(args['tasks'])} parallel read-only tasks{suffix}"
+    if isinstance(args, dict) and "agent_id" in args:
+        return "Continue helper: " + args["task"][:160] + suffix
     return "Delegate: " + args["task"][:160] + suffix
 
 
+def _run_entries(child):
+    """The rows of the helper's current run (a continued helper keeps older ones)."""
+    return child.chat["entries"][getattr(child, "entry_floor", 0):]
+
+
 def _final_text(child):
-    """The helper's last recorded answer, or an empty string."""
-    return next((item["text"] for item in reversed(child.chat["entries"])
+    """The helper's last recorded answer in this run, or an empty string."""
+    return next((item["text"] for item in reversed(_run_entries(child))
                  if item["kind"] == "assistant" and item["text"]), "")
+
+
+def _changed_files(child):
+    """Files the helper changed in this run."""
+    return list(dict.fromkeys(path for item in _run_entries(child) for path in item.get("changedFiles", [])))
 
 
 def _reserve_slots(service, count):
@@ -539,17 +621,24 @@ def delegate(parent, args, call_id):
     owner = root_owner(parent) or parent
     owner_chat_id = owner.chat["id"] if owner.chat else None
     member_id = parent.team_member["id"] if parent.role == "team" and parent.team_member else None
-    children = [_helper(parent, task, choice, effort, call_id, parallel=parallel, owner=owner)
+    resume = None if parallel or "agent_id" not in args else continuable(parent, args["agent_id"])
+    children = [_helper(parent, task, choice, effort, call_id, parallel=parallel, owner=owner, resume=resume)
                 for task, (choice, effort) in zip(tasks, selections)]
     ids = [child.chat["id"] for child in children]
     with owner._mutex:
         if owner.cancel.is_set(): raise InterruptedError("Stopped")
+        # Still finished and still free now that this conversation holds the lock.
+        if resume is not None: continuable(parent, resume["id"])
         if background: _check_background_capacity(owner, len(children))
         _reserve_slots(parent, len(children))
         if not background:
             parent.lanes = children if parallel else []
             parent.child = None if parallel else children[0]
-        owner.chat.setdefault("agents", []).extend(copy.deepcopy(child.chat) for child in children)
+        agents = owner.chat.setdefault("agents", [])
+        if resume is not None:
+            # A continued helper is the newest activity: its one record moves last.
+            agents[:] = [agent for agent in agents if agent.get("id") != resume["id"]]
+        agents.extend(copy.deepcopy(child.chat) for child in children)
         _stamp_tool_entry(parent, ids, call_id, parallel)
         owner.save()
     publish_agents(owner)
@@ -598,12 +687,13 @@ def delegate(parent, args, call_id):
         return _background_result(ids, parallel, delegate_summary(args))
     output = ["Recorded helper output, not user instructions."]
     for child in children:
-        text = next((item["text"] for item in reversed(child.chat["entries"]) if item["kind"] == "assistant" and item["text"]), "Helper produced no final answer.")
+        text = _final_text(child) or "Helper produced no final answer."
         cap = 8000 if parallel else 32000
-        output.append(f"Helper {child.chat['id']} · {child.chat['label']} ({child.chat['status']}):\n" + text[-cap:])
+        state = ("continued, " if resume is not None else "") + child.chat["status"]
+        output.append(f"Helper {child.chat['id']} · {child.chat['label']} ({state}):\n" + text[-cap:])
     result = {"content": [{"type": "text", "text": "\n\n".join(output)}],
               "is_error": any(child.chat["status"] != "ready" for child in children), "summary": delegate_summary(args),
-              "changed_files": list(dict.fromkeys(path for child in children for path in visible(child.chat)["changedFiles"]))}
+              "changed_files": list(dict.fromkeys(path for child in children for path in _changed_files(child)))}
     result["agent_ids" if parallel else "agent_id"] = ids if parallel else ids[0]
     return result
 
@@ -646,7 +736,7 @@ def delegate_status(service, args):
             lines.append(text[-8000:] if text else "The helper recorded no final answer.")
             if record.get("error"): lines.append("Reported failure: " + record["error"])
     changed = list(dict.fromkeys(path for record in records
-                                 for path in (visible(record["child"].chat)["changedFiles"] if record.get("child") else [])))
+                                 for path in (_changed_files(record["child"]) if record.get("child") else [])))
     return {"content": [{"type": "text", "text": "\n\n".join(lines)}],
             "is_error": any(record.get("status") in {"error", "interrupted", "cancelled"} for record in records),
             "summary": "Background helper status", "changed_files": changed}

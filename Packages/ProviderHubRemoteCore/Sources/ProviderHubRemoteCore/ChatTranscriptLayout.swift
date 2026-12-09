@@ -696,6 +696,9 @@ public struct ChatToolDisplay: Equatable {
                                    subject: progress, context: lines.count > 1 ? lines[1] : "")
         case "todo_read": return ChatToolDisplay(verb: verb("Read to-dos", "Reading to-dos"))
         case "delegate":
+            if let task = after("Continue helper:") {
+                return ChatToolDisplay(verb: verb("Continued a helper", "Continuing a helper"), subject: task)
+            }
             return ChatToolDisplay(verb: verb("Delegated", "Delegating"), subject: after("Delegate:") ?? summary)
         case "team_status":
             return ChatToolDisplay(verb: "Team outcome", subject: after("Team:") ?? summary)

@@ -20,6 +20,39 @@ wait. Up to four helpers can be launched in one turn. Helpers continue until
 their model finishes or they are stopped. The host rejects
 recursive delegation even if a child invents a call.
 
+## Continuing a finished helper
+
+When a helper's result is incomplete or wrong, or needs a follow-up, the parent
+can send that same helper its next task instead of briefing a new one from
+scratch: `delegate` with the helper's `agent_id` (from its earlier result) and
+a `task`.
+
+```json
+{"agent_id": "3f2c…", "task": "The parser misses empty input; add that case and its test."}
+```
+
+The helper keeps its ID, its transcript and its exact provider history on its
+own route and account, so it reads the new task after everything it said and
+did. The task arrives marked as a follow-up from the conversation that
+delegated to it. Its record moves to the end of the Subagents list, the
+parent's row reads **Continued a helper**, and the parent receives only this
+run's answer and changed files, labelled as a continuation. A continuation
+that fails never returns the earlier answer.
+
+- Only a helper that finished normally (**ready**) continues. One that failed,
+  was stopped or interrupted, or reached a limit may have left uncertain work,
+  so it stays for inspection, as recovery leaves it; one still working is read
+  with `delegate_status` instead.
+- Each continuation uses one of the turn's four helper slots, and it can run in
+  the background like any helper.
+- It keeps its model and effort, so `choice` and `effort` are refused with
+  `agent_id`, and so is a model that is no longer enabled or whose connection
+  changed. Its approval mode is the chat's current one, never the one it
+  started with, and it must still be in the chat's folder.
+- A read-only lane continues as a read-only lane, on its own; lanes in a
+  `tasks` call are always new helpers.
+- A Team member continues only helpers it started itself.
+
 ## Presentation
 
 The parent's delegate tool row retains its expandable recorded result, changed
@@ -62,7 +95,8 @@ Git counts already cover the workspace and need no separate child view.
 - Make interrupted and completed outcomes explicit. Retry carries forward
   recorded results and must not rerun a child whose mutation outcome is unknown.
   Recovery leaves uncertain work stopped for inspection. Launching another
-  child is a new, visible invocation, not an implicit resume.
+  child is a new, visible invocation, not an implicit resume, and so is
+  continuing a finished one with its `agent_id`.
 
 ## Parallel read-only lanes
 

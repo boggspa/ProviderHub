@@ -365,7 +365,9 @@ The local tools are read file, search files, apply patch, and run shell, which
 can also start a background process followed with read process and stop
 process. Solo chats and Team members also have **delegate**, which runs one helper and returns its
 recorded result. Helpers inherit the workspace and approval mode, get the
-local tools and cannot delegate. A turn can launch at most four helpers.
+local tools and cannot delegate. A turn can launch at most four helpers. A
+helper that finished can be sent a follow-up with its ID (`agent_id`), keeping
+its own history; each continuation uses one of those four slots.
 Its alternative `tasks` form runs two or three read-only lanes together; all count
 toward the same four-helper limit. Set `background: true` to continue while
 helpers run, or choose **Run in background** beside a running delegate's activity
