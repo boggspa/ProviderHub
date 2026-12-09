@@ -980,3 +980,21 @@ class MultiCallStepTests(unittest.TestCase):
                     spawn.assert_called_once()
             finally:
                 pool.close()
+
+
+class LargeResultTests(unittest.TestCase):
+    def test_a_long_read_is_cut_at_a_line_with_the_offset_to_read_on(self):
+        # devin 3000.16 keeps about 10,000 characters of a tool result; a 14.6 KB
+        # brief arrived as its first 112 lines with no pointer (9 Dec 2026).
+        text = "\n".join(f"{n}: " + "x" * 75 for n in range(1, 194))
+        result = m._fit_result({"content": [{"type": "text", "text": text}], "isError": False}, "read_file")
+        body, note = result["content"][0]["text"], result["content"][1]["text"]
+        self.assertLessEqual(len(body), m._RESULT_CHARS)
+        last = int(body.splitlines()[-1].split(":")[0])
+        self.assertIn(f"read_file and offset {last + 1}", note)
+        self.assertIn(f"of {len(text):,} characters", note)
+        self.assertFalse(result["isError"])
+        shell = m._fit_result({"content": [{"type": "text", "text": "y" * 20000}]}, "run_shell")
+        self.assertIn("Ask for less output", shell["content"][-1]["text"])
+        small = {"content": [{"type": "text", "text": "short"}]}
+        self.assertIs(m._fit_result(small, "read_file"), small)

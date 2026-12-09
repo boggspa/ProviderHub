@@ -121,6 +121,33 @@ _AGENT_PROMPT = (
 _RUNAWAY_SPAN = 2048
 _RUNAWAY_PERIOD = 32
 _PERMISSION = "session/request_permission"
+#: vibe-acp retries a failed model stream itself and says so only in its log
+#: (vibe 3.1.4 sends nothing over ACP), so a Team member showed a silent
+#: "Thinking…" through minutes of Mistral stream errors (9 Dec 2026).
+_RETRY_LINE = re.compile(r"Retrying model completion \(attempt (\d+)[^)]*\): (\w+)")
+
+
+class _RetryWatch:
+    """New provider-retry lines in an isolated profile's logs/vibe.log, as notice text."""
+
+    def __init__(self, root):
+        self.path = Path(root) / ".vibe" / "logs" / "vibe.log"
+        self.offset = 0
+
+    def poll(self) -> list[str]:
+        try:
+            with self.path.open("rb") as stream:
+                if stream.seek(0, os.SEEK_END) < self.offset:
+                    self.offset = 0  # rotated
+                stream.seek(self.offset)
+                data = stream.read(65536)
+        except OSError:
+            return []
+        complete = data.rfind(b"\n") + 1
+        self.offset += complete
+        return [f"The Mistral API stream failed ({match.group(2)}); Vibe is retrying, attempt {match.group(1)}."
+                for line in data[:complete].decode("utf-8", "replace").splitlines()
+                if (match := _RETRY_LINE.search(line))]
 
 
 class VibeError(RuntimeError):
@@ -493,7 +520,7 @@ def _usage(result):
     return {"type": "usage", "usage": counts}
 
 
-def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None, hold=None, state=None):
+def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None, hold=None, state=None, watch=None):
     """Stream one leg of an outstanding ACP prompt.
 
     Without ``bridge`` the first host call ends the step: the list-only server
@@ -576,6 +603,9 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                                 "used. Write the reply normally, without repeated filler.")}
                             return
                 yield {"type": kind, "text": text}
+        if watch is not None:
+            for text in watch.poll():
+                yield {"type": "status", "text": text}
         if bridge and host_calls:
             status, arrived = bridge.bind_arrived(host_calls, executing)
             if status == "conflict":
@@ -611,6 +641,7 @@ class _PromptState:
     prompt_id: int = 0
     #: Announced, approved host calls not yet at the bridge; a later leg hands them over.
     queued: dict = field(default_factory=dict)
+    retry_watch: Any = None
 
     def next_leg(self):
         # ACP keeps the same outstanding prompt id through each result batch.
@@ -641,7 +672,8 @@ def _spawn_live(request, plan, deadline, spawner):
         bridge = HostCallBridge(root, lambda served: toolset.host_name(_HOST_PREFIX + served))
         env, workspace = _prepare(request.get("config_dir"), root, max_tokens=request.get("max_tokens"),
                                   tools_path=toolset.write(root, bridge=bridge))
-        state = _PromptState(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+        state = _PromptState(tempfile.TemporaryFile(mode="w+", encoding="utf-8"),
+                             retry_watch=_RetryWatch(root) if request.get("chat_status_events") else None)
         session = StdioSession([binary], cwd=str(workspace), env=env, spawner=spawner, stderr=state.stderr_handle,
                                timeout=min(20, max(0.01, deadline - time.monotonic())))
         live = cli_live_session.LiveSession(session, str(root), bridge, state, interrupt=_interrupt)
@@ -740,7 +772,7 @@ def _live_turn(request, plan, pool, *, timeout, spawner):
 
         receipt = Receipt()
         events = _read_prompt(live.session, live.state.session_id, live.state.prompt_id, plan, deadline,
-                              bridge=live.bridge, hold=hold, state=live.state)
+                              bridge=live.bridge, hold=hold, state=live.state, watch=live.state.retry_watch)
         try:
             for event in events:
                 if event.get("type") != "thinking_delta":
@@ -776,7 +808,8 @@ def run_turn(request, *, timeout=300, spawner=None, pool=None):
                       max_tokens=request.get("max_tokens"), toolset=plan["toolset"]) as (session, opened, _root):
             session_id = _configure(session, opened, request)
             prompt_id = _send(session, session_id, plan["prompt"])
-            yield from _read_prompt(session, session_id, prompt_id, plan, deadline)
+            yield from _read_prompt(session, session_id, prompt_id, plan, deadline,
+                                    watch=_RetryWatch(_root) if request.get("chat_status_events") else None)
     except (CliSessionError, VibeError, OSError, UnicodeError) as exc:
         yield {"type": "error", "message": str(exc) if isinstance(exc, VibeError)
                else "The Vibe ACP session closed before completing the request."}

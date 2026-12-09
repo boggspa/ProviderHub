@@ -366,6 +366,17 @@ CORRECTIONS = {
 }
 #: Corrected retries per round, beyond the role's ordinary retry allowance.
 MAX_CORRECTIONS = 2
+#: A round whose stream has carried nothing but keepalive pings this long gets
+#: a notice. CLI routes ping every 30 s, so it shows within 2.5 minutes.
+STALL_NOTICE_SECONDS = 120
+#: CLI adapters' own deadline errors. A turn that ran out its whole budget
+#: (cli_routes.CLI_TURN_TIMEOUT, 19 minutes) is retried once, not four times:
+#: a Team member showed "Thinking…" for about 95 minutes (chat 58a7480c, 8 Dec 2026).
+CLI_DEADLINE_ERRORS = ("did not finish before its deadline", "did not finish before the request deadline")
+
+
+def cli_deadline_error(exc):
+    return any(phrase in str(exc) for phrase in CLI_DEADLINE_ERRORS)
 
 
 def corrected_payload(payload, code, error):
@@ -1411,10 +1422,22 @@ class GatewayClient:
                 raise ModelRequestError(message or f"Gateway request failed ({response.status}).", status=response.status, code=code)
             if "text/event-stream" not in response.getheader("Content-Type", ""):
                 raise ValueError("The gateway did not return a Messages stream.")
+            last_progress = time.monotonic()
             for event in self.events(response):
                 if cancel.is_set():
                     raise InterruptedError("Stopped")
                 kind = event.get("type")
+                if kind == "ping":
+                    quiet = getattr(delta, "quiet", None)
+                    if quiet is not None:
+                        quiet(time.monotonic() - last_progress)
+                    continue
+                last_progress = time.monotonic()
+                if kind == "provider_hub_status":
+                    status = getattr(delta, "status", None)
+                    if status is not None:
+                        status(event.get("text"))
+                    continue
                 if kind == "error":
                     error = event.get("error") or {}
                     raise ModelRequestError(error.get("message", "Model request failed."), code=error.get("code") or error.get("type"))
@@ -2674,6 +2697,19 @@ class ChatService:
         attempts = []
         activity_only = uses_provider_activity(current.get("route") or payload.get("model"))
         limit = len(REQUEST_BACKOFF) + 1 if self.role == "team" else 1
+        route = current.get("route") or payload.get("model") or ""
+        who = f"{self.team_member['name']} · " if self.role == "team" and self.team_member else ""
+        round_notice = None
+
+        def notice(text):
+            """One notice row per round, updated in place: drawn and saved, unlike state statuses."""
+            nonlocal round_notice
+            if round_notice is None:
+                round_notice = self.add(entry("notice", who + text, route))
+                return
+            with self._mutex:
+                round_notice["text"] = who + text
+                self.emit({"event": "entry", "chat": self.chat["id"], "entry": round_notice})
         corrections = 0
         index = -1
         while True:
@@ -2704,6 +2740,19 @@ class ChatService:
                 return delta(text)
 
             timed_delta.reasoning_finished = finish_summary
+            stalled = False
+
+            def quiet(seconds):
+                nonlocal stalled
+                if seconds >= STALL_NOTICE_SECONDS and not stalled:
+                    stalled = True
+                    notice(f"no model output for {int(seconds // 60)} min; {route} is still running. Stop cancels it.")
+
+            def status(text):
+                if isinstance(text, str) and text.strip():
+                    notice(text.strip()[:300])
+
+            timed_delta.quiet, timed_delta.status = quiet, status
             if self.role == "parent":
                 with self._live_lock:
                     if self.cancel.is_set(): raise InterruptedError("Stopped")
@@ -2752,8 +2801,17 @@ class ChatService:
                     delay = .5
                 else:
                     ordinary = index - corrections
-                    if ordinary + 1 >= limit or not retryable_request(exc): raise failure from exc
+                    deadline = cli_deadline_error(exc)
+                    if deadline:
+                        attempts[-1]["deadline"] = True
+                    if ordinary + 1 >= limit or not retryable_request(exc) or deadline and any(
+                            prior.get("deadline") for prior in attempts[:-1]):
+                        raise failure from exc
                     delay = REQUEST_BACKOFF[ordinary] + random.uniform(0, .3)
+                    if self.role == "team":
+                        reason = " ".join(str(exc).split())[:160]
+                        notice(f"request failed ({reason}); retrying in {round(delay)} s "
+                               f"({ordinary + 2}/{2 if deadline else limit}).")
                 attempts[-1]["wait"] = round(delay, 3)
                 with self._mutex:
                     current.update(text="", recorded=False)

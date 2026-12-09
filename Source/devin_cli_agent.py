@@ -1189,6 +1189,46 @@ def _spawn_live(request, plan, deadline, spawner):
         raise
 
 
+#: Longest host result text a live Devin session is handed. devin 3000.16's MCP
+#: client keeps about 10,000 characters of a tool result and writes the rest to
+#: an overflow file a live session cannot open (its read is blocked and the
+#: host's read_file stays in the workspace): a 14.6 KB brief arrived as its
+#: first 112 lines (9.7 KB) with no clear pointer to the rest (9 Dec 2026).
+_RESULT_CHARS = 9000
+_NUMBERED_LINE = re.compile(r"^(\d+): ", re.M)
+
+
+def _fit_result(result, name):
+    """``result`` cut at a line boundary within _RESULT_CHARS, saying how to read on."""
+    blocks = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(blocks, list):
+        return result
+    total = sum(len(block.get("text") or "") for block in blocks if isinstance(block, dict) and block.get("type") == "text")
+    if total <= _RESULT_CHARS:
+        return result
+    budget, kept, last = _RESULT_CHARS, [], ""
+    for block in blocks:
+        if not (isinstance(block, dict) and block.get("type") == "text"):
+            kept.append(block)
+            continue
+        text = block.get("text") or ""
+        if budget <= 0:
+            continue
+        if len(text) > budget:
+            cut = text.rfind("\n", 0, budget)
+            text = text[:cut if cut > 0 else budget]
+        kept.append({**block, "text": text})
+        budget -= len(text)
+        last = text
+    shown = _RESULT_CHARS - budget
+    numbers = _NUMBERED_LINE.findall(last)
+    hint = (f"Read the rest with {name} and offset {int(numbers[-1]) + 1}." if name == "read_file" and numbers else
+            "Ask for less output (a narrower command or pattern, or a smaller range) to see the rest.")
+    kept.append({"type": "text", "text": f"\n[Provider Hub cut this result at {shown:,} of {total:,} characters: "
+                                          f"Devin's tool client keeps only about 10,000. {hint}]"})
+    return {**result, "content": kept}
+
+
 def _delta(lease, history):
     return (completed_delta(lease, history) if lease.pending.get("completed")
             else cli_live_session.continuation(lease, history, images=False))
@@ -1208,6 +1248,10 @@ def _live_turn(request, plan, pool, *, timeout, spawner):
             live = lease.session
             completed = lease.pending.get("completed")
             delta = _delta(lease, history)
+            if not completed:
+                calls = lease.pending.get("calls") or {}
+                delta = {identifier: _fit_result(result, (calls.get(identifier) or {}).get("name"))
+                         for identifier, result in delta.items()}
             lease.pending = None
             if completed:
                 from cli_routes import _messages_for_cli

@@ -880,3 +880,81 @@ class TailFirstPagingTests(unittest.TestCase):
 
 
 if __name__ == "__main__": unittest.main()
+
+
+class RoundNoticeTests(unittest.TestCase):
+    """Route trouble inside a round shows as one notice row, not a silent "Thinking…" (9 Dec 2026)."""
+
+    setUp = ChatRuntimeTests.setUp
+    service = ChatRuntimeTests.service
+
+    def team_round(self, responses, route="devin-cli/swe-2.1"):
+        import chat_runtime
+        service, transport = self.service(responses, route=route)
+        service.role, service.team_member = "team", {"name": "Swe 2.1"}
+        current = service.add(entry("assistant", route=route))
+        payload = {"model": route, "messages": [{"role": "user", "content": "go"}]}
+        with mock.patch.object(chat_runtime, "REQUEST_BACKOFF", (0, 0, 0, 0)), \
+                mock.patch.object(chat_runtime.chat_execution, "guard", lambda service: None):
+            try:
+                return service.request_round(payload, current, lambda text, **kw: None), service, transport
+            except ModelRequestError as exc:
+                return exc, service, transport
+
+    def notices(self, service):
+        return [row["text"] for row in service.chat["entries"] if row["kind"] == "notice"]
+
+    def test_a_cli_deadline_is_retried_once_not_four_times(self):
+        deadline = ModelRequestError("Devin CLI CLI route failed: the devin CLI did not finish before its deadline; "
+                                     "Provider Hub stopped it", code="api_error")
+        result, service, transport = self.team_round([deadline] * 5)
+        self.assertIsInstance(result, ModelRequestError)
+        self.assertEqual(len(transport.requests), 2)
+        self.assertEqual(len(self.notices(service)), 1)  # one row per round, updated in place
+        self.assertIn("Swe 2.1 · request failed (Devin CLI CLI route failed", self.notices(service)[0])
+        self.assertIn("(2/2)", self.notices(service)[0])
+        transient = ModelRequestError("upstream hiccup", code="api_error")
+        result, _, transport = self.team_round([transient] * 5)
+        self.assertEqual(len(transport.requests), 5)
+
+    def test_a_quiet_stream_and_a_route_status_become_one_notice(self):
+        def stalls(payload, cancel, delta):
+            delta.quiet(60)  # under STALL_NOTICE_SECONDS: nothing yet
+            delta.quiet(150)
+            delta.quiet(180)  # noticed once per round
+            delta.status("The Mistral API stream failed (IncompleteProviderStream); Vibe is retrying, attempt 2.")
+            delta("Done.")
+            return response("Done.")
+
+        result, service, _ = self.team_round([stalls], route="mistral/mistral-large-4-0")
+        self.assertEqual(result["stop_reason"], "end_turn")
+        notices = self.notices(service)
+        self.assertEqual(len(notices), 1)  # the stall line, then updated by the status
+        self.assertEqual(notices[0], "Swe 2.1 · The Mistral API stream failed (IncompleteProviderStream); "
+                                     "Vibe is retrying, attempt 2.")
+
+    def test_the_gateway_client_turns_pings_and_status_events_into_hooks(self):
+        seen = []
+
+        def delta(text, **kw):
+            pass
+        delta.quiet = lambda seconds: seen.append(("quiet", seconds >= 0))
+        delta.status = lambda text: seen.append(("status", text))
+        events = [{"type": "ping"}, {"type": "provider_hub_status", "text": "Vibe is retrying, attempt 1."},
+                  {"type": "message_start", "message": {"usage": {}}},
+                  {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "ok"}},
+                  {"type": "content_block_stop", "index": 0},
+                  {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+                  {"type": "message_stop"}]
+        response = io.BytesIO(b"".join(("data: " + json.dumps(e) + "\n\n").encode() for e in events))
+        response.status = 200
+        response.getheader = lambda key, default="": "text/event-stream"
+
+        class Connection:
+            def request(self, *args): pass
+            def getresponse(self): return response
+            def close(self): pass
+        client = GatewayClient(Path("/unused")); client.connect = Connection; client.headers = lambda: {}
+        result = client.stream({}, threading.Event(), delta)
+        self.assertEqual(seen, [("quiet", True), ("status", "Vibe is retrying, attempt 1.")])
+        self.assertEqual(result["content"][0]["text"], "ok")

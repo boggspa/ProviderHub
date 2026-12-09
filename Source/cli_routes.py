@@ -582,6 +582,8 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
             request["conversation"] = payload.get("_provider_hub_conversation")
     if provider_id in {"grok", "antigravity", "devin-cli", "mistral"} and payload.get("_provider_hub_surface") == "chat":
         request["conversation"] = payload.get("_provider_hub_conversation")
+        # Chat draws provider_hub_status events as notices; other clients never get them.
+        request["chat_status_events"] = True
         request["connection"] = payload.get("_provider_hub_connection")
         if provider_id == "grok":
             request["recall"] = payload.get("_provider_hub_grok_recall")
@@ -1182,6 +1184,13 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
             kind = event.get("type") if isinstance(event, dict) else None
             if kind == "ping":
                 emit({"type": "ping"})
+                continue
+            if kind == "status":
+                # Route trouble the model's stream cannot show (Vibe's provider
+                # retries). Adapters send it only for Chat requests that ask.
+                text = event.get("text")
+                if isinstance(text, str) and text.strip():
+                    emit({"type": "provider_hub_status", "text": text.strip()[:300]})
                 continue
             if kind == "usage":
                 reported = event.get("usage")

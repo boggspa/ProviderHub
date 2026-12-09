@@ -440,3 +440,34 @@ class MultiCallStepTests(unittest.TestCase):
             self.assertEqual(list(held[0]), ["A"])
             self.assertEqual(list(state.queued), ["B"])
             bridge.deliver("A", {"content": [], "isError": False})
+
+
+class RetryWatchTests(unittest.TestCase):
+    def test_vibe_log_retries_become_status_events_once_each(self):
+        with tempfile.TemporaryDirectory() as root:
+            logs = Path(root) / ".vibe" / "logs"
+            logs.mkdir(parents=True)
+            log = logs / "vibe.log"
+            watch = vibe._RetryWatch(root)
+            self.assertEqual(watch.poll(), [])
+            line = ("2026-12-09T01:19:26.067710+00:00 40073 17683 WARNING Retrying model completion (attempt {n}, "
+                    "delay 1.42s): IncompleteProviderStream('Model stream ended with the error finish reason.')\n")
+            log.write_text("INFO unrelated\n" + line.format(n=1) + line.format(n=2)[:40])
+            self.assertEqual(watch.poll(), ["The Mistral API stream failed (IncompleteProviderStream); "
+                                            "Vibe is retrying, attempt 1."])
+            with log.open("a") as stream:
+                stream.write(line.format(n=2)[40:])
+            self.assertEqual(watch.poll(), ["The Mistral API stream failed (IncompleteProviderStream); "
+                                            "Vibe is retrying, attempt 2."])
+            self.assertEqual(watch.poll(), [])
+
+    def test_only_chat_requests_get_a_watch(self):
+        fake = LiveFake()
+        fake.lines.append({"id": 100, "result": {"stopReason": "end_turn"}})
+
+        class Watch:
+            def poll(self):
+                return ["The Mistral API stream failed (X); Vibe is retrying, attempt 1."]
+        events = list(vibe._read_prompt(fake, "vibe-session", 100, {"toolset": None}, vibe.time.monotonic() + 2,
+                                        watch=Watch()))
+        self.assertEqual(events[-1], {"type": "message_stop", "stop_reason": "end_turn"})

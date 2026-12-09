@@ -644,6 +644,15 @@ class ParseToolStreamTest(unittest.TestCase):
         self.assertEqual(events[-1]["type"], "error")
         self.assertEqual(events[-1]["code"], "cli_native_approval")
 
+    def test_a_status_event_reaches_chat_as_provider_hub_status(self):
+        from cli_routes import relay_cli_turn
+        wire = []
+        relay_cli_turn(iter([{"type": "status", "text": "Vibe is retrying, attempt 1."}, {"type": "status", "text": " "},
+                             {"type": "text_delta", "text": "ok"}, {"type": "message_stop", "stop_reason": "end_turn"}]),
+                       wire.append, model="mistral-large-4-0")
+        self.assertEqual([e for e in wire if e["type"] == "provider_hub_status"],
+                         [{"type": "provider_hub_status", "text": "Vibe is retrying, attempt 1."}])
+
     def test_a_native_devin_call_is_redirected_once_with_the_adapters_explanation(self):
         requests = []
         detail = "Devin's built-in exec call was stopped by Provider Hub before execution."
