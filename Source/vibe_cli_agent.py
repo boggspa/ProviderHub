@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import atexit
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -493,17 +493,21 @@ def _usage(result):
     return {"type": "usage", "usage": counts}
 
 
-def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None, hold=None):
+def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None, hold=None, state=None):
     """Stream one leg of an outstanding ACP prompt.
 
     Without ``bridge`` the first host call ends the step: the list-only server
     would refuse it, so the host runs it and the next step replays. With a
     bridge the calls are approved, the server forwards them to the hub, and
     once every announced call is waiting on the bridge the leg hands them to
-    the host and leaves the prompt open for their results.
+    the host and leaves the prompt open for their results. Calls announced
+    but not yet at the bridge wait on ``state.queued`` for a later leg, in
+    case Vibe runs a step's calls one at a time (devin 3000.16 does, and
+    waiting for all of them deadlocked a Team, 9 Dec 2026).
     """
     names = _vibe_names(plan["toolset"])
-    host_calls = {}
+    host_calls = dict(state.queued) if bridge and state is not None else {}
+    executing = []
     last_call = 0.0
     tail, checked = "", 0
     while (remaining := deadline - time.monotonic()) > 0 and not session._eof:
@@ -524,6 +528,8 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                 if host_calls:
                     yield {"type": "error", "message": "Vibe finished before Provider Hub could confirm its waiting host call."}
                     return
+                if state is not None:
+                    state.queued = {}
                 yield {"type": "message_stop", "stop_reason": "max_tokens" if reason == "max_tokens" else "end_turn"}
                 return
             elif item.get("method") == "session/update":
@@ -532,6 +538,13 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                     continue
                 update = params.get("update") or {}
                 kind = update.get("sessionUpdate")
+                identifier = update.get("toolCallId")
+                if bridge and kind == "tool_call_update" and identifier in host_calls:
+                    if update.get("status") == "in_progress":
+                        executing.append(identifier)
+                    elif update.get("status") in {"completed", "failed"}:
+                        host_calls.pop(identifier)  # settled without reaching Provider Hub
+                    continue
                 if kind == "tool_call":
                     call = _host_call(update, names)
                     if call is None:
@@ -564,14 +577,18 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                             return
                 yield {"type": kind, "text": text}
         if bridge and host_calls:
-            status = bridge.check(host_calls)
+            status, arrived = bridge.bind_arrived(host_calls, executing)
             if status == "conflict":
                 yield {"type": "error", "message": "Vibe's MCP call did not match its ACP announcement."}
                 return
             if status == "ready" and time.monotonic() - last_call >= _LIVE_QUIET_SECONDS \
                     and session.returncode is None:
-                hold(host_calls)
-                yield from host_calls.values()
+                handed = {identifier: call for identifier, call in host_calls.items() if identifier in arrived}
+                if state is not None:
+                    state.queued = {identifier: call for identifier, call in host_calls.items()
+                                    if identifier not in arrived}
+                hold(handed)
+                yield from handed.values()
                 yield {"type": "message_stop", "stop_reason": "tool_use"}
                 return
     if deadline - time.monotonic() <= 0:
@@ -592,6 +609,8 @@ class _PromptState:
     stderr_handle: Any
     session_id: str = ""
     prompt_id: int = 0
+    #: Announced, approved host calls not yet at the bridge; a later leg hands them over.
+    queued: dict = field(default_factory=dict)
 
     def next_leg(self):
         # ACP keeps the same outstanding prompt id through each result batch.
@@ -721,7 +740,7 @@ def _live_turn(request, plan, pool, *, timeout, spawner):
 
         receipt = Receipt()
         events = _read_prompt(live.session, live.state.session_id, live.state.prompt_id, plan, deadline,
-                              bridge=live.bridge, hold=hold)
+                              bridge=live.bridge, hold=hold, state=live.state)
         try:
             for event in events:
                 if event.get("type") != "thinking_delta":

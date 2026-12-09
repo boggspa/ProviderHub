@@ -886,3 +886,97 @@ class LiveTurnTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MultiCallStepTests(unittest.TestCase):
+    def test_a_step_with_two_host_calls_hands_them_over_one_at_a_time(self):
+        # devin 3000.16 announces a step's calls together but sends each MCP
+        # tools/call only after the previous one returns. Waiting for both
+        # deadlocked a Team member until its 1140 s deadline (chat 5a67b40b,
+        # 9 Dec 2026).
+        from cli_host_bridge import HostCallBridge
+        from host_tools_mcp import exchange
+        from cli_routes import _messages_for_cli, relay_cli_turn, run_turn
+        from tempfile import TemporaryDirectory
+        from threading import Thread
+
+        def announce(identifier, city):
+            return _tool_call_update(identifier, meta={"cognition.ai/inferenceToolName": "mcp__host__get_weather"},
+                                     raw_input={"city": city})
+
+        def permission(rpc_id, identifier):
+            return {"jsonrpc": "2.0", "id": rpc_id, "method": "session/request_permission", "params": {
+                "sessionId": "s1", "toolCall": {"toolCallId": identifier,
+                                                "_meta": {"cognition.ai/permissionRule": "mcp__host__get_weather"}},
+                "options": [{"kind": "allow_once", "optionId": "once"}, {"kind": "reject_once", "optionId": "no"}]}}
+
+        def progress(identifier, status):
+            return {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": identifier, "status": status}}}
+
+        with TemporaryDirectory(prefix="phd-multi-", dir="/tmp") as workspace:
+            fake = FakeSession([])
+            bridge = HostCallBridge(workspace, lambda name: name)
+            self.addCleanup(bridge.close)
+            state = m._PromptState(mock.Mock(), session_id="s1", prompt_id=100)
+            live = m.cli_live_session.LiveSession(fake, workspace, bridge, state, interrupt=lambda session: None)
+            pool = m.SessionPool(m.cli_live_session.dispose, label="test Devin multi-call")
+            replies = {}
+
+            def forward(key, city):
+                request = {"params": {"name": "get_weather", "arguments": {"city": city}}}
+                thread = Thread(target=lambda: replies.__setitem__(key, exchange(request, bridge.endpoint)), daemon=True)
+                thread.start()
+                return thread
+
+            history = [{"role": "user", "content": "weather in Paris and Rome?"}]
+
+            def round_trip():
+                messages, _ = _messages_for_cli(history, None)
+                request = {**_tools_request(), "messages": messages, "history": history, "conversation": "team:seat"}
+                output = []
+                turn = run_turn("devin-cli", request, parse_tool_calls=True, timeout=3)
+                result = relay_cli_turn(turn, output.append, model="swe-2")
+                calls = [e["content_block"] for e in output if e["type"] == "content_block_start"
+                         and e["content_block"]["type"] == "tool_use"]
+                return result, calls, turn.timing
+
+            try:
+                fake.lines.extend([announce("A", "Paris"), permission(1, "A"), announce("B", "Rome"),
+                                   permission(2, "B"), progress("A", "in_progress")])
+                first = forward("A", "Paris")  # only the first call reaches the bridge
+                with mock.patch.object(m, "_POOL", pool), mock.patch.object(m, "_spawn_live", return_value=live) as spawn:
+                    result, calls, _ = round_trip()
+                    self.assertEqual(result["stop_reason"], "tool_use")
+                    self.assertEqual([call["id"] for call in calls], ["A"])
+                    self.assertEqual(list(state.queued), ["B"])
+                    allowed = [json.loads(line)["result"]["outcome"] for line in fake.sent]
+                    self.assertEqual(allowed, [{"outcome": "selected", "optionId": "once"}] * 2)
+
+                    history.extend([
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "A", "name": "get_weather",
+                                                           "input": {"city": "Paris"}}]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "A", "content": "Sun"}]}])
+                    fake.lines.extend([progress("A", "completed"), progress("B", "in_progress")])
+                    second = forward("B", "Rome")  # Devin starts B once A has returned
+                    result, calls, timing = round_trip()
+                    first.join(1)
+                    self.assertEqual(replies["A"], {"content": [{"type": "text", "text": "Sun"}], "isError": False})
+                    self.assertEqual(result["stop_reason"], "tool_use")
+                    self.assertEqual([call["id"] for call in calls], ["B"])
+                    self.assertEqual(timing.values["continuation_kind"], "tool_result")
+                    self.assertEqual(state.queued, {})
+
+                    history.extend([
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "B", "name": "get_weather",
+                                                           "input": {"city": "Rome"}}]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "B", "content": "Rain"}]}])
+                    fake.lines.extend([progress("B", "completed"), _update("agent_message_chunk", "Sun, then rain."),
+                                       _prompt_response(100)])
+                    result, _, _ = round_trip()
+                    second.join(1)
+                    self.assertEqual(result["stop_reason"], "end_turn")
+                    self.assertEqual(replies["B"], {"content": [{"type": "text", "text": "Rain"}], "isError": False})
+                    spawn.assert_called_once()
+            finally:
+                pool.close()

@@ -410,3 +410,33 @@ class MovedOnTests(unittest.TestCase):
                       [{"id": 3, "result": {"stopReason": "end_turn"}}]):
             with self.subTest(first=lines[0]):
                 self.assertTrue(vibe._moved_on(self.live(lines)))
+
+
+class MultiCallStepTests(unittest.TestCase):
+    def test_a_step_hands_over_the_calls_that_arrived_and_queues_the_rest(self):
+        # Same rule as the Devin route: a CLI that runs a step's calls one at a
+        # time never sends the second before the first is answered.
+        from cli_host_bridge import HostCallBridge
+        from host_tools_mcp import exchange
+        from threading import Thread
+
+        with tempfile.TemporaryDirectory(prefix="phv-multi-", dir="/tmp") as workspace:
+            bridge = HostCallBridge(workspace, lambda served: served)
+            self.addCleanup(bridge.close)
+            fake = LiveFake()
+            first = update({"sessionUpdate": "tool_call", "toolCallId": "A", "rawInput": {"path": "a.txt"},
+                            "_meta": {"tool_name": "mcp_host.read_file"}})
+            second = update({"sessionUpdate": "tool_call", "toolCallId": "B", "rawInput": {"path": "b.txt"},
+                             "_meta": {"tool_name": "mcp_host.read_file"}})
+            fake.lines.extend([first, second])
+            forwarded = {"params": {"name": "read_file", "arguments": {"path": "a.txt"}}}
+            Thread(target=lambda: exchange(forwarded, bridge.endpoint), daemon=True).start()
+            toolset = vibe.HostToolset(HOST_TOOLS, prefix=vibe._HOST_PREFIX, pattern=vibe._SERVED_NAME)
+            state = vibe._PromptState(None, session_id="vibe-session", prompt_id=100)
+            held = []
+            events = list(vibe._read_prompt(fake, "vibe-session", 100, {"toolset": toolset}, vibe.time.monotonic() + 5,
+                                            bridge=bridge, hold=held.append, state=state))
+            self.assertEqual([(e["type"], e.get("id")) for e in events], [("tool_call", "A"), ("message_stop", None)])
+            self.assertEqual(list(held[0]), ["A"])
+            self.assertEqual(list(state.queued), ["B"])
+            bridge.deliver("A", {"content": [], "isError": False})

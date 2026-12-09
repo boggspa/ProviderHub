@@ -181,6 +181,41 @@ class HostCallBridge:
             self._bound = bound
             return "ready"
 
+    def bind_arrived(self, calls, executing=()) -> tuple[str, frozenset]:
+        """Bind the announced ``calls`` that have reached the bridge, leaving the rest for later.
+
+        For a CLI that runs a step's MCP calls one at a time (devin 3000.16
+        sends the next tools/call only after the previous one returns), the
+        step's later calls cannot arrive until the host answers the first, so
+        waiting for all of them, as ``check`` does, deadlocks until the turn's
+        deadline (Team chat 5a67b40b, 9 Dec 2026). Returns ``("conflict", ∅)``
+        when something waits that no announcement explains, ``("waiting", ∅)``
+        when nothing has arrived, else ``("ready", ids)`` with those calls
+        bound for ``deliver``. ``executing`` (ids the CLI reported starting,
+        oldest first) decides between identical calls forwarded without an id.
+        """
+        with self._condition:
+            bound, unnamed = {}, []
+            for waiting in self._waiting:
+                if waiting.tool_use_id is None:
+                    unnamed.append(waiting)
+                    continue
+                call = calls.get(waiting.tool_use_id)
+                if call is None or waiting.tool_use_id in bound or not self._same(call, waiting):
+                    return "conflict", frozenset()
+                bound[waiting.tool_use_id] = waiting
+            for waiting in unnamed:
+                candidates = [identifier for identifier, call in calls.items()
+                              if identifier not in bound and self._same(call, waiting)]
+                if not candidates:
+                    return "conflict", frozenset()
+                started = [identifier for identifier in reversed(list(executing)) if identifier in candidates]
+                bound[(started or candidates)[0]] = waiting
+            if not bound:
+                return "waiting", frozenset()
+            self._bound = bound
+            return "ready", frozenset(bound)
+
     def deliver(self, identifier, result) -> bool:
         """Answer the bound call ``identifier`` with an MCP tool result; False if it cannot be."""
         with self._condition:

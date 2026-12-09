@@ -75,6 +75,37 @@ class BridgeTests(unittest.TestCase):
         # Each call is answered exactly once.
         self.assertFalse(self.bridge.deliver("toolu_1", result))
 
+    def arrive(self, calls=CALLS, executing=(), seconds=5):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            verdict, arrived = self.bridge.bind_arrived(calls, executing)
+            if verdict != "waiting":
+                return verdict, arrived
+            time.sleep(0.01)
+        return verdict, arrived
+
+    def test_bind_arrived_hands_over_what_arrived_and_leaves_the_rest(self):
+        # devin 3000.16 runs a step's calls one at a time, so the second cannot
+        # arrive before the first is answered (Team chat 5a67b40b, 9 Dec 2026).
+        self.assertEqual(self.bridge.bind_arrived(CALLS), ("waiting", frozenset()))
+        self.forward("a", call("toolu_1", "exec_command", {"cmd": "ls"}))
+        self.assertEqual(self.arrive(), ("ready", frozenset({"toolu_1"})))
+        self.assertEqual(self.bridge.check(CALLS), "waiting")  # check() still wants every call
+        self.assertTrue(self.bridge.deliver("toolu_1", {"content": [], "isError": False}))
+        self.forward("b", call("toolu_2", "get_goal", {}))
+        self.assertEqual(self.arrive({"toolu_2": CALLS["toolu_2"]}), ("ready", frozenset({"toolu_2"})))
+        self.assertTrue(self.bridge.deliver("toolu_2", {"content": [], "isError": False}))
+        for thread in self.threads:
+            thread.join(5)
+        self.assertEqual(set(self.results), {"a", "b"})
+
+    def test_bind_arrived_refuses_an_unannounced_call_and_breaks_ties_by_start_order(self):
+        self.forward("a", call(None, "get_goal", {}))
+        self.assertEqual(self.arrive({"toolu_1": CALLS["toolu_1"]}), ("conflict", frozenset()))
+        twins = {"first": {"id": "first", "name": "get_goal", "input": {}},
+                 "second": {"id": "second", "name": "get_goal", "input": {}}}
+        self.assertEqual(self.arrive(twins, executing=("second",)), ("ready", frozenset({"second"})))
+
     def test_calls_without_their_id_pair_by_tool_and_arguments(self):
         self.forward("a", call(None, "get_goal", {}))
         self.forward("b", call(None, "exec_command", {"cmd": "ls"}))
