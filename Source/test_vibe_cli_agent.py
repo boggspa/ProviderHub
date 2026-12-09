@@ -217,8 +217,8 @@ class VibeCliTests(unittest.TestCase):
                    {"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm", "signature": "s"},
                                                      {"type": "text", "text": "Hello."}]},
                    {"role": "user", "content": "again"}]
-        self.assertEqual(vibe._visible(history)[1]["content"], [{"type": "text", "text": "Hello."}])
-        self.assertIs(vibe._visible(history)[0], history[0])
+        self.assertEqual(vibe.without_reasoning(history)[1]["content"], [{"type": "text", "text": "Hello."}])
+        self.assertIs(vibe.without_reasoning(history)[0], history[0])
         self.assertEqual(len(history[1]["content"]), 2)
 
     def test_compaction_progress_is_not_a_host_call(self):

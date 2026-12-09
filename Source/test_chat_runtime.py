@@ -216,7 +216,7 @@ class ChatRuntimeTests(unittest.TestCase):
         self.assertEqual(service.chat["status"], "ready")
         self.assertFalse(any("checkpoint reached" in e.get("text", "").lower() for e in service.chat["entries"]))
 
-    def test_grok_gets_repeat_guidance_through_the_fresh_tool_result(self):
+    def repeat_guidance(self, route):
         from cli_live_session import continuation
         from codex_session_pool import Lease, digest, history_blocks
 
@@ -224,7 +224,7 @@ class ChatRuntimeTests(unittest.TestCase):
         call = {"type": "tool_use", "id": "read", "name": "read_file", "input": {"path": "placement.json"}}
         probe = {**response(""), "content": [call], "stop_reason": "tool_use"}
         service, transport = self.service([probe, probe, probe, response("Moving on")])
-        transport.rows = [{**model("grok/grok-4.7"), "source": "cli"}]
+        transport.rows = [{**model(route), "source": "cli"}]
         service.refresh()
         service.create(transport.rows[0]["id"], str(self.root))
         self.send(service)
@@ -238,10 +238,23 @@ class ChatRuntimeTests(unittest.TestCase):
                       "calls": {"read": {"name": "read_file", "arguments": call["input"]}}})
         delta = continuation(lease, transport.requests[3]["messages"], images=False)
         self.assertIsNotNone(delta)
-        self.assertIn("progress check", json.dumps(delta["read"]))
         records = [row for row in service.chat["entries"] if row.get("tool") == "read_file"]
-        self.assertEqual([bool(row.get("grokLoopHint")) for row in records], [False, False, True])
-        self.assertNotIn("progress check", records[-1]["detail"])
+        if records[-1].get("grokLoopHint"):
+            self.assertNotIn("progress check", records[-1]["detail"])
+        return "progress check" in json.dumps(delta["read"]), [bool(row.get("grokLoopHint")) for row in records]
+
+    def test_grok_gets_repeat_guidance_through_the_fresh_tool_result(self):
+        self.assertEqual(self.repeat_guidance("grok/grok-4.7"), (True, [False, False, True]))
+
+    def test_devin_gets_the_same_repeat_guidance(self):
+        # Devin ran git status 10 times in one Team chat (Chat audit, 8 Dec 2026).
+        self.assertEqual(self.repeat_guidance("devin-cli/swe-2"), (True, [False, False, True]))
+
+    def test_vibe_gets_the_same_repeat_guidance(self):
+        self.assertEqual(self.repeat_guidance("mistral/mistral-large-4-0"), (True, [False, False, True]))
+
+    def test_other_cli_routes_get_no_repeat_guidance(self):
+        self.assertEqual(self.repeat_guidance("claude/claude-opus-5-5"), (False, [False, False, False]))
 
     def test_web_search_default_toggle_and_unsupported_models(self):
         service, transport = self.service([response(), response(), response()])

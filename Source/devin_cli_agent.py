@@ -46,7 +46,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
-from cli_conversation import Receipt, completed_delta, scope as conversation_scope
+from cli_conversation import Receipt, completed_delta, scope as conversation_scope, without_reasoning
 from cli_host_bridge import HostBridgeError, HostCallBridge
 from cli_host_mcp import SERVER_NAME, HostToolset, server_command
 from cli_lifecycle import cleanup_after_exit
@@ -360,8 +360,39 @@ def build_argv(model, *, config=None, effort=None, system=None, stream=True, **_
     return ["devin", *options, "acp", *process, "--model", _validate_model(model)]
 
 
-def _write_turn_config(workspace):
-    """Isolate user config and MCP discovery while keeping the CLI's login data root."""
+def _live_guard_reason(toolset) -> str:
+    """Why a live session's hook blocks a built-in tool, naming the host tool to use instead.
+
+    A stateless step hands a built-in call to the host as the matching host
+    call, which ends the step. A live session cannot do that without ending
+    the session, and every new session replays the whole conversation and
+    re-orients (Chat audit, 8 Dec 2026), so there the call is refused in
+    place and Devin carries on in the same process.
+    """
+    uses = []
+    for native, purpose in (("exec", "run commands"), ("read", "read files"), ("grep", "search files"),
+                            ("edit", "edit files")):
+        host = _NATIVE_HOST_TOOLS[native]
+        try:
+            name = f"`{_HOST_CALL_PREFIX}{toolset.model_name(host)}`"
+        except KeyError:
+            continue
+        if name not in [use[0] for use in uses]:
+            uses.append((name, purpose))
+    reason = ("Provider Hub runs workspace tools, so Devin's built-in tools are switched off in this session. "
+              "The user did not deny this call.")
+    if uses:
+        reason += " Use the host's tools instead: " + "; ".join(f"{name} to {purpose}" for name, purpose in uses) + "."
+    return reason
+
+
+def _write_turn_config(workspace, *, live_reason=None):
+    """Isolate user config and MCP discovery while keeping the CLI's login data root.
+
+    ``live_reason`` (a live session) blocks every built-in tool, shell
+    included, at the hook with that reason, so none reaches the permission
+    seam that would hand it to the host and end the session.
+    """
     root = Path(workspace) / "config"
     folder = root / "devin"
     folder.mkdir(parents=True, mode=0o700)
@@ -373,12 +404,13 @@ def _write_turn_config(workspace):
     # File tools can fail in Devin's empty cwd before its permission phase.
     # Intercept them at the hook and let the host check its own workspace.
     # Keep shell requests behind Devin's explicit ask seam as well.
-    allowed = ("exec", "mcp_list_tools", "mcp_list_servers")
+    allowed = ("mcp_list_tools", "mcp_list_servers") if live_reason else ("exec", "mcp_list_tools", "mcp_list_servers")
+    reason = live_reason or _NATIVE_GUARD_REASON
     guard = ("import json,sys\n"
              "try: name = json.load(sys.stdin).get('tool_name', '')\n"
              "except (ValueError, AttributeError): name = ''\n"
              f"if name not in {allowed!r} and not (isinstance(name, str) and name.startswith('mcp__host__')):\n"
-             f"    print(json.dumps({{'decision': 'block', 'reason': {_NATIVE_GUARD_REASON!r}}}))")
+             f"    print(json.dumps({{'decision': 'block', 'reason': {reason!r}}}))")
     # A failing interpreter is a block too (hook exit code 2).
     # Isolated mode ignores PYTHONPYCACHEPREFIX. Keep the signed app sealed.
     command = shlex.join([sys.executable, "-I", "-B", "-c", guard]) + " || exit 2"
@@ -398,7 +430,7 @@ def _write_turn_config(workspace):
 _TRANSCRIPT_HEADER = (
     "You are answering through an external host application. "
     "The transcript below is conversation history. "
-    "Respond to its final user turn with plain text."
+    "Continue from its final user turn, calling the host tools when the work needs them."
 )
 
 
@@ -602,32 +634,54 @@ def _host_tool_call(payload: dict, toolset: HostToolset | None):
     return None
 
 
+#: How devin 3000.16 names a tool of an attached MCP server, as the model calls it.
+_HOST_CALL_PREFIX = f"mcp__{SERVER_NAME}__"
+#: Longest tool description the note repeats; the schema always goes in full.
+_NOTE_DESCRIPTION_CHARS = 400
+
+
 def _host_tools_note(toolset: HostToolset, tool_choice=None, *, live=False) -> str:
-    """System text telling Devin how the attached host MCP tools are named."""
+    """System text listing the attached host tools under the names Devin calls them by.
+
+    devin 3000.16 defers MCP tools: ``mcp_list_tools`` lists names only, and
+    with Chat's ~35 tools its output overflowed to a temp file the host's
+    read_file refuses, so Devin parsed it with shell commands on every cold
+    start (Chat audit, 8 Dec 2026). A call by the exact
+    ``mcp__host__<tool>`` name works without listing first (live probe), so
+    the note carries every name and schema and listing is never needed.
+    """
     example = toolset.tools[0]["name"]
-    served = toolset.model_name(example)
     lines = [
         HOST_EXECUTION_NOTE,
-        "The host application's tools are attached to this session as MCP tools "
-        f"(server `{SERVER_NAME}`). Call them directly as tools — they may appear "
-        f"qualified with the server name, e.g. `{SERVER_NAME}__{served}` for "
-        f"`{example}`. Use these tools for workspace actions. The CLI's own "
-        "workspace is temporary. Provider Hub may translate a supported built-in call into a host "
-        "call. A built-in tool blocked by this bridge is a routing restriction, not a user denial.",
+        f"The host application's tools are attached as the MCP server `{SERVER_NAME}` and are already "
+        f"available. Call each one directly by the name below (`{example}` is "
+        f"`{_HOST_CALL_PREFIX}{toolset.model_name(example)}`) with arguments matching its input schema. "
+        "They are all listed here, so do not call mcp_list_tools. Use them for every workspace action: "
+        "the CLI's own workspace is temporary, and a built-in tool blocked by this bridge is a "
+        "routing restriction, not a user denial.",
         ("Wait for each host result and continue the task in this session." if live else
          "Each host call ends this step. The host runs the call and returns its result in the next prompt."),
+        "Host tools:",
     ]
+    for tool in toolset.tools:
+        description = " ".join((tool.get("description") or "").split())
+        if len(description) > _NOTE_DESCRIPTION_CHARS:
+            description = description[:_NOTE_DESCRIPTION_CHARS].rstrip() + "…"
+        lines.append(f"- {_HOST_CALL_PREFIX}{toolset.model_name(tool['name'])}"
+                     + (f": {description}" if description else "")
+                     + " Input schema: " + json.dumps(tool.get("input_schema") or {"type": "object"},
+                                                      ensure_ascii=False, separators=(",", ":")))
     if isinstance(tool_choice, dict):
         kind = tool_choice.get("type")
         if kind in {"any", "required"}:
             lines.append("You must call at least one host tool in this reply.")
         elif kind == "tool" and isinstance(tool_choice.get("name"), str):
             try:
-                lines.append(f"You must call `{toolset.model_name(tool_choice['name'])}` "
+                lines.append(f"You must call `{_HOST_CALL_PREFIX}{toolset.model_name(tool_choice['name'])}` "
                              "in this reply.")
             except KeyError:
                 pass
-    return " ".join(lines)
+    return "\n".join(lines)
 
 
 def _native_identity(update):
@@ -919,7 +973,8 @@ def _read_prompt(session, session_id, prompt_id, plan, cwd, deadline, *, bridge=
                 if method == _PERMISSION_METHOD and isinstance(params, dict) and params.get("sessionId") == session_id:
                     call = params.get("toolCall")
                     identifier = call.get("toolCallId") if isinstance(call, dict) else None
-                    if isinstance(identifier, str) and identifier in native_calls and _allow_option(params.get("options")):
+                    if (not bridge and isinstance(identifier, str) and identifier in native_calls
+                            and _allow_option(params.get("options"))):
                         name, raw = native_calls[identifier]
                         # Leave Devin paused at the permission boundary. The host will
                         # execute only after validating the translated call and its approval.
@@ -955,6 +1010,11 @@ def _read_prompt(session, session_id, prompt_id, plan, cwd, deadline, *, bridge=
                     if (isinstance(identifier, str) and identifier in native_calls
                             and update.get("sessionUpdate") == "tool_call_update" and update.get("status") == "failed"):
                         name, raw = native_calls.pop(identifier)
+                        if bridge:
+                            # The live guard told Devin which host tool to use; it carries on here.
+                            if timing:
+                                timing.increment("devin_native_refused_live")
+                            continue
                         content = update.get("content") or []
                         if any(isinstance(part, dict) and _content_text(part) == "Tool rejected: " + _NATIVE_GUARD_REASON
                                for part in content):
@@ -1064,7 +1124,8 @@ def _spawn(request, plan, workspace, *, spawner, timeout, bridge=None):
         raise DevinCliAgentError(
             "the devin CLI was not found on PATH; install the Devin CLI and sign in with "
             "`devin auth login`, or switch this route to API-key credentials")
-    config_root, config = _write_turn_config(workspace)
+    config_root, config = _write_turn_config(
+        workspace, live_reason=_live_guard_reason(plan["toolset"]) if bridge is not None else None)
     servers = []
     if plan["toolset"] is not None:
         command = server_command(plan["toolset"].write(workspace, bridge=bridge))
@@ -1112,7 +1173,7 @@ def _delta(lease, history):
 
 
 def _live_turn(request, plan, pool, *, timeout, spawner):
-    history = request["history"]
+    history = without_reasoning(request["history"])
     prefix = history_blocks(history)
     key = digest((conversation_scope(request), request.get("connection"), request.get("config_dir"),
                   plan["model"], request.get("system"), plan["tools"], plan["tool_choice"]))
@@ -1152,7 +1213,8 @@ def _live_turn(request, plan, pool, *, timeout, spawner):
                               deadline, bridge=live.bridge, hold=hold)
         try:
             for event in events:
-                receipt.observe(event)
+                if event.get("type") != "thinking_delta":
+                    receipt.observe(event)
                 if event.get("type") == "message_stop" and event.get("stop_reason") == "end_turn":
                     lease.pending = receipt.completed(history)
                 yield event

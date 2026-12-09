@@ -8,6 +8,26 @@ from copy import deepcopy
 from codex_session_pool import digest, history_blocks
 
 
+def without_reasoning(history):
+    """``history`` with assistant reasoning blocks removed, for live-session matching.
+
+    A completed-turn receipt compares the next request's history with what the
+    adapter streamed. Reasoning can come back split, merged or missing (Chat
+    shows a Mistral reply's text only), and a mismatch there cost a fresh
+    process for every follow-up turn (live probe, 8 Dec 2026). Adapters that
+    match on what the model said and called pass both sides through this and
+    leave reasoning out of their receipts.
+    """
+    visible = []
+    for message in history:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            message = {**message, "content": [block for block in content if not (
+                isinstance(block, dict) and block.get("type") in {"thinking", "redacted_thinking"})]}
+        visible.append(message)
+    return visible
+
+
 def scope(request):
     value = request.get("conversation")
     return value if isinstance(value, str) and 0 < len(value) <= 200 else None

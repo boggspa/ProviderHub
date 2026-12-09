@@ -572,6 +572,79 @@ class TurnTests(unittest.TestCase):
                     self.assertIn("The user did not deny it", events[-1]["message"])
                     self.assertIn("mcp__host__apply_patch", events[-1]["message"])
 
+    def test_note_lists_every_host_tool_under_the_name_devin_calls(self):
+        # devin 3000.16 lists deferred MCP tools by name only, and Chat's list
+        # overflowed to a temp file the host refuses (Chat audit, 8 Dec 2026).
+        from chat_tools import TOOL_DEFINITIONS
+        from cli_tool_call import HOST_EXECUTION_NOTE
+
+        request = {**_tools_request(), "tools": TOOL_DEFINITIONS,
+                   "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"},
+                                {"role": "user", "content": "read it"}]}
+        prompt = m._plan(request, live=True)["prompt"]
+        for tool in TOOL_DEFINITIONS:
+            self.assertIn(f"- mcp__host__{tool['name']}", prompt)
+        self.assertEqual(prompt.count("Input schema: "), len(TOOL_DEFINITIONS))
+        self.assertIn("do not call mcp_list_tools", prompt)
+        self.assertNotIn("host__get_weather`", prompt.replace("mcp__host__", ""))
+        self.assertEqual(prompt.count(HOST_EXECUTION_NOTE), 1)
+        self.assertNotIn("plain text", prompt)
+        self.assertIn("calling the host tools when the work needs them", prompt)
+
+    def test_live_config_blocks_every_builtin_with_the_host_tool_to_use(self):
+        import subprocess
+        import tempfile
+        from chat_tools import TOOL_DEFINITIONS
+
+        toolset = m.HostToolset(TOOL_DEFINITIONS, prefix="")
+        reason = m._live_guard_reason(toolset)
+        for expected in ("mcp__host__run_shell", "mcp__host__read_file", "mcp__host__search_files",
+                         "mcp__host__apply_patch", "The user did not deny this call"):
+            self.assertIn(expected, reason)
+        with tempfile.TemporaryDirectory() as workspace:
+            for live_reason, exec_blocked in ((None, False), (reason, True)):
+                with self.subTest(live=bool(live_reason)):
+                    root, config = m._write_turn_config(f"{workspace}/{bool(live_reason)}", live_reason=live_reason)
+                    command = json.loads(config.read_text())["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+
+                    def hook(name):
+                        out = subprocess.run(command, shell=True, input=json.dumps({"tool_name": name}),
+                                             capture_output=True, text=True, timeout=30)
+                        return json.loads(out.stdout) if out.stdout.strip() else None
+
+                    self.assertEqual(hook("exec") is not None, exec_blocked)
+                    self.assertEqual(hook("read")["reason"], live_reason or m._NATIVE_GUARD_REASON)
+                    self.assertIsNone(hook("mcp__host__read_file"))
+                    self.assertIsNone(hook("mcp_list_tools"))
+
+    def test_a_refused_builtin_keeps_the_live_session_reading(self):
+        # Handing it to the host ended the session without holding it, so the
+        # next step replayed the whole conversation into a new process.
+        from chat_tools import TOOL_DEFINITIONS
+
+        toolset = m.HostToolset(TOOL_DEFINITIONS, prefix="")
+        refused = {"method": "session/update", "params": {"sessionId": "s1", "update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "native", "status": "failed",
+            "content": [{"type": "content", "content": {"type": "text",
+                         "text": "Tool rejected: " + m._live_guard_reason(toolset)}}]}}}
+        permission = {"jsonrpc": "2.0", "id": 7, "method": "session/request_permission",
+                      "params": {"sessionId": "s1", "toolCall": {"toolCallId": "native2"},
+                                 "options": [{"kind": "allow_once", "optionId": "one"},
+                                             {"kind": "reject_once", "optionId": "no"}]}}
+        fake = FakeSession([])
+        fake.lines.extend([
+            _tool_call_update("native", raw_input={"command": "ls"}, meta={"cognition.ai/inferenceToolName": "exec"}),
+            refused,
+            _tool_call_update("native2", raw_input={"file_path": "a"}, meta={"cognition.ai/inferenceToolName": "read"}),
+            permission,
+            _update("agent_message_chunk", "Using the host tools."), _prompt_response(100)])
+        plan = {"toolset": toolset, "timing": None}
+        events = list(m._read_prompt(fake, "s1", 100, plan, "/tmp", m.time.monotonic() + 5,
+                                     bridge=mock.Mock(), hold=mock.Mock()))
+        self.assertEqual(events, [{"type": "text_delta", "text": "Using the host tools."},
+                                  {"type": "message_stop", "stop_reason": "end_turn"}])
+        self.assertEqual(json.loads(fake.sent[0])["result"]["outcome"], {"outcome": "selected", "optionId": "no"})
+
     def test_native_mapping_rebases_temporary_paths_and_rejects_unsupported_options(self):
         from chat_tools import TOOL_DEFINITIONS
 

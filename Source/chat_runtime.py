@@ -237,6 +237,10 @@ def grok_recall(entries, member_id, workspace):
 
 
 _GROK_HISTORY_TOOLS = {"read_history", "search_history"}
+#: CLI routes whose Chat tool results carry grok_progress_hint. Devin and
+#: Mistral (Vibe) repeated the same checks the way Grok did before it
+#: (Devin ran git status 10 times in one Team chat; Chat audit, 8 Dec 2026).
+_PROGRESS_HINT_ROUTES = frozenset({"grok", "devin-cli", "mistral"})
 _GROK_CHECK_TOOLS = _GROK_HISTORY_TOOLS | {"read_file", "search_files", "list_files", "run_shell"}
 _EMPTY_WORKSPACE_SEARCH = re.compile(r"\[0 matches; \d+ entries skipped(?:; scan truncated)?\]")
 
@@ -2796,7 +2800,7 @@ class ChatService:
         self._update_answered_approval = False
         try:
             choice = self.choice()
-            grok_chat = choice.get("source") == "cli" and chat["route"].split("/", 1)[0] == "grok"
+            hinted_chat = choice.get("source") == "cli" and chat["route"].split("/", 1)[0] in _PROGRESS_HINT_ROUTES
             codex_chat = chat["route"].startswith("codex/")
             # Attached folders widen the file tools to the project's secondary
             # roots under the same approvals; the argument stays optional so
@@ -2816,7 +2820,8 @@ class ChatService:
                 self._deliver_update()
                 if self.role == "parent" and self._apply_pending_solo_config(mid_turn=True):
                     choice = self.choice()
-                    grok_chat = choice.get("source") == "cli" and chat["route"].split("/", 1)[0] == "grok"
+                    hinted_chat = (choice.get("source") == "cli"
+                                   and chat["route"].split("/", 1)[0] in _PROGRESS_HINT_ROUTES)
                     codex_chat = chat["route"].startswith("codex/")
                 if chat_execution.task(self):
                     if round_index and round_index % self.max_rounds == 0:
@@ -3091,7 +3096,7 @@ class ChatService:
                     visible = entry("tool", route=chat["route"], tool=name, id=display_id, summary=result["summary"], detail=detail,
                                     isError=result["is_error"], changedFiles=result.get("changed_files") or [], workspace=chat["workspace"], recorded=True)
                     provider_content = result["content"]
-                    if grok_chat and name in _GROK_CHECK_TOOLS:
+                    if hinted_chat and name in _GROK_CHECK_TOOLS:
                         owner = self.team_parent if self.role == "team" else self
                         member_id = self.team_member["id"] if self.role == "team" else None
                         with owner._mutex:

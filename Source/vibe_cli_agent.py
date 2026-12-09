@@ -35,7 +35,7 @@ import time
 import tomllib
 from typing import Any
 
-from cli_conversation import Receipt, completed_delta, scope as conversation_scope
+from cli_conversation import Receipt, completed_delta, scope as conversation_scope, without_reasoning
 from cli_host_bridge import HostBridgeError, HostCallBridge
 from cli_host_mcp import SERVER_NAME, HostToolset, server_command
 from cli_images import prompt_content
@@ -640,24 +640,6 @@ def _spawn_live(request, plan, deadline, spawner):
         raise
 
 
-def _visible(history):
-    """``history`` without reasoning blocks, which Chat never stores for a Vibe reply.
-
-    The completed-turn receipt matches the next request's history against
-    what this adapter streamed. Chat keeps only the text of a Mistral reply,
-    so a receipt that counted thought chunks never matched and every follow-up
-    turn started a new process (live probe, 8 Dec 2026). Both sides drop them.
-    """
-    visible = []
-    for message in history:
-        content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list):
-            message = {**message, "content": [block for block in content if not (
-                isinstance(block, dict) and block.get("type") in {"thinking", "redacted_thinking"})]}
-        visible.append(message)
-    return visible
-
-
 #: Session updates that say nothing about the waiting host calls.
 _QUIET_UPDATES = frozenset({"usage_update", "available_commands_update", "session_info_update",
                             "config_option_update", "current_mode_update"})
@@ -698,7 +680,7 @@ def _delta(lease, history):
 
 
 def _live_turn(request, plan, pool, *, timeout, spawner):
-    history = _visible(request["history"])
+    history = without_reasoning(request["history"])
     prefix = history_blocks(history)
     key = digest((conversation_scope(request), request.get("connection"), request.get("config_dir"),
                   request["model"], request.get("effort"), request.get("thinking"), request.get("max_tokens"),
