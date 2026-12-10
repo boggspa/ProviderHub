@@ -4,26 +4,26 @@ import SwiftUI
 /// A snapshot of existing UI values, with filled-button label ink applied,
 /// plus the appearance preference and the semantic colours that follow it.
 enum HubTheme {
-    /// The user's appearance choice. "system" follows macOS; the others pin
-    /// the app. Persisted in UserDefaults beside the design choice and applied
-    /// through NSApp.appearance, which every window and dynamic colour obeys.
+    /// The app-wide preference applied to every window through NSApp.appearance.
     enum Appearance {
         enum Mode: String, CaseIterable {
-            case system, light, dark
+            case system, light, dark, dynamic
 
             var title: String {
                 switch self {
                 case .system: return "System"
                 case .light: return "Light"
                 case .dark: return "Dark"
+                case .dynamic: return "Dynamic"
                 }
             }
 
-            var name: NSAppearance.Name? {
+            func appearanceName(sunIsUp: Bool?) -> NSAppearance.Name? {
                 switch self {
                 case .system: return nil
                 case .light: return .aqua
                 case .dark: return .darkAqua
+                case .dynamic: return sunIsUp.map { $0 ? .aqua : .darkAqua }
                 }
             }
         }
@@ -36,14 +36,6 @@ enum HubTheme {
         static var mode: Mode {
             get { Mode(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .system }
             set { UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey) }
-        }
-
-        /// The appearance the app pins today, kept for callers that read it.
-        static var name: NSAppearance.Name { mode.name ?? .darkAqua }
-
-        /// Apply the stored choice to the app. Call at launch and after a change.
-        @MainActor static func apply() {
-            NSApp.appearance = mode.name.map { NSAppearance(named: $0) } ?? nil
         }
 
         /// Whether the effective appearance is dark, for code that cannot use

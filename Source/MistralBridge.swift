@@ -1925,8 +1925,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        HubTheme.Appearance.apply()
         ChatSkySettings.migrateDefaults()
+        HubTheme.Appearance.apply()
         let mainMenu = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: hubName)
@@ -2108,13 +2108,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.backgroundColor = glass ? .clear : .windowBackgroundColor
     }
 
-    /// System, Light or Dark. The choice persists beside the design choice and
-    /// takes effect at once: NSApp.appearance drives every window and every
-    /// dynamic colour in HubTheme.Semantic.
     @objc func showQuickComposer() { model.quickPanel.show() }
 
     @objc func chooseSystemAppearance() { chooseAppearance(.system) }
     @objc func chooseLightAppearance() { chooseAppearance(.light) }
+    @objc func chooseDynamicAppearance() { chooseAppearance(.dynamic) }
     @objc func chooseDarkAppearance() { chooseAppearance(.dark) }
     func chooseAppearance(_ mode: HubTheme.Appearance.Mode) {
         HubTheme.Appearance.mode = mode
@@ -2171,7 +2169,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     /// Back in front of the window, the user has seen the chat it shows:
     /// when the app comes forward, and when its window comes into view.
-    func applicationDidBecomeActive(_ notification: Notification) { chatModel?.markFrontChatRead() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        HubTheme.Appearance.apply()
+        chatModel?.markFrontChatRead()
+    }
     func windowDidChangeOcclusionState(_ notification: Notification) { chatModel?.markFrontChatRead() }
     @objc func launchClaude() { model.perform({ await self.model.launchClaude() }, attention: { [weak self] in self?.noticeAttention() }) }
     @objc func launchCodex() { model.perform({ await self.model.launchCodex() }, attention: { [weak self] in self?.noticeAttention() }) }
@@ -2196,7 +2197,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let appearanceItem = NSMenuItem(title: "Appearance", action: nil, keyEquivalent: "")
         let appearanceMenu = NSMenu(title: "Appearance")
         for (mode, action) in [(HubTheme.Appearance.Mode.system, #selector(chooseSystemAppearance)),
-                               (.light, #selector(chooseLightAppearance)), (.dark, #selector(chooseDarkAppearance))] {
+                               (.light, #selector(chooseLightAppearance)), (.dark, #selector(chooseDarkAppearance)),
+                               (.dynamic, #selector(chooseDynamicAppearance))] {
             let item = NSMenuItem(title: mode.title, action: action, keyEquivalent: ""); item.target = self
             item.state = HubTheme.Appearance.mode == mode ? .on : .off; appearanceMenu.addItem(item)
         }

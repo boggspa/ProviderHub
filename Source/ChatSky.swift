@@ -1,6 +1,6 @@
 import SwiftUI
 
-// The living sky behind the New Thread room: a port of TaskWraith's
+// The living sky behind the chat pane: a port of TaskWraith's
 // transcript sky (AGBench src/shared/skyAstronomy.ts, renderer skyScene.ts and
 // the SkyWeatherVisual layer in FxLayers.tsx) to a SwiftUI Canvas.
 //
@@ -8,7 +8,7 @@ import SwiftUI
 // Provider Hub Chat has no weather feed or location permission, so this uses
 // TaskWraith's own coordinate-free path: a clock-shaped synthetic solar
 // elevation, the real lunar phase from the date alone, and the same seeded
-// procedural starfield. The layer paints only in the New Thread room, behind
+// procedural starfield. The layer paints behind conversations and
 // the seasonal particles, and has its own "Sky effects" toggle in Appearance.
 //
 // All math is pure and clock-injected, so every palette and arc is testable
@@ -459,8 +459,35 @@ enum ChatSkySettings {
     /// Caption for the Appearance settings toggle row.
     static func settingsSubtitle(enabled: Bool) -> String {
         enabled
-            ? "Sun, moon, stars and drifting cloud behind New Thread, following your clock."
-            : "The sky behind New Thread is off."
+            ? "Sun, moon, stars and drifting clouds follow your clock in New Thread and conversations."
+            : "The sky behind chats is off."
+    }
+}
+
+extension HubTheme.Appearance {
+    @MainActor private static var skyTimer: Timer?
+
+    /// Match the scene's minute-resolution clock even when no chat pane is open.
+    @MainActor static func apply() {
+        let followsSky = mode == .dynamic && UserDefaults.standard.bool(forKey: ChatSkySettings.enabledKey)
+        let now = Date()
+        let sunIsUp = followsSky ? ChatSkyScene.compute(at: now).isSunUp : nil
+        let name = mode.appearanceName(sunIsUp: sunIsUp)
+        if NSApp.appearance?.name != name {
+            NSApp.appearance = name.flatMap { NSAppearance(named: $0) }
+        }
+        if followsSky, skyTimer == nil {
+            let minute = floor(now.timeIntervalSinceReferenceDate / 60)
+            let nextMinute = Date(timeIntervalSinceReferenceDate: (minute + 1) * 60)
+            let timer = Timer(fire: nextMinute, interval: 60, repeats: true) { _ in
+                MainActor.assumeIsolated { apply() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            skyTimer = timer
+        } else if !followsSky {
+            skyTimer?.invalidate()
+            skyTimer = nil
+        }
     }
 }
 
@@ -477,12 +504,8 @@ extension EnvironmentValues {
 
 // MARK: - Sky backdrop
 
-/// The sky behind the New Thread room: gradient, twilight glow, stars, sun,
-/// moon and drifting clouds, drawn on the top 70% of the pane (max 640 pt)
-/// with a soft fade to transparent at the bottom, like TaskWraith's masked
-/// `.sky-visual-fx` layer. Pauses automatically when Reduce Motion is active
-/// or the app moves to the background, and renders nothing while the
-/// Sky effects toggle is off.
+/// A fading sky above the pane surface. With Reduce Motion the light still
+/// follows the clock, while clouds, stars and rays hold still.
 struct ChatSkyBackdrop: View {
     @Environment(\.chatSkyEnabled) private var skyEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -490,18 +513,15 @@ struct ChatSkyBackdrop: View {
 
     var body: some View {
         if skyEnabled {
-            let paused = reduceMotion || !appActive
-            // Everything in the sky moves slowly (cloud drift is a few points
-            // a second), so 24 fps reads as smooth at a fraction of the cost.
-            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: paused)) { timeline in
-                // Reduce Motion freezes the scene at a fixed pleasant day sky.
-                let date = reduceMotion
-                    ? (Calendar.autoupdatingCurrent.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date())
-                    : timeline.date
-                Canvas { context, size in
-                    guard size.width > 40, size.height > 40 else { return }
-                    ChatSkyPainter.paint(&context, size: size, scene: ChatSkyScene.compute(at: date),
-                                         elapsed: date.timeIntervalSinceReferenceDate)
+            Group {
+                if reduceMotion {
+                    TimelineView(.everyMinute) { frame in
+                        sky(at: frame.date, elapsed: 0)
+                    }
+                } else {
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !appActive)) { frame in
+                        sky(at: frame.date, elapsed: frame.date.timeIntervalSinceReferenceDate)
+                    }
                 }
             }
             .allowsHitTesting(false)
@@ -513,6 +533,13 @@ struct ChatSkyBackdrop: View {
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
                 appActive = false
             }
+        }
+    }
+
+    private func sky(at date: Date, elapsed: Double) -> some View {
+        Canvas { context, size in
+            guard size.width > 40, size.height > 40 else { return }
+            ChatSkyPainter.paint(&context, size: size, scene: ChatSkyScene.compute(at: date), elapsed: elapsed)
         }
     }
 }

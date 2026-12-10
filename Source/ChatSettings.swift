@@ -56,7 +56,7 @@ struct ChatAppearanceSettingsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Theme").font(.system(size: 12.5, weight: .medium))
-                        Text("Follow macOS or pin Light or Dark.").font(.caption).foregroundStyle(.secondary)
+                        Text("Dynamic follows the sky, or macOS when Sky effects are off.").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Picker("Theme", selection: Binding(
@@ -69,7 +69,7 @@ struct ChatAppearanceSettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(width: 210)
+                    .frame(width: 260)
                 }
 
                 Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
@@ -161,6 +161,7 @@ struct ChatAppearanceSettingsView: View {
                         .toggleStyle(.switch)
                         .labelsHidden()
                         .accessibilityLabel("Sky effects")
+                        .onChange(of: skyEffects) { _, _ in HubTheme.Appearance.apply() }
                 }
             }
             .padding(14)

@@ -115,6 +115,18 @@ import SwiftUI
         rgb(dawn.horizon, 255, 177, 125, "Dawn horizon is pinker than dusk")
         rgb(dawn.mid, 187, 144, 149, "Dawn mid nudged")
 
+        // Match the rendered sun across both horizon crossings, to the minute.
+        for (hour, minute, light) in [(6, 26, false), (6, 27, true), (18, 33, true), (18, 34, false)] {
+            let scene = ChatSkyScene.compute(at: at(Date.UTC(2026, 6, 21, hour, minute)), calendar: utc)
+            check(scene.isSunUp == light, "Unexpected horizon crossing")
+            check(HubTheme.Appearance.Mode.dynamic.appearanceName(sunIsUp: scene.isSunUp) == (light ? .aqua : .darkAqua),
+                  "Dynamic theme must follow the visible sun")
+        }
+        check(HubTheme.Appearance.Mode.dynamic.appearanceName(sunIsUp: nil) == nil, "Sky off follows macOS")
+        check(HubTheme.Appearance.Mode.dark.appearanceName(sunIsUp: true) == .darkAqua, "Manual dark survives daylight")
+        check(HubTheme.Appearance.Mode.light.appearanceName(sunIsUp: false) == .aqua, "Manual light survives night")
+        check(HubTheme.Appearance.Mode.system.appearanceName(sunIsUp: true) == nil, "System follows macOS")
+
         // --- Moon lit path ---
         check(ChatSkyMoon.litPath(phase: 0) == nil, "New moon has no lit path")
         let full = ChatSkyMoon.litPath(phase: 0.5)
@@ -207,10 +219,10 @@ class ChatSkyNativeTests(unittest.TestCase):
 
 
 class ChatSkyWiringTests(unittest.TestCase):
-    def test_chat_window_mounts_sky_in_the_new_thread_room(self):
+    def test_chat_window_mounts_one_sky_for_welcome_and_conversations(self):
         window = (SOURCE / "ChatWindow.swift").read_text()
         pane = window.split("struct ChatPane: View", 1)[1].split("private var composerColumnWidth", 1)[0]
-        self.assertIn("if model.isNewThread { ChatSkyBackdrop() }", pane)
+        self.assertRegex(pane, r"\.background \{\s*ChatSkyBackdrop\(\)\s*\.opacity\(model.isNewThread \? 1 : 0\.24\)")
         # The sky sits behind the seasonal particles in the pane background.
         self.assertLess(pane.index("ChatSkyBackdrop()"), pane.index("ChatSeasonalBackdrop()"))
 
@@ -221,8 +233,9 @@ class ChatSkyWiringTests(unittest.TestCase):
         self.assertIn("if skyEnabled", backdrop)
         self.assertNotIn("chatSeasonal", backdrop)
         self.assertIn("TimelineView(.animation", backdrop)
-        self.assertIn("paused: paused", backdrop)
-        self.assertIn("reduceMotion || !appActive", backdrop)
+        self.assertIn("paused: !appActive", backdrop)
+        self.assertIn("TimelineView(.everyMinute)", backdrop)
+        self.assertIn("sky(at: frame.date, elapsed: 0)", backdrop)
         self.assertIn("NSApplication.didBecomeActiveNotification", backdrop)
         self.assertIn("NSApplication.didResignActiveNotification", backdrop)
         self.assertIn(".allowsHitTesting(false)", backdrop)
