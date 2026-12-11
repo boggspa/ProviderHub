@@ -9,6 +9,7 @@ where a turn ending would have woken it.
 import copy
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import time
@@ -295,6 +296,89 @@ class InboxTests(Fixture):
         self.host.handle({"command": "task_delete", "task": other})
         self.assertFalse((self.root / "chats" / "tasks" / other).exists())
         release.set(); self.idle(chat)
+
+
+class WorktreeTests(Fixture):
+    @staticmethod
+    def git(workspace, *args):
+        return subprocess.check_output(["git", "-C", str(workspace), *args], text=True).strip()
+
+    def repo(self):
+        workspace = Path(self.folder("repo"))
+        self.git(workspace, "init", "-b", "main")
+        self.git(workspace, "config", "user.email", "test@example.com")
+        self.git(workspace, "config", "user.name", "Tests")
+        self.git(workspace, "config", "commit.gpgsign", "false")
+        (workspace / "code").write_text("base\n")
+        self.git(workspace, "add", "code")
+        self.git(workspace, "commit", "-m", "Base")
+        self.git(workspace, "branch", "release")
+        (workspace / "code").write_text("main\n")
+        self.git(workspace, "commit", "-am", "Main")
+        return workspace
+
+    def launch(self, task, workspace, **overrides):
+        row = next(item for item in self.board()["inbox"] if item["id"] == task)
+        return {"command": "task_run_worktree", "task": task, "expectedUpdated": row["updated"],
+                "workspace": str(workspace), "baseBranch": "release", "approvalMode": "manual",
+                "members": self.specs("Sol"), **overrides}
+
+    def test_two_tickets_run_in_separate_worktrees_at_the_selected_base(self):
+        workspace = self.repo()
+        (workspace / "code").write_text("uncommitted\n")
+        first = self.create("Fix tests", workspace=str(workspace))
+        second = self.create("Update docs", references=[{"path": self.file("notes.txt", b"details")}])
+        first_launch = self.launch(first, workspace)
+        started, release = self.hold()
+        first_chat = self.run_command(**first_launch)["created"]
+        self.assertTrue(started.wait(5))
+        second_chat = self.run_command(**self.launch(second, workspace))["created"]
+        self.wait(lambda: bool(self.users(first_chat) and self.users(second_chat)))
+        base = self.git(workspace, "rev-parse", "release")
+        homes = []
+        for task, identifier in ((first, first_chat), (second, second_chat)):
+            chat = self.service(identifier).chat
+            path = Path(chat["workspace"])
+            homes.append(path)
+            self.assertEqual(chat["taskWorktree"]["baseCommit"], base)
+            self.assertEqual(self.team_view(identifier)["taskWorktree"]["repository"], str(workspace))
+            self.assertEqual(self.git(path, "branch", "--show-current"), chat["taskWorktree"]["branch"])
+            self.assertEqual((path / "code").read_text(), "base\n")
+            self.assertEqual(self.users(identifier)[0]["tasks"], [task])
+        (homes[0] / "code").write_text("worktree edit\n")
+        self.assertNotEqual(*homes)
+        self.assertEqual((homes[1] / "code").read_text(), "base\n")
+        self.assertEqual((workspace / "code").read_text(), "uncommitted\n")
+        self.assertEqual(self.git(workspace, "branch", "--show-current"), "main")
+        self.assertEqual(Path(self.rows(second_chat)[0]["references"][0]["path"]).read_bytes(), b"details")
+        self.assertEqual(self.board()["inbox"], [])
+        self.assertEqual(self.run_command(**first_launch), {"created": first_chat})
+        self.assertEqual(len(self.users(first_chat)), 1)
+        release.set()
+        for identifier in (first_chat, second_chat): self.idle(identifier)
+        self.host.shutdown()
+        self.host = self.start()
+        self.assertEqual(self.run_command(**first_launch), {"created": first_chat})
+        self.assertEqual(len(self.users(first_chat)), 1)
+
+    def test_failed_enrollment_keeps_inbox_and_reuses_new_worktree(self):
+        workspace = self.repo()
+        task = self.create("Fix tests", references=[{"path": self.file("notes.txt", b"details")}])
+        launch = self.launch(task, workspace)
+        with mock.patch.object(self.host.board, "_save", side_effect=OSError("Save failed.")):
+            with self.assertRaisesRegex(ValueError, "Save failed.*still in the Inbox"):
+                self.run_command(**launch)
+        inbox = self.host.board._inbox_task(task)
+        self.assertEqual(Path(inbox["references"][0]["path"]).read_bytes(), b"details")
+        self.assertFalse(self.host.headers)
+        self.assertFalse(self.host.board.teams)
+        path, = (self.root / "worktrees").iterdir()
+        inode = path.stat().st_ino
+        identifier = self.run_command(**launch)["created"]
+        self.idle(identifier)
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(self.service(identifier).chat["workspace"], str(path))
+        self.assertEqual(len(self.users(identifier)), 1)
 
 
 class FeederTests(Fixture):

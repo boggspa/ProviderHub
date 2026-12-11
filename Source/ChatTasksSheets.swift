@@ -379,18 +379,23 @@ struct ChatTasksNewTeam: View {
     var create: (_ name: String, _ folders: [String], _ approval: String, _ seats: [ChatRosterSeat], _ run: ChatRosterRun) -> Void
     /// A refusal found before sending, shown where the Host's would be.
     var problem: (String) -> Void
+    var worktreeTask: ChatTaskItem?
+    var launch: (String, String, String, [ChatRosterSeat], ChatRosterRun) -> Void
     @State private var name: String
     @State private var folders: [String]
     @State private var approval: String
+    @State private var baseBranch = ""
     /// A YOLO Team waiting for its folders' one-time confirmation.
     @State private var confirming: (seats: [ChatRosterSeat], run: ChatRosterRun)?
 
     init(draft: ChatTasksTeamDraft, routes: [ChatRoute], roster: ChatRosterState, pending: Bool = false, notice: String = "",
          boardFolders: [String] = [], refresh: @escaping () -> Void = {}, cancel: @escaping () -> Void,
          create: @escaping (String, [String], String, [ChatRosterSeat], ChatRosterRun) -> Void = { _, _, _, _, _ in },
-         problem: @escaping (String) -> Void = { _ in }) {
+         problem: @escaping (String) -> Void = { _ in }, worktreeTask: ChatTaskItem? = nil,
+         launch: @escaping (String, String, String, [ChatRosterSeat], ChatRosterRun) -> Void = { _, _, _, _, _ in }) {
         self.routes = routes; self.roster = roster; self.pending = pending; self.notice = notice
         self.boardFolders = boardFolders; self.refresh = refresh; self.cancel = cancel; self.create = create; self.problem = problem
+        self.worktreeTask = worktreeTask; self.launch = launch
         _name = State(initialValue: draft.name); _folders = State(initialValue: draft.folders)
         _approval = State(initialValue: draft.approval)
     }
@@ -416,15 +421,21 @@ struct ChatTasksNewTeam: View {
         ), titleVisibility: .visible) {
             Button("Use YOLO") {
                 if let confirming {
-                    for folder in folders { ChatYoloAcknowledgement.record(folder) }
-                    create(name, folders, approval, confirming.seats, confirming.run)
+                    if worktreeTask == nil {
+                        for folder in folders { ChatYoloAcknowledgement.record(folder) }
+                    }
+                    submit(confirming.seats, confirming.run)
                 }
                 confirming = nil
             }
             Button("Cancel", role: .cancel) { confirming = nil }
         } message: {
-            Text("YOLO edits files and runs commands in " + unacknowledged.map(ChatTasksTeam.folderName).joined(separator: ", ")
-                 + " without asking first. This is asked once per folder.")
+            if worktreeTask != nil {
+                Text("YOLO edits files and runs commands in the new worktree without asking first.")
+            } else {
+                Text("YOLO edits files and runs commands in " + unacknowledged.map(ChatTasksTeam.folderName).joined(separator: ", ")
+                     + " without asking first. This is asked once per folder.")
+            }
         }
     }
 
@@ -438,7 +449,8 @@ struct ChatTasksNewTeam: View {
     /// Team), whose one button makes the Team.
     private var picker: some View {
         ChatSharedRosterPicker(choices: routes, roster: roster, pending: pending, notice: notice, critical: Semantic.contextCritical,
-                               commitTitle: "Create Team", refresh: refresh, commit: commit) { row, connection, size in
+                               commitTitle: worktreeTask == nil ? "Create Team" : "Run in New Worktree",
+                               refresh: refresh, commit: commit) { row, connection, size in
             row.pickerMark(connection: connection, size: size)
         }
     }
@@ -455,19 +467,36 @@ struct ChatTasksNewTeam: View {
             run = roster.run
         }
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, clean.count <= 120 else { problem("Name the Team (at most 120 characters)."); return }
-        guard !folders.isEmpty else { problem("Choose a folder for the Team to work in."); return }
-        // YOLO is confirmed once per folder, for every folder the Team works in.
-        if approval == "yolo", !unacknowledged.isEmpty { confirming = (seats, run); return }
-        create(clean, folders, approval, seats, run)
+        if worktreeTask == nil, clean.isEmpty || clean.count > 120 {
+            problem("Name the Team (at most 120 characters)."); return
+        }
+        guard !folders.isEmpty else {
+            problem(worktreeTask == nil ? "Choose a folder for the Team to work in." : "Choose a Git repository."); return
+        }
+        if approval == "yolo", worktreeTask != nil || !unacknowledged.isEmpty { confirming = (seats, run); return }
+        submit(seats, run)
+    }
+
+    private func submit(_ seats: [ChatRosterSeat], _ run: ChatRosterRun) {
+        if worktreeTask != nil, let workspace = folders.first {
+            launch(workspace, baseBranch.trimmingCharacters(in: .whitespacesAndNewlines), approval, seats, run)
+        } else {
+            create(name.trimmingCharacters(in: .whitespacesAndNewlines), folders, approval, seats, run)
+        }
     }
 
     private func chooseFolders() {
         let picker = NSOpenPanel(); picker.canChooseDirectories = true; picker.canChooseFiles = false
-        picker.allowsMultipleSelection = true; picker.prompt = "Add"
-        picker.message = folders.isEmpty ? "The Team's tools start in the first folder." : "More folders this Team can read and patch."
+        picker.allowsMultipleSelection = worktreeTask == nil
+        picker.prompt = worktreeTask == nil ? "Add" : "Choose"
+        picker.message = worktreeTask != nil ? "Choose a Git repository." :
+            (folders.isEmpty ? "The Team's tools start in the first folder." : "More folders this Team can read and patch.")
         guard picker.runModal() == .OK else { return }
-        for url in picker.urls where !folders.contains(url.path) && folders.count < 8 { folders.append(url.path) }
+        if worktreeTask != nil {
+            folders = picker.urls.map(\.path)
+        } else {
+            for url in picker.urls where !folders.contains(url.path) && folders.count < 8 { folders.append(url.path) }
+        }
     }
 
     /// Stacked over the picker, the details keep to two short rows of
@@ -476,43 +505,44 @@ struct ChatTasksNewTeam: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    heading("New Team")
+                    heading(worktreeTask == nil ? "New Team" : "New Worktree")
                     Spacer()
                     if stacked { Button("Cancel", action: cancel).buttonStyle(ChatButtonStyle()).keyboardShortcut(.cancelAction) }
                 }
-                TextField("Team name", text: $name).textFieldStyle(.plain)
-                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(Semantic.ink).accessibilityLabel("Team name")
-                if !stacked {
-                    Text("The Team works in a Code thread of this name.").font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk)
+                if let worktreeTask {
+                    Text(worktreeTask.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(Semantic.ink).lineLimit(2)
+                } else {
+                    TextField("Team name", text: $name).textFieldStyle(.plain)
+                        .font(.system(size: 16, weight: .semibold)).foregroundStyle(Semantic.ink).accessibilityLabel("Team name")
+                    if !stacked {
+                        Text("The Team works in a Code thread of this name.").font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk)
+                    }
                 }
             }
             .padding(.horizontal, 18).padding(.top, 16).padding(.bottom, 14)
             rule
             VStack(alignment: .leading, spacing: 6) {
-                heading("Workspaces")
-                if stacked {
-                    ChatTasksFlow(spacing: 6) {
-                        ForEach(Array(folders.enumerated()), id: \.offset) { index, folder in
-                            ChatTasksFolderChip(path: folder, primary: index == 0).contextMenu { folderMenu(folder, primary: index == 0) }
-                        }
-                        addFolder
+                if worktreeTask != nil {
+                    heading("Repository")
+                    if let folder = folders.first {
+                        Text((folder as NSString).abbreviatingWithTildeInPath).font(.system(size: 12))
+                            .foregroundStyle(Semantic.ink).lineLimit(1).truncationMode(.middle).help(folder)
                     }
+                    Button(folders.isEmpty ? "Choose Repository…" : "Change Repository…", action: chooseFolders)
+                        .buttonStyle(ChatButtonStyle()).disabled(pending)
+                    heading("Local base branch").padding(.top, 5)
+                    TextField("Current HEAD", text: $baseBranch).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Local base branch").disabled(pending)
                 } else {
-                    ForEach(Array(folders.enumerated()), id: \.offset) { index, folder in folderRow(folder, primary: index == 0) }
-                    addFolder.padding(.top, 2)
-                }
-                Text("Tools start in the first folder and can read and patch the others.")
-                    .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).fixedSize(horizontal: false, vertical: true)
-                if let first = folders.first, boardFolders.contains(first) {
-                    Text("A Team on the board already works in \(ChatTasksTeam.folderName(first)); their edits and commands take turns in one working tree.")
-                        .font(.system(size: 10.5)).foregroundStyle(Semantic.contextWarn).fixedSize(horizontal: false, vertical: true)
+                    heading("Workspaces")
+                    teamFolders(stacked: stacked)
                 }
             }
             .padding(.horizontal, 18).padding(.vertical, 12)
             rule
             VStack(alignment: .leading, spacing: 8) {
                 heading("Approval")
-                ChatTasksApprovalSwitch(mode: $approval)
+                ChatTasksApprovalSwitch(mode: $approval).disabled(pending)
                 Text(Self.explanation(approval)).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -525,6 +555,26 @@ struct ChatTasksNewTeam: View {
                 }
                 .padding(.horizontal, 18).padding(.vertical, 14)
             }
+        }
+    }
+
+    @ViewBuilder private func teamFolders(stacked: Bool) -> some View {
+        if stacked {
+            ChatTasksFlow(spacing: 6) {
+                ForEach(Array(folders.enumerated()), id: \.offset) { index, folder in
+                    ChatTasksFolderChip(path: folder, primary: index == 0).contextMenu { folderMenu(folder, primary: index == 0) }
+                }
+                addFolder
+            }
+        } else {
+            ForEach(Array(folders.enumerated()), id: \.offset) { index, folder in folderRow(folder, primary: index == 0) }
+            addFolder.padding(.top, 2)
+        }
+        Text("Tools start in the first folder and can read and patch the others.")
+            .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).fixedSize(horizontal: false, vertical: true)
+        if let first = folders.first, boardFolders.contains(first) {
+            Text("A Team on the board already works in \(ChatTasksTeam.folderName(first)). Their edits and commands take turns in one working tree.")
+                .font(.system(size: 10.5)).foregroundStyle(Semantic.contextWarn).fixedSize(horizontal: false, vertical: true)
         }
     }
 

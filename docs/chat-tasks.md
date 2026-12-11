@@ -29,6 +29,21 @@ model and never reads a transcript to draw itself.
   live in that line, so a starting Host draws the whole board from
   `ChatStore.headers()`.
 
+## Run an Inbox task in a worktree
+
+On the host Mac, right-click an Inbox task and choose **Run in New Worktree…**.
+Choose the Git repository, a local base branch or the current HEAD, and a model
+or Team roster. Provider Hub pins the base commit, creates a branch and linked
+worktree under its data directory, then posts the task and its references to a
+new Team chat through the board's normal queue. The Team opens on the board.
+Separate tasks use separate checkouts. The original checkout can have edits in
+progress because its branch and files are untouched.
+
+The chat records the task ID, repository, worktree, branch, and pinned commit.
+If setup fails after checkout creation, the task and references stay in the
+Inbox. Retry with the same repository and base to reuse an unchanged worktree.
+Git worktrees and branches remain available after task completion or chat deletion.
+
 ## Events and commands
 
 The wire shapes, commands, arguments and refusal texts are those of the
@@ -41,7 +56,9 @@ Tasks plan's section 15 (`tasks_board`, `tasks_archive`, `task_create`,
   is resolved; `ChatHost.reject` answers their refusals with `tasks_board`
   carrying `request` and `notice`. A command's success answers with
   `tasks_board` carrying its `request` (and `created`); in process the call
-  returns `{"created": <id>}` for `task_create` and `team_create`.
+  returns `{"created": <id>}` for `task_create`, `team_create`, and
+  `task_run_worktree`. The launch command takes the Inbox task ID and revision,
+  repository path, optional local base branch, approval mode, roster, and run settings.
 - `tasks_board` is published only after a client sent `tasks_subscribe`, and
   then whenever it changes (diffed like `chats`, after `publish_summaries`).
   Command answers are always sent. It carries no `chat` key.
@@ -57,7 +74,7 @@ Tasks plan's section 15 (`tasks_board`, `tasks_archive`, `task_create`,
 
 ## The feeder
 
-- A pass runs on the serial owner: after `task_give`, `task_create` with a
+- A pass runs on the serial owner: after `task_give`, `task_run_worktree`, `task_create` with a
   Team, `board_add` and `board_limit`, and, through `dispatch_event`, after a
   chat's `state` / `branch_state` event, a `catalogue` event, `refresh` and
   Host start. Without `dispatch_event` (tests) wake-ups do nothing.

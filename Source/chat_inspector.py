@@ -480,6 +480,43 @@ def create_worktree(workspace, branch, path):
     return git_branches(root)
 
 
+def task_worktree(workspace, base_branch, identifier, directory):
+    """Create an independent checkout at a pinned commit without switching the source."""
+    root = Path(_root(workspace)).resolve()
+    if not isinstance(base_branch, str) or len(base_branch) > 1024 or base_branch.startswith("-"):
+        raise ValueError("Choose a local base branch or leave it blank for the current HEAD.")
+    base_ref = "refs/heads/" + base_branch if base_branch else "HEAD"
+    if base_branch:
+        _complete(root, "check-ref-format", base_ref)
+    data, truncated, code = _git(root, "rev-parse", "--verify", "--quiet", base_ref + "^{commit}", allow_failure=True)
+    commit = data.strip().decode("ascii", "replace")
+    if code or truncated or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        raise ValueError("The base needs an existing commit. Choose a local branch with a commit.")
+
+    branch = "ph/task-" + identifier
+    if directory.is_symlink():
+        raise ValueError("The worktrees directory must not be a symbolic link.")
+    destination = directory.resolve() / identifier
+    trees = git_branches(root)["worktrees"]
+    paths = {Path(os.fsdecode(bytes.fromhex(tree["pathBytes"]))).resolve(): tree for tree in trees}
+    if any(path in destination.parents for path in paths):
+        raise ValueError("Provider Hub's worktrees directory is inside this repository.")
+    if destination.is_symlink():
+        raise ValueError("The task's worktree path is already in use.")
+    if destination in paths or destination.exists():
+        tree = paths.get(destination, {})
+        if (not destination.is_dir() or tree.get("branch") != branch or tree.get("prunable")
+                or _complete(destination, "rev-parse", "HEAD").strip() != commit.encode("ascii")
+                or _complete(destination, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")):
+            raise ValueError(f"The previous worktree at {destination} no longer matches this launch. Review it before retrying.")
+    else:
+        from bridge_core import private_directory
+        private_directory(directory)
+        _complete(root, "worktree", "add", "-b", branch, "--", str(destination), commit)
+    return {"repository": str(root), "path": str(destination), "branch": branch,
+            "baseBranch": base_branch, "baseCommit": commit}
+
+
 def switch_worktree(workspace, path):
     destination = Path(path).expanduser().resolve(strict=True)
     trees = git_branches(workspace)["worktrees"]

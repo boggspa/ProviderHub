@@ -2047,9 +2047,9 @@ class ChatService:
             raise ValueError("Choose a speed this model offers.")
         return speed
 
-    def create(self, identifier, workspace, effort="", approval_mode="manual", speed=""):
+    def create(self, identifier, workspace, effort="", approval_mode="manual", speed="", *, task_worktree=None):
         choice = self.choice(identifier)
-        chat_id = uuid.uuid4().hex
+        chat_id = task_worktree["chat"] if task_worktree else uuid.uuid4().hex
         if effort and effort not in choice["efforts"]:
             raise ValueError("Choose one of this model's supported reasoning levels.")
         speed = self.check_speed(choice, speed)
@@ -2067,6 +2067,8 @@ class ChatService:
             self.chat["projectID"] = project
         if speed:
             self.chat["speed"] = speed
+        if task_worktree:
+            self.chat["taskWorktree"] = task_worktree
         self.store.save(self.chat); self.publish()
 
     def add(self, item):

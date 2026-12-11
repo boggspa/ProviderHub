@@ -75,6 +75,12 @@ struct ChatTaskReference: Identifiable, Equatable {
 /// roster order, the folders it works in (the primary first), its approval
 /// mode, and the one thing it is doing now.
 struct ChatTasksTeam: Identifiable {
+    struct Worktree: Decodable {
+        var repository: String
+        var branch: String
+        var baseBranch: String
+        var baseCommit: String
+    }
     struct Seat: Identifiable, Equatable {
         var id: String
         var name: String
@@ -115,6 +121,7 @@ struct ChatTasksTeam: Identifiable {
     var busy = false
     /// The chat's Team is on (a board Team always should be).
     var enabled = true
+    var taskWorktree: Worktree?
 
     static func folderName(_ path: String) -> String {
         let name = (path as NSString).lastPathComponent
@@ -222,8 +229,9 @@ struct ChatTasksTeamDraft: Equatable {
     var approval = "manual"
 }
 
-/// A sheet over the board: a task being written or edited, or a new Team.
-enum ChatTasksSheet: Equatable { case task(ChatTaskItem), team(ChatTasksTeamDraft) }
+enum ChatTasksSheet: Equatable {
+    case task(ChatTaskItem), team(ChatTasksTeamDraft), worktree(ChatTaskItem)
+}
 
 /// A task in a drag, as Code's inspector drags its chips (UTType.chatTeamTask,
 /// visible only to this process): "<Team chat>\n<task>", the chat empty for
@@ -332,7 +340,7 @@ struct ChatTasksWindow: View {
     private var shown: ChatTasksSnapshot {
         guard !filterFolder.isEmpty, ChatTasksHeader.folders(snapshot).contains(filterFolder) else { return snapshot }
         var board = snapshot
-        board.teams = snapshot.teams.filter { $0.workspaces.contains(filterFolder) }
+        board.teams = snapshot.teams.filter { $0.workspaces.contains(filterFolder) || $0.taskWorktree?.repository == filterFolder }
         board.activity = snapshot.activity.filter { $0.folders.contains(filterFolder) }
         let kept = Set(board.teams.map(\.id))
         board.tasks = snapshot.tasks.filter { $0.team.map(kept.contains) ?? ($0.workspace == filterFolder) }
@@ -353,6 +361,7 @@ struct ChatTasksWindow: View {
                         HubSidebar(tabs: switchTabs) {
                             ChatTasksInbox(tasks: shown.inbox, teams: snapshot.teams, newTask: { newTask() },
                                            newTeam: newTeam, open: { sheet = .task($0) },
+                                           runInWorktree: { model?.closeSheet(); sheet = .worktree($0) },
                                            give: { task, team in model?.give(task.id, to: team) },
                                            delete: { model?.delete($0) })
                         }
@@ -502,6 +511,17 @@ struct ChatTasksWindow: View {
                                      },
                                      problem: { model?.sheetNotice = $0 })
                         .padding(.top, HubWindowMetrics.titleHeight + 14)
+                case .worktree(let task):
+                    let folder = task.workspace ?? newTeamDraft.folders.first
+                    ChatTasksNewTeam(draft: ChatTasksTeamDraft(folders: folder.map { [$0] } ?? []),
+                                     routes: routes, roster: roster, pending: model?.sheetPending ?? false,
+                                     notice: model?.sheetNotice ?? "", refresh: { model?.refresh() }, cancel: dismissSheet,
+                                     problem: { model?.sheetNotice = $0 }, worktreeTask: task,
+                                     launch: { workspace, base, approval, seats, run in
+                                         model?.runInWorktree(task, workspace: workspace, baseBranch: base,
+                                                              approvalMode: approval, seats: seats, run: run)
+                                     })
+                        .padding(.top, HubWindowMetrics.titleHeight + 14)
                 }
             }
         }
@@ -583,7 +603,8 @@ private struct ChatTasksHeader: View {
     /// board order.
     static func folders(_ snapshot: ChatTasksSnapshot) -> [String] {
         var seen = Set<String>(), out: [String] = []
-        for folder in snapshot.teams.flatMap(\.workspaces) + snapshot.activity.flatMap(\.folders) + snapshot.inbox.compactMap(\.workspace)
+        for folder in snapshot.teams.flatMap(\.workspaces) + snapshot.teams.compactMap({ $0.taskWorktree?.repository })
+            + snapshot.activity.flatMap(\.folders) + snapshot.inbox.compactMap(\.workspace)
         where seen.insert(folder).inserted { out.append(folder) }
         return out
     }
@@ -731,6 +752,7 @@ private struct ChatTasksInbox: View {
     var newTask: () -> Void
     var newTeam: () -> Void
     var open: (ChatTaskItem) -> Void
+    var runInWorktree: (ChatTaskItem) -> Void
     var give: (ChatTaskItem, String) -> Void
     var delete: (ChatTaskItem) -> Void
 
@@ -777,6 +799,7 @@ private struct ChatTasksInbox: View {
         .onDrag { ChatTasksDrag.provider(team: nil, task: task.id) }
         .contextMenu {
             Button("Open") { open(task) }
+            Button("Run in New Worktree…") { runInWorktree(task) }
             if !teams.isEmpty {
                 Menu("Give to") {
                     ForEach(teams) { team in Button(team.name) { give(task, team.id) } }
@@ -787,6 +810,7 @@ private struct ChatTasksInbox: View {
         }
         .accessibilityLabel(task.title)
         .accessibilityHint("Opens the task. Drag it onto a Team to give it to them.")
+        .accessibilityAction(named: Text("Run in New Worktree")) { runInWorktree(task) }
         .accessibilityAction(named: Text("Delete")) { delete(task) }
     }
 }
@@ -1327,6 +1351,12 @@ private struct ChatTasksTeamBoard: View {
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel("More for \(team.name)").help("More for this Team")
+            }
+            if let worktree = team.taskWorktree {
+                let base = worktree.baseBranch.isEmpty ? String(worktree.baseCommit.prefix(8)) : worktree.baseBranch
+                Label("\(ChatTasksTeam.folderName(worktree.repository)) · \(worktree.branch) from \(base)", systemImage: "arrow.triangle.branch")
+                    .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+                    .help("\(worktree.repository) · \(worktree.baseCommit)")
             }
             HStack(spacing: 10) {
                 ChatTasksPlace(team: team, limit: nil, own: own,
