@@ -1151,7 +1151,7 @@ def tool_output_error(name, arguments, finish_reason, *, incomplete=False) -> To
     return ToolOutputError(f"The provider returned {what} ({evidence}).", code="invalid_tool_arguments")
 
 
-def translate_response(response, requested, names):
+def translate_response(response, requested, names, *, parse_predicted=True):
     try:
         choice = response["choices"][0]
         msg = choice["message"]
@@ -1159,7 +1159,7 @@ def translate_response(response, requested, names):
         converted = 0
         text = visible_text(msg.get("content"))
         if text:
-            for segment in segment_predicted_calls(text, names):
+            for segment in segment_predicted_calls(text, names) if parse_predicted else [("text", text)]:
                 if segment[0] == "text":
                     content.append({"type": "text", "text": segment[1]})
                 else:

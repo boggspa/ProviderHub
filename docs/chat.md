@@ -30,6 +30,17 @@ never another provider's reasoning signatures, encrypted blocks or pending calls
 Switching back follows the same rule rather than reviving a stale trace. Changed
 connections also start a fresh provider context.
 
+**GPT‑6.3 Astra Persistent reasoning.** Select **Persistent** in Astra’s
+reasoning control to give one task up to 24 hours, including time waiting for
+tools. On the OpenAI API route, OpenAI stores the background response and
+Provider Hub saves its ID to continue through tool calls. **Stop** requests
+cancellation. If the Chat Host is interrupted while a solo chat is waiting for
+OpenAI, reopen the chat and choose **Retry** to retrieve the saved response.
+An interrupted host tool still requires checking its recorded outcome before retrying.
+Persistent is also available for Codex CLI logins whose model catalogue
+advertises it. That route keeps the live Codex turn through tool calls and
+requires a new turn if its process exits.
+
 A provider that offers both an API key and an installed CLI (Claude, Codex,
 Muse, Grok) can list both in Chat at once. Turn on **Also list this provider's
 … models in Chat** under its credential source in Providers and refresh its

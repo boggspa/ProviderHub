@@ -56,6 +56,7 @@ from protocol import (StreamTranslator, apply_mapping_options, apply_mistral_pre
                       translate_response, _effective_context)
 from responses_native import ResponseOwnership, handle_responses, NATIVE_PROVIDERS
 from openai_responses import ResponsesStreamToChat, ResponsesTranslationError, responses_to_chat
+import openai_persistent
 from codex_accent import bridge_command as codex_accent_bridge
 from codex_catalogue import catalogue_digest, choices as codex_choices, launch_settings as codex_launch_settings
 from vibe_catalogue import catalogue_digest as vibe_catalogue_digest, choices as vibe_choices, launch_settings as vibe_launch_settings
@@ -444,6 +445,7 @@ class Runtime:
             spec = self.settings["_model_specs"][route]
             selected_settings = self.credential_settings()
         provider_id, upstream_model = split_route(route)
+        persistent = openai_persistent.requested(payload)
         native_directory = chat_directory
         if not is_chat:
             connection = selected_settings["providers"][provider_id]
@@ -462,6 +464,14 @@ class Runtime:
         if provider_id == "codex" and connection.get("credential_mode") == "cli":
             spec = cli_routes.current_context_spec(provider_id, upstream_model, spec,
                 config_dir=chat_directory if is_chat else self.cli_account_dir(provider_id))
+        if persistent:
+            if provider_id != "codex" or not is_chat or not openai_persistent.supported(upstream_model):
+                raise BridgeError("Persistent reasoning is available for GPT-6.3 Astra in Provider Hub Chat.")
+            if native_cli:
+                from codex_cli_agent import has_persistent_effort
+                if not has_persistent_effort(upstream_model, native_directory):
+                    raise BridgeError("This Codex account does not advertise Persistent reasoning for Astra. Refresh its models first.")
+                spec = {**spec, "reasoning": True}
         if is_chat:
             if not native_search_available(spec, connection, provider_id):
                 # Recheck the live route: Chat's model list may predate a refresh.
@@ -660,6 +670,16 @@ class Runtime:
             else:
                 endpoint = "/chat/completions"
             plan["url"] = self.upstream_url.rstrip("/") + endpoint
+        if persistent:
+            round_id = payload.get("_provider_hub_persistent_round")
+            if not isinstance(round_id, str) or not openai_persistent.ROUND_ID.fullmatch(round_id):
+                raise BridgeError("Persistent reasoning requires a valid Chat round.")
+            owner = [route, scope, payload.get("_provider_hub_conversation")]
+            if native_cli:
+                plan["body"]["persistent_chat"] = json.dumps(owner)
+            else:
+                plan["persistent_response"] = openai_persistent.BackgroundResponse(
+                    self.root, plan["body"], round_id, payload.get("_provider_hub_persistent_previous"), owner)
         return plan
 
     def release_local_model(self, plan):
@@ -1362,7 +1382,15 @@ they exit or restart, so none of them can interrupt another's requests.
 
             monitor = threading.Thread(target=cancel_monitor, daemon=True)
             monitor.start()
+            if job := plan.get("persistent_response"):
+                self._serve_persistent_turn(job, plan, payload, names, disconnected, closed, write_lock)
+                return
             if plan.get("cli"):
+                if plan["body"].get("persistent_chat") and payload.get("_provider_hub_persistent_cancel") is True:
+                    from codex_cli_agent import stop_persistent_round
+                    stop_persistent_round(plan["body"]["persistent_chat"], plan["body"]["persistent_round"])
+                    self.json_response(200, {"status": "cancel_requested"})
+                    return
                 if not admit_slot():
                     return
                 plan["body"]["_cli_queue_ms"] = round((time.monotonic() - queued_at) * 1000, 3)
@@ -1679,6 +1707,113 @@ they exit or restart, so none of them can interrupt another's requests.
                 self.runtime.admission.release(plan["provider_id"])
             self.close_connection = True
             self.runtime.release_local_model(plan)
+
+    def _serve_persistent_turn(self, job, plan, payload, names, disconnected, closed, write_lock):
+        """Keep the Chat stream open while each background leg is polled."""
+        def request(method, suffix, body=None):
+            # The lifetime is measured upstream. Each local HTTP exchange is short.
+            connection, endpoint = self.runtime.upstream(plan["url"] + suffix)
+            connection.timeout = 30
+            try:
+                encoded = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
+                connection.request(method, endpoint, encoded, plan["headers"])
+                response = connection.getresponse()
+                raw = response.read(MAX_BODY + 1)
+                if len(raw) > MAX_BODY:
+                    raise BridgeError("The Persistent response exceeded the gateway response limit.")
+                if method == "GET" and response.status in RETRYABLE_STATUSES:
+                    raise openai_persistent.RetryablePollError(f"OpenAI returned HTTP {response.status} while polling. Retry reconnects to the saved response.")
+                decoded = json.loads(raw)
+                if not isinstance(decoded, dict):
+                    raise BridgeError("OpenAI returned an invalid Persistent response.")
+                if response.status != 200:
+                    error = decoded.get("error") or {}
+                    detail = str(error.get("message", "") if isinstance(error, dict) else error)[:600]
+                    raise BridgeError(f"OpenAI returned HTTP {response.status}. {detail}")
+                return decoded
+            except (OSError, http.client.HTTPException) as exc:
+                if method == "GET":
+                    raise openai_persistent.RetryablePollError("The OpenAI connection dropped while polling. Retry reconnects to the saved response.") from exc
+                raise
+            finally:
+                connection.close()
+
+        if payload.get("_provider_hub_persistent_cancel") is True:
+            job.cancel(request)
+            self.json_response(200, {"status": "cancel_requested"})
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def emit(event):
+            if disconnected.is_set():
+                raise BrokenPipeError()
+            data = ("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode()
+            with write_lock:
+                if closed.is_set():
+                    return
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                self.wfile.flush()
+
+        def keepalive():
+            while not closed.wait(10):
+                try:
+                    emit({"type": "ping"})
+                except OSError:
+                    disconnected.set()
+                    return
+
+        with self.runtime.lock:
+            self.runtime.active += 1
+        threading.Thread(target=keepalive, daemon=True).start()
+        try:
+            emit({"type": "provider_hub_status", "text": "Astra is running in Persistent mode with up to 24 hours. Stop cancels the active response."})
+            response = job.run(request, emit, disconnected)
+            if any(item.get("type") == "function_call" and item.get("name") not in names for item in response.get("output") or []):
+                raise BridgeError("OpenAI returned an unoffered tool. No action was executed.")
+            translated = responses_to_chat(response)
+            result = translate_response(translated, payload["model"], names, parse_predicted=False)
+            for summary in translated["choices"][0]["message"].get("reasoning_details", []):
+                emit({"type": "provider_hub_reasoning_delta", "text": summary["summary"]})
+            emit({"type": "message_start", "message": {**result, "content": [], "stop_reason": None}})
+            for index, block in enumerate(result["content"]):
+                if block["type"] == "text":
+                    initial = {"type": "text", "text": ""}
+                    delta_type, field, value = "text_delta", "text", block["text"]
+                else:
+                    initial = {**block, "input": {}}
+                    delta_type, field, value = "input_json_delta", "partial_json", json.dumps(block["input"], ensure_ascii=False)
+                emit({"type": "content_block_start", "index": index, "content_block": initial})
+                for offset in range(0, len(value), 16384):
+                    emit({"type": "content_block_delta", "index": index,
+                          "delta": {"type": delta_type, field: value[offset:offset + 16384]}})
+                emit({"type": "content_block_stop", "index": index})
+            usage = result["usage"]
+            emit({"type": "message_delta", "delta": {"stop_reason": result["stop_reason"]}, "usage": usage})
+            job.record_usage(lambda: self.runtime.record(
+                "completed", plan["route"], 200, usage, service_tier=response.get("service_tier"),
+                credential_mode=plan["credential_mode"], surface=plan["surface"],
+                request_id=job.round_id, account=plan["usage_account"]))
+            emit({"type": "message_stop"})
+        except BrokenPipeError:
+            pass  # A stopped client can reconnect using the saved OpenAI ID.
+        except (BridgeError, OSError, ValueError, TypeError, AttributeError, http.client.HTTPException) as exc:
+            if not disconnected.is_set():
+                detail = str(exc).replace(plan["private_key"], "[redacted]") if plan["private_key"] else str(exc)
+                emit({"type": "error", "error": {"type": "api_error", "message": detail}})
+        finally:
+            closed.set()
+            with self.runtime.lock:
+                self.runtime.active -= 1
+            if not disconnected.is_set():
+                with write_lock:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
 
     def _serve_cli_turn(self, plan, payload, disconnected, closed, write_lock, usage):
         """Serve one CLI-backed turn: stream Anthropic SSE or return one JSON message.

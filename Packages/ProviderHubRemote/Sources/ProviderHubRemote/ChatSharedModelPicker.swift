@@ -742,6 +742,15 @@ struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
                         ChatEffortSlider(efforts: choice.efforts, effort: $effort, accent: choice.accent, disabled: disabled) {
                             onSelectionChange?()
                         }
+                        if effort == "persistent" {
+                            Text(choice.sourceLabel == "API"
+                                 ? "Astra can work for up to 24 hours. OpenAI stores responses for background continuation."
+                                 : "Astra can work for up to 24 hours across tool calls.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 .padding(.horizontal, 14)

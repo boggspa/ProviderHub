@@ -21,6 +21,7 @@ from hub_config import (CHAT_SOURCE_LABELS, chat_extra_source, chat_sources, cla
 from model_names import friendly_model_name
 from effort_map import display_effort_modes
 from fast_models import route_speeds, speed_options
+from openai_persistent import EFFORT as PERSISTENT_EFFORT, supported as persistent_supported
 
 
 def native_search_available(spec, connection, provider):
@@ -151,6 +152,7 @@ def _rows(settings, specs, candidates, *, source=None, only=None, native=None, p
             _, _, directory, scope = chat_connection(settings, provider, identifier)
             account_spec = spec
             account_speeds = speeds
+            account_efforts = efforts
             if mode == "cli":
                 # The gateway's frozen specs follow the active account at its
                 # start; each login shows the window its own cards allow now.
@@ -170,11 +172,18 @@ def _rows(settings, specs, candidates, *, source=None, only=None, native=None, p
                     if model in native[tier_key]:
                         account_speeds = speed_options(provider, model, source="cli",
                                                        native_tiers=native[tier_key][model])
+            if provider == "codex" and persistent_supported(model):
+                if mode == "cli":
+                    from codex_cli_agent import has_persistent_effort
+                    if has_persistent_effort(model, directory):
+                        account_efforts = [*efforts, PERSISTENT_EFFORT]
+                else:
+                    account_efforts = [*efforts, PERSISTENT_EFFORT]
             account_label = account["label"] + (" · " + CHAT_SOURCE_LABELS.get(mode, mode) if labelled else "")
             rows.append({"id": route + "|" + identifier, "route": route, "label": label,
                          "provider": presentation["displayProvider"], "account": identifier,
                          "accountLabel": account_label, "source": mode, "scope": scope,
-                         "efforts": efforts, "speeds": account_speeds,
+                         "efforts": account_efforts, "speeds": account_speeds,
                          "context": account_spec.get("runtime_context") or account_spec.get("context"),
                          "max_output": spec.get("max_output"), "supportsTools": spec.get("tools") is not False,
                          "supportsWebSearch": native_search_available(spec, connection, provider),

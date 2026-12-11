@@ -32,6 +32,9 @@ class Lease:
     state: str = "busy"
     used: float = 0
     request_key: str | None = None
+    pending_deadline: float | None = None
+    persistent_round: tuple | None = None
+    retire_on_release: bool = False
 
 
 def digest(value):
@@ -74,8 +77,10 @@ class SessionPool:
             self.reaper.start()
 
     def _expired(self, lease):
-        return (lease.session is not None and lease.session.returncode is not None or
-                self.clock() - lease.used >= (self.pending_ttl if lease.pending else self.idle_ttl))
+        expires = lease.pending_deadline if lease.pending else None
+        if expires is None:
+            expires = lease.used + (self.pending_ttl if lease.pending else self.idle_ttl)
+        return (lease.session is not None and lease.session.returncode is not None or self.clock() >= expires)
 
     def acquire(self, key, *, match, timeout, request_key=None):
         """Return (lease, cold/warm/resumed); never share an active reader."""
@@ -144,11 +149,20 @@ class SessionPool:
                     while len(self.completed) > 1024:
                         self.completed.popitem(last=False)
                 lease.request_key = None
-            lease.state = "idle" if healthy and not self.closed else "retiring"
+            lease.state = "idle" if healthy and not self.closed and not lease.retire_on_release else "retiring"
             idle = sorted((entry for entry in self.leases if entry.state == "idle"),
-                          key=lambda entry: entry.used)
+                          key=lambda entry: (bool(entry.pending and entry.pending_deadline), entry.used))
             for entry in idle[:max(0, len(idle) - self.capacity)]:
                 entry.state = "retiring"
+            self.condition.notify_all()
+
+    def retire_round(self, identity):
+        with self.condition:
+            for lease in self.leases:
+                if lease.persistent_round == identity:
+                    lease.retire_on_release = True
+                    if lease.state == "idle":
+                        lease.state = "retiring"
             self.condition.notify_all()
 
     def _reap(self):

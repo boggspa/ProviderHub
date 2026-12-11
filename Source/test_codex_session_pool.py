@@ -96,6 +96,21 @@ class PersistentTurnTests(unittest.TestCase):
         self.assertEqual(self.spawn.call_count, 1)
         self.assertEqual(sum(method == "turn/start" for method, _, _ in self.fake.requests), 1)
 
+    def test_astra_persistent_handoff_keeps_the_original_turn_and_deadline(self):
+        options = {"model": "gpt-6.3-astra", "effort": "persistent", "persistent_chat": "chat"}
+        events = self.run_leg(**options, persistent_round="first")
+        self.add_result(next(event for event in events if event["type"] == "tool_call"))
+        lease = self.pool.leases[0]
+        deadline = lease.pending_deadline
+        self.fake.script.extend([_delta_ev("Done"), _completed_turn()])
+        events = self.run_leg(**options, persistent_round="second", persistent_continuation="first")
+        self.assertEqual(events[-1]["stop_reason"], "end_turn")
+        self.assertEqual(lease.pending_deadline, deadline)
+        starts = [params for method, params, _ in self.fake.requests if method == "turn/start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["effort"], "persistent")
+        self.assertEqual(len(self.fake.sent), 1)
+
     def test_three_handoffs_use_one_process_and_one_native_turn(self):
         for number in (41, 42, 43):
             if number != 41:

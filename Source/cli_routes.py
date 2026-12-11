@@ -566,6 +566,10 @@ def plan_turn(provider_id: str, upstream_model: str, payload: dict, spec: dict,
     }
     if provider_id == "codex":
         surface = payload.get("_provider_hub_surface")
+        if effort == "persistent" and surface == "chat":
+            request["persistent_chat"] = payload.get("_provider_hub_conversation")
+            request["persistent_round"] = payload.get("_provider_hub_persistent_round")
+            request["persistent_continuation"] = payload.get("_provider_hub_persistent_previous")
         can_show_images = surface == "responses" or (surface == "chat" and any(tool["name"] == "attach_image" for tool in tools))
         request["native_image_generation"] = can_show_images and (payload.get("tool_choice") or {}).get("type") != "none"
         if surface == "chat" and request["stream"] and searches:
@@ -692,6 +696,9 @@ SUMMARY_THINKING_PROVIDERS = frozenset({"codex", "devin-cli", "grok", "antigravi
 def run_turn(provider_id: str, request: dict, *, parse_tool_calls: bool = False, timeout: int = CLI_TURN_TIMEOUT):
     """Start the adapter's turn generator (text_delta/thinking_delta/stop)."""
     adapter = adapter_for(provider_id)
+    if provider_id == "codex" and request.get("effort") == "persistent" and request.get("persistent_chat") and timeout == CLI_TURN_TIMEOUT:
+        from openai_persistent import TURN_SECONDS
+        timeout = TURN_SECONDS
     timing = TurnTiming(provider_id, request.get("model"))
     timing.cancel = request.get("_cli_cancel")
     if request.get("_cli_queue_ms") is not None:

@@ -781,6 +781,15 @@ def native_service_tiers(home=None) -> dict:
     return tiers
 
 
+def has_persistent_effort(model, home=None):
+    """Use the selected account's native card, including its rollout eligibility."""
+    payload = _usable_catalog(_models_cache(home))
+    return any(isinstance(card, dict) and card.get("slug") == model and card.get("visibility") == "list"
+               and any(isinstance(level, dict) and level.get("effort") == "persistent"
+                       for level in card.get("supported_reasoning_levels") or [])
+               for card in (payload or {}).get("models", []))
+
+
 def _direct_catalog(cache, payload):
     """``cache`` copied for direct tools on standard Responses; None if unwritable.
 
@@ -2317,6 +2326,10 @@ _POOL = SessionPool(_dispose_lease, capacity=8)
 atexit.register(_POOL.close)
 
 
+def stop_persistent_round(chat, round_id):
+    _POOL.retire_round((chat, round_id))
+
+
 def run_turn(request, *, spawner=None, timeout=300, pool=None) -> Iterator[dict]:
     """One streaming turn on the user's ChatGPT subscription.
 
@@ -2346,16 +2359,32 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None) -> Iterator[dict]
                            "tools": payload["tools"], "summary": payload["reasoning_summary"],
                            "tier": payload["service_tier"], "search": payload["web_search"],
                            "chat_web_citations": payload["chat_web_citations"],
-                           "native_images": payload["native_image_generation"]})
+                           "native_images": payload["native_image_generation"],
+                           "persistent_chat": request.get("persistent_chat")})
             blocks = _history_blocks(payload.get("history"))
             continuation_key = (_digest([key, blocks]) if any(
                 role == "user" and block.get("type") == "tool_result" and
                 str(block.get("tool_use_id", "")).startswith("toolu_")
                 for role, block in blocks) else None)
-            lease, mode = owner.acquire(key, match=lambda entry: _continuation(entry, payload) is not None,
+            previous = request.get("persistent_continuation")
+
+            def match(entry):
+                if payload["effort"] == "persistent" and (not previous or entry.persistent_round != (request.get("persistent_chat"), previous)):
+                    return False
+                return _continuation(entry, payload) is not None
+
+            lease, mode = owner.acquire(key, match=match,
                                         timeout=max(0.01, deadline - time.monotonic()),
                                         request_key=continuation_key)
             session, workspace = lease.session, lease.workspace
+        if request.get("persistent_continuation") and mode != "resumed":
+            raise CodexCliAgentError("The original Persistent Codex turn is no longer running. Send a new message to start a new turn.")
+        if lease is not None and payload["effort"] == "persistent":
+            lease.persistent_round = (request.get("persistent_chat"), request.get("persistent_round"))
+            if mode != "resumed":
+                lease.pending_deadline = deadline
+            elif lease.pending_deadline is not None:
+                deadline = min(deadline, lease.pending_deadline)
         if timing:
             timing.mark("pool_ready")
             timing.label(reuse=mode)
@@ -2383,6 +2412,8 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None) -> Iterator[dict]
             if _resume_host_call(lease, result, steering, timeout=max(0.01, deadline - time.monotonic())):
                 thread_id, turn_id = lease.thread_id, lease.turn_id
             else:
+                if request.get("persistent_continuation"):
+                    raise CodexCliAgentError("The Persistent Codex turn could not accept the tool result.")
                 mode = "warm"
                 if timing: timing.label(reuse="recovered")
         if mode != "resumed":

@@ -1297,6 +1297,7 @@ class GatewayClient:
     def __init__(self, root):
         self.root = Path(root)
         self._socket = None
+        self._parked_codex = None
         self._mutex = threading.Lock()
 
     def connect(self):
@@ -1309,11 +1310,30 @@ class GatewayClient:
     def cancel(self):
         with self._mutex:
             active = self._socket
+            parked = self._parked_codex
+            self._parked_codex = None
         if active is not None:
             try:
                 active.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        if parked is not None:
+            threading.Thread(target=self.cancel_persistent, args=(parked,), daemon=True).start()
+
+    def cancel_persistent(self, payload, status=None):
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", load_settings(self.root)["port"], timeout=35)
+            try:
+                body = {**payload, "stream": False, "_provider_hub_persistent_cancel": True}
+                connection.request("POST", "/v1/messages", json.dumps(body).encode(), self.headers())
+                response = connection.getresponse()
+                if response.status != 200:
+                    raise OSError("Gateway did not confirm cancellation.")
+            finally:
+                connection.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            if status is not None:
+                status("Could not confirm cancellation with OpenAI. The upstream response may still be running.")
 
     def headers(self):
         return {"Authorization": "Bearer " + gateway_token(self.root), "Content-Type": "application/json"}
@@ -1338,6 +1358,10 @@ class GatewayClient:
 
     def stream(self, payload, cancel, delta):
         connection = self.connect()
+        persistent = payload.get("_provider_hub_persistent_round")
+        persistent_api = payload.get("_provider_hub_persistent_api")
+        with self._mutex:
+            self._parked_codex = payload if persistent and not persistent_api else None
         blocks, fragments, usage = {}, {}, {}
         broken = {}
         output_images = []
@@ -1555,6 +1579,12 @@ class GatewayClient:
             connection.close()
             with self._mutex:
                 self._socket = None
+                if reason != "tool_use":
+                    self._parked_codex = None
+            if cancel.is_set() and persistent and persistent_api:
+                # A closed socket also results from a Host crash. Only an
+                # explicit stop or switch asks OpenAI to cancel the stored job.
+                self.cancel_persistent(payload, getattr(delta, "status", None))
 
     @staticmethod
     def events(response):
@@ -1793,6 +1823,8 @@ class ChatService:
         self.chat.setdefault("archives", []).append(archive)
         self.chat.update(route=choice["route"], account=choice["account"], scope=choice["scope"],
                          effort=effort, speed=speed, messages=messages)
+        self.chat.pop("persistentRound", None)
+        self.chat.pop("persistentPrevious", None)
         if not speed:
             self.chat.pop("speed", None)
         if not mid_turn and not preserve_status:
@@ -2405,6 +2437,8 @@ class ChatService:
             if chat_team.enabled(self.chat): chat_team.validate_roster(self)
             if action == "send":
                 update = self.prepare_update(command)
+                self.chat.pop("persistentRound", None)
+                self.chat.pop("persistentPrevious", None)
                 self.chat["delegationsThisTurn"] = 0
                 accepted_entry = update["entry"]
                 if not chat_team.enabled(self.chat):
@@ -2493,6 +2527,9 @@ class ChatService:
                 output = min(published, PUBLISHED_OUTPUT_CEILING)
             else:
                 output = UNPUBLISHED_OUTPUT.get(choice.get("route", "").split("/", 1)[0], 4096)
+        if chat["effort"] == "persistent" and choice.get("source") != "cli":
+            from openai_persistent import MAX_OUTPUT
+            output = min(choice.get("max_output") or MAX_OUTPUT, MAX_OUTPUT)
         if isinstance(context, int) and context > 0:
             output = min(output, max(1, context // 4))
         permission = {"manual": "Manual: patches and shell commands need the user's Allow once.",
@@ -2694,6 +2731,19 @@ class ChatService:
 
     def request_round(self, payload, current, delta):
         """Retry only a provider round; no history or host action is replayed."""
+        from openai_persistent import requested as persistent_requested
+        persistent = persistent_requested(payload)
+        if persistent:
+            round_id = self.chat.get("persistentRound")
+            if not round_id:
+                round_id = self.chat["persistentRound"] = uuid.uuid4().hex
+                self.save()
+            payload = {**payload, "_provider_hub_persistent_round": round_id,
+                       "_provider_hub_persistent_previous": self.chat.get("persistentPrevious"),
+                       "_provider_hub_persistent_api": self.choice().get("source") != "cli"}
+        else:
+            self.chat.pop("persistentRound", None)
+            self.chat.pop("persistentPrevious", None)
         attempts = []
         activity_only = uses_provider_activity(current.get("route") or payload.get("model"))
         limit = len(REQUEST_BACKOFF) + 1 if self.role == "team" else 1
@@ -2744,7 +2794,7 @@ class ChatService:
 
             def quiet(seconds):
                 nonlocal stalled
-                if seconds >= STALL_NOTICE_SECONDS and not stalled:
+                if not persistent and seconds >= STALL_NOTICE_SECONDS and not stalled:
                     stalled = True
                     notice(f"no model output for {int(seconds // 60)} min; {route} is still running. Stop cancels it.")
 
@@ -2974,6 +3024,11 @@ class ChatService:
                     if block.get("type") == "tool_use" and not isinstance(block.get("input"), dict):
                         block["input"] = {}  # Keep the next provider history valid; the tool result explains the mistake.
                 chat["messages"].append({"role": "assistant", "content": history})
+                persistent_round = chat.pop("persistentRound", None)
+                if persistent_round and calls:
+                    chat["persistentPrevious"] = persistent_round
+                else:
+                    chat.pop("persistentPrevious", None)
                 counts = message.get("usage") or {}
                 chat_execution.record(self, counts)
                 chat["usage"] = (counts.get("input_tokens") or 0) + (counts.get("cache_read_input_tokens") or 0) + (counts.get("cache_creation_input_tokens") or 0)
@@ -3196,6 +3251,9 @@ class ChatService:
                       self.role == "team" and getattr(self, "team_phase", None) != "tool" and
                       chat_team._changing(self) and not self.team_parent.cancel.is_set())
             stopped = self.cancel.is_set() or isinstance(exc, InterruptedError)
+            if stopped:
+                chat.pop("persistentRound", None)
+                chat.pop("persistentPrevious", None)
             chat["status"] = "retired" if changed else "stopped" if stopped else "error"
             text = "Stopped. Partial output and recorded actions are kept." if stopped else str(exc)
             if current is not None:
