@@ -364,7 +364,14 @@ class DesktopReasoningTests(unittest.TestCase):
         source = Path(__file__).parent
         model_source = (source / "ChatModel.swift").read_text()
         transcript = (source / "ChatTranscript.swift").read_text()
-        models = model_source[model_source.index("struct ChatQuestionRecord"):model_source.index("struct ChatApproval")]
+
+        def model_declaration(name):
+            start = model_source.index(f"struct {name}:")
+            end = model_source.index("\n}", start) + 2
+            return model_source[start:end]
+
+        models = "\n".join(model_declaration(name) for name in
+                           ("ChatQuestionRecord", "ChatEntry", "ChatReaction", "ChatAttachment")) + "\n"
         disclosures = transcript[transcript.index("@MainActor\nfinal class ChatTranscriptDisclosures"):transcript.index("@MainActor\nstruct ChatTranscript: View")]
         row_key = transcript[transcript.index("private struct ChatTranscriptRowKey"):transcript.index("private struct ErrorRow")]
         cases = r'''
