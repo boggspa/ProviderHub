@@ -34,7 +34,8 @@ class ChatAttentionWiringTests(unittest.TestCase):
         # Chat is in front when the app is active, its window in view and on
         # the Code half; each of the three coming true marks the chat read.
         self.assertIn("if tab == .code { chatModel.markFrontChatRead() }", bridge)
-        self.assertIn("func applicationDidBecomeActive(_ notification: Notification) { chatModel?.markFrontChatRead() }", bridge)
+        became_active = bridge.split("func applicationDidBecomeActive(_ notification: Notification) {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("chatModel?.markFrontChatRead()", became_active)
         self.assertIn("func windowDidChangeOcclusionState(_ notification: Notification) { chatModel?.markFrontChatRead() }", bridge)
         self.assertIn('static let defaultsKey = "chatNotifications"', (source / "ChatNotifications.swift").read_text())
         self.assertIn('Toggle("Notify when a chat finishes or needs you", isOn: $notifications)', (source / "ChatSettings.swift").read_text())

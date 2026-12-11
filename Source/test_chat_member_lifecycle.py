@@ -28,7 +28,7 @@ class MemberLifecycleTests(unittest.TestCase):
     def warnings(self, parent):
         return [e for e in parent.chat["entries"] if e.get("noticeKind") == "team_failure"]
 
-    def test_retry_success_is_silent_and_replaces_partial_output(self):
+    def test_successful_retries_update_one_notice_and_replace_partial_output(self):
         def broken(payload, cancel, delta):
             delta("Discard this unfinished reply")
             raise TimeoutError("The read operation timed out")
@@ -40,7 +40,12 @@ class MemberLifecycleTests(unittest.TestCase):
         self.assertTrue(all(request == self.transports[0].requests[0] for request in self.transports[0].requests))
         replies = [e for e in parent.chat["entries"] if e["kind"] == "assistant" and e.get("memberID") == members[0]["id"]]
         self.assertEqual([e["text"] for e in replies], ["Recovered"])
-        self.assertFalse(any(e["kind"] in {"notice", "error"} for e in parent.chat["entries"]))
+        notices = [e for e in parent.chat["entries"] if e["kind"] == "notice"]
+        self.assertEqual(len(notices), 1)
+        self.assertIn(members[0]["name"], notices[0]["text"])
+        self.assertIn("connection reset", notices[0]["text"])
+        self.assertIn("(3/5)", notices[0]["text"])
+        self.assertFalse(any(e["kind"] == "error" for e in parent.chat["entries"]))
         self.assertTrue(any("Retrying (2/5)" in e.get("status", "") for e in self.events))
         self.assertEqual(len([m for m in members[0]["messages"] if m["role"] == "assistant"]), 1)
 
