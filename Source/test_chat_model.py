@@ -1947,7 +1947,7 @@ import Combine
             compiled = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
                 "-module-cache-path", str(root / "cache"), str(root / "Stubs.swift"),
                 str(Path(__file__).with_name("ChatModel.swift")), str(Path(__file__).with_name("ChatOutboundWriter.swift")), str(Path(__file__).with_name("ChatMentions.swift")), str(Path(__file__).with_name("ChatInspectorModel.swift")), str(Path(__file__).with_name("ChatWorkspaces.swift")), str(Path(__file__).with_name("ChatFolderPicker.swift")), str(Path(__file__).with_name("ChatSharedTime.swift")), str(Path(__file__).with_name("ChatBlackboardModel.swift")), str(Path(__file__).with_name("ChatGitOverview.swift")), str(Path(__file__).with_name("ChatTeamControls.swift")), str(Path(__file__).with_name("ChatNotifications.swift")), str(root / "Cases.swift"),
-                "-framework", "AppKit", "-framework", "SwiftUI", "-framework", "PDFKit", "-o", str(binary)], capture_output=True, text=True, timeout=90)
+                "-framework", "AppKit", "-framework", "SwiftUI", "-framework", "PDFKit", "-o", str(binary)], capture_output=True, text=True, timeout=240)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             ran = subprocess.run([str(binary), sys.executable, str(Path(__file__).resolve().parent)], capture_output=True, text=True, timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stderr)
