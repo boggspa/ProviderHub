@@ -333,7 +333,7 @@ _SCRIPT = r"""
     if(mutations.every(m=>m.target===state.host||m.target===state.button||state.host?.contains(m.target)||state.button?.contains(m.target)))return;
     schedule();
   });
-  observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:[ID,HOST,KIND,TITLE,MARK,'data-app-action-sidebar-section-heading','data-app-action-sidebar-section-collapsed']});
+  observer.observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:[ID,HOST,KIND,TITLE,MARK,'data-app-action-sidebar-section-heading','data-app-action-sidebar-section-collapsed']});
   const resize=()=>{if(state.open)position();};
   window.addEventListener('resize',resize);
   window.__providerHubQuickComposer={

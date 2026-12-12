@@ -630,6 +630,77 @@ const cases = {
     await flush(page);
     assert.equal(await page.locator('[data-side]').evaluate(el => el.getAttribute('style') || ''), '');
   },
+  async picker_uses_local_blue_palette_in_both_appearances(page) {
+    await mount(page, `<style>
+      :root { --blue-400:#0080ff; --blue-600:#0060cc; --blue-100:#ace; }
+      [data-accent=true] { color:light-dark(var(--blue-600),var(--blue-100)); }
+      .range, .fill, #other { background:var(--blue-400); }
+    </style><div id="picker" data-transitions-ready="true" style="color-scheme:dark">
+      <div data-explicit-model="true"><span id="title" data-accent="true">High</span>
+        <span id="model" data-model-selection-label="ollama/qwen3:cloud">Renamed model</span></div>
+      <div data-model-picker-power-slider><span class="range"></span><span class="fill"></span></div>
+      <span id="other"></span></div>`);
+    const fills = () => page.locator('.range,.fill,#other').evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor));
+    assert.equal(await colour(page, 'title'), colours.qwen);
+    assert.deepEqual(await fills(), [colours.qwen, colours.qwen, 'rgb(0, 128, 255)']);
+    await page.locator('#picker').evaluate(element => { element.style.colorScheme = 'light'; });
+    await page.locator('#model').evaluate(element => element.setAttribute('data-model-selection-label', 'mistral/mistral-large-4'));
+    await flush(page);
+    assert.equal(await colour(page, 'title'), colours.mistral);
+    assert.deepEqual(await fills(), [colours.mistral, colours.mistral, 'rgb(0, 128, 255)']);
+    await page.locator('#model').evaluate(element => element.setAttribute('data-model-selection-label', 'unknown/model'));
+    await flush(page);
+    assert.equal(await colour(page, 'title'), 'rgb(0, 96, 204)');
+    assert.deepEqual(await fills(), Array(3).fill('rgb(0, 128, 255)'));
+  },
+  async fitted_effort_keeps_the_model_and_tool_icons_through_transitions(page) {
+    await mount(page, `<style>.text-tertiary,.FittedEffortLabel-current{color:#999}</style>
+      <main><div class="group/activity-header"><span class="inline-flex">
+        <span class="contents text-tertiary"><svg id="tool" class="icon-xs shrink-0" stroke="currentColor"><path d="M1 1L8 8"/></svg></span>
+        <span id="summary" class="text-tertiary">Read files, ran commands</span></span></div>
+      <button id="trigger" data-composer-navigation-target="reasoning" data-selected-reasoning-effort="high">
+        <span class="ModelPickerTriggerContent-current"><span class="ModelPickerTriggerLabel-current">
+          <span class="ModelPickerTriggerModelGroup-current"><span id="model" data-model-selection-label="ollama/qwen3:cloud">Renamed model</span></span>
+          <span id="effort" class="FittedEffortLabel-current" data-reasoning-effort="high">High</span>
+        </span></span></button></main>`);
+    const stroke = () => page.locator('#tool path').evaluate(path => getComputedStyle(path).stroke);
+    assert.equal(await stroke(), colours.qwen);
+    assert.equal(await colour(page, 'effort'), colours.qwen);
+    assert.equal(await colour(page, 'model'), 'rgb(221, 221, 221)');
+    assert.equal(await colour(page, 'summary'), colours.grey);
+    await page.locator('#trigger').evaluate(trigger => {
+      trigger.setAttribute('data-selected-reasoning-effort', 'low');
+      trigger.querySelector('#model').setAttribute('data-model-selection-label', 'mistral/mistral-large-4');
+      const word = trigger.querySelector('#effort');
+      word.removeAttribute('data-reasoning-effort');
+      word.innerHTML = `<span class="sr-only">Low</span><span class="FittedEffortLayers-current" aria-hidden="true">
+        <span data-reasoning-effort="high">High</span><span id="low" data-reasoning-effort="low">Low</span></span>`;
+    });
+    await flush(page);
+    assert.equal(await colour(page, 'low'), colours.mistral);
+    assert.equal(await stroke(), colours.mistral);
+    await page.locator('#effort').evaluate(word => {
+      word.setAttribute('data-reasoning-effort', 'low');
+      word.textContent = 'Low';
+    });
+    await flush(page);
+    assert.equal(await colour(page, 'effort'), colours.mistral);
+    assert.equal(await stroke(), colours.mistral);
+    await page.locator('#model').evaluate(element => element.setAttribute('data-model-selection-label', 'unknown/model'));
+    await flush(page);
+    assert.equal(await colour(page, 'effort'), colours.grey);
+    assert.equal(await stroke(), colours.grey);
+  },
+  async compact_effort_can_be_its_own_layer(page) {
+    await mount(page, `<style>.text-tertiary{color:#999}</style>${glyph('compact-tool')}
+      <button data-composer-navigation-target="reasoning" data-selected-reasoning-effort="high">
+        <span><span class="flex"><span id="model" data-model-selection-label="kimi/kimi-for-coding">Kimi</span>
+        <span id="word" class="shrink-0 text-tertiary" data-reasoning-effort="high">High</span></span></span>
+      </button>`);
+    assert.equal(await colour(page, 'word'), colours.kimi);
+    assert.equal(await colour(page, 'compact-tool'), colours.kimi);
+    assert.equal(await colour(page, 'model'), 'rgb(221, 221, 221)');
+  },
   async chatgpt_26_1120_pill_names_models_by_slug_without_gpt_prefix(page) {
     // 26.1120: the pill drops "GPT-" from the visible name and names the
     // selected model by slug; the effort label lost data-composer-footer-collapse.

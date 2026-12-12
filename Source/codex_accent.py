@@ -433,6 +433,13 @@ def hue_map(accents: dict) -> dict:
     return hues
 
 
+def picker_css() -> str:
+    """Desktop 26.1209 reads palette steps directly for the range and title."""
+    return ('[data-provider-hub-picker] [data-model-picker-power-slider]{--blue-400:var(--color-accent)}'
+            '[data-provider-hub-picker] [data-explicit-model="true"] [data-accent="true"]'
+            '{--blue-600:var(--color-text-accent);--blue-100:var(--color-text-accent)}')
+
+
 def ultra_css() -> str:
     """The Ultra word's sweep: the marked element's text is filled with a
     gradient of the Ultra hue carrying one lighter highlight, slid across it.
@@ -771,6 +778,7 @@ _WATCHER = r"""
       try { if (element && element.getAttribute(ULTRA_MARK) === "1") { element.removeAttribute(ULTRA_MARK); } } catch (error) {}
     }
     function clearMenu() {
+      state.targets[0]?.removeAttribute("data-provider-hub-picker");
       // Only undo our own values: leave any inline value the app set itself.
       for (const target of state.targets) {
         try {
@@ -810,7 +818,9 @@ _WATCHER = r"""
           if (purple) { target.style.setProperty(ULTRA_PROPERTY, purple); }
           if (ultra) { target.style.setProperty(ULTRA_ACCENT_PROPERTY, ultra); }
         }
-        if (ultra) { installStyles(); title.setAttribute(ULTRA_MARK, "1"); }
+        installStyles();
+        host.setAttribute("data-provider-hub-picker", "");
+        if (ultra) { title.setAttribute(ULTRA_MARK, "1"); }
         state.targets = targets; state.label = label; state.colour = colour; state.purple = purple; state.ultra = ultra; state.title = ultra ? title : null;
       }
     }
@@ -848,10 +858,11 @@ _WATCHER = r"""
         const effort = norm(trigger.getAttribute("data-selected-reasoning-effort"));
         const labels = [];
         for (const layer of trigger.querySelectorAll("[data-reasoning-effort]")) {
-          // 26.1120 dropped data-composer-footer-collapse from the effort
-          // label; its CSS-module name (hash suffixed) still marks it.
-          const label = layer.closest('[data-composer-footer-collapse],[class*="ModelPickerTriggerEffortLabel"]') || (layer.parentElement && layer.parentElement.parentElement && layer.parentElement.parentElement.parentElement);
-          if (label && !labels.includes(label)) { labels.push(label); }
+          const wrapper = layer.closest('[data-composer-footer-collapse],[class*="ModelPickerTriggerEffortLabel"],[class*="FittedEffortLabel-"]');
+          const effortOnly = wrapper && wrapper !== trigger && trigger.contains(wrapper)
+            && !wrapper.querySelector("[data-model-selection-label]");
+          const label = effortOnly ? wrapper : layer;
+          if (!labels.includes(label)) { labels.push(label); }
         }
         if (!labels.length) {
           // Compact pickers place effort beside the marked model. The fitted
@@ -1283,12 +1294,13 @@ _WATCHER = r"""
     observer.observe(document, {
       childList: true, subtree: true, characterData: true, attributes: true,
       attributeFilter: ["data-explicit-model", "data-accent", "data-maximum", "data-selected-reasoning-effort",
-        "data-model-selection-label", "data-tab-id", "data-app-shell-tab-panel-controller", "data-app-shell-active-page",
+        "data-reasoning-effort", "data-model-picker-power-slider", "data-model-selection-label",
+        "data-tab-id", "data-app-shell-tab-panel-controller", "data-app-shell-active-page",
         SIDEBAR_ROW, SIDEBAR_ID, SIDEBAR_HOST, SIDEBAR_KIND, "role", "inert", "hidden"]
     });
     if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", schedule, { once: true }); }
     window.__providerHubAccent = {
-      version: 21,
+      version: 22,
       accents: Object.keys(ACCENTS).length,
       sidebarThreadIds: () => Array.from(new Set(sidebarRows().map(row => row.id))),
       setSidebarAccents: setSidebarAccents,
@@ -1339,7 +1351,7 @@ def watcher_script(accents: dict, property_name: str = PROPERTY, hide_usage_bann
             ultras[key] = {"dark": NATIVE_CODEX_ACCENT, "light": NATIVE_CODEX_ACCENT}
     palette_hues = {colour.upper(): str(hue) for colour, hue in
                     hue_map({value: value for value in [*table.values(), *routes.values()]}).items()}
-    css = shimmer_css() + activity_glyph_css() + ultra_css() + sidebar_spinner_css() + (usage_banner_css(preserve_native_notices) if hide_usage_banner else "")
+    css = picker_css() + shimmer_css() + activity_glyph_css() + ultra_css() + sidebar_spinner_css() + (usage_banner_css(preserve_native_notices) if hide_usage_banner else "")
     return (_WATCHER.replace("__HUB_ACCENTS__", json.dumps(table, ensure_ascii=False))
             .replace("__HUB_ROUTE_ACCENTS__", json.dumps(routes, ensure_ascii=False))
             .replace("__HUB_ROUTE_LABELS__", json.dumps(slugs, ensure_ascii=False))
