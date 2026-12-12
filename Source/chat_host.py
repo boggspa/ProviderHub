@@ -74,7 +74,7 @@ RUNTIME_MODULES = (
     "chat_agents", "chat_attachments", "chat_browser", "chat_capabilities",
     "chat_inspector", "chat_peers", "chat_remote", "chat_remote_actions",
     "chat_remote_controls", "chat_remote_files", "cli_images",
-    "claude_context", "codex_cli_agent", "provider_requests",
+    "claude_context", "codex_cli_agent", "openai_persistent", "provider_requests",
 )
 
 
