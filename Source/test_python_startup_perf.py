@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from statistics import median
 import tempfile
 import time
 import unittest
@@ -122,9 +123,11 @@ class InspectStateParallelismTests(unittest.TestCase):
                     mock.patch.object(vibe_profile, "VibeProfile") as vibe_cls:
                 claude_profile.return_value.active.return_value = False
                 vibe_cls.return_value.status.side_effect = slow_vibe_status
-                t0 = time.perf_counter()
-                result = bridge_core.inspect_state(root)
-                elapsed = time.perf_counter() - t0
+                timings = []
+                for _ in range(3):
+                    t0 = time.perf_counter()
+                    result = bridge_core.inspect_state(root)
+                    timings.append(time.perf_counter() - t0)
 
         self.assertTrue(result["claude_running"])
         self.assertEqual(set(result["provider_states"]), set(PROVIDERS))
@@ -132,7 +135,7 @@ class InspectStateParallelismTests(unittest.TestCase):
         self.assertTrue(all(row["credential_found"] for provider, row in result["provider_states"].items()
                             if provider != "mistral"))
         # Sequential execution of len(PROVIDERS)+2 40 ms probes would exceed 0.65 s.
-        self.assertLess(elapsed, 0.35, f"inspect_state did not parallelize probes ({elapsed*1000:.1f} ms)")
+        self.assertLess(median(timings), 0.35, f"inspect_state did not parallelize probes: {timings} seconds")
 
 
 class GatewayStartupDeduplicationTests(unittest.TestCase):

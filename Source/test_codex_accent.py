@@ -428,7 +428,7 @@ class BridgeTests(unittest.TestCase):
 
 
 FAKE_BROWSER = r'''
-import json, os, sys
+import json, os, sys, time
 buffer = b""
 def send(message):
     os.write(4, json.dumps(message).encode() + b"\0")
@@ -451,6 +451,13 @@ while True:
                            "env": {k: v for k, v in os.environ.items() if k in ("OPENAI_API_KEY", "HOME", "DEMO_LS")},
                            "stdout_is_null": os.fstat(1).st_rdev == os.stat(os.devnull).st_rdev}, stream)
             send({"id": message["id"], "result": {"result": {"type": "undefined"}}})
+            disconnected = os.environ.get("WAIT_FOR_HUB_DISCONNECT")
+            if disconnected:
+                deadline = time.monotonic() + 5
+                while not os.path.exists(disconnected):
+                    if time.monotonic() >= deadline:
+                        sys.exit(8)
+                    time.sleep(0.01)
             sys.exit(7)
         else:
             send({"id": message["id"], "result": {}})
@@ -493,7 +500,15 @@ class LaunchTests(unittest.TestCase):
                 os.close(write_fd)  # the hub quits before the app does
                 events = []
                 host = QuickHost()
-                status = run(wrapper, "SCRIPT", emit=events.append, environment=child_environment(),
+                disconnected = base / "hub-disconnected"
+
+                def record(event):
+                    events.append(event)
+                    if event == {"event": "host", "connected": False}:
+                        disconnected.touch()
+
+                environment = dict(child_environment(), WAIT_FOR_HUB_DISCONNECT=str(disconnected))
+                status = run(wrapper, "SCRIPT", emit=record, environment=environment,
                              quick_host=host, host_input=HostInput(read_fd), poll_interval=0.05)
             finally:
                 os.close(read_fd)
