@@ -73,12 +73,14 @@ class TeamCallTests(unittest.TestCase):
 
     def test_a_working_member_reads_the_call_at_its_next_step_without_cancelling(self):
         roster = {}
+        def handoff_when_working(payload, cancel, delta):
+            self.wait_for(lambda: self.transports[1].requests)
+            return team_call("Member 2", reason="handoff", request="Also update the README")
         def busy_until_called(payload, cancel, delta):
-            until(lambda: roster["first"]["status"] == "done")
+            self.wait_for(lambda: roster["first"]["status"] == "done")
             self.assertFalse(cancel.is_set())
             return call("read_file", {"path": "missing"}, "read")
-        parent = self.service([[team_call("Member 2", reason="handoff", request="Also update the README"),
-                                response("Handed the README over")],
+        parent = self.service([[handoff_when_working, response("Handed the README over")],
                                [busy_until_called, response("Updated the README as asked")]])
         first, second = self.configure(parent)
         roster["first"] = first
