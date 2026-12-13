@@ -206,6 +206,8 @@ class ChatSkyNativeTests(unittest.TestCase):
                 "-target", platform.machine() + "-apple-macosx14.0",
                 "-module-cache-path", str(root / "cache"),
                 str(SOURCE / "HubTheme.swift"),
+                str(SOURCE / "ChatTranscriptLayout.swift"), str(SOURCE / "ChatToolGlyph.swift"),
+                str(SOURCE / "ChatSharedActivity.swift"),
                 str(SOURCE / "ChatSeasonal.swift"),
                 str(SOURCE / "ChatSky.swift"),
                 str(root / "Cases.swift"),
@@ -233,11 +235,11 @@ class ChatSkyWiringTests(unittest.TestCase):
         self.assertIn("if skyEnabled", backdrop)
         self.assertNotIn("chatSeasonal", backdrop)
         self.assertIn("TimelineView(.animation", backdrop)
-        self.assertIn("paused: !appActive", backdrop)
+        self.assertIn("minimumInterval: 1.0 / 24.0, paused: !animationsActive", backdrop)
         self.assertIn("TimelineView(.everyMinute)", backdrop)
         self.assertIn("sky(at: frame.date, elapsed: 0)", backdrop)
-        self.assertIn("NSApplication.didBecomeActiveNotification", backdrop)
-        self.assertIn("NSApplication.didResignActiveNotification", backdrop)
+        self.assertIn("@Environment(\\.chatAnimationsActive)", backdrop)
+        self.assertIn("if reduceMotion && animationsActive", backdrop)
         self.assertIn(".allowsHitTesting(false)", backdrop)
         self.assertIn(".accessibilityHidden(true)", backdrop)
 

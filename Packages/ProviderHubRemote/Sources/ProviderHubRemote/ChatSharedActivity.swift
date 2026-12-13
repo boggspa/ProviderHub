@@ -1,5 +1,14 @@
 import SwiftUI
 
+private struct ChatAnimationsActiveKey: EnvironmentKey { static let defaultValue = true }
+
+extension EnvironmentValues {
+    var chatAnimationsActive: Bool {
+        get { self[ChatAnimationsActiveKey.self] }
+        set { self[ChatAnimationsActiveKey.self] = newValue }
+    }
+}
+
 /// The desktop's live wording, driven only by the newest row in the current
 /// contribution. Historical tool calls never keep a member looking active.
 struct ChatActivityDescription: Equatable {
@@ -95,8 +104,9 @@ struct ChatSharedShimmerText: View {
     var accent: Color
     var base: Color = .secondary
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.chatAnimationsActive) private var animationsActive
     var body: some View {
-        if active, !reduceMotion {
+        if active, !reduceMotion, animationsActive {
             label.foregroundStyle(base)
                 .overlay { Sweep(accent: accent) }.mask(label).accessibilityLabel(label)
         } else { label.foregroundStyle(active ? accent : base) }

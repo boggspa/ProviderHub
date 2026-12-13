@@ -405,6 +405,7 @@ struct ChatPane: View {
             .hubGlassPane(.transcript)
             .animation(reduceMotion ? nil : .spring(response: 0.5, dampingFraction: 0.86), value: model.isNewThread)
         }
+        .modifier(ChatAnimationVisibility())
     }
 
     private var composerColumnWidth: CGFloat { textStyle.scaled(760) }

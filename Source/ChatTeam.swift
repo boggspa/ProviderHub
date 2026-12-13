@@ -426,13 +426,15 @@ private struct ChatTeamTaskChip: View {
 private struct ChatTeamTaskGlyph: View {
     var status: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.chatAnimationsActive) private var animationsActive
     @State private var turning = false
     var body: some View {
         Image(systemName: Self.symbol(status)).font(.system(size: 10))
             .rotationEffect(.degrees(turning ? 360 : 0))
-            .animation(turning ? .linear(duration: 2.4).repeatForever(autoreverses: false) : .default, value: turning)
-            .onAppear { turning = status == "in_progress" && !reduceMotion }
-            .onChange(of: status) { _, next in turning = next == "in_progress" && !reduceMotion }
+            .animation(turning ? .linear(duration: 2.4).repeatForever(autoreverses: false) : nil, value: turning)
+            .onChange(of: status == "in_progress" && !reduceMotion && animationsActive, initial: true) { _, animate in
+                turning = animate
+            }
             .accessibilityHidden(true)
     }
     static func symbol(_ status: String) -> String {

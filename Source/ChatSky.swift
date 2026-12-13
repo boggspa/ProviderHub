@@ -509,30 +509,24 @@ extension EnvironmentValues {
 struct ChatSkyBackdrop: View {
     @Environment(\.chatSkyEnabled) private var skyEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var appActive = NSApp?.isActive ?? true
+    @Environment(\.chatAnimationsActive) private var animationsActive
 
     var body: some View {
         if skyEnabled {
             Group {
-                if reduceMotion {
+                if reduceMotion && animationsActive {
                     TimelineView(.everyMinute) { frame in
                         sky(at: frame.date, elapsed: 0)
                     }
                 } else {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !appActive)) { frame in
-                        sky(at: frame.date, elapsed: frame.date.timeIntervalSinceReferenceDate)
+                    TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !animationsActive)) { frame in
+                        sky(at: frame.date, elapsed: reduceMotion ? 0 : frame.date.timeIntervalSinceReferenceDate)
                     }
                 }
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .transition(.opacity)
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                appActive = true
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                appActive = false
-            }
         }
     }
 

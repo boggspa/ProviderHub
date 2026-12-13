@@ -15,6 +15,14 @@ CASES = r'''
 import AppKit
 import SwiftUI
 
+// Control window visibility without covering the test runner's desktop.
+final class TestWindow: NSWindow {
+    var shown = true, minimized = false, covered = false
+    override var isVisible: Bool { shown }
+    override var isMiniaturized: Bool { minimized }
+    override var occlusionState: NSWindow.OcclusionState { covered ? [] : [.visible] }
+}
+
 @main struct SeasonalCases {
     @MainActor static func main() {
         func check(_ condition: Bool, _ message: String) {
@@ -151,6 +159,41 @@ import SwiftUI
         }
         check(sawLeft && sawRight, "The spring breeze never carried the flake to a side edge")
 
+        _ = NSApplication.shared
+        let window = TestWindow(contentRect: NSRect(x: 0, y: 0, width: 80, height: 60),
+                                styleMask: [.borderless], backing: .buffered, defer: false)
+        let tab = NSView()
+        let probe = ChatAnimationVisibility.VisibilityView()
+        var visible: Bool?
+        probe.onChange = { visible = $0 }
+        func expect(_ expected: Bool, _ reason: String, _ notification: Notification.Name? = nil) {
+            if let notification { NotificationCenter.default.post(name: notification, object: window) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            check(visible == expected, reason)
+        }
+        tab.addSubview(probe)
+        window.contentView = tab
+        expect(true, "A visible host must animate")
+        tab.isHidden = true
+        expect(false, "An inactive tab must pause")
+        window.covered = true
+        tab.isHidden = false
+        expect(false, "A tab uncovered inside a covered window must stay paused")
+        window.covered = false
+        expect(true, "Uncovering must resume", NSWindow.didChangeOcclusionStateNotification)
+        window.minimized = true
+        expect(false, "Minimizing must pause", NSWindow.didMiniaturizeNotification)
+        window.minimized = false
+        expect(true, "Restoring must resume", NSWindow.didDeminiaturizeNotification)
+        window.shown = false
+        expect(false, "Ordering out must pause", NSWindow.didChangeOcclusionStateNotification)
+        window.shown = true
+        expect(true, "Ordering in must resume", NSWindow.didChangeOcclusionStateNotification)
+        probe.removeFromSuperview()
+        expect(false, "Detached split panes must pause")
+        tab.addSubview(probe)
+        expect(true, "Reattaching a pane must resume")
+
         print("Seasonal logic and geometry checks passed")
     }
 }
@@ -169,6 +212,8 @@ class ChatSeasonalNativeTests(unittest.TestCase):
                 "-target", platform.machine() + "-apple-macosx14.0",
                 "-module-cache-path", str(root / "cache"),
                 str(SOURCE / "HubTheme.swift"),
+                str(SOURCE / "ChatTranscriptLayout.swift"), str(SOURCE / "ChatToolGlyph.swift"),
+                str(SOURCE / "ChatSharedActivity.swift"),
                 str(SOURCE / "ChatSeasonal.swift"),
                 # The seasonal environment also injects the Sky effects switch.
                 str(SOURCE / "ChatSky.swift"),
@@ -216,6 +261,11 @@ class ChatSeasonalWiringTests(unittest.TestCase):
 
     def test_seasonal_motion_respects_reduce_motion_and_app_activity(self):
         seasonal = (SOURCE / "ChatSeasonal.swift").read_text()
+        self.assertIn(".modifier(ChatAnimationVisibility())", seasonal)
+        self.assertIn(".modifier(ChatAnimationVisibility())", (SOURCE / "ChatWindow.swift").read_text())
+        self.assertIn(".environment(\\.chatAnimationsActive, visible && appActive)", seasonal)
+        self.assertIn("reduceMotion || !animationsActive", seasonal)
+        self.assertIn("season == .winter && !reduceMotion && animationsActive", seasonal)
         self.assertIn("@Environment(\\.accessibilityReduceMotion)", seasonal)
         self.assertIn("NSApplication.didBecomeActiveNotification", seasonal)
         self.assertIn("NSApplication.didResignActiveNotification", seasonal)

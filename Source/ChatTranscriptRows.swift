@@ -403,6 +403,7 @@ private struct ChatReasoningSummaryText: View {
     var accent: Color
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.chatAnimationsActive) private var animationsActive
     @Environment(\.self) private var environment
 
     var body: some View {
@@ -413,7 +414,7 @@ private struct ChatReasoningSummaryText: View {
             .overlay(alignment: .topLeading) {
                 if !reduceMotion {
                     // The selectable text stays underneath a decorative sweep.
-                    TimelineView(.animation(minimumInterval: 1 / 30)) { context in
+                    TimelineView(.animation(minimumInterval: 1 / 30, paused: !animationsActive)) { context in
                         let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.6) / 1.6
                         let position = -0.35 + 1.7 * phase
                         LinearGradient(colors: [.clear, tint, .clear],

@@ -169,6 +169,7 @@ struct ChatSharedSpinner: View {
     var accent: Color
     var size: CGFloat = 12
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.chatAnimationsActive) private var animationsActive
     @State private var turning = false
     var body: some View {
         let line = max(1.5, size / 7)
@@ -176,7 +177,7 @@ struct ChatSharedSpinner: View {
             .rotationEffect(.degrees(turning ? 360 : 0))
             .animation(turning ? .linear(duration: 0.8).repeatForever(autoreverses: false) : nil, value: turning)
             .padding(line / 2).frame(width: size, height: size)
-            .onAppear { turning = !reduceMotion }
+            .onChange(of: animationsActive && !reduceMotion, initial: true) { _, animate in turning = animate }
             .accessibilityLabel("Working")
     }
 }

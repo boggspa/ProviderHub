@@ -8,7 +8,7 @@ import SwiftUI
 //
 // All particle motion uses pure analytical functions of elapsed time inside
 // SwiftUI Canvas, paused automatically when Reduce Motion is enabled, when
-// seasonal touches are off, or while the application is inactive.
+// seasonal touches are off, or while the host is hidden or inactive.
 
 /// The active seasonal atmosphere rendered across the chat pane and composer.
 enum ChatSeason: String, CaseIterable, Equatable, Sendable, Identifiable {
@@ -155,6 +155,67 @@ extension EnvironmentValues {
     }
 }
 
+/// The hub keeps inactive tabs mounted, and split panes have their own
+/// hosting controllers. Observe each host once for all of its animations.
+struct ChatAnimationVisibility: ViewModifier {
+    @State private var visible = false
+    @State private var appActive = NSApp?.isActive ?? false
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.chatAnimationsActive, visible && appActive)
+            .background { Probe(visible: $visible).allowsHitTesting(false).accessibilityHidden(true) }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                appActive = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                appActive = false
+            }
+    }
+
+    private struct Probe: NSViewRepresentable {
+        @Binding var visible: Bool
+
+        func makeNSView(context: Context) -> VisibilityView {
+            let view = VisibilityView()
+            view.onChange = { visible = $0 }
+            return view
+        }
+
+        func updateNSView(_ view: VisibilityView, context: Context) {}
+    }
+
+    final class VisibilityView: NSView {
+        var onChange: (Bool) -> Void = { _ in }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            if let window {
+                for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+                             NSWindow.didDeminiaturizeNotification] {
+                    center.addObserver(self, selector: #selector(refresh), name: name, object: window)
+                }
+            }
+            refresh()
+        }
+
+        override func viewDidHide() { super.viewDidHide(); refresh() }
+        override func viewDidUnhide() { super.viewDidUnhide(); refresh() }
+
+        @objc private func refresh() {
+            // AppKit can move the probe during a SwiftUI update. Read the
+            // final hierarchy on the next pass before publishing any state.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard let window, !isHiddenOrHasHiddenAncestor else { onChange(false); return }
+                onChange(window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible))
+            }
+        }
+    }
+}
+
 struct ChatSeasonalEnvironment: ViewModifier {
     @AppStorage(ChatSeasonal.enabledKey) private var enabled = ChatSeasonal.defaultEnabled
     @AppStorage(ChatSeasonal.choiceKey) private var choiceRaw = ChatSeasonChoice.auto.rawValue
@@ -164,6 +225,7 @@ struct ChatSeasonalEnvironment: ViewModifier {
         content
             .environment(\.chatSeasonal, ChatSeasonal(enabled: enabled, choice: ChatSeasonChoice(rawValue: choiceRaw) ?? .auto))
             .environment(\.chatSkyEnabled, skyEnabled)
+            .modifier(ChatAnimationVisibility())
     }
 }
 
@@ -440,13 +502,13 @@ struct ChatSeasonalBackdrop: View {
     @Environment(\.chatSeasonal) private var seasonal
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var appActive = NSApp?.isActive ?? true
+    @Environment(\.chatAnimationsActive) private var animationsActive
 
     private static let referenceEpoch = Date(timeIntervalSinceReferenceDate: 0)
 
     var body: some View {
         if let season = seasonal.activeSeason {
-            let paused = reduceMotion || !appActive
+            let paused = reduceMotion || !animationsActive
             TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: paused)) { timeline in
                 let elapsed = reduceMotion ? 12.0 : timeline.date.timeIntervalSince(Self.referenceEpoch)
                 Canvas { context, size in
@@ -457,12 +519,6 @@ struct ChatSeasonalBackdrop: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .transition(.opacity)
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                appActive = true
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                appActive = false
-            }
         }
     }
 
@@ -888,14 +944,14 @@ struct ChatSeasonalComposerCap: View {
     @Environment(\.chatSeasonal) private var seasonal
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var appActive = NSApp?.isActive ?? true
+    @Environment(\.chatAnimationsActive) private var animationsActive
 
     private static let canvasHeight: CGFloat = 25
     private static let rimY: CGFloat = 11
 
     var body: some View {
         if let season = seasonal.activeSeason {
-            let animateShimmer = season == .winter && !reduceMotion && appActive
+            let animateShimmer = season == .winter && !reduceMotion && animationsActive
             TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !animateShimmer)) { timeline in
                 let t = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
                 Canvas { context, size in
@@ -919,12 +975,6 @@ struct ChatSeasonalComposerCap: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .transition(.opacity)
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                appActive = true
-            }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                appActive = false
-            }
         }
     }
 
