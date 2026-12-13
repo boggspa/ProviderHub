@@ -260,21 +260,59 @@ struct ChatRenderedBlock: Identifiable {
 /// Owned by one lazy transcript row, never a global cache of chat history.
 /// Parent updates don't reparse old replies. During streaming, unchanged
 /// blocks and cells retain their inline formatting; only changed text parses.
-final class ChatTextPresentation: ObservableObject {
+@MainActor final class ChatTextPresentation: ObservableObject {
     @Published private(set) var blocks: [ChatRenderedBlock] = []
     private var source: String?
     private var wasStreaming = false
+    private var rendering = false
+    private var pending: String?
+    private var generation: UInt64 = 0
 
     init(text: String, streaming: Bool) { update(text: text, streaming: streaming) }
 
     func update(text: String, streaming: Bool) {
         guard text != source || streaming != wasStreaming else { return }
+        // The first layout needs a size immediately. Only subsequent long
+        // drafts compete for the main thread as several panes stream.
+        let background = streaming && source != nil && text.utf8.count >= 1024
         source = text; wasStreaming = streaming
+        if background {
+            if rendering { pending = text } else { startRendering(text) }
+            return
+        }
+        // Final replies and short replacements supersede any in-flight draft.
+        generation &+= 1
+        pending = nil
+        blocks = Self.render(text, streaming: streaming, previous: blocks)
+    }
+
+    private func startRendering(_ text: String) {
+        rendering = true
+        let token = generation, previous = blocks
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let rendered = Self.render(text, streaming: true, previous: previous)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                // Show progress even if appends outpace parsing. Replaced
+                // drafts must never overwrite a newer reply or completion.
+                if token == self.generation, self.pending?.utf8.starts(with: text.utf8) != false {
+                    self.blocks = rendered
+                }
+                self.rendering = false
+                if let next = self.pending {
+                    self.pending = nil
+                    self.startRendering(next)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func render(_ text: String, streaming: Bool, previous blocks: [ChatRenderedBlock]) -> [ChatRenderedBlock] {
         let old = Dictionary(uniqueKeysWithValues: blocks.map { ($0.id, $0) })
         let previouslyHadBlocks = blocks.contains { if case .text = $0.content { return false }; return true }
         let parsed = ChatTableParser.parse(text, streaming: streaming)
         let hasBlocks = parsed.contains { if case .text = $0.content { return false }; return true }
-        blocks = parsed.compactMap { block in
+        return parsed.compactMap { block in
             switch block.content {
             case .text(let raw):
                 // VStack supplies spacing around tables and code. Preserve
@@ -359,15 +397,9 @@ enum ChatMarkdownBlocks {
     }
 
     private static func split(_ text: AttributedString) -> [AttributedString] {
-        var pieces: [AttributedString] = []
-        var start = text.startIndex, index = text.startIndex
-        while index < text.endIndex {
-            let next = text.characters.index(after: index)
-            if text.characters[index] == "\n" { pieces.append(AttributedString(text[start..<index])); start = next }
-            index = next
+        text.characters.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            AttributedString(text[line.startIndex..<line.endIndex])
         }
-        pieces.append(AttributedString(text[start..<text.endIndex]))
-        return pieces
     }
 
     /// Blank lines keep a list open; an unindented paragraph closes it.
@@ -388,8 +420,8 @@ enum ChatMarkdownBlocks {
                 else if let close = title.range(of: #"\s+#+$"#, options: .regularExpression) { title.removeSubrange(close) }
                 return Line(style: ChatBlockStyle(kind: .heading(hashes)), content: title)
             }
-            let compact = value.filter { $0 != " " && $0 != "\t" }
-            if compact.count >= 3, let mark = compact.first, "-*_".contains(mark), compact.allSatisfy({ $0 == mark }) {
+            if let mark = value.first, "-*_".contains(mark), value.allSatisfy({ $0 == mark || $0 == " " || $0 == "\t" }),
+               value.lazy.filter({ $0 == mark }).prefix(3).count == 3 {
                 stack = []
                 return Line(style: ChatBlockStyle(kind: .rule), content: String(value))
             }

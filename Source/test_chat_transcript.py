@@ -271,6 +271,37 @@ import Combine
         guard case .code(let liveCode) = streamed.blocks.last?.content, case .text = introBlock.content else { fatalError("Live code block missing") }
         check(liveCode.body == "let a = 1" && streamed.blocks[0].parsed == introBlock.parsed, "Streaming code block did not grow in place")
 
+        let panes = (0..<4).map { ChatTextPresentation(text: "Start \($0)", streaming: true) }
+        let prefix = String(repeating: "### Results\n\n- **Bold** with `code` and an emoji 🦉\n", count: 24)
+        var publications = [Int](repeating: 0, count: panes.count)
+        let observations = panes.indices.map { index in
+            panes[index].objectWillChange.sink {
+                check(Thread.isMainThread, "A draft published off the UI thread")
+                publications[index] += 1
+            }
+        }
+        for length in 1...60 {
+            for index in panes.indices {
+                panes[index].update(text: prefix + "pane \(index) " + String(repeating: "x", count: length), streaming: true)
+            }
+        }
+        check(publications.allSatisfy { $0 == 0 }, "Draft parsing still ran synchronously")
+        panes[0].update(text: "Complete", streaming: false)
+        check(panes[0].blocks.first?.parsed.source == "Complete", "Completion waited for obsolete drafts")
+        panes[1].update(text: "Replacement\n" + prefix, streaming: true)
+        let expected = ["Complete", "Replacement\n" + prefix] + (2...3).map { prefix + "pane \($0) " + String(repeating: "x", count: 60) }
+        let deadline = Date().addingTimeInterval(8)
+        while panes.map({ $0.blocks.first?.parsed.source }) != expected.map(Optional.some), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        withExtendedLifetime(observations) {
+            check(publications == [1, 1, 2, 2], "Expected only the current and latest valid drafts: \(publications)")
+            for index in panes.indices {
+                guard case .text(let actual) = panes[index].blocks.first?.content else { fatalError("Missing pane \(index)") }
+                check(actual == ChatMarkdownBlocks.format(expected[index]), "Draft lost formatting or text in pane \(index)")
+            }
+        }
+
         let blocksText = ChatMarkdownBlocks.format("### What Finished ###\n1. **Unified** (`Physics.swift`):\n  - Factored capsule\n" +
             "    - Deeper\n      continued\n10) Tenth\n# Big\n> quoted\n---\nplain *it*\n`chip` first")
         check(String(blocksText.characters) == "What Finished\n\t1.\tUnified (Physics.swift):\n\t•\tFactored capsule\n\t–\tDeeper\n" +
