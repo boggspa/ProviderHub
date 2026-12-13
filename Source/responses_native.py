@@ -30,7 +30,7 @@ from responses_compact import expand_items
 from responses_visualize import VisualizeRewriter, wrap_message_item, wrap_output, wrap_text
 from openrouter_provider import OpenRouterError, finalize as openrouter_finalize, app_headers as openrouter_app_headers
 from effort_map import cap_high_end, map_effort, nearest_effort, ollama_effort_aliases
-from spawn_depth import (SPAWN_NAMESPACE, SPAWN_TOOL, apply_subagent_model,
+from spawn_depth import (SPAWN_NAMESPACE, SPAWN_TOOL, apply_subagent_model, filter_spawn_tools,
                          is_spawn_tool_reference)
 from subagent_catalogue import advertise_subagent_models
 from rate_limit import (MAX_UPSTREAM_ATTEMPTS, RETRYABLE_STATUSES, SLOT_RETRY_AFTER, SLOT_WAIT_TIMEOUT,
@@ -742,7 +742,8 @@ def prune_vacuous_schema(value, depth=0):
     return value, repairs
 
 
-def prepare_native(runtime, payload):
+def prepare_native(runtime, payload, *, consume=False):
+    """Normalize a Responses request, reusing nested values only for a disposable payload."""
     if not isinstance(payload, dict):
         raise BridgeError("The Responses request must be an object.")
     requested = payload.get("model")
@@ -756,7 +757,9 @@ def prepare_native(runtime, payload):
     unknown = [key for key, value in payload.items() if key not in REQUEST_FIELDS | LOCAL_FIELDS and value not in (None, False, [], {}, "")]
     if unknown:
         raise BridgeError("This Responses route does not support request field " + str(unknown[0])[:80] + ".")
-    body = {key: copy.deepcopy(value) for key, value in payload.items() if key in REQUEST_FIELDS}
+    body = {key: value for key, value in payload.items() if key in REQUEST_FIELDS}
+    if not consume:
+        body = copy.deepcopy(body)
     if not isinstance(body.get("input"), (str, list)):
         raise BridgeError("Responses input must be text or an array of input items.")
     for flag in ("stream", "store", "parallel_tool_calls"):
@@ -1167,6 +1170,7 @@ def handle_responses(handler):
         if len(raw) != size:
             raise BridgeError("The request body was interrupted.")
         payload = json.loads(raw)
+        del raw
         if not isinstance(payload, dict):
             raise BridgeError("The Responses request must be a JSON object.")
         # Older custom-provider runtimes compact through this same endpoint
@@ -1178,14 +1182,19 @@ def handle_responses(handler):
                                       "Provider Hub's conversation payload budget was reached. "
                                       "Compact the conversation before continuing.")
             return
-        plan = prepare_native(runtime, payload)
+        payload, stripped = filter_spawn_tools(runtime, payload, size)
         shape = _request_shape(payload)
+        plan = prepare_native(runtime, payload, consume=True)
+        del payload
         atomic_json(runtime.root / "last-responses-shape.json", shape)
-        append_shape_log(runtime.root, shape, getattr(handler, "spawn_stripped", 0))
+        append_shape_log(runtime.root, shape, stripped)
+        del shape
     except (ValueError, TypeError, KeyError, BridgeError, ProviderError) as exc:
         handler.error(400, str(exc))
         return
     delegated = plan["protocol"] == "messages_bridge"
+    stream = plan["body"]["stream"]
+    store = plan["body"].get("store")
     if delegated:
         plan["url"] = f"http://127.0.0.1:{handler.server.server_port}/v1/messages"
     else:
@@ -1254,9 +1263,7 @@ def handle_responses(handler):
         tag_message_phases(value["output"])
         if value.get("error"):
             value["error"] = clean_error(value["error"])
-        # plan["body"] is the Responses body for native routes but the
-        # translated Messages body on the bridge path, which has no "store".
-        if plan["provider_id"] == "grok" and plan["body"].get("store") and value["status"] != "failed":
+        if plan["provider_id"] == "grok" and store and value["status"] != "failed":
             # Commit the ID before exposing it to a client that can immediately
             # send a continuation on another connection.
             runtime.response_ownership.remember(value["id"], plan["scope"])
@@ -1323,8 +1330,7 @@ def handle_responses(handler):
             return True
 
         threading.Thread(target=cancel_monitor, daemon=True).start()
-        encoded = json.dumps(plan["body"]).encode()
-        headers = {**plan["headers"], "Accept": "text/event-stream" if plan["body"]["stream"] else "application/json"}
+        headers = {**plan["headers"], "Accept": "text/event-stream" if stream else "application/json"}
         attempts = 0
         while True:
             # Serialize on the shared provider gate: a sibling's 429 parks
@@ -1346,10 +1352,11 @@ def handle_responses(handler):
             connection, endpoint = runtime.upstream(plan["url"])
             with runtime.lock:
                 runtime.connections.add(connection)
-            connection.request("POST", endpoint, encoded, headers)
+            connection.request("POST", endpoint, json.dumps(plan["body"]).encode(), headers)
             response = connection.getresponse()
             upstream_socket = connection.sock or getattr(getattr(response.fp, "raw", None), "_sock", None)
             if response.status == 200:
+                del plan["body"]
                 if not delegated:
                     if runtime.throttle.note_success(plan["provider_id"], started_at=started_at):
                         runtime.admission.note_success(plan["provider_id"])
@@ -1418,7 +1425,7 @@ def handle_responses(handler):
                 # as a plain 400, the race's Gemma thread could never take
                 # another turn: every retry re-sent the same oversized input.
                 error = {"code": "context_length_exceeded", "message": message}
-                if not plan["body"].get("stream"):
+                if not stream:
                     handler.json_response(400, {"type": "error", "error": {
                         "type": "invalid_request_error", **error}})
                     return
@@ -1442,11 +1449,12 @@ def handle_responses(handler):
                 return
             handler.error(status, message, headers=terminal_headers)
             return
-        if not plan["body"]["stream"]:
+        if not stream:
             raw = response.read(MAX_BODY + 1)
             if len(raw) > MAX_BODY:
                 raise BridgeError("The Responses result exceeded the response limit.")
             final = json.loads(raw)
+            del raw
             if delegated:
                 final = plan["adapter"].from_message(final)
             finish_response(final)

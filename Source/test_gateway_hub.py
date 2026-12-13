@@ -6,6 +6,7 @@ inference is performed.
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from unittest.mock import patch
 
 from bridge_core import SLOTS, atomic_json, default_settings
@@ -430,6 +432,38 @@ def reconstruct_content(events):
     return result
 
 
+@contextmanager
+def track_stream_prompt(body):
+    """Track the decoded client prompt through the first upstream SSE read."""
+    class Prompt(str):
+        pass
+
+    client_bytes = json.dumps(body).encode()
+    loads = json.loads
+    readline = http.client.HTTPResponse.readline
+    prompts = []
+    alive = []
+
+    def decode(data, *args, **kwargs):
+        value = loads(data, *args, **kwargs)
+        if data == client_bytes:
+            if "input" in value:
+                prompt = value["input"] = Prompt(value["input"])
+            else:
+                message = value["messages"][0]
+                prompt = message["content"] = Prompt(message["content"])
+            prompts.append(weakref.ref(prompt))
+        return value
+
+    def first_read(response, *args, **kwargs):
+        if not alive:
+            alive.extend(ref() is not None for ref in prompts)
+        return readline(response, *args, **kwargs)
+
+    with patch.object(json, "loads", decode), patch.object(http.client.HTTPResponse, "readline", first_read):
+        yield alive
+
+
 class GatewayHubHTTPTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -515,6 +549,16 @@ class GatewayHubHTTPTests(unittest.TestCase):
         while self.runtime.status()["active"] and time.monotonic() < deadline:
             time.sleep(.01)
         return status, raw, response_headers
+
+    def test_messages_releases_prompt_before_reading_stream(self):
+        self.start_gateway("deepseek", "deepseek-flash", {"reasoning_history": "native"})
+        body = {"model": "claude-fable-5", "stream": True, "max_tokens": 64,
+                "messages": [{"role": "user", "content": "x" * 65536}]}
+        with track_stream_prompt(body) as alive:
+            status, raw, _ = self.request(body)
+        self.assertEqual(status, 200, raw[:500])
+        self.assertEqual(alive, [False])
+        self.assertEqual(MockProvider.requests[0]["messages"], body["messages"])
 
     def test_minimax_image_limit_drops_oldest_images_instead_of_failing_the_turn(self):
         # A game-playing seat views a screenshot every few steps; the turn

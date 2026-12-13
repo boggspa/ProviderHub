@@ -1,16 +1,15 @@
 """Socket-free tests for the spawn-depth flag.
 
 Covers the depth decision matrix, the tool rewrite, the gateway
-middleware's fail-open body handling (via a stub handler), and the
+filtering of decoded requests, and the
 settings validation for the per-provider flag.
 """
 from __future__ import annotations
 
-import io
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock
 
 from bridge_core import SLOTS
 from hub_config import normalize
@@ -33,18 +32,6 @@ def body_for(input_items, tools=True):
     if tools:
         body["tools"] = [dict(NAMESPACED_SPAWN), dict(READ_FILE)]
     return body
-
-
-def stub_handler(payload, settings):
-    headers = {"Content-Length": str(len(payload))}
-    return SimpleNamespace(headers=headers, rfile=io.BytesIO(payload),
-                           runtime=SimpleNamespace(settings=settings, record_calls=[]))
-
-
-def record_stub(handler):
-    calls = []
-    handler.runtime.record = lambda *args, **kwargs: calls.append((args, kwargs))
-    return calls
 
 
 class ShouldStripTests(unittest.TestCase):
@@ -206,85 +193,52 @@ class ApplyLimitTests(unittest.TestCase):
         self.assertIs(edited["instructions"], odd)
 
 
-class FilterMiddlewareTests(unittest.TestCase):
+class FilterRequestTests(unittest.TestCase):
     SETTINGS = {"providers": {"mistral": {"spawn_depth_limit": 1}}}
 
-    def test_strip_rewrites_body_and_records(self):
+    def test_strip_rewrites_body_and_records_without_copying_history(self):
         body = body_for([{"type": "agent_message", "agent": "a", "content": "task"}])
         body["instructions"] = "You are Codex."
-        handler = stub_handler(json.dumps(body).encode(), self.SETTINGS)
-        calls = record_stub(handler)
-        self.assertEqual(filter_spawn_tools(handler), 1)
-        downstream = json.loads(handler.rfile.read())
+        runtime = SimpleNamespace(settings=self.SETTINGS, record=Mock())
+        downstream, count = filter_spawn_tools(runtime, body, 1024)
+        self.assertEqual(count, 1)
+        self.assertIs(downstream["input"], body["input"])
         self.assertNotIn("spawn_agent", json.dumps(downstream["tools"]))
-        # The downstream request explains the strip to the model.
         self.assertEqual(downstream["instructions"], "You are Codex.\n\n" + SPAWN_CHILD_NOTE)
-        self.assertEqual(handler.headers["Content-Length"], str(len(json.dumps(
-            downstream, ensure_ascii=False).encode())))
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0][0], "spawn_stripped")
+        runtime.record.assert_called_once_with("spawn_stripped", body["model"])
 
-    def test_parent_passes_byte_identical(self):
-        body = body_for([{"type": "message", "role": "user", "content": "hi"}])
-        raw = json.dumps(body).encode()
-        handler = stub_handler(raw, self.SETTINGS)
-        calls = record_stub(handler)
-        self.assertEqual(filter_spawn_tools(handler), 0)
-        self.assertEqual(handler.rfile.read(), raw)
-        self.assertEqual(calls, [])
-
-    def test_flag_absent_passes_through(self):
-        body = body_for([{"type": "agent_message", "agent": "a", "content": "task"}])
-        raw = json.dumps(body).encode()
-        handler = stub_handler(raw, {"providers": {"mistral": {}}})
-        self.assertEqual(filter_spawn_tools(handler), 0)
-        self.assertEqual(handler.rfile.read(), raw)
-
-    def test_other_provider_flag_not_applied(self):
-        body = body_for([{"type": "agent_message", "agent": "a", "content": "task"}])
-        raw = json.dumps(body).encode()
-        settings = {"providers": {"mistral": {}, "deepseek": {"spawn_depth_limit": 0}}}
-        handler = stub_handler(raw, settings)
-        self.assertEqual(filter_spawn_tools(handler), 0)
-        self.assertEqual(handler.rfile.read(), raw)
+    def test_parent_and_unconfigured_routes_keep_the_original_body(self):
+        child = body_for([{"type": "agent_message", "agent": "a", "content": "task"}])
+        parent = body_for([{"type": "message", "role": "user", "content": "hi"}])
+        for body, settings in ((parent, self.SETTINGS), (child, {"providers": {"mistral": {}}}),
+                               (child, {"providers": {"deepseek": {"spawn_depth_limit": 0}}})):
+            with self.subTest(settings=settings):
+                runtime = SimpleNamespace(settings=settings, record=Mock())
+                downstream, count = filter_spawn_tools(runtime, body, 1024)
+                self.assertIs(downstream, body)
+                self.assertEqual(count, 0)
+                runtime.record.assert_not_called()
 
     def test_limit_zero_strips_fresh_parent(self):
         body = body_for([{"type": "message", "role": "user", "content": "hi"}])
-        handler = stub_handler(json.dumps(body).encode(),
-                               {"providers": {"mistral": {"spawn_depth_limit": 0}}})
-        record_stub(handler)
-        self.assertEqual(filter_spawn_tools(handler), 1)
-        self.assertNotIn("spawn_agent", json.dumps(json.loads(handler.rfile.read())["tools"]))
-
-    def test_malformed_shapes_pass_through(self):
-        settings = {"providers": {"mistral": {"spawn_depth_limit": 0}}}
-        for raw in (b"{not json", b"[1,2]", b"null"):
-            with self.subTest(raw=raw):
-                handler = stub_handler(raw, settings)
-                self.assertEqual(filter_spawn_tools(handler), 0)
-                self.assertEqual(handler.rfile.read(), raw)
+        runtime = SimpleNamespace(settings={"providers": {"mistral": {"spawn_depth_limit": 0}}}, record=Mock())
+        downstream, count = filter_spawn_tools(runtime, body, 1024)
+        self.assertEqual(count, 1)
+        self.assertNotIn("spawn_agent", json.dumps(downstream["tools"]))
 
     def test_missing_or_bad_model_passes_through(self):
-        settings = {"providers": {"mistral": {"spawn_depth_limit": 0}}}
-        for body in ({"input": []}, {"model": 42}, {"model": "unknown/x"},
+        runtime = SimpleNamespace(settings=self.SETTINGS)
+        for body in (None, [1, 2], {"input": []}, {"model": 42}, {"model": "unknown/x"},
                      {"model": ""}, {"model": "no/such provider!"}):
             with self.subTest(body=body):
-                raw = json.dumps(body).encode()
-                handler = stub_handler(raw, settings)
-                self.assertEqual(filter_spawn_tools(handler), 0)
-                self.assertEqual(handler.rfile.read(), raw)
+                self.assertEqual(filter_spawn_tools(runtime, body, 1024), (body, 0))
 
-    def test_transfer_encoding_and_bad_length_untouched(self):
-        settings = {"providers": {"mistral": {"spawn_depth_limit": 0}}}
-        handler = stub_handler(b'{"model": "mistral/m"}', settings)
-        handler.headers["Transfer-Encoding"] = "chunked"
-        self.assertEqual(filter_spawn_tools(handler), 0)
-        for bad in ("0", "-5", "not-a-number", str(33 * 1024 * 1024)):
-            with self.subTest(bad=bad):
-                plain = SimpleNamespace(headers={"Content-Length": bad},
-                                        rfile=io.BytesIO(b"junk"),
-                                        runtime=handler.runtime)
-                self.assertEqual(filter_spawn_tools(plain), 0)
+    def test_preserves_existing_size_cutoff(self):
+        body = body_for([{"type": "agent_message", "agent": "a", "content": "task"}])
+        runtime = SimpleNamespace(settings=self.SETTINGS)
+        for size in (0, -5, 33 * 1024 * 1024):
+            with self.subTest(size=size):
+                self.assertEqual(filter_spawn_tools(runtime, body, size), (body, 0))
 
 
 class SubagentModelTests(unittest.TestCase):

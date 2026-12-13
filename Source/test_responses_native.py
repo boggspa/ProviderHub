@@ -490,6 +490,20 @@ class NativeResponsesTests(unittest.TestCase):
                 "store": False, "stream": False,
                 "tools": [{"type": "function", "name": "read_file", "parameters": {"type": "object"}}], **changes}
 
+    def test_spawn_filter_decodes_once_and_releases_prompt_before_stream(self):
+        from responses_native import SHAPE_LOG_NAME
+        self.start()
+        self.runtime.settings["providers"]["grok"]["spawn_depth_limit"] = 0
+        body = self.body(input="x" * 65536, stream=True)
+        body["tools"].append({"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}})
+        with fixtures.track_stream_prompt(body) as alive:
+            status, raw = self.request(body)
+        self.assertEqual(status, 200, raw[:500])
+        self.assertEqual(alive, [False])
+        self.assertEqual(MockProvider.requests[0]["input"], body["input"])
+        self.assertEqual([tool["name"] for tool in MockProvider.requests[0]["tools"]], ["read_file"])
+        self.assertEqual(json.loads((self.root / SHAPE_LOG_NAME).read_text())["spawn_stripped"], 1)
+
     def test_request_budget_is_separate_from_the_response_event_limit(self):
         self.start()
         with patch("responses_native.MAX_BODY", 1024), patch("responses_native.MAX_RESPONSES_BODY", 4096):

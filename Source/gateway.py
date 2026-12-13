@@ -39,7 +39,6 @@ from ollama_lifecycle import http_transport, lease_seconds, release as release_r
 from providers import PROVIDERS, prepare_request, ProviderError
 from rate_limit import (MAX_UPSTREAM_ATTEMPTS, RETRYABLE_STATUSES, SLOT_RETRY_AFTER, SLOT_WAIT_TIMEOUT,
                         THROTTLE_CAP, ProviderAdmission, ProviderThrottle, parse_retry_after)
-from spawn_depth import filter_spawn_tools
 from devin_agent import (DESCRIPTOR as DEVIN_DESCRIPTOR, DevinAgentError,
                          create_session as devin_create_session,
                          list_sessions as devin_list_sessions,
@@ -1233,11 +1232,6 @@ they exit or restart, so none of them can interrupt another's requests.
             from responses_compact import handle_compact
             return handle_compact(self)
         if path == "/v1/responses":
-            # Fail-open spawn-depth middleware: without the provider flag it
-            # hands the body through byte-identical for normal handling. The
-            # count feeds the request-shape log, so a withheld spawn tool is
-            # attributable to this middleware rather than to the desktop.
-            self.spawn_stripped = filter_spawn_tools(self)
             return handle_responses(self)
         if path == "/v1/agents/sessions":
             return self._handle_create_agent_session()
@@ -1262,6 +1256,7 @@ they exit or restart, so none of them can interrupt another's requests.
             if len(body) != length:
                 raise BridgeError("The request body was interrupted.")
             payload = json.loads(body)
+            del body
             if not isinstance(payload, dict):
                 raise BridgeError("The request must be a JSON object.")
             atomic_json(self.runtime.root / "last-request-shape.json", {
@@ -1285,7 +1280,9 @@ they exit or restart, so none of them can interrupt another's requests.
                 self.json_response(200, {"input_tokens": estimated_tokens(counted)}, {"X-Mistral-Bridge-Token-Count": "estimate"})
                 return
             plan = self.runtime.plan(payload)
-            upstream, names = plan["body"], plan.get("tool_name_map", {})
+            requested_model = payload["model"]
+            cancel_persistent = payload.get("_provider_hub_persistent_cancel") is True
+            names = plan.get("tool_name_map", {})
             if plan["protocol"] == "anthropic":
                 # Protocol capability negotiation belongs to the Messages request.
                 # Never copy local authentication or arbitrary client headers.
@@ -1316,6 +1313,7 @@ they exit or restart, so none of them can interrupt another's requests.
             # terms as a provider's - see _mask_effort_rejection.
             self.error(400, mask_effort_rejection(str(exc)), headers={"X-Provider-Hub-Origin": "gateway"})
             return
+        del payload
         queued_at = time.monotonic()
         connection = None
         response = None
@@ -1383,10 +1381,10 @@ they exit or restart, so none of them can interrupt another's requests.
             monitor = threading.Thread(target=cancel_monitor, daemon=True)
             monitor.start()
             if job := plan.get("persistent_response"):
-                self._serve_persistent_turn(job, plan, payload, names, disconnected, closed, write_lock)
+                self._serve_persistent_turn(job, plan, requested_model, cancel_persistent, names, disconnected, closed, write_lock)
                 return
             if plan.get("cli"):
-                if plan["body"].get("persistent_chat") and payload.get("_provider_hub_persistent_cancel") is True:
+                if plan["body"].get("persistent_chat") and cancel_persistent:
                     from codex_cli_agent import stop_persistent_round
                     stop_persistent_round(plan["body"]["persistent_chat"], plan["body"]["persistent_round"])
                     self.json_response(200, {"status": "cancel_requested"})
@@ -1397,14 +1395,15 @@ they exit or restart, so none of them can interrupt another's requests.
                 # No upstream connection exists for a CLI route: the adapter's
                 # subprocess is the transport, relayed by _serve_cli_turn. The
                 # shared finally still runs (worker count, semaphore, lease).
-                if self._serve_cli_turn(plan, payload, disconnected, closed, write_lock, usage):
+                if self._serve_cli_turn(plan, requested_model, disconnected, closed, write_lock, usage):
                     self.runtime.calibration.observe(plan["route"], plan.get("estimate_raw"), reported_input_tokens(usage))
                     self.runtime.record("completed", plan["route"], 200, usage,
                                         credential_mode=plan.get("credential_mode"), surface=plan.get("surface"),
                                         request_id=plan.get("request_id"), account=plan.get("usage_account"))
                 return
-            encoded = json.dumps(upstream, ensure_ascii=False).encode()
-            headers = {**plan["headers"], "Accept": "text/event-stream" if upstream.get("stream") else "application/json"}
+            upstream = plan.pop("body")
+            stream = upstream.get("stream")
+            headers = {**plan["headers"], "Accept": "text/event-stream" if stream else "application/json"}
             attempts = 0
             image_retry_used = False
             while True:
@@ -1424,10 +1423,13 @@ they exit or restart, so none of them can interrupt another's requests.
                 connection, endpoint = self.runtime.upstream(plan["url"])
                 with self.runtime.lock:
                     self.runtime.connections.add(connection)
-                connection.request("POST", endpoint, encoded, headers)
+                # Queue only the structured request. Keep it for a possible image
+                # retry, but release the wire bytes as soon as request() sends them.
+                connection.request("POST", endpoint, json.dumps(upstream, ensure_ascii=False).encode(), headers)
                 response = connection.getresponse()
                 upstream_socket = connection.sock or getattr(getattr(response.fp, "raw", None), "_sock", None)
                 if response.status == 200:
+                    del upstream
                     if self.runtime.throttle.note_success(plan["provider_id"], started_at=started_at):
                         self.runtime.admission.note_success(plan["provider_id"])
                     break
@@ -1465,7 +1467,7 @@ they exit or restart, so none of them can interrupt another's requests.
                                 if previous is None or image_limit < previous:
                                     self.runtime.image_limits[limit_key] = image_limit
                             upstream["messages"] = messages
-                            encoded = json.dumps(upstream, ensure_ascii=False).encode()
+                            del messages
                             self.runtime.record("image_compacted", plan["route"], 400, image_compaction)
                             response.close()
                             connection.close()
@@ -1510,15 +1512,16 @@ they exit or restart, so none of them can interrupt another's requests.
                 self.error(response.status if response.status in {400, 401, 402, 403, 404, 413, 429, 500, 502, 503, 504} else 502, message,
                            headers=terminal_headers)
                 return
-            if not upstream.get("stream"):
+            if not stream:
                 raw = response.read(MAX_BODY + 1)
                 if len(raw) > MAX_BODY:
                     raise BridgeError("The provider response exceeded the response limit.")
                 decoded = json.loads(raw)
+                del raw
                 if plan["provider_id"] == "grok" and decoded.get("service_tier") in {"default", "priority"}:
                     service_tier = decoded["service_tier"]
                 if plan["provider_id"] == "gemini":
-                    result = translate_gemini_response(decoded, payload["model"], names, plan["upstream_model"],
+                    result = translate_gemini_response(decoded, requested_model, names, plan["upstream_model"],
                                                        plan["replay_scope"], self.runtime.replay_key, model_spec=plan["model_spec"])
                 else:
                     if plan.get("upstream_api") == "responses":
@@ -1526,7 +1529,7 @@ they exit or restart, so none of them can interrupt another's requests.
                             decoded = responses_to_chat(decoded)
                         except ResponsesTranslationError as exc:
                             raise BridgeError(str(exc)) from exc
-                    result = (translate_response(decoded, payload["model"], names) if plan["protocol"] == "chat_completions"
+                    result = (translate_response(decoded, requested_model, names) if plan["protocol"] == "chat_completions"
                               else normalize_native_message(decoded))
                 if not isinstance(result, dict) or result.get("type") != "message" or not isinstance(result.get("content"), list):
                     # Record the reply's shape (never its content) so a
@@ -1536,7 +1539,7 @@ they exit or restart, so none of them can interrupt another's requests.
                     raise BridgeError("The provider returned an invalid Messages response "
                                       f"(keys: {', '.join(shape.get('keys', [])) or 'none'}; type: {shape.get('type')}).")
                 if plan["protocol"] == "anthropic":
-                    result["model"] = payload["model"]
+                    result["model"] = requested_model
                 if plan["provider_id"] == "cerebras":
                     reasoning = decoded.get("choices", [{}])[0].get("message", {}).get("reasoning")
                     if plan["replay_required"] and any(block.get("type") == "tool_use" for block in result["content"]) and not reasoning:
@@ -1552,14 +1555,14 @@ they exit or restart, so none of them can interrupt another's requests.
                                     and uses_provider_activity(plan["route"]))
                 responses_stream = ResponsesStreamToChat() if plan.get("upstream_api") == "responses" else None
                 if plan["provider_id"] == "gemini":
-                    translator = GeminiStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"],
+                    translator = GeminiStreamAdapter(requested_model, names, plan["upstream_model"], plan["replay_scope"],
                                                      self.runtime.replay_key, model_spec=plan["model_spec"],
                                                      display_reasoning=display_reasoning)
                 elif plan["provider_id"] == "cerebras":
-                    translator = CerebrasStreamAdapter(payload["model"], names, plan["upstream_model"], plan["replay_scope"], self.runtime.replay_key,
+                    translator = CerebrasStreamAdapter(requested_model, names, plan["upstream_model"], plan["replay_scope"], self.runtime.replay_key,
                                                        require_tool_reasoning=plan["replay_required"], display_reasoning=display_reasoning)
                 else:
-                    translator = (StreamTranslator(payload["model"], names,
+                    translator = (StreamTranslator(requested_model, names,
                                                    display_reasoning=display_reasoning and not display_activity)
                                   if plan["protocol"] == "chat_completions" else None)
                 native_reasoning = display_reasoning and plan["provider_id"] != "claude"
@@ -1639,7 +1642,7 @@ they exit or restart, so none of them can interrupt another's requests.
                                 if kind not in {"message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop", "ping"}:
                                     raise BridgeError("The provider sent an unsupported Messages event.")
                                 if kind == "message_start":
-                                    chunk["message"]["model"] = payload["model"]
+                                    chunk["message"]["model"] = requested_model
                                     usage.update(chunk.get("message", {}).get("usage", {}))
                                 elif kind == "message_delta":
                                     usage.update(chunk.get("usage", {}))
@@ -1708,7 +1711,7 @@ they exit or restart, so none of them can interrupt another's requests.
             self.close_connection = True
             self.runtime.release_local_model(plan)
 
-    def _serve_persistent_turn(self, job, plan, payload, names, disconnected, closed, write_lock):
+    def _serve_persistent_turn(self, job, plan, requested_model, cancel_persistent, names, disconnected, closed, write_lock):
         """Keep the Chat stream open while each background leg is polled."""
         def request(method, suffix, body=None):
             # The lifetime is measured upstream. Each local HTTP exchange is short.
@@ -1717,6 +1720,7 @@ they exit or restart, so none of them can interrupt another's requests.
             try:
                 encoded = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
                 connection.request(method, endpoint, encoded, plan["headers"])
+                del encoded
                 response = connection.getresponse()
                 raw = response.read(MAX_BODY + 1)
                 if len(raw) > MAX_BODY:
@@ -1738,7 +1742,7 @@ they exit or restart, so none of them can interrupt another's requests.
             finally:
                 connection.close()
 
-        if payload.get("_provider_hub_persistent_cancel") is True:
+        if cancel_persistent:
             job.cancel(request)
             self.json_response(200, {"status": "cancel_requested"})
             return
@@ -1777,7 +1781,7 @@ they exit or restart, so none of them can interrupt another's requests.
             if any(item.get("type") == "function_call" and item.get("name") not in names for item in response.get("output") or []):
                 raise BridgeError("OpenAI returned an unoffered tool. No action was executed.")
             translated = responses_to_chat(response)
-            result = translate_response(translated, payload["model"], names, parse_predicted=False)
+            result = translate_response(translated, requested_model, names, parse_predicted=False)
             for summary in translated["choices"][0]["message"].get("reasoning_details", []):
                 emit({"type": "provider_hub_reasoning_delta", "text": summary["summary"]})
             emit({"type": "message_start", "message": {**result, "content": [], "stop_reason": None}})
@@ -1815,7 +1819,7 @@ they exit or restart, so none of them can interrupt another's requests.
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
 
-    def _serve_cli_turn(self, plan, payload, disconnected, closed, write_lock, usage):
+    def _serve_cli_turn(self, plan, requested_model, disconnected, closed, write_lock, usage):
         """Serve one CLI-backed turn: stream Anthropic SSE or return one JSON message.
 
         Never raises for the adapter's own failure modes: run_turn degrades
@@ -1825,7 +1829,8 @@ they exit or restart, so none of them can interrupt another's requests.
         and the generator is always closed, which is what kills the child CLI.
         """
         route = plan["route"]
-        request = {**plan["body"], "_cli_cancel": disconnected.is_set}
+        request = plan.pop("body")
+        request["_cli_cancel"] = disconnected.is_set
         stream = bool(request.get("stream"))
         try:
             events = cli_routes.run_turn(plan["provider_id"], request,
@@ -1897,10 +1902,10 @@ they exit or restart, so none of them can interrupt another's requests.
                 def committing_emit(event):
                     begin_stream()
                     emit(event)
-                result = cli_routes.relay_cli_turn(events, committing_emit, model=payload["model"],
+                result = cli_routes.relay_cli_turn(events, committing_emit, model=requested_model,
                                                    input_tokens=plan.get("estimate_raw") or 0)
             else:
-                result = cli_routes.relay_cli_turn(events, emit, model=payload["model"],
+                result = cli_routes.relay_cli_turn(events, emit, model=requested_model,
                                                    input_tokens=plan.get("estimate_raw") or 0)
         except (BrokenPipeError, ConnectionResetError):
             raise
@@ -1986,7 +1991,7 @@ they exit or restart, so none of them can interrupt another's requests.
             "id": message_start.get("id", "msg_cli"),
             "type": "message",
             "role": "assistant",
-            "model": payload["model"],
+            "model": requested_model,
             "content": content,
             "stop_reason": result.get("stop_reason") or "end_turn",
             "stop_sequence": None,

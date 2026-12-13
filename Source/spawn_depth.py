@@ -26,22 +26,18 @@ depth-1 and a depth-2 requester that have not spawned yet are
 indistinguishable. Only 0 and 1 are accepted; anything else is rejected
 at settings validation with an explanation.
 
-Enforcement runs as gateway middleware before the native Responses
-handler, so the typed items are still intact. Every abnormal shape is
-fail-open: the request passes through byte-identical and downstream
-validation reports as it does today.
+Enforcement runs on the decoded Responses request before normalization,
+so the typed items are still intact. Unrecognized routes and shapes pass
+through unchanged for the usual downstream validation.
 """
 from __future__ import annotations
 
-import io
 import json
 
 from hub_config import split_route
 from responses_tools import qualified_name, tool_name
 
 
-#: Mirrors the gateway/Responses request-body bound so oversized bodies
-#: are left for downstream rejection instead of being buffered here.
 MAX_BODY = 32 * 1024 * 1024
 
 SPAWN_NAMESPACE = "collaboration"
@@ -230,57 +226,19 @@ def apply_spawn_depth_limit(body, limit):
     return edited, stripped
 
 
-def filter_spawn_tools(handler):
-    """Gateway middleware: enforce the request provider's depth flag.
-
-    Reads the pending request body, strips spawn tools when the depth
-    rule fires, and swaps the body back for the downstream handler.
-    Returns the number of tools stripped. Any unreadable shape passes
-    through byte-identical (returns 0) for downstream validation.
-    """
-    headers = handler.headers
-    if headers.get("Transfer-Encoding"):
-        return 0
-    try:
-        size = int(headers.get("Content-Length", "0"))
-    except (TypeError, ValueError):
-        return 0
+def filter_spawn_tools(runtime, body, size):
+    """Apply the provider's depth flag to the already decoded request."""
     if not 0 < size <= MAX_BODY:
-        return 0
-    try:
-        raw = handler.rfile.read(size)
-    except OSError:
-        return 0
-    if len(raw) != size:
-        return 0
-
-    def restore(payload):
-        handler.rfile = io.BytesIO(payload)
-        if "Content-Length" in headers:
-            del headers["Content-Length"]
-        headers["Content-Length"] = str(len(payload))
-
-    try:
-        body = json.loads(raw)
-    except ValueError:
-        restore(raw)
-        return 0
-    if not isinstance(body, dict):
-        restore(raw)
-        return 0
+        return body, 0
     try:
         provider_id = split_route(body.get("model"))[0]
     except (ValueError, TypeError, AttributeError):
-        restore(raw)
-        return 0
-    settings = handler.runtime.settings or {}
+        return body, 0
+    settings = runtime.settings or {}
     providers = settings.get("providers") or {}
     entry = providers.get(provider_id) or {}
     limit = entry.get("spawn_depth_limit")
     edited, stripped = apply_spawn_depth_limit(body, limit)
-    if not stripped:
-        restore(raw)
-        return 0
-    restore(json.dumps(edited, ensure_ascii=False).encode())
-    handler.runtime.record("spawn_stripped", body.get("model"))
-    return stripped
+    if stripped:
+        runtime.record("spawn_stripped", body.get("model"))
+    return edited, stripped
