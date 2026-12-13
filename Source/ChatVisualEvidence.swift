@@ -49,7 +49,12 @@ struct ChatVisualEvidence: Decodable {
     var verdict: String { partial && summary.verdict == "CLEAN" ? "INCOMPLETE" : summary.verdict }
 
     var sheets: [Sheet] {
-        let groups = [(command == "stack" ? "Stack" : "Views", files?.sheets), ("Topology", files?.topologySheets), ("Textures", files?.textureSheets)]
+        let kind = switch command {
+        case "stack": "Stack"
+        case "edits": "Edits"
+        default: "Views"
+        }
+        let groups = [(kind, files?.sheets), ("Topology", files?.topologySheets), ("Textures", files?.textureSheets)]
         var seen = Set<String>()
         return groups.flatMap { kind, names in
             (names ?? []).prefix(64).compactMap { name -> Sheet? in
@@ -101,7 +106,7 @@ actor ChatEvidenceReader {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let report = try? decoder.decode(ChatVisualEvidence.self, from: data),
-              report.tool == "visual-verify", ["check", "textures", "stack"].contains(report.command),
+              report.tool == "visual-verify", ["check", "textures", "stack", "edits"].contains(report.command),
               report.summary.fail == report.findings.filter({ $0.severity == "FAIL" }).count,
               report.summary.warn == report.findings.filter({ $0.severity == "WARN" }).count,
               report.summary.info == report.findings.filter({ $0.severity == "INFO" }).count,

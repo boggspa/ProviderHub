@@ -51,6 +51,13 @@ def fixtures(root):
     write("stack", {**report, "command": "stack", "files": {"sheets": [stack_name]}})
     (root / "stack" / stack_name).parent.mkdir(parents=True)
     (root / "stack" / stack_name).write_bytes(png(30, 60))
+    edits = {"tool": "visual-verify", "command": "edits", "version": "0.4.0",
+             "asset": {"name": "after.obj", "before": "before.obj"}, "summary": {**clear, "info": 1},
+             "findings": [{"severity": "INFO", "code": "EDITS_MOVED", "subject": "Shell", "message": "1 vertex moved"}]}
+    write("edits", {**edits, "totals": {"moved_vertices": 1}, "files": {"sheets": ["edits.png"]}})
+    (root / "edits/edits.png").write_bytes(png(90, 30))
+    write("no-sheets", {**edits, "files": {"sheets": []}})
+    write("unknown-command", {**edits, "command": "unsupported"})
     write("foreign", {**report, "tool": "other"})
     write("contradictory", {**report, "summary": clear})
     write("invalid", {})
@@ -98,7 +105,13 @@ CASES = r'''
         let stack = try await reader.report(at: report("stack"))
         let step = try await reader.image(stack.sheets[0].name, beside: report("stack"))
         precondition(stack.sheets[0].kind == "Stack" && step.width == 30 && step.height == 60)
-        for folder in ["foreign", "contradictory", "redirect", "oversize", "invalid", "absent"] {
+        let edits = try await reader.report(at: report("edits"))
+        precondition(edits.sheets.map(\.kind) == ["Edits"] && edits.findings.first?.code == "EDITS_MOVED")
+        let overlay = try await reader.image(edits.sheets[0].name, beside: report("edits"))
+        precondition(overlay.width == 90 && overlay.height == 30)
+        let noSheets = try await reader.report(at: report("no-sheets"))
+        precondition(noSheets.sheets.isEmpty && noSheets.summary.info == 1)
+        for folder in ["foreign", "unknown-command", "contradictory", "redirect", "oversize", "invalid", "absent"] {
             let rejected = try? await reader.report(at: report(folder))
             precondition(rejected == nil, "accepted \(folder)")
         }
