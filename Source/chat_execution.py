@@ -13,7 +13,7 @@ import time
 
 MAX_PROCESSES = 16
 
-DEFAULTS = {"mode": "task", "contextTokens": 200000, "processes": 8,
+DEFAULTS = {"mode": "task", "contextTokens": 200000, "processes": MAX_PROCESSES,
             "minutes": None, "tokens": None}
 
 

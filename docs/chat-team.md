@@ -6,9 +6,16 @@ To start one, click the model chip in the composer, beside Send, and press **+**
 in its roster picker. Each seat has a name, a model, a reasoning effort and an
 optional responsibility; a new seat is named after its model (numbered when that
 name is taken) until you type a name of your own, and only models that can use
-tools are offered. **Start Team** saves the roster. The picker's **⋯** menu holds
-**Run settings…**, **Team presets** (save, apply and delete, kept on the device
-that saved them) and **Turn Team off**. While a Team runs, its chip shows one
+tools are offered. **Start Team** saves the roster.
+
+The **Context per member** slider sits below **Effort** and works the same way.
+Each stop sets the same token ceiling for all members. Each model's own context
+window still applies. In the picker header, choose a **Work mode**, use the
+bookmark icon to save, apply or delete presets on this device, or use the power
+icon to turn Team off. **⋯** opens only the optional time and token limits for
+the whole Team.
+
+While a Team runs, its chip shows one
 overlapping provider mark per member, the working ones ringed in their accent.
 The iPhone and iPad companion opens the same picker from the same chip. The first member takes the
 place of the chat's current model. There is no separate coordinator model or
@@ -457,11 +464,9 @@ while other members can continue model work and reads.
 Team members cannot recursively delegate or add members.
 
 Background processes retain member attribution in the shared Processes tab.
-The Team's running-process ceiling is configurable from one to sixteen (default
-eight), within the host-wide maximum of 128 across all chats. Existing Teams keep
-their saved allowance until you change **Background processes** in the roster picker's
-**Run settings…**.
-Extra launches preserve a first
+By default, all members share sixteen slots for running processes in the chat.
+Existing Teams keep any lower saved limit. The host allows up to
+128 running processes across all chats. Extra launches preserve a first
 slot for active peers where capacity permits. Each member has its own output
 cursor, so one member reading a process cannot consume another's unread output.
 Process completion wakes registered waits. Stopping Team leaves background

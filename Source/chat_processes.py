@@ -25,8 +25,7 @@ from chat_execution import MAX_PROCESSES
 # Like subprocess, poll/select need no extra descriptor for one output pipe.
 _ProcessSelector = getattr(selectors, "PollSelector", selectors.SelectSelector)
 
-# Host-wide room for eight chats at the per-chat ceiling. Team settings keep
-# their explicit limit, including the default of eight unless the user raises it.
+# Host-wide room for eight chats at the per-chat ceiling.
 MAX_RUNNING = 128
 MAX_RUNNING_PER_CHAT = MAX_PROCESSES
 MAX_FINISHED_PER_CHAT = 10

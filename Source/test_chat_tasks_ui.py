@@ -390,7 +390,7 @@ struct ChatApproval: Decodable, Identifiable {
     var id: String; var summary: String; var workspace: String; var detail: String?; var chat: String?
 }
 struct ChatTeamExecution {
-    var mode = "task"; var contextTokens = 200_000; var processes = 8; var minutes: Int?; var tokens: Int?
+    var mode = "task"; var contextTokens = 200_000; var processes = 16; var minutes: Int?; var tokens: Int?
     var wire: [String: Any] { ["mode": mode] }
 }
 @MainActor final class ChatModel {

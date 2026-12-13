@@ -293,11 +293,16 @@ class LiveEditTests(unittest.TestCase):
         self.addCleanup(never.set)
         parent = self.service([[blocked(started, never)]])
         kimi, = self.team(parent, names=("Kimi",))
+        self.assertEqual(parent.chat["team"]["execution"]["processes"], 16)
+        self.edit(parent, [spec(kimi)], execution={"mode": "contribution", "processes": 3})
+        self.edit(parent, [spec(kimi)], execution={"mode": "contribution", "contextTokens": 32000})
+        self.assertEqual(parent.chat["team"]["execution"]["processes"], 3)
         self.send(parent); self.assertTrue(started.wait(2))
         began = parent.chat["team"]["runUsage"]["started"]
         self.edit(parent, [spec(kimi)], execution={"mode": "contribution", "minutes": 30, "contextTokens": 64000})
         team = parent.chat["team"]
         self.assertEqual((team["execution"]["minutes"], team["runUsage"]["started"]), (30, began))
+        self.assertEqual(team["execution"]["processes"], 3)
         parent.handle({"command": "stop"}); self.finish(parent)
 
     def test_quit_mid_swap_reopens_with_the_previous_roster_and_a_notice(self):

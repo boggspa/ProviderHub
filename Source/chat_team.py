@@ -431,6 +431,16 @@ def validate_members(parent, specifications):
     return members, archived
 
 
+def _configured_execution(command, previous):
+    requested = command.get("execution")
+    if requested is None:
+        return previous
+    execution = chat_execution.settings(requested)
+    if "processes" not in requested:
+        execution["processes"] = previous["processes"]
+    return execution
+
+
 def configure(parent, command):
     if parent.busy or parent._branch_working:
         raise ValueError("Stop the active work before changing Team membership.")
@@ -440,7 +450,8 @@ def configure(parent, command):
     primary = members[0]
     old_history = {key: copy.deepcopy(parent.chat[key]) for key in ("route", "account", "scope", "effort", "messages")}
     previous = parent.chat
-    execution = chat_execution.settings(command.get("execution", chat_execution.policy(previous["team"]) if previous.get("team") else None))
+    previous_execution = chat_execution.policy(previous["team"]) if previous.get("team") else chat_execution.settings()
+    execution = _configured_execution(command, previous_execution)
     for member in members:
         member["modelContext"] = parent.choice(member["choice"]).get("context")
         member["context"] = chat_execution.context({"execution": execution}, parent.choice(member["choice"]))
@@ -1631,8 +1642,8 @@ def configure_live(parent, command):
             raise ValueError("This Team run is ending. Edit the Team again once it stops.")
         chat, team = parent.chat, parent.chat["team"]
         targets, _ = validate_members(parent, command.get("members"))
-        execution = chat_execution.settings(command.get("execution", chat_execution.policy(team)))
         previous_execution = chat_execution.policy(team)
+        execution = _configured_execution(command, previous_execution)
         for key in ("minutes", "tokens"):
             previous_limit, new_limit = previous_execution[key], execution[key]
             if previous_limit is not None and (new_limit is None or new_limit > previous_limit):

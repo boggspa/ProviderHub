@@ -515,11 +515,10 @@ deleted or Chat shutting down. Starting one
 needs the same approval as any shell command; reading or stopping the chat's
 own processes does not. Each process runs in its own process group, so Stop
 sends SIGTERM to everything it started and SIGKILL three seconds later; when
-the command itself exits, anything it left in its group is ended too. A chat
-can have sixteen running at once, with 128 across all chats.
-Teams default to eight slots and can choose one to sixteen in the model chip's
-**⋯ → Run settings… → Background processes**. Saved Team settings retain their configured
-process count; extra launches reserve capacity for
+the command itself exits, anything it left in its group is ended too. Solo and
+Team chats default to sixteen running processes per chat, with 128 across all
+chats. Team members share the chat's slots. Existing Teams keep any lower saved
+limit. Extra launches reserve capacity for
 active peers. Each member has an independent output cursor. Output is kept as a
 bounded tail in memory with no separate log file; output a tool call reports
 to the model is saved with the transcript like any other tool result.
@@ -568,8 +567,9 @@ until the model finishes or the user stops them; round counts never remove
 tools or force a sign-off. Task mode saves quiet progress checkpoints.
 Members resume independently and
 can wait for a process or peer without model polling. There is no lifetime Team
-contribution quota. Run settings optionally limit elapsed minutes and cumulative
-reported tokens; these are separate from the per-member context indicators.
+contribution quota. Open **⋯** in the Team picker to limit elapsed minutes or
+cumulative reported tokens. Use the slider below **Effort** to adjust each
+member's context window independently of those limits.
 Context indicators use the effective configured window. While a
 Team works, the header shows every member's own ring, name and token count,
 with working members in bold; members that have not run yet show an empty

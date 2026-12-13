@@ -108,9 +108,9 @@ class ProcessRegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "already has 3"):
                 self.start("sleep 30", second)
 
-    def test_expanded_team_allows_two_processes_per_member(self):
+    def test_default_team_shares_sixteen_processes_across_members(self):
         members = [{"id": f"m{i}", "name": f"Member {i}", "status": "working"} for i in range(8)]
-        self.chat.chat["team"] = {"enabled": True, "execution": {"processes": 16}, "members": members}
+        self.chat.chat["team"] = {"enabled": True, "members": members}
         owners = [Conversation(f"member-{i}", role="team", member=member, parent=self.chat)
                   for i, member in enumerate(members)]
         with mock.patch.object(chat_processes, "FIRST_LOOK", .01):

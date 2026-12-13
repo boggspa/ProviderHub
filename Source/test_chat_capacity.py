@@ -16,7 +16,9 @@ import test_chat_processes as fixtures
 
 class CapacityTests(unittest.TestCase):
     def test_new_team_default_and_saved_process_limit(self):
-        self.assertEqual(chat_execution.settings()["processes"], 8)
+        self.assertEqual(chat_execution.settings()["processes"], 16)
+        self.assertEqual(chat_execution.policy({})["processes"], 16)
+        self.assertEqual(chat_execution.policy({"execution": {"processes": 8}})["processes"], 8)
         self.assertEqual(chat_execution.settings({"processes": 3})["processes"], 3)
         self.assertEqual(chat_execution.settings({"processes": 16})["processes"], 16)
         for invalid in (0, 17, True):
