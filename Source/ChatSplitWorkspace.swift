@@ -135,7 +135,7 @@ public final class ChatNativeWorkspaceController: NSViewController {
                 case .split(let split):
                     let controller = ChatNativeSplitController(id: split.id, axis: split.axis)
                     controller.firstMinimum = split.first.minimumSize(); controller.secondMinimum = split.second.minimumSize()
-                    controller.ratio = split.ratio; controller.changed = onResize
+                    controller.ratio = split.preferredRatio; controller.changed = onResize
                     for (node,size) in [(split.first,controller.firstMinimum),(split.second,controller.secondMinimum)] {
                         let item = NSSplitViewItem(viewController:build(node))
                         item.minimumThickness = split.axis == .horizontal ? size.width : size.height
@@ -153,7 +153,7 @@ public final class ChatNativeWorkspaceController: NSViewController {
         }
         func refresh(_ node: ChatWorkspaceNode) {
             if case .split(let split) = node {
-                splits[split.id]?.ratio = split.ratio; splits[split.id]?.changed = onResize
+                splits[split.id]?.ratio = split.preferredRatio; splits[split.id]?.changed = onResize
                 refresh(split.first); refresh(split.second)
             }
         }
@@ -287,9 +287,11 @@ private final class ChatDividerSplitView: NSSplitView {
     override func mouseDown(with event: NSEvent) {
         let before = arrangedSubviews.first?.frame.size
         trackingDivider = true
+        NotificationCenter.default.post(name: Notification.Name("ProviderHub.chatDividerDidBeginTracking"), object: self)
         super.mouseDown(with: event) // AppKit tracks the divider through mouse-up.
         trackingDivider = false
         if before != arrangedSubviews.first?.frame.size { dividerMoved() }
+        NotificationCenter.default.post(name: Notification.Name("ProviderHub.chatDividerDidEndTracking"), object: self)
     }
 }
 
@@ -298,7 +300,7 @@ private final class ChatNativeSplitController: NSSplitViewController {
     let id: UUID
     let axis: ChatWorkspaceAxis
     var firstMinimum = CGSize.zero, secondMinimum = CGSize.zero
-    var ratio = 0.5 { didSet { if ratio != oldValue { scheduleRatio() } } }
+    var ratio: Double? { didSet { if ratio != oldValue { scheduleRatio() } } }
     var changed: (UUID,Double) -> Void = { _,_ in }
     private var ratioScheduled = false
     private var lastExtent: CGFloat = 0
@@ -335,7 +337,8 @@ private final class ChatNativeSplitController: NSSplitViewController {
         guard total > 0 else { return }
         let a = axis == .horizontal ? firstMinimum.width : firstMinimum.height
         let b = axis == .horizontal ? secondMinimum.width : secondMinimum.height
-        let position = total >= a+b ? min(max(total*CGFloat(ratio),a),total-b) : total*CGFloat(ratio)
+        let position = ChatWorkspaceSplit.position(available: total, first: a, second: b,
+                                                   gap: splitView.dividerThickness, preferredRatio: ratio)
         let frame = splitViewItems[0].viewController.view.frame
         let current = axis == .horizontal ? frame.width : frame.height
         if abs(current-position) > 0.5 { splitView.setPosition(position,ofDividerAt:0) }

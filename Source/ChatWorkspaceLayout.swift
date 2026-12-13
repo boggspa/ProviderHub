@@ -42,12 +42,29 @@ public struct ChatWorkspaceSplit: Codable, Hashable, Equatable, Identifiable {
     public var id: UUID
     public var axis: ChatWorkspaceAxis
     public var ratio: Double
+    private var manuallySized: Bool?
+    var preferredRatio: Double? { manuallySized == true || ratio != 0.5 ? ratio : nil }
     public var first: ChatWorkspaceNode
     public var second: ChatWorkspaceNode
     public init(id: UUID = UUID(), axis: ChatWorkspaceAxis, ratio: Double = 0.5, first: ChatWorkspaceNode, second: ChatWorkspaceNode) {
         self.id = id; self.axis = axis; self.ratio = Self.clampRatio(ratio); self.first = first; self.second = second
     }
     public static func clampRatio(_ v: Double) -> Double { min(max(v.isFinite ? v : 0.5, 0.2), 0.8) }
+
+    mutating func resize(to value: Double) {
+        ratio = Self.clampRatio(value)
+        manuallySized = true
+    }
+
+    static func position(available: CGFloat, first: CGFloat, second: CGFloat, gap: CGFloat,
+                         preferredRatio: Double?) -> CGFloat {
+        guard available >= first + second else { return available * CGFloat(preferredRatio ?? 0.5) }
+        if let preferredRatio {
+            return min(max(available * CGFloat(preferredRatio), first), available - second)
+        }
+        let share = (first + gap) / (first + second + 2 * gap)
+        return first + (available - first - second) * share
+    }
 }
 
 public indirect enum ChatWorkspaceNode: Codable, Hashable, Equatable {
@@ -181,7 +198,14 @@ public struct ChatWorkspaceLayout: Codable, Equatable {
     }
     public mutating func setRatio(splitID: UUID, ratio: Double) {
         func walk(_ n: ChatWorkspaceNode) -> ChatWorkspaceNode {
-            switch n { case .leaf: return n; case .split(var s): if s.id == splitID { s.ratio = ChatWorkspaceSplit.clampRatio(ratio) }; s.first = walk(s.first); s.second = walk(s.second); return .split(s) }
+            guard case .split(var split) = n else { return n }
+            if split.id == splitID {
+                split.resize(to: ratio)
+            } else {
+                split.first = walk(split.first)
+                split.second = walk(split.second)
+            }
+            return .split(split)
         }
         root = walk(root)
     }

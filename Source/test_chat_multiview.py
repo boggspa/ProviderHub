@@ -84,6 +84,22 @@ import Foundation
         precondition(solo.adjacentPane(1) == solo.focusedPaneID, "one pane has no neighbour")
         solo.split(solo.focusedPaneID, edge: .right)
         precondition((try? ChatWorkspaceLayout.load(from: edges.save())) == edges, "edge splits persist")
+        guard case .split(var legacy) = solo.root else { preconditionFailure() }
+        precondition(legacy.preferredRatio == nil, "old default is automatic")
+        legacy.ratio = 0.6
+        solo.root = .split(legacy)
+        guard case .split(let custom) = (try! ChatWorkspaceLayout.load(from: solo.save())).root else { preconditionFailure() }
+        precondition(custom.preferredRatio == 0.6, "old custom ratio remains manual")
+        solo.setRatio(splitID: legacy.id, ratio: 0.5)
+        solo.splitRight(solo.focusedPaneID)
+        guard case .split(let manual) = (try! ChatWorkspaceLayout.load(from: solo.save())).root else { preconditionFailure() }
+        precondition(manual.preferredRatio == 0.5, "deliberate equal split survives insertion and restore")
+        precondition(ChatWorkspaceSplit.position(available: 2000, first: 420, second: 848, gap: 8,
+                                                 preferredRatio: manual.preferredRatio) == 1000)
+        precondition(ChatWorkspaceSplit.position(available: 1300, first: 420, second: 848, gap: 8,
+                                                 preferredRatio: manual.preferredRatio) == 452, "respect minimum sizes")
+        precondition(ChatWorkspaceSplit.position(available: 6 * 500 + 4 * 8, first: 420, second: 2132, gap: 8,
+                                                 preferredRatio: nil) == 500, "six columns can balance below the manual 20% floor")
         print("multiview cases passed")
     }
 }
@@ -247,7 +263,15 @@ import UniformTypeIdentifiers
    NSApp.postEvent(event(.leftMouseDragged,delta/2),atStart:true)
    NSApp.sendEvent(event(.leftMouseDown,0)); pump()
   }
+  final class Tracking: @unchecked Sendable { var events: [String] = [] }
+  let tracking = Tracking()
+  let observers = ["Begin", "End"].map { phase in
+   NotificationCenter.default.addObserver(forName:Notification.Name("ProviderHub.chatDividerDid\(phase)Tracking"),
+                                            object:restoredOuter,queue:nil) { _ in tracking.events.append(phase) }
+  }
   drag(restoredOuter,delta:-60)
+  observers.forEach { NotificationCenter.default.removeObserver($0) }
+  check(tracking.events == ["Begin", "End"], "split divider brackets each drag exactly once")
   check(writes == [horizontal.id],"outer drag saves only its own divider, once")
   drag(restoredInner,delta:70)
   check(writes == [horizontal.id,vertical.id],"nested drag saves only its own divider, once")
@@ -260,6 +284,26 @@ import UniformTypeIdentifiers
   check(!layout.canSplit(a,along:.horizontal,in:CGSize(width:1200,height:1000)),"new split still respects subtree minimum widths")
   layout.splitRight(a,assignment:.chat(id:"d"));update()
   check(controller.splitController(horizontal.id)!.splitViewItems[0].minimumThickness==848,"recursive subtree width minimum")
+  let extra = layout.focusedPaneID
+  layout.close(paneID:extra); update()
+  check(abs(controller.leafController(a)!.view.frame.width - (controller.view.bounds.width-8)*changed[horizontal.id]!) < 1,
+        "manual position returns when minimum-size constraint is released")
+  for edge in [ChatWorkspaceEdge.right, .left, .top, .bottom] {
+   layout = .initial()
+   layout.split(layout.focusedPaneID,edge:edge)
+   layout.split(layout.focusedPaneID,edge:edge)
+   update(); pump()
+   let columns = edge == .left || edge == .right
+   let span = columns ? controller.view.bounds.width : controller.view.bounds.height
+   let expected = (span - 16) / 3
+   let sizes = layout.panes.map { controller.leafController($0.id)!.view.frame.size }
+   check(sizes.allSatisfy { abs((columns ? $0.width : $0.height) - expected) <= 1 },
+         "three equal panes after repeated \(edge) splits \(sizes)")
+   layout.close(paneID:layout.focusedPaneID); update(); pump()
+   let size = controller.leafController(layout.panes[0].id)!.view.frame.size
+   check(abs((columns ? size.width : size.height) - (span-8)/2) <= 1, "rebalanced after closing a pane")
+  }
+  check(writes.count == 2, "automatic balancing leaves persisted overrides alone")
   check(ChatPaneDropGeometry.preview(.left,bounds:CGRect(x:0,y:0,width:1000,height:600)).width==500,"half pane preview")
   check(!ChatPaneDropGeometry.allowed(.right,size:CGSize(width:700,height:700)),"invalid horizontal split suppressed")
   check(!ChatPaneDropGeometry.allowed(.bottom,size:CGSize(width:900,height:500)),"invalid vertical split suppressed")
