@@ -59,7 +59,7 @@ struct CliAccountState: Identifiable {
     var state: String
     var detail: String
 }
-struct BrandLogo: Codable, Equatable {
+struct BrandLogo: Codable, Hashable {
     var light: String
     var dark: String?
     var scale: Double?
@@ -76,7 +76,7 @@ struct BrandOverride: Codable, Equatable {
     var modelLabels: [String: String]?
     var logo: BrandLogo?
 }
-struct ProviderPresentation: Decodable {
+struct ProviderPresentation: Decodable, Hashable {
     var runtimeProvider: String
     var displayProvider: String
     var hueKey: String

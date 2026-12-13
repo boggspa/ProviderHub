@@ -316,6 +316,36 @@ import UniformTypeIdentifiers
   let deadline=Date().addingTimeInterval(2)
   while received == nil && Date()<deadline {RunLoop.current.run(until:Date().addingTimeInterval(0.01))}
   check(received=="chat-fixture","custom UTI data representation")
+  var grid = ChatWorkspaceLayout.initial(chatID:"one")
+  let topLeft = grid.focusedPaneID
+  grid.splitRight(topLeft, assignment:.chat(id:"two"))
+  grid.splitBelow(grid.focusedPaneID, assignment:.chat(id:"three"))
+  grid.splitBelow(topLeft, assignment:.chat(id:"four"))
+  var revisions: [UUID:Int] = [:]
+  var rendered: [UUID] = []
+  func refreshGrid(keyed: Bool) {
+   let key: (UUID, ChatPaneAssignment?) -> AnyHashable = { id,_ in revisions[id,default:0] }
+   controller.update(layout:grid,focused:grid.focusedPaneID,focusedOnly:false,
+    content:{ id,_ in rendered.append(id); return AnyView(Text(id.uuidString)) },
+    onFocus:{_ in},onDrop:{_,_,_ in},onResize:{_,_ in},contentKey:keyed ? key : nil)
+  }
+  for _ in 0..<120 { refreshGrid(keyed:false) }
+  check(rendered.count == 480, "generic content without a key stays live")
+  rendered.removeAll()
+  refreshGrid(keyed:true)
+  check(rendered == grid.panes.map(\.id), "first keyed refresh installs each pane")
+  rendered.removeAll()
+  for _ in 0..<120 { refreshGrid(keyed:true) }
+  check(rendered.isEmpty, "unrelated workspace updates do not replace hosted roots")
+  for pane in grid.panes {
+   revisions[pane.id,default:0] += 1
+   refreshGrid(keyed:true)
+  }
+  check(rendered == grid.panes.map(\.id), "each changed pane refreshes without replacing its neighbors")
+  rendered.removeAll()
+  grid.assignChat(paneID:topLeft,chatID:"replacement")
+  refreshGrid(keyed:true)
+  check(rendered == [topLeft], "assignment changes always replace the corresponding root")
   print("native renderer cases passed");exit(0)
  }
 }

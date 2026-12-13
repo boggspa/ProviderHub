@@ -183,14 +183,48 @@ struct ChatWorkspaceContent: View {
     var railAvailable: Bool
     var toggleRail: () -> Void
 
+    private struct PaneHeader: Hashable {
+        let title: String
+        let presentation: ProviderPresentation?
+        let active: Bool
+        let focused: Bool
+        let maximized: Bool
+        let canSplitRight: Bool
+        let canSplitBelow: Bool
+    }
+
+    private struct PaneContentKey: Hashable {
+        let owner: ObjectIdentifier
+        let workspace: ObjectIdentifier
+        let model: ObjectIdentifier
+        let usage: ObjectIdentifier
+        let browser: ObjectIdentifier
+        let railVisible: Bool
+        let railAvailable: Bool
+        let openChats: Set<String>
+        let header: PaneHeader?
+        let emptyChat: Bool
+        let pickerBrowser: String?
+    }
+
     var body: some View {
+        let openChats = workspace.chatIDs
+        let multiple = workspace.layout.panes.count > 1
         VStack(spacing: 0) {
             ChatSplitWorkspace(layout: $workspace.layout,
                 focusedPaneID: Binding(get: { workspace.layout.focusedPaneID }, set: { if let id = $0 { workspace.focus(id, model: model) } }),
                 leafContent: { id, assignment in leaf(id, assignment) },
                 onFocus: { workspace.focus($0, model: model) },
                 onDropChat: { pane, zone, chat in workspace.drop(chat: chat, pane: pane, zone: zone, model: model) },
-                focusedOnly: workspace.focusedOnly, keyboardFocusRequest: workspace.keyboardFocusRequest)
+                focusedOnly: workspace.focusedOnly, keyboardFocusRequest: workspace.keyboardFocusRequest,
+                contentKey: { id, assignment in
+                    PaneContentKey(owner: ObjectIdentifier(model), workspace: ObjectIdentifier(workspace),
+                        model: ObjectIdentifier(paneModel(assignment)), usage: ObjectIdentifier(usage),
+                        browser: ObjectIdentifier(browser), railVisible: railVisible, railAvailable: railAvailable,
+                        openChats: openChats, header: multiple || workspace.focusedOnly ? headerState(id, assignment) : nil,
+                        emptyChat: assignment == nil && !multiple && model.chats.isEmpty,
+                        pickerBrowser: assignment == nil ? pickerBrowser : nil)
+                })
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { workspace.area = $0 }
                 .onAppear { registerCommands() }
@@ -198,18 +232,23 @@ struct ChatWorkspaceContent: View {
                 Text(workspace.notice).font(.caption).foregroundStyle(.secondary).padding(5)
             }
         }
-        .onChange(of: workspace.chatIDs) { _, ids in model.observe(chats: ids) }
+        .onChange(of: openChats) { _, ids in model.observe(chats: ids) }
         .onChange(of: model.selectedID) { _, id in workspace.selected(id, model: model) }
         .onChange(of: model.chats.map(\.id)) { _, _ in workspace.reconcile(model) }
         .onChange(of: model.connected) { _, connected in if connected { workspace.reconcile(model) } }
     }
 
+    private func paneModel(_ assignment: ChatPaneAssignment?) -> ChatModel {
+        if case .chat(let chat) = assignment { return model.paneModel(for: chat) }
+        return model
+    }
+
     @ViewBuilder private func leaf(_ id: UUID, _ assignment: ChatPaneAssignment?) -> some View {
         VStack(spacing: 0) {
-            if workspace.layout.panes.count > 1 || workspace.focusedOnly { paneHeader(id, assignment) }
+            if workspace.layout.panes.count > 1 || workspace.focusedOnly { paneHeader(id, assignment, headerState(id, assignment)) }
             switch assignment {
-            case .chat(let chat):
-                ChatPane(model: model.paneModel(for: chat), usage: usage,
+            case .chat:
+                ChatPane(model: paneModel(assignment), usage: usage,
                          railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail)
             case .browser(let chat): ChatBrowserPane(chatID: chat, store: browser)
             case nil:
@@ -221,20 +260,26 @@ struct ChatWorkspaceContent: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .environment(\.chatPaneOpener, workspace.paneOpener(model: model))
     }
-    /// Each pane names what it shows, with a menu of what can be done to the
-    /// pane itself; the focused pane's name is in full ink, the others recede.
-    private func paneHeader(_ id: UUID, _ assignment: ChatPaneAssignment?) -> some View {
-        let focused = id == workspace.layout.focusedPaneID
+    private func headerState(_ id: UUID, _ assignment: ChatPaneAssignment?) -> PaneHeader {
         let chat: ChatSummary? = { if case .chat(let chat) = assignment { return model.chats.first { $0.id == chat } }; return nil }()
         let route = chat.flatMap { chat in model.models.first { $0.route == chat.route && $0.account == chat.account } }
+        return PaneHeader(title: paneTitle(assignment, chat: chat), presentation: route?.presentation,
+            active: chat.map { model.isActive($0.id) } ?? false, focused: id == workspace.layout.focusedPaneID,
+            maximized: workspace.focusedOnly, canSplitRight: workspace.canSplit(.right, pane: id),
+            canSplitBelow: workspace.canSplit(.bottom, pane: id))
+    }
+
+    /// Each pane names what it shows, with a menu of what can be done to the
+    /// pane itself; the focused pane's name is in full ink, the others recede.
+    private func paneHeader(_ id: UUID, _ assignment: ChatPaneAssignment?, _ header: PaneHeader) -> some View {
         return HStack(spacing: 6) {
             Menu {
                 Button("Split Right") { workspace.focus(id, model: model); workspace.split(.right, pane: id); model.setPaneFocus(nil) }
-                    .disabled(!workspace.canSplit(.right, pane: id))
+                    .disabled(!header.canSplitRight)
                 Button("Split Below") { workspace.focus(id, model: model); workspace.split(.bottom, pane: id); model.setPaneFocus(nil) }
-                    .disabled(!workspace.canSplit(.bottom, pane: id))
+                    .disabled(!header.canSplitBelow)
                 Divider()
-                Button(workspace.focusedOnly ? "Show All Panes" : "Maximize Pane") {
+                Button(header.maximized ? "Show All Panes" : "Maximize Pane") {
                     workspace.focus(id, model: model); workspace.focusedOnly.toggle()
                 }
                 Button("Close Pane") { workspace.close(id, model: model) }
@@ -242,28 +287,28 @@ struct ChatWorkspaceContent: View {
                 HStack(spacing: 6) {
                     if assignment != nil {
                         if case .browser = assignment { Image(systemName: "globe").font(.system(size: 11)) }
-                        else { ChatProviderIcon(presentation: route?.presentation, size: 13) }
+                        else { ChatProviderIcon(presentation: header.presentation, size: 13) }
                     }
-                    Text(paneTitle(assignment)).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+                    Text(header.title).font(.system(size: 12, weight: .semibold)).lineLimit(1).truncationMode(.tail)
                     Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
                 }
-                .foregroundStyle(focused ? Semantic.ink : Semantic.secondaryInk)
+                .foregroundStyle(header.focused ? Semantic.ink : Semantic.secondaryInk)
             }
             // A plain button-style menu keeps the label as drawn, so the
             // unfocused pane's name can recede; a borderless one restyles it.
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize(horizontal: false, vertical: true)
-            .accessibilityLabel("Pane: " + paneTitle(assignment))
+            .accessibilityLabel("Pane: " + header.title)
             .help("Pane actions")
-            if let chat, model.isActive(chat.id) {
-                ProgressView().controlSize(.mini).tint(route?.accent ?? Semantic.secondaryInk).accessibilityLabel("Working")
+            if header.active {
+                ProgressView().controlSize(.mini).tint(header.presentation?.color ?? Semantic.secondaryInk).accessibilityLabel("Working")
             }
             Spacer(minLength: 4)
             Button { workspace.focus(id, model: model); workspace.focusedOnly.toggle() } label: {
-                Image(systemName: workspace.focusedOnly ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                Image(systemName: header.maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 11)).frame(width: 22, height: 22).contentShape(Rectangle())
             }.buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
-                .help(workspace.focusedOnly ? "Show all panes (⌃⌥⌘F)" : "Maximize pane (⌃⌥⌘F)")
-                .accessibilityLabel(workspace.focusedOnly ? "Show all panes" : "Maximize pane")
+                .help(header.maximized ? "Show all panes (⌃⌥⌘F)" : "Maximize pane (⌃⌥⌘F)")
+                .accessibilityLabel(header.maximized ? "Show all panes" : "Maximize pane")
             Button { workspace.close(id, model: model) } label: {
                 Image(systemName: "xmark").font(.system(size: 11)).frame(width: 22, height: 22).contentShape(Rectangle())
             }.buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
@@ -273,19 +318,21 @@ struct ChatWorkspaceContent: View {
         .onTapGesture { workspace.focus(id, model: model) }
     }
 
-    private func paneTitle(_ assignment: ChatPaneAssignment?) -> String {
+    private func paneTitle(_ assignment: ChatPaneAssignment?, chat: ChatSummary?) -> String {
         switch assignment {
-        case .chat(let id): return model.chats.first { $0.id == id }?.title ?? "Chat"
+        case .chat: return chat?.title ?? "Chat"
         case .browser: return "Browser"
         case nil: return "New pane"
         }
     }
+    private var pickerBrowser: String? {
+        model.selectedID.flatMap { chat in workspace.browserPane(for: chat) == nil ? chat : nil }
+    }
     private func picker(_ pane: UUID) -> some View {
-        let browser = model.selectedID.flatMap { chat in workspace.browserPane(for: chat) == nil ? chat : nil }
         return ChatWelcome(model: model,
             open: { workspace.drop(chat: $0, pane: pane, zone: .center, model: model) },
             newChat: { workspace.focus(pane, model: model); model.newChat() },
-            openBrowser: browser.map { chat in
+            openBrowser: pickerBrowser.map { chat in
                 { workspace.layout.assignBrowser(paneID: pane, surface: chat); workspace.focus(pane, model: model) }
             })
     }

@@ -43,6 +43,7 @@ public struct ChatSplitWorkspace<Leaf: View>: NSViewControllerRepresentable {
     @Binding var layout: ChatWorkspaceLayout
     @Binding var focusedPaneID: UUID?
     let leafContent: (UUID, ChatPaneAssignment?) -> Leaf
+    let contentKey: ((UUID, ChatPaneAssignment?) -> AnyHashable)?
     let onFocus: (UUID) -> Void
     let onDropChat: (UUID, ChatPaneDropZone, String) -> Void
     let focusedOnly: Bool
@@ -52,8 +53,10 @@ public struct ChatSplitWorkspace<Leaf: View>: NSViewControllerRepresentable {
                 leafContent: @escaping (UUID, ChatPaneAssignment?) -> Leaf,
                 onFocus: @escaping (UUID) -> Void,
                 onDropChat: @escaping (UUID, ChatPaneDropZone, String) -> Void,
-                focusedOnly: Bool = false, keyboardFocusRequest: (pane: UUID, token: UUID)? = nil) {
+                focusedOnly: Bool = false, keyboardFocusRequest: (pane: UUID, token: UUID)? = nil,
+                contentKey: ((UUID, ChatPaneAssignment?) -> AnyHashable)? = nil) {
         _layout = layout; _focusedPaneID = focusedPaneID
+        self.contentKey = contentKey
         self.leafContent = leafContent; self.onFocus = onFocus; self.onDropChat = onDropChat
         self.focusedOnly = focusedOnly; self.keyboardFocusRequest = keyboardFocusRequest
     }
@@ -64,7 +67,8 @@ public struct ChatSplitWorkspace<Leaf: View>: NSViewControllerRepresentable {
     private func update(_ controller: ChatNativeWorkspaceController) {
         controller.update(layout: layout, focused: focusedPaneID, focusedOnly: focusedOnly,
             content: { AnyView(leafContent($0, $1)) }, onFocus: onFocus, onDrop: onDropChat,
-            onResize: { id, ratio in layout.setRatio(splitID: id, ratio: ratio) }, keyboardFocusRequest: keyboardFocusRequest)
+            onResize: { id, ratio in layout.setRatio(splitID: id, ratio: ratio) }, keyboardFocusRequest: keyboardFocusRequest,
+            contentKey: contentKey)
     }
 }
 
@@ -89,7 +93,8 @@ public final class ChatNativeWorkspaceController: NSViewController {
                 onFocus: @escaping (UUID) -> Void,
                 onDrop: @escaping (UUID, ChatPaneDropZone, String) -> Void,
                 onResize: @escaping (UUID, Double) -> Void,
-                keyboardFocusRequest: (pane: UUID, token: UUID)? = nil) {
+                keyboardFocusRequest: (pane: UUID, token: UUID)? = nil,
+                contentKey: ((UUID, ChatPaneAssignment?) -> AnyHashable)? = nil) {
         _ = view
         focusedPaneID = focused ?? layout.focusedPaneID
         if monitor == nil {
@@ -102,20 +107,26 @@ public final class ChatNativeWorkspaceController: NSViewController {
                 return event // Never consume the inner control's click.
             }
         }
-        let valid = Set(layout.panes.map(\.id))
+        let panes = layout.panes
+        let valid = Set(panes.map(\.id))
         for id in Array(hosts.keys) where !valid.contains(id) { hosts[id] = nil }
-        for pane in layout.panes {
+        for pane in panes {
             let host = hosts[pane.id] ?? ChatLeafController(id: pane.id)
             hosts[pane.id] = host
-            host.host.rootView = content(pane.id, pane.assignment)
+            let key = contentKey?(pane.id, pane.assignment)
+            if key == nil || key != host.contentKey || pane.assignment != host.assignment {
+                host.host.rootView = content(pane.id, pane.assignment)
+                host.contentKey = key
+                host.assignment = pane.assignment
+            }
             host.focus = { onFocus(pane.id) }; host.drop = { zone, chat in onDrop(pane.id, zone, chat) }
             host.surface.canDrop = { [weak self] zone in
                 if zone == .center { return true }
                 guard !focusedOnly, let self else { return false }
                 return layout.canSplit(pane.id, along: zone == .left || zone == .right ? .horizontal : .vertical, in: self.view.bounds.size)
             }
-            host.surface.focused = layout.panes.count > 1 && pane.id == focused
-            host.surface.card = layout.panes.count > 1 && !focusedOnly
+            host.surface.focused = panes.count > 1 && pane.id == focused
+            host.surface.card = panes.count > 1 && !focusedOnly
         }
         func shape(_ node: ChatWorkspaceNode) -> String {
             switch node {
@@ -193,6 +204,8 @@ public final class ChatNativeWorkspaceController: NSViewController {
 @MainActor
 private final class ChatLeafController: NSViewController {
     let id: UUID
+    var contentKey: AnyHashable?
+    var assignment: ChatPaneAssignment?
     let host = NSHostingController(rootView: AnyView(EmptyView()))
     let surface = ChatDropSurface()
     var focus: () -> Void = {}
