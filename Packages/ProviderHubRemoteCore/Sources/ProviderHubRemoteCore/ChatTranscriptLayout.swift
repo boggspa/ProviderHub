@@ -150,39 +150,47 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
         // A member's new activity can join a section above the paged tail.
         // Include only its live segment and author header, not the entire
         // intervening history. Keep stable IDs/order and avoid duplicates.
-        if !liveEntryIDs.isEmpty {
-            var selected = Set(start..<segments.count)
-            for (index, segment) in segments.enumerated() where index < start {
-                switch segment.content {
-                case .entry(let item) where liveEntryIDs.contains(item.id): selected.insert(index)
-                case .fold(let items) where items.contains(where: { liveEntryIDs.contains($0.id) }): selected.insert(index)
-                default: break
-                }
+        guard start > 0 else { return segments }
+        let tail = Array(segments[start...])
+        guard !liveEntryIDs.isEmpty else { return withSectionHeader(tail, start: start, in: segments) }
+        var missing = liveEntryIDs
+        var headers = Set<String>()
+        var earlier: [Self] = []
+        if let speaker = segments[start].sectionHeaderID { headers.insert(speaker) }
+        for index in segments.indices.reversed() {
+            if missing.isEmpty && headers.isEmpty { break }
+            let segment = segments[index]
+            switch segment.content {
+            case .entry(let item):
+                guard missing.remove(item.id) != nil else { continue }
+            case .fold(let items):
+                let previousCount = missing.count
+                for item in items { missing.remove(item.id) }
+                guard missing.count < previousCount else { continue }
+            case .speaker(let item):
+                guard headers.remove(item.id) != nil else { continue }
+            case .changes: continue
             }
-            for index in Array(selected) {
-                switch segments[index].content {
-                case .entry(let item) where item.kind == "assistant" || item.kind == "tool": break
-                case .fold: break
-                default: continue
-                }
-                if let speaker = segments[index].previousSpeaker,
-                   let header = segments[..<index].lastIndex(where: { $0.id == "speaker-" + speaker.id }) {
-                    selected.insert(header)
-                }
+            if index < start {
+                if let speaker = segment.sectionHeaderID { headers.insert(speaker) }
+                earlier.append(segment)
             }
-            return selected.sorted().map { segments[$0] }
         }
-        return withSectionHeader(Array(segments[start...]), start: start, in: segments)
+        return earlier.isEmpty ? tail : earlier.reversed() + tail
+    }
+
+    private var sectionHeaderID: String? {
+        switch content {
+        case .entry(let item) where item.kind == "assistant" || item.kind == "tool": return previousSpeaker?.id
+        case .fold: return previousSpeaker?.id
+        default: return nil
+        }
     }
 
     fileprivate static func withSectionHeader(_ slice: [Self], start: Int, in segments: [Self]) -> [Self] {
-        guard start > 0, let first = slice.first, let speaker = first.previousSpeaker else { return slice }
-        switch first.content {
-        case .entry(let item) where item.kind == "assistant" || item.kind == "tool": break
-        case .fold: break
-        default: return slice
-        }
-        guard let header = segments[..<start].last(where: { $0.id == "speaker-" + speaker.id }) else { return slice }
+        guard start > 0, let speaker = slice.first?.sectionHeaderID else { return slice }
+        let headerID = "speaker-" + speaker
+        guard let header = segments[..<start].last(where: { $0.id == headerID }) else { return slice }
         return [header] + slice
     }
 

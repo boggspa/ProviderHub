@@ -175,9 +175,9 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
                 }
                 return (cached.segments, cached.liveSpeakers, cached.hasMemberNames)
             }
-            // Fast path: a pure streaming text delta on an already-outlined live entry
-            // updates that single tail segment in O(1) instead of re-outlining thousands of rows.
-            if !key.isEmpty, deltaVersion == version, cached.entryCount == items.count,
+            // Only the last delta is identified. If a render skipped versions,
+            // other speakers or a snapshot may also have changed.
+            if !key.isEmpty, cached.version &+ 1 == version, deltaVersion == version, cached.entryCount == items.count,
                let deltaID = deltaEntryID,
                let itemIndex = items.lastIndex(where: { $0.id == deltaID }),
                let segIndex = cached.segments.lastIndex(where: {
@@ -186,6 +186,8 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
                }),
                case .entry(let existing) = cached.segments[segIndex].content,
                Self.structurallyEquivalentForTextDelta(existing, items[itemIndex]) {
+                // Release the dictionary's copy so the buffer can be edited in place.
+                entries[key] = nil
                 let seg = cached.segments[segIndex]
                 cached.segments[segIndex] = ChatTranscriptSegment(content: .entry(items[itemIndex]),
                                                                   spacing: seg.spacing,
@@ -416,6 +418,15 @@ struct ChatTranscript: View {
         // follow aimed at the estimated end stops short of it. The window is
         // paged, so every row it holds is measured exactly.
         let lastEntryID = model.entries.last?.id
+        let lastSegmentID = segments.last?.id
+        var shared = ChatTranscriptRowKey.Shown()
+        shared.chatID = model.stateChatID
+        shared.busy = model.busy; shared.connected = model.connected; shared.team = model.team?.enabled == true
+        shared.workspace = model.selected?.workspace
+        shared.style = [textStyle.size, textStyle.zoom]; shared.font = textStyle.selection + "\u{1F}" + textStyle.customName
+        shared.reduceMotion = reduceMotion
+        let common = shared
+        let disclosureChoices = choices
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(shown.segments) { segment in
                 Group {
@@ -426,19 +437,19 @@ struct ChatTranscript: View {
                                           presentation: model.route(named: entry.route)?.presentation,
                                           accent: model.accent(for: entry.route), live: liveSpeakers.contains(segment.id))
                     case .entry(let entry):
-                        ChatTranscriptRowBox(key: rowKey([entry], after: segment.previousSpeaker, liveEntryIDs: liveEntryIDs, last: lastEntryID)) {
+                        ChatTranscriptRowBox(key: rowKey([entry], common, disclosureChoices, after: segment.previousSpeaker, liveEntryIDs: liveEntryIDs, last: lastEntryID)) {
                             row(entry, after: segment.previousSpeaker, liveEntryIDs: liveEntryIDs)
                         }.equatable()
                     case .fold(let entries):
-                        let live = model.team?.enabled == true
+                        let live = common.team
                             ? entries.contains { liveEntryIDs.contains($0.id) }
-                            : model.busy && segment.id == segments.last?.id
-                        ChatTranscriptRowBox(key: rowKey(entries, liveEntryIDs: liveEntryIDs, last: lastEntryID, fold: segment.id, live: live)) {
+                            : common.busy && segment.id == lastSegmentID
+                        ChatTranscriptRowBox(key: rowKey(entries, common, disclosureChoices, liveEntryIDs: liveEntryIDs, last: lastEntryID, fold: segment.id, live: live)) {
                             fold(entries, live: live, liveEntryIDs: liveEntryIDs)
                         }.equatable()
                     case .changes(let entries):
-                        ChatTranscriptRowBox(key: rowKey(entries, liveEntryIDs: liveEntryIDs, last: lastEntryID)) {
-                            ChatTurnChangesRow(entries: entries, workspace: model.selected?.workspace) { expandedBinding($0) }
+                        ChatTranscriptRowBox(key: rowKey(entries, common, disclosureChoices, liveEntryIDs: liveEntryIDs, last: lastEntryID)) {
+                            ChatTurnChangesRow(entries: entries, workspace: common.workspace) { expandedBinding($0) }
                         }.equatable()
                     }
                 }
@@ -462,10 +473,10 @@ struct ChatTranscript: View {
 
     /// What a segment's rows draw from the model and from this view, beside
     /// their entries: ChatTranscriptRowBox redraws them only when it changes.
-    private func rowKey(_ entries: [ChatEntry], after speaker: ChatEntry? = nil, liveEntryIDs: Set<String>, last: String?,
+    private func rowKey(_ entries: [ChatEntry], _ common: ChatTranscriptRowKey.Shown, _ choices: ChatTranscriptDisclosures.Choices,
+                        after speaker: ChatEntry? = nil, liveEntryIDs: Set<String>, last: String?,
                         fold: String? = nil, live: Bool = false) -> ChatTranscriptRowKey {
-        var shown = ChatTranscriptRowKey.Shown()
-        shown.chatID = model.stateChatID
+        var shown = common
         shown.speaker = speaker?.memberName
         for entry in entries {
             // Its own route's colour, then those of routes its @mentions and reactions name.
@@ -484,10 +495,6 @@ struct ChatTranscript: View {
         shown.last = entries.contains { $0.id == last }
         shown.foldChoice = fold.map { choices.isOpen($0, children: entries.map(\.id)) }
         shown.live = live
-        shown.busy = model.busy; shown.connected = model.connected; shown.team = model.team?.enabled == true
-        shown.workspace = model.selected?.workspace
-        shown.style = [textStyle.size, textStyle.zoom]; shown.font = textStyle.selection + "\u{1F}" + textStyle.customName
-        shown.reduceMotion = reduceMotion
         return ChatTranscriptRowKey(entries: entries, shown: shown)
     }
 

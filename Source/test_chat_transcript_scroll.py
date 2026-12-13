@@ -259,6 +259,57 @@ struct Window: View {
 
 @unittest.skipUnless(platform.system() == "Darwin", "requires native AppKit scrolling")
 class TranscriptScrollTests(unittest.TestCase):
+    def test_interleaved_replies_keep_all_live_text_and_headers(self):
+        source = Path(__file__).parent
+        transcript = (source / 'ChatTranscript.swift').read_text()
+        cache = transcript[transcript.index('@MainActor\nprivate final class ChatTranscriptOutlineCache'):
+                           transcript.index('/// Session-local disclosure choices')]
+        cases = r'''
+import SwiftUI
+struct ChatEntry: ChatTranscriptItem {
+    var id: String; var kind = "assistant"; var text = "reply"; var route = "model"
+    var tool: String?; var summary: String?; var detail: String?; var memberID: String?; var memberName: String?
+    var agentID: String?; var agentIDs: [String]?; var reactions: [String]?
+}
+''' + cache + r'''
+@main struct Cases {
+    @MainActor static func main() {
+        typealias Segment = ChatTranscriptSegment<ChatEntry>
+        let cache = ChatTranscriptOutlineCache()
+        var entries = (0..<120).map { ChatEntry(id: String($0), memberID: "m\($0 % 2)") }
+        let live: Set<String> = ["3", "118", "119"]
+        func render(_ version: UInt64, _ delta: String?) -> [Segment] {
+            cache.resolve(chatID: "pane", entries: entries, version: version, busy: true,
+                          live: live, deltaEntryID: delta, deltaVersion: version).segments
+        }
+        let initial = render(1, nil)
+        entries[3].text += " early"
+        entries[119].text += " late"
+        let refreshed = render(3, "119")
+        let rows = Segment.visibleTail(refreshed, limit: 3, liveEntryIDs: live)
+        precondition(rows.map(\.id) == ["speaker-3", "3", "speaker-118", "118", "speaker-119", "119"])
+        func texts(_ rows: [Segment]) -> [String] {
+            rows.compactMap { if case .entry(let item) = $0.content { return item.text }; return nil }
+        }
+        precondition(texts(rows) == ["reply early", "reply", "reply late"])
+        entries[118].text += " next"
+        precondition(texts(render(4, "118"))[118] == "reply next")
+        precondition(texts(initial)[3] == "reply" && texts(refreshed)[118] == "reply")
+        let tools = (0..<4).map { ChatEntry(id: "t\($0)", kind: "tool", tool: "read_file", memberID: "m") }
+        let folded = Segment.outline(tools + entries, open: true) { _ in true }
+        let page = Segment.visibleTail(folded, limit: 1, liveEntryIDs: ["t0", "t2", "119", "hidden"])
+        precondition(page.map(\.id) == ["speaker-t0", "fold-t0", "speaker-119", "119"])
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            test = Path(directory) / 'Cases.swift'
+            test.write_text(cases)
+            executable = test.with_suffix('')
+            subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(source / 'ChatTranscriptLayout.swift'),
+                            str(test), '-o', str(executable)], check=True, timeout=120)
+            subprocess.run([str(executable)], check=True, timeout=20)
+
     def test_manual_scrolling_cancels_coalesced_follow_and_preserves_reading(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
