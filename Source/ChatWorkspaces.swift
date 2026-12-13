@@ -122,9 +122,9 @@ struct ChatPaneOpener {
     var openChats: Set<String> = []
     var split = false
     /// Opens a chat beside the focused pane: below it when the flag is set.
-    var open: ((_ chat: String, _ below: Bool) -> Void)?
-    func beside(_ chat: String) { open?(chat, false) }
-    func below(_ chat: String) { open?(chat, true) }
+    var open: ((_ chat: String?, _ below: Bool) -> Void)?
+    func beside(_ chat: String? = nil) { open?(chat, false) }
+    func below(_ chat: String? = nil) { open?(chat, true) }
 }
 private struct ChatPaneOpenerKey: EnvironmentKey { static let defaultValue = ChatPaneOpener() }
 private struct ChatSearchRequestKey: EnvironmentKey { static let defaultValue: UUID? = nil }
@@ -143,6 +143,7 @@ private typealias Semantic = HubTheme.Semantic
 
 struct ChatWorkspaceRail: View {
     @ObservedObject var model: ChatModel
+    @Environment(\.chatPaneOpener) private var paneOpener
     @Environment(\.chatSearchRequest) private var searchRequest
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searching = false
@@ -166,6 +167,12 @@ struct ChatWorkspaceRail: View {
         VStack(alignment: .leading, spacing: 0) {
             HubSidebarActions {
                 HubSidebarAction(icon: "square.and.pencil", title: "New chat", hint: "⌘N") { model.newChat() }
+                    .contextMenu {
+                        if paneOpener.open != nil {
+                            Button("New Chat to the Right", systemImage: "rectangle.split.2x1") { paneOpener.beside() }
+                            Button("New Chat Below", systemImage: "rectangle.split.1x2") { paneOpener.below() }
+                        }
+                    }
                     .disabled(!model.connected)
                 // The search row turns into its own field, so the glass stays put.
                 if searching { searchField } else {

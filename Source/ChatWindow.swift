@@ -33,6 +33,15 @@ extension EnvironmentValues {
     }
 }
 
+extension ChatWorkspaceController {
+    func paneOpener(model: ChatModel) -> ChatPaneOpener {
+        let workspace = self
+        return ChatPaneOpener(openChats: chatIDs, split: layout.panes.count > 1) { chat, below in
+            workspace.open(chat: chat, edge: below ? .bottom : .right, model: model)
+        }
+    }
+}
+
 struct ChatWindow: View {
     @ObservedObject var model: ChatModel
     @AppStorage(HubSidebarMetrics.visibleKey) private var railPreferred = true
@@ -84,9 +93,7 @@ struct ChatWindow: View {
                                 ChatWorkspaceRail(model: model)
                             }
                             .hubGlassPane(.sidebar).frame(width: panes.rail)
-                                .environment(\.chatPaneOpener, ChatPaneOpener(openChats: workspace.chatIDs, split: workspace.layout.panes.count > 1) { chat, below in
-                                    workspace.open(chat: chat, edge: below ? .bottom : .right, model: model)
-                                })
+                                .environment(\.chatPaneOpener, workspace.paneOpener(model: model))
                             ChatPaneDivider(label: "Workspace rail width", width: panes.rail, direction: 1,
                                 resize: { railWidth = Double(ChatPaneSizing.clamp($0, 150, 360)) },
                                 reset: { railWidth = Double(ChatPaneSizing.railDefault) })

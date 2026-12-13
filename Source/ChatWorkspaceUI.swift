@@ -100,22 +100,33 @@ final class ChatWorkspaceController: ObservableObject {
     /// asked for when it has room and on the other axis otherwise. A chat
     /// already on screen is focused where it is, and an empty focused pane
     /// takes the chat rather than gaining an empty neighbour.
-    func open(chat: String, edge: ChatWorkspaceEdge, model: ChatModel) {
-        guard model.chats.contains(where: { $0.id == chat }) else { return }
-        if let existing = layout.pane(showing: chat) { focusedOnly = false; focus(existing, model: model); return }
+    func open(chat: String?, edge: ChatWorkspaceEdge, model: ChatModel) {
+        guard model.connected else { return }
+        if let chat {
+            guard model.chats.contains(where: { $0.id == chat }) else { return }
+            if let existing = layout.pane(showing: chat) { focusedOnly = false; focus(existing, model: model); return }
+        } else if model.models.isEmpty {
+            model.newChat()
+            return
+        }
         if focusedOnly { focusedOnly = false }
         let pane = layout.focusedPaneID
         if case .some(nil) = layout.assignment(for: pane) {
-            layout.assignChat(paneID: pane, chatID: chat)
-            focus(pane, model: model); model.observe(chats: chatIDs); return
+            notice = ""
+            if let chat { layout.assignChat(paneID: pane, chatID: chat) }
+        } else {
+            let asked: ChatPaneDropZone = edge == .bottom || edge == .top ? .bottom : .right
+            guard let zone = [asked, asked == .right ? .bottom : .right].first(where: { canSplit($0, pane: pane) }) else {
+                notice = "Enlarge the window or close a pane to make room."; return
+            }
+            split(zone, pane: pane, assignment: chat.map { .chat(id: $0) })
         }
-        let asked: ChatPaneDropZone = edge == .bottom || edge == .top ? .bottom : .right
-        guard let zone = [asked, asked == .right ? .bottom : .right].first(where: { canSplit($0, pane: pane) }) else {
-            notice = "Enlarge the window or close a pane to make room."; return
-        }
-        split(zone, pane: pane, assignment: .chat(id: chat))
         focus(layout.focusedPaneID, model: model)
         model.observe(chats: chatIDs)
+        if chat == nil {
+            restoringChat = nil
+            model.newChat()
+        }
     }
     /// Move focus to the next or previous pane in reading order.
     func focusAdjacent(_ step: Int, model: ChatModel) {
@@ -189,6 +200,7 @@ struct ChatWorkspaceContent: View {
                 } else { picker(id) }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .environment(\.chatPaneOpener, workspace.paneOpener(model: model))
     }
     /// Each pane names what it shows, with a menu of what can be done to the
     /// pane itself; the focused pane's name is in full ink, the others recede.

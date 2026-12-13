@@ -10,6 +10,9 @@ import SwiftUI
 struct ChatSummary { var id:String }
 @MainActor final class ChatModel {
  var connected = true
+ var models = ["route"]
+ var creations = 0
+ func newChat() { if !models.isEmpty { creations += 1 } }
  var chats = [ChatSummary(id:"a"),ChatSummary(id:"b")]
  var selectedID:String? = "a"
  var focused:String? = "a"
@@ -81,6 +84,42 @@ struct ChatSummary { var id:String }
   navigation.focusAdjacent(-1,model:model)
   check(navigation.layout.focusedPaneID == firstPane && navigation.keyboardFocusRequest?.pane == firstPane,
         "previous selects and requests the previous pane")
+  for (below, width, expected) in [(false,1200,ChatWorkspaceAxis.horizontal),(true,1200,.vertical),(false,600,.vertical)] {
+   let workspace = ChatWorkspaceController()
+   let owner = ChatModel()
+   workspace.layout = .initial(chatID:"a")
+   workspace.reconcile(owner)
+   let original = workspace.layout.focusedPaneID
+   workspace.focusedOnly = true
+   workspace.area = CGSize(width:width,height:800)
+   let opener = workspace.paneOpener(model:owner)
+   if below { opener.below() } else { opener.beside() }
+   guard case .split(let split) = workspace.layout.root else { fatalError("missing new chat pane") }
+   let target = workspace.layout.focusedPaneID
+   check(split.axis == expected && target != original && !workspace.focusedOnly,"new chat opens on requested or available axis")
+   check(owner.creations == 1 && owner.focused == nil,"one creation in newly focused pane")
+   owner.chats.append(ChatSummary(id:"new")); owner.selectedID = "new"
+   workspace.selected("new",model:owner)
+   check(workspace.layout.pane(showing:"a") == original && workspace.layout.pane(showing:"new") == target,
+         "worker selection fills the new pane without replacing the original")
+   check(owner.focused == "new" && owner.observed == ["a","new"],"both panes observed and new thread focused")
+   opener.beside("a")
+   check(workspace.layout.focusedPaneID == original && owner.creations == 1,"existing thread still focuses without creating")
+  }
+  let narrow = ChatWorkspaceController()
+  let owner = ChatModel()
+  narrow.layout = .initial(chatID:"a")
+  narrow.area = CGSize(width:500,height:400)
+  let opener = narrow.paneOpener(model:owner)
+  opener.below()
+  check(owner.creations == 0 && narrow.layout.panes.count == 1 && !narrow.notice.isEmpty,"no room preserves current chat")
+  narrow.area = CGSize(width:1200,height:800)
+  owner.connected = false; opener.beside()
+  owner.connected = true; owner.models = []; opener.below()
+  check(owner.creations == 0 && narrow.layout.panes.count == 1,"offline or unconfigured creates no empty split")
+  owner.models = ["route"]; narrow.layout = .initial()
+  opener.beside()
+  check(owner.creations == 1 && narrow.layout.panes.count == 1 && narrow.notice.isEmpty,"empty pane reused for new chat")
   exit(failed == 0 ? 0 : 1)
  }
 }
@@ -92,6 +131,15 @@ class WorkspaceControllerTests(unittest.TestCase):
         source = Path(__file__).parent
         # Compile the exact controller; view dependencies are irrelevant to state.
         controller = (source / "ChatWorkspaceUI.swift").read_text().split("struct ChatWorkspaceContent:", 1)[0]
+        rail = (source / "ChatWorkspaces.swift").read_text()
+        window = (source / "ChatWindow.swift").read_text()
+        controller += rail[rail.index("struct ChatPaneOpener {"):rail.index("private struct ChatPaneOpenerKey")]
+        controller += window[window.index("extension ChatWorkspaceController {"):window.index("struct ChatWindow: View")]
+        new_chat = rail.split('title: "New chat"', 1)[1].split('.disabled(!model.connected)', 1)[0]
+        self.assertIn("model.newChat()", new_chat)
+        self.assertIn(".contextMenu", new_chat)
+        self.assertIn("paneOpener.beside()", new_chat)
+        self.assertIn("paneOpener.below()", new_chat)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "Controller.swift").write_text(controller)
