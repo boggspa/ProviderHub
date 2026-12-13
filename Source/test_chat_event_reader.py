@@ -21,6 +21,7 @@ import Darwin
 struct ChatParsedEvent {
     let line: Data
     let event: [String: Any]
+    init(delta: [String: Any]) { self.line = Data(); self.event = delta }
     init?(line: Data) {
         guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
         self.line = line; self.event = event
@@ -113,6 +114,50 @@ struct ChatParsedEvent {
         precondition(deltaEvents[0].1 == (0..<20).map { "w\($0) " }.joined(),
                      "coalesced delta lost or reordered text")
         print("Delta coalescing and strict FIFO order passed")
+
+        func readBurst(_ wire: Data) async -> [[String: Any]] {
+            let reader = ChatEventReader()
+            var events: [[String: Any]] = []
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                reader.consume(wire) { events.append($0.event) }
+                reader.finish { done.resume() }
+            }
+            return events
+        }
+        var burst = Data()
+        let pieces = ["👩🏽‍💻", "é", "漢", "Ω"]
+        for index in 0..<120 {
+            for (pane, piece) in pieces.enumerated() {
+                let offset = 7 + index * piece.unicodeScalars.count
+                let seq = index * pieces.count + pane
+                burst.append(Data("{\"event\":\"delta\",\"chat\":\"c\(pane)\",\"id\":\"same\",\"text\":\"\(piece)\",\"offset\":\(offset),\"seq\":\(seq)}\n".utf8))
+            }
+        }
+        let interleaved = await readBurst(burst)
+        guard interleaved.count == pieces.count else {
+            fatalError("480 interleaved text chunks reached the main actor as \(interleaved.count) events instead of 4")
+        }
+        for (pane, event) in interleaved.enumerated() {
+            precondition(event["chat"] as? String == "c\(pane)" && event["offset"] as? Int == 7)
+            precondition(event["text"] as? String == String(repeating: pieces[pane], count: 120))
+            precondition(event["seq"] as? Int == 476 + pane, "The resume cursor must include merged chunks")
+        }
+        let boundaries = await readBurst(Data(#"""
+        {"event":"delta","chat":"a","id":"1","text":"a","seq":1}
+        {"event":"delta","chat":"b","id":"1","text":"other","seq":2}
+        {"event":"delta","chat":"a","id":"1","text":"b","seq":3}
+        {"event":"approval","chat":"b","seq":4}
+        {"event":"delta","chat":"a","id":"1","text":"c","seq":5}
+        {"event":"delta","chat":"a","id":"1","offset":3,"text":"d","seq":6}
+        {"event":"delta","chat":"a","id":"1","offset":5,"text":"gap","seq":7}
+        {"event":"delta","chat":"a","id":"1","offset":5,"text":"replay","seq":8}
+        {"event":"delta","chat":"a","id":"2","offset":0,"text":"second","seq":9}
+        {"event":"delta","chat":"a","id":"1","offset":11,"text":"last","seq":10}
+        """#.utf8) + Data([10]))
+        precondition(boundaries.map { $0["seq"] as! Int } == Array(2...10))
+        precondition(boundaries.map { $0["text"] as? String ?? "control" } ==
+                     ["other", "ab", "control", "c", "d", "gap", "replay", "second", "last"])
+        print("Interleaved reader: 480 chunks, \(interleaved.count) main-actor events; boundary cases passed")
     }
 }
 '''

@@ -2253,6 +2253,11 @@ struct ChatParsedEvent {
     let event: [String: Any]
     var fields: [String: Any] = [:]
 
+    fileprivate init(delta: [String: Any]) {
+        line = Data()
+        event = delta
+    }
+
     init?(line: Data) {
         if line.range(of: Self.selectedTag) != nil || line.range(of: Self.snapshotTag) != nil || line.range(of: Self.historyPageTag) != nil,
            let snapshot = try? JSONDecoder().decode(SnapshotEnvelope.self, from: line) {
@@ -2323,42 +2328,66 @@ struct ChatLineFramer {
 
 /// Each worker owns a serial reader. FIFO dispatch onto the main queue keeps
 /// snapshots, stream offsets and inspector request acknowledgements ordered.
-/// Consecutive text deltas for the same live entry are coalesced to display
+/// Contiguous text deltas per chat are coalesced to display
 /// cadence (30 Hz) after an immediate first-word flush, while any non-delta
 /// event flushes pending deltas ahead of itself to preserve strict order.
 final class ChatEventReader {
     private let queue = DispatchQueue(label: "ProviderHub.chat.events", qos: .userInitiated)
     private var framer = ChatLineFramer()
-    private var pendingDeltas: [ChatParsedEvent] = []
+    private var pendingDeltas: [DeltaRun] = []
+    private var latestRun: [String: Int] = [:]
+    private var arrival = 0
     private var flushWork: DispatchWorkItem?
     private var lastDeltaFlush: TimeInterval = 0
     private var deltaApply: (@MainActor (ChatParsedEvent) -> Void)?
     private static let deltaInterval: TimeInterval = 1.0 / 30.0
 
-    private static func mergedDelta(_ prior: ChatParsedEvent, _ next: ChatParsedEvent) -> ChatParsedEvent? {
-        guard (prior.event["chat"] as? String) == (next.event["chat"] as? String),
-              (prior.event["id"] as? String) == (next.event["id"] as? String),
-              let priorText = prior.event["text"] as? String,
-              let nextText = next.event["text"] as? String else { return nil }
-        let priorOffset = prior.event["offset"] as? Int
-        let nextOffset = next.event["offset"] as? Int
-        if let pOff = priorOffset, let nOff = nextOffset {
-            guard pOff + priorText.unicodeScalars.count == nOff else { return nil }
-        } else if priorOffset != nil || nextOffset != nil {
-            return nil
+    private struct DeltaRun {
+        var event: [String: Any]
+        var text: String
+        var nextOffset: Int?
+        var lastArrival: Int
+
+        var parsed: ChatParsedEvent {
+            var merged = event
+            merged["text"] = text
+            return ChatParsedEvent(delta: merged)
         }
-        var merged = prior.event
-        merged["text"] = priorText + nextText
-        guard let data = try? JSONSerialization.data(withJSONObject: merged) else { return nil }
-        return ChatParsedEvent(line: data)
     }
 
-    private func enqueueDelta(_ parsed: ChatParsedEvent) {
-        if let last = pendingDeltas.last, let combined = Self.mergedDelta(last, parsed) {
-            pendingDeltas[pendingDeltas.count - 1] = combined
+    private func enqueueDelta(_ event: [String: Any]) -> Bool {
+        guard let chat = event["chat"] as? String, let entry = event["id"] as? String,
+              let text = event["text"] as? String else { return false }
+        let offset = event["offset"] as? Int
+        var nextOffset: Int?
+        if let offset {
+            let end = offset.addingReportingOverflow(text.unicodeScalars.count)
+            guard offset >= 0, !end.overflow else { return false }
+            nextOffset = end.partialValue
+        } else if event["offset"] != nil { return false }
+
+        arrival += 1
+        if let index = latestRun[chat], pendingDeltas[index].event["id"] as? String == entry,
+           pendingDeltas[index].nextOffset == offset {
+            pendingDeltas[index].text.append(text)
+            pendingDeltas[index].nextOffset = nextOffset
+            pendingDeltas[index].lastArrival = arrival
+            if let seq = event["seq"] { pendingDeltas[index].event["seq"] = seq }
         } else {
-            pendingDeltas.append(parsed)
+            latestRun[chat] = pendingDeltas.count
+            pendingDeltas.append(DeltaRun(event: event, text: text, nextOffset: nextOffset, lastArrival: arrival))
         }
+        return true
+    }
+
+    private func takeDeltas() -> [ChatParsedEvent] {
+        pendingDeltas.sort { $0.lastArrival < $1.lastArrival }
+        let events = pendingDeltas.map(\.parsed)
+        pendingDeltas.removeAll(keepingCapacity: true)
+        latestRun.removeAll(keepingCapacity: true)
+        arrival = 0
+        lastDeltaFlush = ProcessInfo.processInfo.systemUptime
+        return events
     }
 
     private func dispatchToMain(_ events: [ChatParsedEvent], apply: @escaping @MainActor (ChatParsedEvent) -> Void) {
@@ -2370,11 +2399,8 @@ final class ChatEventReader {
 
     private func flushPendingDeltas() {
         flushWork?.cancel(); flushWork = nil
-        guard !pendingDeltas.isEmpty, let apply = deltaApply else { pendingDeltas.removeAll(); return }
-        let flushed = pendingDeltas
-        pendingDeltas.removeAll(keepingCapacity: true)
-        lastDeltaFlush = ProcessInfo.processInfo.systemUptime
-        dispatchToMain(flushed, apply: apply)
+        guard !pendingDeltas.isEmpty, let apply = deltaApply else { return }
+        dispatchToMain(takeDeltas(), apply: apply)
     }
 
     func consume(_ data: Data, apply: @escaping @MainActor (ChatParsedEvent) -> Void) {
@@ -2384,16 +2410,9 @@ final class ChatEventReader {
             guard !batch.isEmpty else { return }
             var immediate: [ChatParsedEvent] = []
             for parsed in batch {
-                if parsed.event["event"] as? String == "delta" {
-                    self.enqueueDelta(parsed)
-                } else {
-                    if !self.pendingDeltas.isEmpty {
-                        immediate.append(contentsOf: self.pendingDeltas)
-                        self.pendingDeltas.removeAll(keepingCapacity: true)
-                        self.lastDeltaFlush = ProcessInfo.processInfo.systemUptime
-                    }
-                    immediate.append(parsed)
-                }
+                if parsed.event["event"] as? String == "delta", self.enqueueDelta(parsed.event) { continue }
+                if !self.pendingDeltas.isEmpty { immediate.append(contentsOf: self.takeDeltas()) }
+                immediate.append(parsed)
             }
             if !immediate.isEmpty {
                 if self.pendingDeltas.isEmpty {
