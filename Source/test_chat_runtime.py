@@ -975,23 +975,21 @@ class RoundNoticeTests(unittest.TestCase):
         result, _, transport = self.team_round([transient] * 5)
         self.assertEqual(len(transport.requests), 5)
 
-    def test_a_quiet_stream_and_a_route_status_become_one_notice(self):
-        def stalls(payload, cancel, delta):
-            delta.quiet(60)  # under STALL_NOTICE_SECONDS: nothing yet
-            delta.quiet(150)
-            delta.quiet(180)  # noticed once per round
+    def test_route_status_updates_share_one_notice(self):
+        def retries(payload, cancel, delta):
+            delta.status("Vibe is retrying, attempt 1.")
             delta.status("The Mistral API stream failed (IncompleteProviderStream); Vibe is retrying, attempt 2.")
             delta("Done.")
             return response("Done.")
 
-        result, service, _ = self.team_round([stalls], route="mistral/mistral-large-4-0")
+        result, service, _ = self.team_round([retries], route="mistral/mistral-large-4-0")
         self.assertEqual(result["stop_reason"], "end_turn")
         notices = self.notices(service)
-        self.assertEqual(len(notices), 1)  # the stall line, then updated by the status
+        self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0], "Swe 2.1 · The Mistral API stream failed (IncompleteProviderStream); "
                                      "Vibe is retrying, attempt 2.")
 
-    def test_the_gateway_client_turns_pings_and_status_events_into_hooks(self):
+    def test_gateway_ignores_pings_but_forwards_provider_status(self):
         seen = []
 
         def delta(text, **kw):
@@ -1014,5 +1012,5 @@ class RoundNoticeTests(unittest.TestCase):
             def close(self): pass
         client = GatewayClient(Path("/unused")); client.connect = Connection; client.headers = lambda: {}
         result = client.stream({}, threading.Event(), delta)
-        self.assertEqual(seen, [("quiet", True), ("status", "Vibe is retrying, attempt 1.")])
+        self.assertEqual(seen, [("status", "Vibe is retrying, attempt 1.")])
         self.assertEqual(result["content"][0]["text"], "ok")

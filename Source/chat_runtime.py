@@ -368,9 +368,6 @@ CORRECTIONS = {
 }
 #: Corrected retries per round, beyond the role's ordinary retry allowance.
 MAX_CORRECTIONS = 2
-#: A round whose stream has carried nothing but keepalive pings this long gets
-#: a notice. CLI routes ping every 30 s, so it shows within 2.5 minutes.
-STALL_NOTICE_SECONDS = 120
 #: CLI adapters' own deadline errors. A turn that ran out its whole budget
 #: (cli_routes.CLI_TURN_TIMEOUT, 19 minutes) is retried once, not four times:
 #: a Team member showed "Thinking…" for about 95 minutes (chat 58a7480c, 8 Dec 2026).
@@ -1489,17 +1486,12 @@ class GatewayClient:
                 raise ModelRequestError(message or f"Gateway request failed ({response.status}).", status=response.status, code=code)
             if "text/event-stream" not in response.getheader("Content-Type", ""):
                 raise ValueError("The gateway did not return a Messages stream.")
-            last_progress = time.monotonic()
             for event in self.events(response):
                 if cancel.is_set():
                     raise InterruptedError("Stopped")
                 kind = event.get("type")
                 if kind == "ping":
-                    quiet = getattr(delta, "quiet", None)
-                    if quiet is not None:
-                        quiet(time.monotonic() - last_progress)
                     continue
-                last_progress = time.monotonic()
                 if kind == "provider_hub_status":
                     status = getattr(delta, "status", None)
                     if status is not None:
@@ -2868,19 +2860,12 @@ class ChatService:
                 return delta(text)
 
             timed_delta.reasoning_finished = finish_summary
-            stalled = False
-
-            def quiet(seconds):
-                nonlocal stalled
-                if not persistent and seconds >= STALL_NOTICE_SECONDS and not stalled:
-                    stalled = True
-                    notice(f"no model output for {int(seconds // 60)} min; {route} is still running. Stop cancels it.")
 
             def status(text):
                 if isinstance(text, str) and text.strip():
                     notice(text.strip()[:300])
 
-            timed_delta.quiet, timed_delta.status = quiet, status
+            timed_delta.status = status
             if self.role == "parent":
                 with self._live_lock:
                     if self.cancel.is_set(): raise InterruptedError("Stopped")
