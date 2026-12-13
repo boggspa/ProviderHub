@@ -2,11 +2,11 @@ import AppKit
 import SwiftUI
 
 enum ChatInspectorTab: String, CaseIterable, Identifiable {
-    case changes, agents, side, processes, browser
+    case changes, agents, side, processes, browser, evidence
     var id: String { rawValue }
-    var title: String { switch self { case .changes: "File Changes"; case .agents: "Team"; case .side: "Side Chat"; case .processes: "Background Processes"; case .browser: "Browser" } }
-    var label: String { switch self { case .changes: "Changes"; case .agents: "Team"; case .side: "Side Chat"; case .processes: "Processes"; case .browser: "Browser" } }
-    var icon: String { switch self { case .changes: "filemenu.and.selection"; case .agents: "person.2"; case .side: "bubble.left.and.bubble.right"; case .processes: "terminal"; case .browser: "globe" } }
+    var title: String { switch self { case .changes: "File Changes"; case .agents: "Team"; case .side: "Side Chat"; case .processes: "Background Processes"; case .browser: "Browser"; case .evidence: "Visual Evidence" } }
+    var label: String { switch self { case .changes: "Changes"; case .agents: "Team"; case .side: "Side Chat"; case .processes: "Processes"; case .browser: "Browser"; case .evidence: "Evidence" } }
+    var icon: String { switch self { case .changes: "filemenu.and.selection"; case .agents: "person.2"; case .side: "bubble.left.and.bubble.right"; case .processes: "terminal"; case .browser: "globe"; case .evidence: "photo.stack" } }
 }
 
 /// Each lane's to-do list as the worker saved it (chat_todos.py): the chat's

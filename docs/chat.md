@@ -204,7 +204,7 @@ worktree keeps this chat, records the workspace change, archives its old provide
 context and starts fresh portable context for the new directory. Changes are
 available only between turns, including Side Chats using that workspace.
 
-The right-hand **inspector** has four views, each using the whole pane:
+The right-hand **inspector** has six views, each using the whole pane:
 
 - **File Changes** lists file diff counts and expandable patches with three
   context lines, then the commits made since this turn started. It includes
@@ -255,6 +255,26 @@ The right-hand **inspector** has four views, each using the whole pane:
   row names its owner and shows the command, status and running time; expand it
   for the pid, folder and recent output, or stop it. The tab's badge counts
   running processes. See background shells under Files and commands.
+- **Browser** opens this chat's [browser tabs](chat-capabilities.md#browser)
+  unless they are already open in a workspace pane.
+- **Evidence** reviews local `visual-verify` results. Choose **Open…** or drop
+  the output folder (such as `.checks/seat/after`) or its `report.json` on
+  this tab. **From Chat** offers up to six workspace reports named in recent
+  shell output. It reads no files until you select one and never scans the
+  workspace. If the command printed JSON instead of a report path, use **Open…**.
+  Review the verdict, incomplete checks and changes since the baseline. A
+  skipped check is not a fix. Filter findings by code, subject, message or
+  severity; the pane shows the first 100 matches. Step through the sheets or
+  pick one by name, then click it for **Fit** or **Actual Size**. Reload after
+  a rerun, or reveal the full report in Finder. This view does not run
+  `vv receipt`, verify the asset's current bytes or certify visual quality.
+
+Evidence opens `vv check`, `vv textures` and `vv stack` reports up to 8 MiB.
+It reads only the selected PNG (20 MiB, 16 megapixels and 8,192 pixels per
+side maximum), not the HTML gallery or source asset. Symlinks are refused.
+The viewer creates no attachments or transcript entries and sends no pixels
+to the model. For agent review, use [image inspection](chat-image-inspection.md)
+on the specific sheet or crop instead.
 
 Drag the hairline at either side of the conversation to resize the workspace
 rail (150–360 points, default 232) or inspector (at least 260 points, at most
@@ -658,7 +678,8 @@ and the Mac side of the roster picker (`ChatSharedRosterPicker.swift`, shared wi
 (speaker blocks, folds, tool phrasing, source links and notices) without views,
 and `ChatTranscriptRows.swift` draws it. `chat_memory.py` provides transcript recall and source-linked decision
 notes. `ChatInspector.swift`, `ChatInspectorModel.swift` and
-`ChatBranches.swift` provide the inspector and Git controls. `chat_runtime.py`
+`ChatBranches.swift` provide the inspector and Git controls. `ChatVisualEvidence.swift`
+and `ChatVisualEvidencePane.swift` read and present local reports. `chat_runtime.py`
 owns each conversation/tool loop and saved chats; `chat_sessions.py` hosts
 independent chat sessions in one process and routes events by chat identity.
 `chat_team.py` and

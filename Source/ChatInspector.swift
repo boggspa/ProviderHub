@@ -7,10 +7,9 @@ struct ChatInspector: View {
     @ObservedObject var model: ChatModel
     var browserStore: ChatBrowserStore? = nil
     var browserInPane = false
+    @State private var evidence: [String: URL] = [:]
     var body: some View {
         VStack(spacing: 0) {
-            // The inspector can be 260 pt wide; when every label will not fit,
-            // only the selected tab keeps its label.
             ChatSharedInspectorTabs(items: ChatInspectorTab.allCases.map {
                 .init(id: $0.rawValue, label: $0.label, title: $0.title, icon: $0.icon, count: $0 == .processes ? model.runningProcessCount : 0)
             }, selected: model.inspectorTab.rawValue, accent: model.activeAccent) {
@@ -26,6 +25,17 @@ struct ChatInspector: View {
                 if browserInPane { ChatInspectorEmpty(icon: "globe", text: "Browser is open in a workspace pane.") }
                 else if let browserStore, let chat = model.selectedID { ChatBrowserPane(chatID: chat, store: browserStore) }
                 else { ChatInspectorEmpty(icon: "globe", text: "Choose a chat to open its browser.") }
+            case .evidence:
+                if let chat = model.selected {
+                    let key = chat.id + "|" + chat.workspace
+                    let latest = model.entries.last.map { $0.id + ($0.recorded == false ? ":running" : "") }
+                    ChatVisualEvidencePane(workspace: chat.workspace, latestEntry: latest, selection: $evidence[key]) {
+                        model.entries.suffix(64).reversed().compactMap { entry in
+                            guard entry.kind == "tool", entry.tool == "run_shell" || entry.tool == "read_process" else { return nil }
+                            return entry.detail ?? entry.text
+                        }
+                    }.id(key)
+                } else { ChatInspectorEmpty(icon: "photo.stack", text: "Choose a chat to review local evidence.") }
             }
         }.frame(maxHeight: .infinity, alignment: .top)
     }

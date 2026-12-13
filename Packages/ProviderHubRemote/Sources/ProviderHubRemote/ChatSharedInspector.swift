@@ -591,8 +591,6 @@ struct ChatSharedMemberRow<Mark: View>: View {
     }
 }
 
-/// The inspector's tabs. When every label will not fit, only the selected tab
-/// keeps its label; the others stay icons on equal hit targets.
 struct ChatSharedInspectorTabs: View {
     struct Item: Identifiable { var id: String; var label: String; var title: String; var icon: String; var count = 0 }
     var items: [Item]
@@ -602,10 +600,10 @@ struct ChatSharedInspectorTabs: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered: String?
     var body: some View {
-        ViewThatFits(in: .horizontal) { bar(compact: false); bar(compact: true) }
+        ViewThatFits(in: .horizontal) { bar(compact: false); bar(compact: true); bar(compact: true, iconsOnly: true) }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.top, 6)
     }
-    private func bar(compact: Bool) -> some View {
+    private func bar(compact: Bool, iconsOnly: Bool = false) -> some View {
         HStack(spacing: 2) {
             ForEach(items) { item in
                 let active = item.id == selected
@@ -613,14 +611,14 @@ struct ChatSharedInspectorTabs: View {
                     VStack(spacing: 3) {
                         HStack(spacing: 5) {
                             Image(systemName: item.icon).frame(width: 18)
-                            if active || !compact { Text(item.label) }
+                            if !iconsOnly, active || !compact { Text(item.label) }
                             if item.count > 0 {
                                 Text("\(item.count)").font(.system(size: 9.5, weight: .semibold)).monospacedDigit()
                                     .foregroundStyle(accent).padding(.horizontal, 4.5).padding(.vertical, 1).background(accent.opacity(0.14), in: Capsule())
                             }
                         }
                         .font(.system(size: 11.5, weight: active ? .medium : .regular)).lineLimit(1).fixedSize()
-                        .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 28)
+                        .padding(.horizontal, iconsOnly ? 4 : 8).frame(maxWidth: .infinity, minHeight: 28)
                         .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(Color.primary.opacity(hovered == item.id && !active ? 0.06 : 0)))
                         Capsule().fill(active ? accent : .clear).frame(height: 2).padding(.horizontal, 8)
