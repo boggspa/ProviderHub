@@ -17,7 +17,7 @@ still respond to upstream rate limits.
 | Claude Code | Native host handoff or successful terminal result | Lean Chat keeps a scoped streaming conversation across matching tools, user steering and completed contributions on CLI 2.1.290+. Other surfaces retain tool-handoff continuity. Changed history reconstructs portable context. |
 | Grok | Successful terminal event or validated native host handoff | Matching tool calls keep the process. Scoped lean Chat follow-ups after a completed turn use that lease's explicit native session ID and send only new input. |
 | AntiGravity | Successful result or confirmed pre-execution denial receipt | Scoped lean Chat retains a stream-json process after a successful result when the installed CLI advertises that protocol. Early denied native handoffs still retire the process. |
-| Mistral Vibe credentials | Existing streaming Mistral API route | This hub connection does not spawn Vibe CLI processes. |
+| Mistral Vibe CLI | Native ACP host handoff or completed prompt | Chat keeps the Vibe process for matching host results. Team peer previews travel as reference text with the result. A new user instruction during a pending call requires a fresh prompt with the updated history. |
 
 Codex retains up to eight idle processes. Ordinary idle leases expire after two
 minutes; pending host calls expire after ten minutes. Dead, cancelled, invalid or
@@ -169,7 +169,7 @@ measured. See [AntiGravity headless protocol](https://www.antigravity.google/doc
 
 ### API prefix and cache audit
 
-Kimi, Mistral (including Vibe credentials) and Ollama use API transports here.
+Kimi, Mistral (API key or environment credentials) and Ollama use API transports here.
 They already receive the same bounded Team peer digest. Their lean Chat
 notebook/Blackboard/work-record updates now use the append-only in-memory
 projection rather than replacing the first history message every round.

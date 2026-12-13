@@ -383,7 +383,7 @@ class TeamPromptDeliveryTests(unittest.TestCase):
         self.assertLess(len(json.dumps(shared)),8000)
 
     def test_api_reference_changes_preserve_consumed_prefix_and_user_steering(self):
-        for provider,source in [('kimi','keychain'),('mistral','vibe'),('ollama','none')]:
+        for provider,source in [('kimi','keychain'),('mistral','keychain'),('mistral','environment'),('ollama','none')]:
             with self.subTest(provider=provider),tempfile.TemporaryDirectory() as directory:
                 parent,children,choice=team_fixture(Path(directory));child=children[0]
                 choice={**choice,'route':provider+'/synthetic','source':source}
@@ -440,7 +440,7 @@ class ApiCacheAuditTests(unittest.TestCase):
 
     def test_stable_reference_context_stays_scoped_to_audited_api_providers(self):
         import chat_context
-        for provider,source in [('kimi','keychain'),('mistral','vibe'),('ollama','none')]:
+        for provider,source in [('kimi','keychain'),('mistral','keychain'),('ollama','none')]:
             self.assertTrue(chat_context.stable_reference_context({'route':provider+'/m','source':source}),provider)
         for provider,source in [('gemini','keychain'),('deepseek','keychain'),('openrouter','keychain'),
                                 ('claude','keychain'),('codex','keychain'),('cerebras','keychain')]:

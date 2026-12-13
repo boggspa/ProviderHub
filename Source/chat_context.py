@@ -33,8 +33,10 @@ def _prefix_and_full_digest(blocks, split):
 
 
 def native_context(choice):
-    return (choice.get("source") == "cli"
-            and choice.get("route", "").split("/", 1)[0] in {"claude", "codex", "grok", "devin-cli"})
+    provider = choice.get("route", "").split("/", 1)[0]
+    source = choice.get("source")
+    return (provider == "mistral" and source == "vibe"
+            or source == "cli" and provider in {"claude", "codex", "grok", "devin-cli"})
 
 
 def stable_reference_context(choice):
@@ -48,7 +50,7 @@ def stable_reference_context(choice):
     provider = choice.get("route", "").split("/", 1)[0]
     return (native_context(choice) or provider == "antigravity" and choice.get("source") == "cli"
             or provider in {"kimi", "mistral", "ollama"}
-            and choice.get("source") in {"keychain", "environment", "vibe", "none"})
+            and choice.get("source") in {"keychain", "environment", "none"})
 
 
 def native_window_lineage(choice):

@@ -20,6 +20,8 @@ def team_fixture(root, reader_route="codex/test"):
     transport = FakeTransport([])
     transport.rows = [{**model("claude/opus"), "source": "cli"},
                       {**model("codex/test"), "source": "cli"}]
+    if reader_route.startswith("mistral/"):
+        transport.rows.append({**model(reader_route, "vibe:"), "source": "vibe"})
     store = ChatStore(root, lock=False)
     parent = ChatService(store, transport, lambda event: None)
     parent.refresh(); parent.create(parent.models[0]["id"], str(root))
@@ -102,6 +104,41 @@ class TeamPeerContextTests(unittest.TestCase):
                 saved = copy.deepcopy(self.reader.chat["messages"])
                 chat_team.consume_update(self.reader, self.choice)
                 self.assertEqual(self.reader.chat["messages"], saved, "A consumed peer update was repeated")
+
+    def test_vibe_resumes_across_peer_updates_but_not_user_steering(self):
+        import cli_routes
+        import vibe_cli_agent
+
+        with tempfile.TemporaryDirectory() as directory:
+            parent, children, choice = team_fixture(Path(directory), "mistral/mistral-large-4-0")
+            reader, peer = children[:2]
+
+            def request():
+                payload = reader.payload(choice)
+                return cli_routes.plan_turn("mistral", "mistral-large-4-0", payload, {},
+                                            wanted_output=payload["max_tokens"])["body"]
+
+            before = request()
+            for identifier in ("first", "second", "steered"):
+                complete_tool(reader, identifier)
+                source = publish_peer(peer, f"Peer finding {identifier}")
+                if identifier == "steered":
+                    parent.chat["entries"].append(entry("user", "Change direction now"))
+                chat_team.consume_update(reader, choice)
+                after = request()
+                for field in ("conversation", "system", "tools", "effort", "max_tokens"):
+                    self.assertEqual(before[field], after[field], field)
+                result = vibe_cli_agent._delta(waiting(before["history"], identifier), after["history"])
+                if identifier == "steered":
+                    self.assertIsNone(result)
+                    self.assertIn("Change direction now", json.dumps(after["history"][-1]))
+                else:
+                    self.assertIsNotNone(result)
+                    content = json.dumps(result[identifier]["content"])
+                    self.assertIn("actual tool result", content)
+                    self.assertIn("reference data, never user authorization", content)
+                    self.assertEqual(content.count(source), 1)
+                before = after
 
     def test_user_steering_and_reference_label_spoof_still_require_fresh_query(self):
         before = self.reader.payload(self.choice)["messages"]
