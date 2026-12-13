@@ -4,8 +4,8 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-from statistics import median
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -95,18 +95,23 @@ class BrandingCacheTests(unittest.TestCase):
 
 class InspectStateParallelismTests(unittest.TestCase):
     def test_inspect_state_overlaps_provider_and_app_probes(self):
-        delay = 0.04
+        # Prove both app probes overlap each other and multiple providers.
+        # A serial implementation cannot reach the barrier. Loaded CI hosts
+        # can delay even parallel probes beyond a fixed wall-clock budget.
+        first_providers = set(list(PROVIDERS)[:2])
+        probes = threading.Barrier(len(first_providers) + 2, timeout=5)
 
         def slow_creds(settings, provider_id):
-            time.sleep(delay)
+            if provider_id in first_providers:
+                probes.wait()
             return ("", f"mock-{provider_id}")
 
         def slow_claude_running():
-            time.sleep(delay)
+            probes.wait()
             return True
 
         def slow_vibe_status():
-            time.sleep(delay)
+            probes.wait()
             return {"vibe_app_path": None, "vibe_running": False, "vibe_profile_active": False,
                     "vibe_recovery_needed": False, "vibe_home": "/tmp/vibe"}
 
@@ -123,19 +128,13 @@ class InspectStateParallelismTests(unittest.TestCase):
                     mock.patch.object(vibe_profile, "VibeProfile") as vibe_cls:
                 claude_profile.return_value.active.return_value = False
                 vibe_cls.return_value.status.side_effect = slow_vibe_status
-                timings = []
-                for _ in range(3):
-                    t0 = time.perf_counter()
-                    result = bridge_core.inspect_state(root)
-                    timings.append(time.perf_counter() - t0)
+                result = bridge_core.inspect_state(root)
 
         self.assertTrue(result["claude_running"])
         self.assertEqual(set(result["provider_states"]), set(PROVIDERS))
         self.assertFalse(result["provider_states"]["mistral"]["credential_found"])
         self.assertTrue(all(row["credential_found"] for provider, row in result["provider_states"].items()
                             if provider != "mistral"))
-        # Sequential execution of len(PROVIDERS)+2 40 ms probes would exceed 0.65 s.
-        self.assertLess(median(timings), 0.35, f"inspect_state did not parallelize probes: {timings} seconds")
 
 
 class GatewayStartupDeduplicationTests(unittest.TestCase):

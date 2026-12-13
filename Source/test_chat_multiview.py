@@ -300,8 +300,12 @@ import UniformTypeIdentifiers
    check(sizes.allSatisfy { abs((columns ? $0.width : $0.height) - expected) <= 1 },
          "three equal panes after repeated \(edge) splits \(sizes)")
    layout.close(paneID:layout.focusedPaneID); update(); pump()
-   let size = controller.leafController(layout.panes[0].id)!.view.frame.size
-   check(abs((columns ? size.width : size.height) - (span-8)/2) <= 1, "rebalanced after closing a pane")
+   // AppKit may shrink the window on a small display when the third pane's
+   // minimum size is released. Balance against the new workspace bounds.
+   let remainingSpan = columns ? controller.view.bounds.width : controller.view.bounds.height
+   let remaining = layout.panes.map { controller.leafController($0.id)!.view.frame.size }
+   check(remaining.count == 2 && remaining.allSatisfy { abs((columns ? $0.width : $0.height) - (remainingSpan-8)/2) <= 1 },
+         "rebalanced after closing a pane on \(edge), span \(remainingSpan), sizes \(remaining)")
   }
   check(writes.count == 2, "automatic balancing leaves persisted overrides alone")
   check(ChatPaneDropGeometry.preview(.left,bounds:CGRect(x:0,y:0,width:1000,height:600)).width==500,"half pane preview")
