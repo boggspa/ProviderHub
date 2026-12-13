@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import errno
 import fcntl
 import http.client
+from io import StringIO
 from itertools import chain
 import json
 import os
@@ -1321,6 +1322,17 @@ def _member_with(member, **fields):
     return copied
 
 
+def _set_stream_field(block, key, value):
+    """Return the change in default json.dumps length from setting one field."""
+    if key in block:
+        growth = len(json.dumps(value)) - len(json.dumps(block[key]))
+    else:
+        # Drop the wrapper braces and include the comma and space between fields.
+        growth = len(json.dumps({key: value})) - 2 + (2 if block else 0)
+    block[key] = value
+    return growth
+
+
 class GatewayClient:
     def __init__(self, root):
         self.root = Path(root)
@@ -1390,7 +1402,10 @@ class GatewayClient:
         persistent_api = payload.get("_provider_hub_persistent_api")
         with self._mutex:
             self._parked_codex = payload if persistent and not persistent_api else None
-        blocks, fragments, usage = {}, {}, {}
+        blocks, usage = {}, {}
+        # The limit counts escaped JSON blocks plus raw tool fragments. Charge
+        # each addition once, including the parsed input when a tool closes.
+        response_size = 0
         broken = {}
         output_images = []
         web_citations = []
@@ -1408,7 +1423,7 @@ class GatewayClient:
                 raise ValueError("Reply images exceed attachment limits.")
             output_images.append(image)
 
-        open_blocks = set()
+        open_blocks = {}  # Block index -> per-field buffers, only while streaming.
         stopped = False
         reason = None
         provider = payload.get("model", "").partition("/")[0]
@@ -1528,8 +1543,8 @@ class GatewayClient:
                         collect_image(blocks[index])
                         # Keep the index for stream validation; count pixels against the image budget.
                         blocks[index] = {"type": "image"}
-                    fragments[index] = ""
-                    open_blocks.add(index)
+                    response_size += len(json.dumps(blocks[index]))
+                    open_blocks[index] = {}
                     if blocks[index].get("type") == "text" and blocks[index].get("text"):
                         delta(blocks[index]["text"])
                     elif blocks[index].get("type") == "thinking" and chat and (
@@ -1544,37 +1559,57 @@ class GatewayClient:
                         raise ModelRequestError("The model stream supplied an unknown content block.", code="invalid_stream", retryable=True)
                     change = event.get("delta") or {}
                     dtype = change.get("type")
-                    if dtype == "text_delta":
-                        value = change.get("text", "")
-                        block["text"] = block.get("text", "") + value; delta(value)
-                    elif dtype == "thinking_delta":
-                        value = change.get("thinking", "")
-                        block["thinking"] = block.get("thinking", "") + value
-                        if index in published:
+                    buffers = open_blocks[index]
+                    if dtype in ("text_delta", "thinking_delta", "signature_delta"):
+                        field = dtype.removesuffix("_delta")
+                        value = change.get(field, "")
+                        if field not in buffers:
+                            if field not in block:
+                                response_size += _set_stream_field(block, field, "")
+                            buffers[field] = StringIO()
+                            buffers[field].write(block[field])
+                        buffers[field].write(value)
+                        response_size += len(json.dumps(value)) - 2  # Quotes already counted.
+                        if field == "text":
+                            delta(value)
+                        elif field == "thinking" and index in published:
                             summarize(index, value)
-                    elif dtype == "signature_delta":
-                        block["signature"] = block.get("signature", "") + change.get("signature", "")
                     elif dtype == "citations_delta":
                         citation = change.get("citation")
                         if block.get("type") != "text" or not isinstance(citation, dict):
                             raise ModelRequestError("The model stream supplied an invalid citation.", code="invalid_stream", retryable=True)
-                        block.setdefault("citations", []).append(copy.deepcopy(citation))
+                        if "citations" not in block:
+                            response_size += _set_stream_field(block, "citations", [])
+                        response_size += len(json.dumps(citation)) + (2 if block["citations"] else 0)
+                        block["citations"].append(copy.deepcopy(citation))
                     elif dtype == "input_json_delta":
-                        fragments[index] += change.get("partial_json", "")
+                        value = change.get("partial_json", "")
+                        if "input" not in buffers:
+                            buffers["input"] = StringIO()
+                        buffers["input"].write(value)
+                        response_size += len(value)
                     else:
                         raise ModelRequestError("The model stream used an unsupported content delta.", code="invalid_stream", retryable=True)
                 elif kind == "content_block_stop":
                     index = event["index"]
                     if index not in open_blocks:
                         raise ModelRequestError("The model stream ended an unknown content block.", code="invalid_stream", retryable=True)
-                    if fragments.get(index):
+                    block = blocks[index]
+                    buffers = open_blocks.pop(index)
+                    fragments = buffers.pop("input", None)
+                    for field, buffer in buffers.items():
+                        block[field] = buffer.getvalue()
+                        buffer.close()
+                    if fragments and fragments.tell():
                         try:
-                            blocks[index]["input"] = json.loads(fragments[index])
+                            parsed = json.loads(fragments.getvalue())
                         except ValueError:
                             # Classified once the stop reason is known: a call cut
                             # off at the output limit needs a different correction.
-                            broken[index] = fragments[index]
-                    open_blocks.remove(index)
+                            broken[index] = fragments.getvalue()
+                        else:
+                            response_size += _set_stream_field(block, "input", parsed)
+                        fragments.close()
                 elif kind == "message_delta":
                     incoming = event.get("usage") or {}
                     if "input_tokens" in incoming:
@@ -1585,7 +1620,7 @@ class GatewayClient:
                     if open_blocks:
                         raise ModelRequestError("The model stream ended with incomplete content. No pending tool was executed.", code="incomplete_stream", retryable=True)
                     stopped = True; break
-                if sum(len(json.dumps(b)) for b in blocks.values()) + sum(len(s) for s in fragments.values()) > 4_000_000:
+                if response_size > 4_000_000:
                     raise ValueError("The model response exceeded Chat's 4 MB limit.")
             if cancel.is_set():
                 raise InterruptedError("Stopped")

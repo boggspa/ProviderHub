@@ -619,14 +619,14 @@ class MessagesStreamTests(unittest.TestCase):
                 {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}},
                 {"type": "message_stop"}]
 
-    def stream(self, events, *, payload=None):
+    def stream(self, events, *, payload=None, delta=None):
         response = self.wire(events); response.status = 200; response.getheader = lambda key, default="": "text/event-stream"
         class Connection:
             def request(self, *args): pass
             def getresponse(self): return response
             def close(self): pass
         client = GatewayClient(Path("/unused")); client.connect = Connection; client.headers = lambda: {}
-        return client.stream(payload or {}, threading.Event(), lambda text: None)
+        return client.stream(payload or {}, threading.Event(), delta or (lambda text: None))
 
     def test_image_results_survive_the_chat_stream_with_separate_byte_limits(self):
         import base64
@@ -732,6 +732,63 @@ class MessagesStreamTests(unittest.TestCase):
             "type": "input_json_delta", "partial_json": "x" * 900000}}] * 5
         with self.assertRaisesRegex(ValueError, "4 MB"): self.stream(events)
 
+    def test_interleaved_blocks_keep_separate_buffers_and_live_text_deltas(self):
+        events = [
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "First"}},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "read_file", "id": "a"}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"path":'}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " second"}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '"a"}'}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " third"}},
+            {"type": "content_block_stop", "index": 0}, {"type": "message_stop"}]
+        received = []
+        result = self.stream(events, delta=received.append)
+        self.assertEqual(received, ["First", " second", " third"])
+        self.assertEqual(result["content"][0]["text"], "First second third")
+        self.assertEqual(result["content"][1]["input"], {"path": "a"})
+
+    def test_stream_encoding_work_is_bounded_by_incoming_data(self):
+        chunk = 'a"\n🌙' * 8
+        events = [{"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "start"}}]
+        events += [{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": chunk}}] * 256
+        events += [{"type": "content_block_stop", "index": 0}, {"type": "message_stop"}]
+        wire_size = len(self.wire(events).getvalue())
+        dumps = json.dumps
+        encoded = 0
+
+        def measure(value, *args, **kwargs):
+            nonlocal encoded
+            result = dumps(value, *args, **kwargs)
+            encoded += len(result)
+            return result
+
+        with mock.patch("chat_runtime.json.dumps", measure):
+            result = self.stream(events)
+        self.assertEqual(result["content"][0]["text"], "start" + chunk * 256)
+        self.assertLess(encoded, 3 * wire_size)
+
+    def test_stream_limit_matches_escaped_blocks_and_tool_fragments_exactly(self):
+        events = self.events()
+        del events[1]["content_block"]["signature"]
+        raw = events[6]["delta"]["partial_json"]
+        citation = {"title": "café"}
+        prefix = '🌙\n"\\'
+        expected = [{"type": "thinking", "thinking": "opaque", "signature": "sig"},
+                    {**events[5]["content_block"], "input": json.loads(raw)},
+                    {"type": "text", "text": prefix, "citations": [citation, citation]}]
+        remaining = 4_000_000 - sum(len(json.dumps(block)) for block in expected) - len(raw)
+        body = events[:-2] + [{"type": "content_block_start", "index": 2, "content_block": {"type": "text"}},
+                             {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": prefix}}]
+        body += [{"type": "content_block_delta", "index": 2, "delta": {"type": "citations_delta", "citation": citation}}] * 2
+        body += [{"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "x" * min(900_000, remaining - offset)}}
+                 for offset in range(0, remaining, 900_000)]
+        end = [{"type": "content_block_stop", "index": 2}, *events[-2:]]
+        expected[-1]["text"] += "x" * remaining
+        self.assertEqual(self.stream(body + end)["content"], expected)
+        with self.assertRaisesRegex(ValueError, "4 MB"):
+            self.stream(body + [{"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "!"}}])
+
     def test_split_sse_lines_and_unknown_blocks(self):
         wire = io.BytesIO(b': ping\n\ndata: {"type":\ndata: "ping"}\n\n')
         self.assertEqual(list(GatewayClient.events(wire)), [{"type": "ping"}])
@@ -819,6 +876,7 @@ class WorkspaceInstructionsTests(unittest.TestCase):
 
 
 class TailFirstPagingTests(unittest.TestCase):
+    @mock.patch.dict(os.environ, PROVIDER_HUB_PAGE_LIMIT="")
     def test_select_and_history_page_slice_tail_and_fetch_older_on_demand(self):
         from chat_sessions import ChatHost
         with tempfile.TemporaryDirectory() as directory:
