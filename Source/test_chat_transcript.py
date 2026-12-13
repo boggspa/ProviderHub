@@ -497,6 +497,24 @@ import SwiftUI
             }
         }
 
+        let sizing = ChatSelectableText.Coordinator()
+        let drag = (0..<98).map { CGFloat(410 - 3 * $0) + 0.5 }
+        for text in [AttributedString("Hi"), marked, ChatMarkdownBlocks.format("# Heading\n\n- A wrapped item with `code` and #0044FF\n- Second item"),
+                     AttributedString("東京 🦉 e\u{301} and 👩🏽‍💻 more words"), ChatMarkdownBlocks.format("Title\n\n---\n\nAfter")] {
+            let view = ChatSelectableText(text: text, font: .systemFont(ofSize: 14), color: .labelColor)
+            _ = sizing.attributed(for: view)
+            check(sizing.cachedMeasurementCount == 0, "Editing text kept stale resize measurements")
+            for width in drag + drag.reversed() {
+                let fresh = ChatSelectableText.Coordinator()
+                _ = fresh.attributed(for: view)
+                check(sizing.size(width: width) == fresh.size(width: width), "Resize changed the measured size at \(width)")
+                check(sizing.cachedMeasurementCount <= 8, "Resize kept an unbounded set of widths")
+            }
+            if text == AttributedString("Hi") {
+                check(sizing.cachedMeasurementCount == 1, "An unwrapped line needed a new measurement for each width")
+            }
+        }
+
         // SwiftUI must also allocate enough height after its padded, trailing
         // bubble shrinks the representable and after the column is resized.
         for zoom in [1.0, 1.5, 3] {

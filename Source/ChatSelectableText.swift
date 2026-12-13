@@ -169,7 +169,12 @@ struct ChatSelectableText: NSViewRepresentable {
         private let storage = NSTextStorage()
         private let layout = ChatLayoutManager()
         private let container = NSTextContainer()
-        private var measured: [CGFloat: CGSize] = [:]
+        private struct Measurement {
+            let widths: ClosedRange<CGFloat>
+            let size: CGSize
+        }
+        private var measured: [Measurement] = []
+        var cachedMeasurementCount: Int { measured.count }
 
         init() {
             container.lineFragmentPadding = 0
@@ -189,29 +194,37 @@ struct ChatSelectableText: NSViewRepresentable {
                 if value != nil { fillsWidth = true; stop.pointee = true }
             }
             storage.setAttributedString(converted)
-            measured = [:]
+            measured.removeAll(keepingCapacity: true)
             return converted
         }
 
         /// The laid-out size at a width: the full height, and the longest line
         /// rather than the whole width, so a short message keeps a short bubble.
         func size(width: CGFloat) -> CGSize {
-            if let size = measured[width] { return size }
+            if let hit = measured.last(where: { $0.widths.contains(width) }) { return hit.size }
             container.size = CGSize(width: width, height: .greatestFiniteMagnitude)
             layout.ensureLayout(for: container)
             var used = layout.usedRect(for: container)
             // A leading mention indents the first line to make room for its
             // chip. The used rect's width excludes that origin; maxX keeps it.
             let fittedWidth = fillsWidth ? width : min(width, ceil(used.maxX))
+            var widths = width...width
             if fittedWidth < width {
                 // SwiftUI allocates the returned width. Measure height there,
                 // too, so tightening the bubble cannot add an uncounted line.
                 container.size = CGSize(width: fittedWidth, height: .greatestFiniteMagnitude)
                 layout.ensureLayout(for: container)
-                used = layout.usedRect(for: container)
+                let fitted = layout.usedRect(for: container)
+                if fitted == used, layout.numberOfGlyphs > 0 {
+                    var firstLine = NSRange()
+                    _ = layout.lineFragmentRect(forGlyphAt: 0, effectiveRange: &firstLine)
+                    widths = fittedWidth...(firstLine.length == layout.numberOfGlyphs ? .infinity : width)
+                }
+                used = fitted
             }
             let size = CGSize(width: fittedWidth, height: ceil(used.maxY))
-            measured[width] = size
+            if measured.count == 8 { measured.removeFirst() }
+            measured.append(Measurement(widths: widths, size: size))
             return size
         }
     }
