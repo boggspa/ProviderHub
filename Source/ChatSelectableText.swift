@@ -20,6 +20,18 @@ private struct ChatWorkspaceKey: EnvironmentKey {
 /// are resolved against the workspace and opened as files instead; web links
 /// are left to the system.
 enum ChatFileLink {
+    static let meshExtensions: Set<String> = [
+        "glb", "gltf", "obj", "usdz", "usd", "usda", "usdc", "stl", "ply", "dae", "scn"
+    ]
+
+    static func isMeshFile(_ path: String) -> Bool {
+        meshExtensions.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    /// Installed by the desktop app to preview 3D meshes locally without requiring
+    /// SceneKit in standalone TextKit test targets.
+    static var meshOpener: ((URL) -> Bool)?
+
     /// The file URL a link stands for, or nil for a link the system should open.
     static func resolve(_ link: Any, workspace: String?) -> URL? {
         let text: String
@@ -57,7 +69,10 @@ enum ChatFileLink {
             if parent.path == existing.path { return true }
             existing = parent
         }
-        if existing == url, !isDirectory.boolValue, NSWorkspace.shared.open(url) { return true }
+        if existing == url, !isDirectory.boolValue {
+            if isMeshFile(url.path), let meshOpener, meshOpener(url) { return true }
+            if NSWorkspace.shared.open(url) { return true }
+        }
         NSWorkspace.shared.activateFileViewerSelecting([existing])
         return true
     }

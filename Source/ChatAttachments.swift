@@ -19,6 +19,7 @@ struct ChatAttachmentStrip: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Button {
                             if file.kind == "image" { ChatImageViewer.shared.show(NSImage(contentsOfFile: file.path), named: file.name) }
+                            else if ChatMeshLoader.isSupported(path: file.path) { ChatMeshViewer.shared.show(path: file.path, title: file.name) }
                             else { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)]) }
                         } label: {
                             if let image = thumbnails[file.id] { thumbnail(image) } else { chip(file) }
@@ -77,6 +78,7 @@ struct ChatAttachmentStrip: View {
     /// A type glyph by extension; anything unrecognised is a plain document.
     static func glyph(for name: String) -> String {
         switch (name as NSString).pathExtension.lowercased() {
+        case "glb", "gltf", "obj", "usdz", "usd", "usda", "usdc", "stl", "ply", "dae", "scn": return "cube"
         case "pdf": return "doc.richtext"
         case "md", "txt", "rtf", "log": return "doc.text"
         case "csv", "tsv": return "tablecells"

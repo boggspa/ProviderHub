@@ -26,6 +26,18 @@ func chatReveal(_ path: String, in workspace: String?) {
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: full)])
 }
 
+@MainActor func chatEnsureMeshLinkOpener() {
+    guard ChatFileLink.meshOpener == nil else { return }
+    ChatFileLink.meshOpener = { url in
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { ChatMeshViewer.shared.show(url: url) }
+        } else {
+            DispatchQueue.main.async { ChatMeshViewer.shared.show(url: url) }
+        }
+        return true
+    }
+}
+
 /// A speaker's mark and name, once above a run of their replies and tool
 /// calls. A Team member leads with their own name, then the model. The time
 /// the section opened waits at the trailing edge for the pointer: it is there
@@ -232,6 +244,7 @@ struct UserRow: View {
     }
 
     var body: some View {
+        let _ = chatEnsureMeshLinkOpener()
         ChatTrailingShare(share: 0.82, gutter: textStyle.scaled(ChatMessageCopy.gutter)) {
             VStack(alignment: .trailing, spacing: 4) {
                 if title != "You" {
@@ -321,6 +334,7 @@ struct AssistantRow: View {
     }
 
     var body: some View {
+        let _ = chatEnsureMeshLinkOpener()
         let reply = ChatReplySources.split(entry.text)
         let blank = ChatReplySources.isBlank(reply.body)
         VStack(alignment: .leading, spacing: textStyle.scaled(8)) {
@@ -615,11 +629,17 @@ struct ToolRow: View {
             if !entry.changedFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(entry.changedFiles, id: \.self) { path in
+                        let isMesh = ChatMeshLoader.isSupported(path: path)
                         HStack(spacing: 6) {
-                            Image(systemName: "doc").font(textStyle.system(10)).foregroundStyle(Semantic.secondaryInk)
+                            Image(systemName: isMesh ? "cube" : "doc").font(textStyle.system(10)).foregroundStyle(Semantic.secondaryInk)
                             Text(path).font(textStyle.system(11, design: .monospaced)).foregroundStyle(Semantic.ink)
                                 .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                             Spacer(minLength: 0)
+                            if isMesh {
+                                Button("Preview 3D") { ChatMeshViewer.shared.show(path: path, workspace: entry.workspace ?? workspace) }
+                                    .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(accent)
+                                    .accessibilityLabel("Preview \(path) in 3D viewer")
+                            }
                             Button("Reveal") { chatReveal(path, in: entry.workspace ?? workspace) }
                                 .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
                                 .accessibilityLabel("Reveal \(path) in Finder")
@@ -794,11 +814,19 @@ struct ChatTurnChangesRow: View {
     private static let preview = 6
 
     var body: some View {
+        let _ = chatEnsureMeshLinkOpener()
         ChatSharedTurnChanges(changes: ChatTurnChanges.collect(entries), scale: textStyle.scaled(1),
             ink: Semantic.ink, secondary: Semantic.secondaryInk, hairline: Semantic.hairline,
             fill: Semantic.cardFill, rim: Semantic.composerRim) { path in
-                Button("Reveal in Finder") { chatReveal(path, in: workspace) }
-                    .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    if ChatMeshLoader.isSupported(path: path) {
+                        Button("Preview 3D") { ChatMeshViewer.shared.show(path: path, workspace: workspace) }
+                            .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(Semantic.ink)
+                            .accessibilityLabel("Preview \(path) in 3D viewer")
+                    }
+                    Button("Reveal in Finder") { chatReveal(path, in: workspace) }
+                        .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(.secondary)
+                }
             }
     }
 }
@@ -850,8 +878,15 @@ private struct ChatTurnChangeFile: View {
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) { PatchText(text: file.diff, size: textStyle.scaled(11)) }
                     }
-                    Button("Reveal in Finder") { chatReveal(file.path, in: workspace) }
-                        .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                    HStack(spacing: 12) {
+                        if ChatMeshLoader.isSupported(path: file.path) {
+                            Button("Preview 3D") { ChatMeshViewer.shared.show(path: file.path, workspace: workspace) }
+                                .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(Semantic.ink)
+                                .accessibilityLabel("Preview \(file.path) in 3D viewer")
+                        }
+                        Button("Reveal in Finder") { chatReveal(file.path, in: workspace) }
+                            .buttonStyle(.plain).font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
+                    }
                 }
                 .padding(.horizontal, 10).padding(.bottom, textStyle.scaled(8))
             }
