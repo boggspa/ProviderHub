@@ -22,7 +22,7 @@ import chat_schedule
 import chat_tasks
 from chat_team import live_editable as live_team_edit
 from chat_tools import ChatToolRunner, shell_env_overrides
-from chat_workspaces import ChatWorkspaces
+from chat_workspaces import ChatWorkspaces, workspace_identity
 
 MAX_ACTIVE_CHATS = 16
 MAX_ACTIVE_REQUESTS = 16
@@ -476,7 +476,7 @@ class ChatHost:
         # Tasks board keeps its own projection of the same rows.
         rows = store.headers()
         self.headers = {row["id"]: chat_header(row) for row in rows}
-        self.workspaces = SharedWorkspaces(store.root, (row["workspace"] for row in self.headers.values()))
+        self.workspaces = SharedWorkspaces(store.root, (row["workspace"] for row in self.headers.values() if not row.get("projectID")))
         self.models = []
         self.preferences = {"webSearch": True}
         self.sessions = {}
@@ -927,6 +927,72 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             self.sessions[identifier] = service
         return self.sessions[identifier]
 
+    def _change_project(self, command):
+        identifier = command.get("project")
+        with self.workspaces._lock:
+            current = self.workspaces.check_project(identifier, command.get("expectedFolders"))
+            named = identifier in self.workspaces.named_projects
+        rows = self.session_store.headers()
+        if named:
+            linked = [row["id"] for row in rows if row.get("projectID") == identifier]
+        else:
+            linked = [row["id"] for row in rows if not row.get("projectID") and workspace_identity(row["workspace"]) == identifier]
+        deleting = command["command"] == "delete_project"
+        if deleting:
+            expected = command.get("expectedChats")
+            if (not isinstance(expected, list) or not all(isinstance(item, str) for item in expected)
+                    or sorted(expected) != sorted(linked)):
+                raise ValueError("The linked chats changed. Reopen the project before deleting it.")
+        if any(self.active(self.sessions[key]) for key in linked if key in self.sessions):
+            raise ValueError("Stop all active chats in this project before changing it.")
+        if deleting:
+            if any(not self.store.path(key).is_file() for key in linked):
+                raise ValueError("A saved chat is unavailable. Reopen Chat before deleting this project.")
+            try:
+                self._delete_chats(linked)
+                with self.workspaces._lock:
+                    self.workspaces.forget_project(identifier)
+            except (OSError, ValueError) as error:
+                removed = sum(key not in self.headers for key in linked)
+                raise ValueError(f"Project not removed. Deleted {removed} of {len(linked)} chats. "
+                                 f"Reopen the project before retrying. {error}") from error
+        else:
+            with self.workspaces._lock:
+                self.workspaces.update_project(identifier, command.get("name"), command.get("folders"), current, linked)
+        self.publish_workspaces()
+        self.emit({"event": "project_changed", "request": command.get("request"), "project": identifier})
+
+    def _delete_chats(self, identifiers):
+        from chat_agents import close_side
+        try:
+            for identifier in identifiers:
+                service = self.sessions.get(identifier)
+                if service:
+                    close_side(service, owner=identifier)
+                self.session_store.delete(identifier)
+                self.sessions.pop(identifier, None)
+                for watched in self.subscriptions.values(): watched.discard(identifier)
+                self.processes.forget(identifier)
+        finally:
+            self.publish_summaries()
+            if self.view_id in identifiers and self.view_id not in self.headers:
+                self._select_after_delete()
+
+    def _select_after_delete(self):
+        rows = self.session_store.headers()
+        self.view_id = None
+        if rows:
+            try:
+                next_service = self.session(rows[0]["id"])
+                with next_service._mutex:
+                    with self._output: self.view_id = rows[0]["id"]
+                    next_service.publish()
+                    chat_schedule.publish(next_service)
+                return
+            except (OSError, ValueError, KeyError, TypeError):
+                self.emit({"event": "notice", "message": "Chat deleted. Choose another readable saved chat."})
+        self.emit({"event": "selected", "id": None, "entries": [], "busy": False, "approval": None})
+
     def watched_chats(self):
         return set().union(*self.subscriptions.values()) if self.subscriptions else set()
 
@@ -975,8 +1041,9 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             return
         command = command if isinstance(command, dict) else {}
         action = command.get("command")
-        if action == "create_project":
-            self.emit({"event": "project_created", "request": command.get("request"), "notice": str(error)})
+        if action in {"create_project", "update_project", "delete_project"}:
+            event = "project_created" if action == "create_project" else "project_changed"
+            self.emit({"event": event, "request": command.get("request"), "notice": str(error)})
             return
         if action in chat_tasks.COMMANDS:
             # The sheet that sent it shows the refusal; nothing changed.
@@ -1262,6 +1329,8 @@ the same publication `initialize` and `select` perform, ending with `ready`.
             self.publish_workspaces()
             self.emit({"event": "project_created", "request": command.get("request"), "project": project})
             return
+        if action in {"update_project", "delete_project"}:
+            return self._change_project(command)
         if action in {"register_environment", "forget_environment"}:
             with self.workspaces._lock:
                 if action == "register_environment":
@@ -1292,7 +1361,8 @@ the same publication `initialize` and `select` perform, ending with `ready`.
                 service.publish(known_transcript=known_transcript if isinstance(known_transcript, str) else None,
                                 page_limit=page_limit)
                 chat_schedule.publish(service)
-            self.workspaces.remember(service.chat["workspace"], require_available=False)
+            if not service.chat.get("projectID"):
+                self.workspaces.remember(service.chat["workspace"], require_available=False)
             self.prune()
             return
         if action == "create" or action == "configure" and not (command.get("chat") or command.get("id") or self.view_id):
@@ -1335,29 +1405,7 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         if action == "delete":
             service = self.sessions.get(identifier)
             if service and self.active(service): raise ValueError("Stop this chat and its Side Chat before changing it.")
-            if service:
-                from chat_agents import close_side
-                close_side(service, owner=identifier)
-            self.session_store.delete(identifier)
-            self.sessions.pop(identifier, None)
-            for watched in self.subscriptions.values(): watched.discard(identifier)
-            self.processes.forget(identifier)
-            self.publish_summaries()
-            if self.view_id == identifier:
-                rows = self.session_store.headers()
-                self.view_id = None
-                if rows:
-                    try:
-                        next_service = self.session(rows[0]["id"])
-                        with next_service._mutex:
-                            with self._output: self.view_id = rows[0]["id"]
-                            next_service.publish()
-                            chat_schedule.publish(next_service)
-                        return
-                    except (OSError, ValueError, KeyError, TypeError):
-                        self.emit({"event": "notice", "message": "Chat deleted. Choose another readable saved chat."})
-                self.emit({"event": "selected", "id": None, "entries": [], "busy": False, "approval": None})
-            return
+            return self._delete_chats([identifier])
         service = self.session(identifier)
         if action == "schedule_list":
             chat_schedule.publish(service, request=command.get("request"))

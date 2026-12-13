@@ -58,19 +58,23 @@ cached catalogue whenever the picker refreshes or a request plans on it, so a
 refreshed catalogue reaches Chat without restarting the gateway. Changing
 workspace opens a new chat, leaving the original transcript in the rail.
 
-The sidebar lists **Projects** first, then **Recents**, then **Workspaces**. A
-workspace with attached folders is promoted into Projects; the extra folders
-are listed under its header. Attach a folder from the workspace header's
-context menu (**Attach folder…**) and disconnect one from its row's context
-menu; disconnecting the last folder demotes the workspace back to Workspaces.
-Attachments persist across restarts, and a chat's file tools can
-read/search/patch the attached folders with absolute paths under the same
-approval rules; the system prompt lists them so the model knows they exist.
-The Workspaces section groups chats under their single workspace folders.
-Collapse a group or use its **+** to start a chat there. Recents shows the ten
-newest chats across every workspace, each labelled with its workspace, and
-selecting one behaves like selecting it in its group. Folders remain in the
-picker and sidebar after restart or after deleting their last chat. Path
+The sidebar shows **Recents** first, then **Scheduled** when applicable, then
+**Projects**. Recents shows the ten newest chats across all projects. Opening
+one here is the same as opening it in its group. Projects includes both
+single-folder workspaces and multi-folder projects. Collapse a group or use
+its **+** to start a chat there.
+
+Right-click a group and choose **Edit Project…** to add or remove source
+folders. The primary folder identifies a workspace and stays fixed for a
+named project with linked chats. Changes persist across restarts. Linked
+chats can read, search and edit the added folders by absolute path under
+their existing approval rules. Removing a folder does not delete its files.
+
+**Delete project…** asks for confirmation before permanently deleting the
+group and all its linked chats, including those hidden under **Show more**.
+Stop active chats first. Source files and chats in other groups are untouched,
+even when projects share a folder. Folders remain in the picker and sidebar
+after restart or after deleting their last chat individually. Path
 aliases share one group; different folders with the same name show their
 paths. Disconnected folders stay in the list and their saved chats can still
 be read. The selected row carries a thin bar in its model's provider accent.

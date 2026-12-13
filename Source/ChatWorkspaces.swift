@@ -17,6 +17,8 @@ struct ChatWorkspaceGroup: Identifiable {
         return basename.isEmpty ? "/" : basename
     }
     var primary: String { project?.primary ?? id }
+    var folders: [String] { project?.folders ?? [id] + secondaries }
+    var isMultiFolder: Bool { (project?.folders.count ?? (1 + secondaries.count)) > 1 }
 
     func visibleChats(showingAll: Bool) -> [ChatSummary] {
         showingAll || chats.count <= Self.threadPageSize ? chats : Array(chats.prefix(Self.threadPageSize))
@@ -60,7 +62,6 @@ struct ChatWorkspaceGroup: Identifiable {
                 $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated
             }, secondaries: attached[path] ?? [], project: named[path])
         }
-        // Legacy attached workspaces still demote when their last folder disconnects.
         let recentFirst = chats.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }
         // Timed messages by their next time, then chats whose messages wait
         // on work (a turn, a member or a task), then those that only failed.
@@ -69,20 +70,19 @@ struct ChatWorkspaceGroup: Identifiable {
             return ((chat.scheduledAfter ?? 0) > 0 ? 1 : 2, 0)
         }
         let scheduled = recentFirst.filter { ($0.scheduledCount ?? 0) > 0 }.sorted { rank($0) < rank($1) }
-        return ChatRailGroups(projects: all.filter { $0.project != nil || !$0.secondaries.isEmpty },
-                              workspaces: all.filter { $0.project == nil && $0.secondaries.isEmpty },
+        return ChatRailGroups(projects: all.filter(\.isMultiFolder), workspaces: all.filter { !$0.isMultiFolder },
                               recents: Array(recentFirst.prefix(10)), scheduled: scheduled)
     }
 
     static func groups(chats: [ChatSummary], folders: [String], projects: [String: [String]] = [:]) -> [ChatWorkspaceGroup] {
-        let sections = rail(chats: chats, folders: folders, projects: projects)
-        return sections.projects + sections.workspaces
+        rail(chats: chats, folders: folders, projects: projects).groups
     }
 }
 
 struct ChatRailGroups {
     var projects: [ChatWorkspaceGroup]
     var workspaces: [ChatWorkspaceGroup]
+    var groups: [ChatWorkspaceGroup] { projects + workspaces }
     var recents: [ChatSummary]
     var scheduled: [ChatSummary]
 }
@@ -151,6 +151,7 @@ struct ChatWorkspaceRail: View {
     @FocusState private var searchFocused: Bool
     @State private var expansion = ChatRailExpansion()
     @State private var pendingDelete: ChatSummary?
+    @State private var editingProject: ChatWorkspaceGroup?
     /// The workspace header under the pointer; its + stays quiet until then.
     @State private var hoveredGroup: String?
     /// The row being renamed, by its place in the rail: only one at a time,
@@ -163,7 +164,8 @@ struct ChatWorkspaceRail: View {
     var body: some View {
         let rail = ChatWorkspaceGroup.rail(chats: model.chats, folders: model.recentFolders, projects: model.workspaceProjects,
                                           namedProjects: model.namedProjects)
-        let names = Dictionary(grouping: rail.projects + rail.workspaces, by: \.name)
+        let groups = rail.groups
+        let names = Dictionary(grouping: groups, by: \.name)
         VStack(alignment: .leading, spacing: 0) {
             HubSidebarActions {
                 HubSidebarAction(icon: "square.and.pencil", title: "New chat", hint: "⌘N") { model.newChat() }
@@ -210,37 +212,10 @@ struct ChatWorkspaceRail: View {
                     } else {
                     // Give each placement its own lazy-stack identity; commands
                     // continue to use the original ChatSummary.id.
-                    if !rail.projects.isEmpty {
-                        sectionHeader("Projects")
-                        ForEach(rail.projects) { group in
-                            workspaceHeader(group, duplicate: (names[group.name]?.count ?? 0) > 1)
-                            if expansion.isOpen(group.id) {
-                                let showingAll = expansion.showsAll(group.id)
-                                if let project = group.project {
-                                    ForEach(project.folders, id: \.self) { folder in
-                                        sourceFolderRow(folder, isPrimary: folder == project.primary)
-                                    }
-                                } else {
-                                    ForEach(group.secondaries, id: \.self) { folder in
-                                        sourceFolderRow(folder)
-                                            .contextMenu { Button("Disconnect") { model.detachFolder(from: group.id, folder) } }
-                                    }
-                                }
-                                ForEach(group.visibleChats(showingAll: showingAll)) { chat in
-                                    chatRow(chat, place: "project:\(group.id):\(chat.id)")
-                                }
-                                if group.hasMoreChats(showingAll: showingAll) {
-                                    showMoreRow(group, place: "project-more:\(group.id)")
-                                }
-                                if group.chats.isEmpty { noChats }
-                            }
-                        }
-                    }
-                    if !rail.recents.isEmpty {
-                        collapsibleSection("Recents", key: Self.recentsKey)
-                        if expansion.isOpen(Self.recentsKey) {
-                            ForEach(rail.recents) { chat in chatRow(chat, place: "recent:\(chat.id)", showWorkspace: true) }
-                        }
+                    collapsibleSection("Recents", key: Self.recentsKey)
+                    if expansion.isOpen(Self.recentsKey) {
+                        ForEach(rail.recents) { chat in chatRow(chat, place: "recent:\(chat.id)", showWorkspace: true) }
+                        if rail.recents.isEmpty && model.connected { noChats }
                     }
                     if !rail.scheduled.isEmpty {
                         collapsibleSection("Scheduled", key: Self.scheduledKey)
@@ -248,11 +223,21 @@ struct ChatWorkspaceRail: View {
                             ForEach(rail.scheduled) { chat in chatRow(chat, place: "scheduled:\(chat.id)", showWorkspace: true) }
                         }
                     }
-                    sectionHeader("Workspaces")
-                    ForEach(rail.workspaces) { group in
+                    sectionHeader("Projects")
+                    ForEach(groups) { group in
                         workspaceHeader(group, duplicate: (names[group.name]?.count ?? 0) > 1)
                         if expansion.isOpen(group.id) {
                             let showingAll = expansion.showsAll(group.id)
+                            if let project = group.project {
+                                ForEach(project.folders, id: \.self) { folder in
+                                    sourceFolderRow(folder, isPrimary: folder == project.primary)
+                                }
+                            } else {
+                                ForEach(group.secondaries, id: \.self) { folder in
+                                    sourceFolderRow(folder)
+                                        .contextMenu { Button("Disconnect") { model.detachFolder(from: group.id, folder) } }
+                                }
+                            }
                             ForEach(group.visibleChats(showingAll: showingAll)) { chat in
                                 chatRow(chat, place: "workspace:\(group.id):\(chat.id)")
                             }
@@ -262,7 +247,7 @@ struct ChatWorkspaceRail: View {
                             if group.chats.isEmpty { noChats }
                         }
                     }
-                    if rail.projects.isEmpty && rail.workspaces.isEmpty && rail.recents.isEmpty {
+                    if groups.isEmpty {
                         Text(model.connected ? "Choose a folder to begin." : (model.connectionError.isEmpty ? "Connecting…" : "Chat could not connect. Use Retry connection above."))
                             .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 12).padding(.vertical, 8)
                     }
@@ -279,6 +264,14 @@ struct ChatWorkspaceRail: View {
         }
         .onChange(of: [model.selectedID, model.selected?.workspaceSelection]) { _, _ in
             if let chat = model.selected { expansion.openWorkspace(chat.projectID ?? ChatWorkspaceGroup.identity(chat.workspace)) }
+        }
+        .sheet(item: $editingProject) { group in
+            let project = group.project ?? ChatProject(id: group.id, name: group.name, folders: group.folders)
+            ChatProjectSheet(project: project, chatCount: group.chats.count) { name, folders, finish in
+                model.updateProject(group, name: name, folders: folders, finish: finish)
+            } delete: { finish in
+                model.deleteProject(group, finish: finish)
+            }
         }
         .confirmationDialog("Delete “\(pendingDelete?.title ?? "")”?", isPresented: Binding(
             get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }
@@ -336,7 +329,7 @@ struct ChatWorkspaceRail: View {
                 HStack(spacing: 8) {
                     Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
                         .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 16, height: 16)
-                    Image(systemName: group.project == nil ? "folder" : "folder.on.folder").font(.system(size: 13, weight: .medium))
+                    Image(systemName: group.isMultiFolder ? "folder.on.folder" : "folder").font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Semantic.secondaryInk).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(label).font(.system(size: 15.6, weight: .semibold)).lineLimit(1)
@@ -355,7 +348,10 @@ struct ChatWorkspaceRail: View {
         .onHover { over in hoveredGroup = over ? group.id : hoveredGroup == group.id ? nil : hoveredGroup }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveredGroup)
         .contextMenu {
-            if group.project == nil { Button("Attach folder…") { model.attachFolder(to: group.id) } }
+            if group.id != "providerhub:no-folder" {
+                Button("Edit Project…", systemImage: "folder.badge.gearshape") { editingProject = group }
+                    .disabled(!model.connected)
+            }
         }
     }
 

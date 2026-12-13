@@ -278,8 +278,6 @@ import Combine
         try send(["event":"catalogue", "models":[route], "folders":["/tmp"]])
         try send(["event":"chats", "chats":[summary("A"),summary("B")]])
         try send(["event":"ready"])
-        // The rail promotes attached workspaces into Projects, keeps plain
-        // folders under Workspaces, and lists the newest chats in Recents.
         check(model.workspaceProjects.isEmpty, "catalogue without projects must leave projects empty")
         try send(["event":"catalogue", "models":[route], "folders":["/tmp", "/var/tmp/proj"], "projects":["/var/tmp/proj": ["/tmp/shared"]]])
         check(model.workspaceProjects["/var/tmp/proj"] == ["/tmp/shared"], "catalogue projects payload not decoded")
@@ -298,7 +296,7 @@ import Combine
         let sections = ChatWorkspaceGroup.rail(chats: railChats, folders: ["/tmp", "/var/tmp/proj"], projects: model.workspaceProjects)
         check(sections.projects.map(\.id) == [projID] && sections.projects[0].secondaries == [sharedID],
               "project promotion or its secondaries lost")
-        check(sections.workspaces.map(\.id).contains(plainID), "plain workspace missing from the Workspaces list")
+        check(sections.groups.map(\.id) == [projID, plainID, ChatWorkspaceGroup.identity("/tmp/other")], "unified groups lost a workspace")
         check(sections.recents.map(\.id) == ["r3", "r2", "r1", "r4"], "recents not newest-first across workspaces")
         let demoted = ChatWorkspaceGroup.rail(chats: railChats, folders: ["/tmp", "/var/tmp/proj"], projects: [:])
         check(demoted.projects.isEmpty && demoted.workspaces.map(\.id).contains(projID),
@@ -313,6 +311,17 @@ import Combine
         check(namedRail.projects.first?.name == "Docs and app" && namedRail.projects.first?.chats.map(\.id) == ["named"],
               "named project must have its own rail group and chat")
         check(namedRail.workspaces.first?.chats.map(\.id) == ["r3", "r1"], "plain primary chats must remain grouped by folder")
+        let singleProject = ChatProject(id: projectID, name: "Docs", folders: ["/var/tmp/proj"])
+        let singleRail = ChatWorkspaceGroup.rail(chats: [namedChat], folders: [], namedProjects: [singleProject])
+        check(singleRail.projects.isEmpty && singleRail.workspaces.first?.id == projectID, "single-folder project lost its identity")
+        railModel.selectedID = "other"
+        var projectNotice: String?
+        railModel.updateProject(namedRail.groups[0], name: "Docs", folders: singleProject.folders) { projectNotice = $0 }
+        let edit = railCommands.last!
+        check(edit["command"] as? String == "update_project" && edit["project"] as? String == projectID && edit["chat"] == nil,
+              "project edit followed the selected chat")
+        railModel.consume(try JSONSerialization.data(withJSONObject: ["event":"project_changed", "request":edit["request"]!, "notice":"Busy"]) + Data([10]))
+        check(projectNotice == "Busy" && railModel.selectedID == "other", "project refusal or selection lost")
         let many = (0..<14).map { n in
             railChat("c\(n)", String(format: "2026-10-%02dT%02d:00:00Z", n + 1, n), workspace: "/tmp")
         }
@@ -1726,6 +1735,9 @@ import Combine
         let eightOnly = Array(twelve.prefix(8))
         let pagedRail = ChatWorkspaceGroup.rail(chats: twelve, folders: ["/var/tmp/proj", "/tmp"], projects: ["/var/tmp/proj": ["/tmp/shared"]])
         let pagedProj = pagedRail.projects[0]
+        railModel.deleteProject(pagedProj) { _ in }
+        check(railCommands.last?["command"] as? String == "delete_project" && railCommands.last?["project"] as? String == projID &&
+              railCommands.last?["expectedChats"] as? [String] == pagedProj.chats.map(\.id), "delete confirmation omitted hidden chats")
         var railState = ChatRailExpansion()
         check(ChatWorkspaceGroup.threadPageSize == 8, "workspace thread page size must be 8")
         check(pagedProj.visibleChats(showingAll: railState.showsAll(pagedProj.id)).count == 8 &&

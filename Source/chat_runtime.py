@@ -1676,7 +1676,7 @@ class GatewayClient:
 class ChatService:
     def __init__(self, store, transport, emit, *, runner=ChatToolRunner, workspaces=None, child_factory=None, role="parent"):
         self.store, self.transport, self.emit, self.runner_type = store, transport, emit, runner
-        self.workspaces = workspaces or ChatWorkspaces(store.root, (chat["workspace"] for chat in store.headers()))
+        self.workspaces = workspaces or ChatWorkspaces(store.root, (chat["workspace"] for chat in store.headers() if not chat.get("projectID")))
         self.role = role
         self.preferences = {"webSearch": True}
         self.capabilities = None
@@ -2152,7 +2152,7 @@ class ChatService:
             raise ValueError("Choose Manual, Accept Edits, or YOLO.")
         workspace, project = self.workspaces.resolve_workspace(workspace)
         folder = (self.workspaces.scratch(chat_id) if workspace == NO_FOLDER or self.workspaces.is_scratch(workspace)
-                  else self.workspaces.remember(workspace))
+                  else workspace if project else self.workspaces.remember(workspace))
         self.publish_workspaces()
         self.chat = {"id": chat_id, "title": "New chat", "updated": now(),
                      "route": choice["route"], "account": choice["account"], "scope": choice["scope"],
@@ -2399,7 +2399,8 @@ class ChatService:
             selected = self.recover_chat(self.store.load(command["id"]))
             # Reading a saved transcript must also work with a disconnected
             # drive. New chats and tool execution still require a real folder.
-            self.workspaces.remember(selected["workspace"], require_available=False)
+            if not selected.get("projectID"):
+                self.workspaces.remember(selected["workspace"], require_available=False)
             self.chat = selected
             self.publish_workspaces(); self.publish()
         elif action == "configure":
@@ -2440,7 +2441,8 @@ class ChatService:
                     and not settings_only and not self.chat.get("scheduled")):
                 if effort and effort not in choice["efforts"]:
                     raise ValueError("Choose one of this model's supported reasoning levels.")
-                folder = self.workspaces.scratch(self.chat["id"]) if folder == NO_FOLDER else self.workspaces.remember(folder)
+                if not project:
+                    folder = self.workspaces.scratch(self.chat["id"]) if folder == NO_FOLDER else self.workspaces.remember(folder)
                 previous = self.chat
                 self.chat = previous.copy()
                 self.chat.update(workspace=folder, route=choice["route"], account=choice["account"], scope=choice["scope"],

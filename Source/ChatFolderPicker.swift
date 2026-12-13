@@ -75,7 +75,7 @@ struct ChatFolderList<Label: View>: View {
                 .onExitCommand { open = false }
             }
             .sheet(isPresented: $creatingProject) {
-                if let createProject { ChatCreateProjectSheet(create: createProject) }
+                if let createProject { ChatProjectSheet(save: createProject) }
             }
     }
 
@@ -97,22 +97,40 @@ struct ChatFolderList<Label: View>: View {
     }
 }
 
-private struct ChatCreateProjectSheet: View {
-    let create: (String, [String], @escaping (String?) -> Void) -> Void
+struct ChatProjectSheet: View {
+    let project: ChatProject?
+    let chatCount: Int
+    let save: (String, [String], @escaping (String?) -> Void) -> Void
+    let delete: ((@escaping (String?) -> Void) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @FocusState private var nameFocused: Bool
     @State private var name = ""
     @State private var folders: [String] = []
     @State private var saving = false
+    @State private var confirmingDelete = false
     @State private var notice: String?
 
+    init(project: ChatProject? = nil, chatCount: Int = 0,
+         save: @escaping (String, [String], @escaping (String?) -> Void) -> Void,
+         delete: ((@escaping (String?) -> Void) -> Void)? = nil) {
+        self.project = project
+        self.chatCount = chatCount
+        self.save = save
+        self.delete = delete
+        _name = State(initialValue: project?.name ?? "")
+        _folders = State(initialValue: project?.folders ?? [])
+    }
+
+    private var isWorkspace: Bool { project?.id.hasPrefix("/") == true }
+    private var primaryLocked: Bool { isWorkspace || chatCount > 0 }
     private var projectName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var border: Color { .primary.opacity(0.12) }
+    private var unchanged: Bool { project?.folders == folders && (isWorkspace || project?.name == projectName) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
-                Text("Create project").font(.system(size: 22, weight: .semibold))
+                Text(project == nil ? "Create project" : "Edit project").font(.system(size: 22, weight: .semibold))
                 Spacer()
                 Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 22, height: 22) }
                     .buttonStyle(.plain).foregroundStyle(.secondary).disabled(saving).accessibilityLabel("Close")
@@ -120,8 +138,12 @@ private struct ChatCreateProjectSheet: View {
             HStack(spacing: 10) {
                 Image(systemName: "folder").frame(width: 24).accessibilityHidden(true)
                 Divider().frame(height: 24)
-                TextField("Project name", text: $name).textFieldStyle(.plain).focused($nameFocused)
-                    .accessibilityLabel("Project name")
+                if isWorkspace {
+                    Text(name).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    TextField("Project name", text: $name).textFieldStyle(.plain).focused($nameFocused)
+                        .accessibilityLabel("Project name")
+                }
             }
             .padding(.horizontal, 12).frame(height: 43)
             .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(border).allowsHitTesting(false) }
@@ -131,18 +153,38 @@ private struct ChatCreateProjectSheet: View {
                 if !folders.isEmpty { SwiftUI.Label("This computer", systemImage: "laptopcomputer").foregroundStyle(.secondary) }
             }
             sources
+            if primaryLocked {
+                Text(isWorkspace ? "The primary folder identifies this workspace." : "The primary folder is fixed while chats are linked.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if let notice { Text(notice).font(.callout).foregroundStyle(.red).textSelection(.enabled) }
             HStack(spacing: 12) {
+                if let delete, let project {
+                    Button(role: .destructive) { confirmingDelete = true } label: {
+                        SwiftUI.Label("Delete project…", systemImage: "trash").foregroundStyle(.red)
+                    }.buttonStyle(.plain).disabled(saving)
+                    .confirmationDialog("Delete “\(project.name)”?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                        Button(chatCount == 0 ? "Delete project" : "Delete project and chats", role: .destructive) {
+                            saving = true
+                            notice = nil
+                            delete(finish)
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        let linked = chatCount == 1 ? "1 linked chat" : "\(chatCount) linked chats"
+                        Text("This permanently deletes the project and \(linked) from this Mac. Source folders and files won’t be deleted. This can’t be undone.")
+                    }
+                }
                 Spacer()
-                if saving { ProgressView().controlSize(.small).accessibilityLabel("Creating project") }
+                if saving { ProgressView().controlSize(.small).accessibilityLabel("Saving changes") }
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
-                Button("Create project", action: submit).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                    .disabled(saving || projectName.isEmpty || projectName.count > 100 || folders.isEmpty)
+                Button(project == nil ? "Create project" : "Save changes", action: submit).keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
+                    .disabled(saving || unchanged || folders.isEmpty || (!isWorkspace && (projectName.isEmpty || projectName.count > 100)))
             }.padding(.top, 14)
         }
         .padding(24).frame(width: 540)
         .interactiveDismissDisabled(saving)
-        .onAppear { nameFocused = true }
+        .onAppear { nameFocused = project == nil }
     }
 
     private var sources: some View {
@@ -186,13 +228,15 @@ private struct ChatCreateProjectSheet: View {
                     .background(.primary.opacity(0.07), in: Capsule())
                     .help("Relative paths and shell commands start in this folder.")
             }
-            Button { folders.removeAll { $0 == folder } } label: {
-                Image(systemName: "xmark").font(.system(size: 10)).frame(width: 22, height: 22)
-            }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Remove \(title)")
+            if !primaryLocked || folder != folders.first {
+                Button { folders.removeAll { $0 == folder } } label: {
+                    Image(systemName: "xmark").font(.system(size: 10)).frame(width: 22, height: 22)
+                }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Remove \(title)")
+            }
         }
         .padding(.horizontal, 14).frame(height: 40).contentShape(Rectangle()).help(folder)
         .contextMenu {
-            if folder != folders.first {
+            if !primaryLocked && folder != folders.first {
                 Button("Make primary") {
                     folders.removeAll { $0 == folder }
                     folders.insert(folder, at: 0)
@@ -217,10 +261,12 @@ private struct ChatCreateProjectSheet: View {
     private func submit() {
         saving = true
         notice = nil
-        create(projectName, folders) { error in
-            saving = false
-            if let error { notice = error } else { dismiss() }
-        }
+        save(projectName, folders, finish)
+    }
+
+    private func finish(_ error: String?) {
+        saving = false
+        if let error { notice = error } else { dismiss() }
     }
 }
 

@@ -99,23 +99,34 @@ class ChatWorkspaces:
                               "namedProjects": list(self.named_projects.values()),
                               "environments": list(self.environments.values())})
 
-    def create_project(self, name, folders):
+    @staticmethod
+    def _project_name(name):
         name = name.strip() if isinstance(name, str) else ""
         if not 0 < len(name) <= 100 or len(name.splitlines()) != 1 or '\0' in name:
             raise ValueError("Enter a project name of up to 100 characters on one line.")
+        return name
+
+    def _source_folders(self, folders, existing=()):
         if not isinstance(folders, list) or not 1 <= len(folders) <= 64:
             raise ValueError("Choose between 1 and 64 source folders.")
         roots = []
         for folder in folders:
             if not isinstance(folder, str) or not Path(folder).is_absolute() or '\0' in folder:
                 raise ValueError("Choose source folders using their full paths.")
-            self.ensure_mounted(folder)
-            root = available_workspace(folder)
-            self.ensure_mounted(root)
+            root = folder
+            if folder not in existing:
+                self.ensure_mounted(folder)
+                root = available_workspace(folder)
+                self.ensure_mounted(root)
             if self.is_scratch(root):
                 raise ValueError("Choose a folder outside Chat's private scratch space.")
             if root not in roots:
                 roots.append(root)
+        return roots
+
+    def create_project(self, name, folders):
+        name = self._project_name(name)
+        roots = self._source_folders(folders)
         identifier = PROJECT_PREFIX + uuid.uuid4().hex
         self.named_projects[identifier] = {"id": identifier, "name": name, "folders": roots}
         try:
@@ -124,6 +135,58 @@ class ChatWorkspaces:
             del self.named_projects[identifier]
             raise
         return identifier
+
+    def check_project(self, identifier, expected):
+        if not isinstance(identifier, str):
+            raise ValueError("Choose a saved project.")
+        if identifier in self.named_projects:
+            current = self.project_folders(identifier)
+        elif identifier in self.folders:
+            current = [identifier, *self.projects.get(identifier, [])]
+        else:
+            raise ValueError("This project is no longer available.")
+        if current != expected:
+            raise ValueError("The project folders changed. Reopen the project and try again.")
+        return current
+
+    def update_project(self, identifier, name, folders, current, linked):
+        roots = self._source_folders(folders, current)
+        named = identifier in self.named_projects
+        if (not named or linked) and roots[0] != current[0]:
+            raise ValueError("The primary folder is fixed for this workspace or its linked chats.")
+        if named:
+            row = {"id": identifier, "name": self._project_name(name), "folders": roots}
+            self._save_project_change(identifier, row)
+        else:
+            for folder in roots[1:]:
+                if folder not in current:
+                    self._check_attachment(identifier, folder)
+            self._save_project_change(identifier, roots[1:])
+
+    def _save_project_change(self, identifier, replacement):
+        previous = self.named_projects, self.projects, self.folders
+        if identifier in self.named_projects:
+            self.named_projects = self.named_projects.copy()
+            if replacement is None:
+                del self.named_projects[identifier]
+            else:
+                self.named_projects[identifier] = replacement
+        else:
+            self.projects = self.projects.copy()
+            if replacement:
+                self.projects[identifier] = replacement
+            else:
+                self.projects.pop(identifier, None)
+            if replacement is None:
+                self.folders = [folder for folder in self.folders if folder != identifier]
+        try:
+            self.save()
+        except Exception:
+            self.named_projects, self.projects, self.folders = previous
+            raise
+
+    def forget_project(self, identifier):
+        self._save_project_change(identifier, None)
 
     def project_folders(self, identifier):
         row = self.named_projects.get(identifier)
@@ -235,17 +298,19 @@ class ChatWorkspaces:
             raise ValueError("Choose a saved workspace before attaching a folder.")
         if secondary_id == primary_id:
             raise ValueError("A workspace cannot attach itself.")
-        if self.projects.get(secondary_id):
-            raise ValueError("That folder is a project with its own folders; disconnect them first.")
         attached = self.projects.get(primary_id, [])
         if secondary_id in attached:
             return secondary_id
+        self._check_attachment(primary_id, secondary_id)
+        available_workspace(secondary_id)
+        self._save_project_change(primary_id, [*attached, secondary_id])
+        return secondary_id
+
+    def _check_attachment(self, primary_id, secondary_id):
+        if self.projects.get(secondary_id):
+            raise ValueError("That folder is a project with its own folders; disconnect them first.")
         if any(secondary_id in others for primary, others in self.projects.items() if primary != primary_id):
             raise ValueError("That folder is already attached to another workspace.")
-        available_workspace(secondary_id)
-        self.projects[primary_id] = [*attached, secondary_id]
-        self.save()
-        return secondary_id
 
     def detach(self, primary, secondary):
         """Disconnect a secondary folder; an emptied project is demoted."""
@@ -254,10 +319,7 @@ class ChatWorkspaces:
         attached = self.projects.get(primary_id, [])
         if secondary_id not in attached:
             raise ValueError("That folder is not attached to this workspace.")
-        attached.remove(secondary_id)
-        if not attached:
-            self.projects.pop(primary_id, None)
-        self.save()
+        self._save_project_change(primary_id, [folder for folder in attached if folder != secondary_id])
 
     def remember(self, value, *, require_available=True):
         folder = available_workspace(value) if require_available else workspace_identity(value)

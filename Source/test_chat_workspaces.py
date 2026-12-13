@@ -44,6 +44,125 @@ class NamedProjectTests(unittest.TestCase):
         self.assertEqual((result["event"], result["request"]), ("project_created", "new-project"))
         return result["project"]
 
+    def create_chat(self, workspace):
+        self.host.handle({"command": "create", "workspace": str(workspace)})
+        return self.host.view_id
+
+    def test_edit_explicit_project_and_workspace_preserves_chats_and_selection(self):
+        project = self.create_project()
+        named = self.create_chat(project)
+        plain = self.create_chat(self.primary)
+        primary, docs = str(self.primary), str(self.docs)
+        edit = {"command": "update_project", "request": "edit", "project": project, "name": "App",
+                "expectedFolders": self.host.workspaces.project_folders(project), "folders": [primary]}
+        self.host.handle(edit)
+        self.assertEqual(self.events[-1], {"event": "project_changed", "request": "edit", "project": project})
+        self.assertEqual(self.host.view_id, plain)
+        self.assertEqual(self.host.workspaces.named_projects[project]["name"], "App")
+        with self.assertRaisesRegex(ValueError, "folders changed"):
+            self.host.handle(edit)
+        with self.assertRaisesRegex(ValueError, "primary folder"):
+            self.host.handle(dict(edit, expectedFolders=[primary], folders=[docs]))
+        self.host.handle(dict(edit, project=primary, expectedFolders=[primary], folders=[primary, docs]))
+        self.assertEqual(self.host.workspaces.secondaries(primary), [docs])
+        self.host.handle(dict(edit, project=primary, expectedFolders=[primary, docs], folders=[primary]))
+        self.host.handle(dict(edit, expectedFolders=[primary], folders=[primary, docs]))
+        self.host.shutdown()
+        restarted = self.new_host()
+        self.assertEqual(restarted.workspaces.secondaries(primary), [])
+        self.assertEqual(restarted.workspaces.secondaries(primary, project), [docs])
+        self.assertEqual(restarted.session(named).chat["projectID"], project)
+        self.assertNotIn("projectID", restarted.session(plain).chat)
+
+    def test_delete_all_linked_chats_only_even_with_shared_roots_and_hidden_rows(self):
+        project = self.create_project()
+        other = self.create_project()
+        plain = self.create_chat(self.primary)
+        sibling = self.create_chat(other)
+        linked = [self.create_chat(project) for _ in range(12)]
+        self.host.subscriptions["test"] = {plain, sibling, *linked}
+        marker = self.primary / "keep.txt"
+        marker.write_text("source")
+        self.host.handle({"command": "delete_project", "request": "delete", "project": project,
+                          "expectedFolders": self.host.workspaces.project_folders(project), "expectedChats": linked})
+        self.assertEqual(self.events[-1]["event"], "project_changed")
+        self.assertEqual(set(self.host.headers), {plain, sibling})
+        self.assertEqual(self.host.subscriptions["test"], {plain, sibling})
+        self.assertIn(self.host.view_id, {plain, sibling})
+        self.assertTrue(all(not self.store.path(key).exists() for key in linked))
+        self.assertEqual(marker.read_text(), "source")
+        self.host.shutdown()
+        restarted = self.new_host()
+        self.assertEqual(set(restarted.workspaces.named_projects), {other})
+        self.assertEqual(set(restarted.headers), {plain, sibling})
+
+    def test_delete_workspace_does_not_reappear_from_named_chat_primary(self):
+        primary, docs = str(self.primary), str(self.docs)
+        plain = self.create_chat(primary)
+        self.host.handle({"command": "attach_workspace", "workspace": primary, "folder": docs})
+        project = self.create_project()
+        named = self.create_chat(project)
+        self.host.handle({"command": "delete_project", "project": primary, "expectedFolders": [primary, docs],
+                          "expectedChats": [plain]})
+        self.assertEqual(self.host.view_id, named)
+        self.host.handle({"command": "select", "id": named})
+        self.assertNotIn(primary, self.host.workspaces.folders)
+        self.host.shutdown()
+        restarted = self.new_host()
+        self.assertNotIn(primary, restarted.workspaces.folders)
+        self.assertNotIn(primary, restarted.workspaces.projects)
+        self.assertEqual(restarted.session(named).chat["projectID"], project)
+
+    def test_stale_or_busy_project_delete_does_not_remove_any_chats(self):
+        project = self.create_project()
+        first = self.create_chat(project)
+        command = {"command": "delete_project", "request": "remove", "project": project,
+                   "expectedFolders": self.host.workspaces.project_folders(project), "expectedChats": [first]}
+        second = self.create_chat(project)
+        with self.assertRaisesRegex(ValueError, "linked chats changed") as failure:
+            self.host.handle(command)
+        self.host.reject(command, failure.exception)
+        self.assertEqual(self.events[-1]["request"], "remove")
+        command["expectedChats"].append(second)
+        with patch.object(self.host.session(first), "_branch_working", True):
+            with self.assertRaisesRegex(ValueError, "active chats"):
+                self.host.handle(command)
+        self.assertTrue(all(self.store.path(key).exists() for key in (first, second)))
+        self.assertIn(project, self.host.workspaces.named_projects)
+
+    def test_edit_failure_rolls_back_and_empty_project_can_be_deleted(self):
+        project = self.create_project()
+        roots = self.host.workspaces.project_folders(project)
+        with patch.object(self.host.workspaces, "save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.host.handle({"command": "update_project", "project": project, "expectedFolders": roots,
+                                  "name": "Changed", "folders": roots[:1]})
+        self.assertEqual(self.host.workspaces.project_folders(project), roots)
+        self.host.handle({"command": "delete_project", "project": project, "expectedFolders": roots, "expectedChats": []})
+        self.assertNotIn(project, self.host.workspaces.named_projects)
+
+    def test_interrupted_delete_reports_progress_and_keeps_remaining_chats_linked(self):
+        project = self.create_project()
+        linked = [self.create_chat(project) for _ in range(2)]
+        command = {"command": "delete_project", "project": project, "expectedChats": linked,
+                   "expectedFolders": self.host.workspaces.project_folders(project)}
+        delete = self.store.delete
+
+        def interrupted(key):
+            if len(self.host.headers) == 1:
+                raise OSError("disk error")
+            delete(key)
+
+        with patch.object(self.store, "delete", side_effect=interrupted):
+            with self.assertRaisesRegex(ValueError, "Deleted 1 of 2 chats"):
+                self.host.handle(command)
+        self.assertEqual(len(self.host.headers), 1)
+        self.assertIn(self.host.view_id, self.host.headers)
+        self.assertIn(project, self.host.workspaces.named_projects)
+        self.host.handle(dict(command, expectedChats=list(self.host.headers)))
+        self.assertIsNone(self.host.view_id)
+        self.assertFalse(self.host.headers)
+
     def test_selection_persists_and_keeps_scope_separate_from_the_primary_folder(self):
         self.host.handle({"command": "create", "workspace": str(self.primary), "approvalMode": "yolo"})
         chat_id = self.host.view_id

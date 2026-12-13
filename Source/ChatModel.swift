@@ -1583,15 +1583,31 @@ final class ChatModel: ObservableObject {
     func createProject(_ name: String, _ folders: [String], finish: @escaping (String?) -> Void) {
         let owner = selectedID
         let selection = selected?.workspaceSelection
-        let request = UUID().uuidString
-        let root = rootModel
-        root.projectRequests[request] = { [weak self] project, notice in
+        projectRequest(["command": "create_project", "name": name, "folders": folders]) { [weak self] project, notice in
             if let project, let self, self.selectedID == owner, self.selected?.workspaceSelection == selection {
                 self.setFolder(project)
             }
             finish(notice)
         }
-        if !root.write(["command": "create_project", "request": request, "name": name, "folders": folders]) {
+    }
+
+    func updateProject(_ group: ChatWorkspaceGroup, name: String, folders: [String], finish: @escaping (String?) -> Void) {
+        projectRequest(["command": "update_project", "project": group.id, "expectedFolders": group.folders,
+                        "name": name, "folders": folders]) { _, notice in finish(notice) }
+    }
+
+    func deleteProject(_ group: ChatWorkspaceGroup, finish: @escaping (String?) -> Void) {
+        projectRequest(["command": "delete_project", "project": group.id, "expectedFolders": group.folders,
+                        "expectedChats": group.chats.map(\.id)]) { _, notice in finish(notice) }
+    }
+
+    private func projectRequest(_ command: [String: Any], finish: @escaping (String?, String?) -> Void) {
+        let request = UUID().uuidString
+        let root = rootModel
+        var message = command
+        message["request"] = request
+        root.projectRequests[request] = finish
+        if !root.write(message) {
             root.projectRequests.removeValue(forKey: request)?(nil, "Chat is disconnected.")
         }
     }
@@ -1614,14 +1630,6 @@ final class ChatModel: ObservableObject {
     }
     func forgetEnvironment(root: String) { write(["command": "forget_environment", "root": root]) }
 
-    func attachFolder(to workspace: String) {
-        guard connected, !branchBusy else { return }
-        let picker = NSOpenPanel(); picker.canChooseDirectories = true; picker.canChooseFiles = false
-        picker.allowsMultipleSelection = false; picker.prompt = "Attach"
-        picker.directoryURL = URL(fileURLWithPath: workspace)
-        guard picker.runModal() == .OK, let url = picker.url else { return }
-        write(["command": "attach_workspace", "workspace": workspace, "folder": url.path])
-    }
     func detachFolder(from workspace: String, _ folder: String) {
         guard connected, !branchBusy else { return }
         write(["command": "detach_workspace", "workspace": workspace, "folder": folder])
@@ -1947,7 +1955,7 @@ final class ChatModel: ObservableObject {
                 workspaceProjects = (event["projects"] as? [String: [String]]) ?? [:]
                 namedProjects = (try? payload([ChatProject].self, "namedProjects")) ?? []
                 contextLimit = selectedRoute?.context; notice = ""
-            case "project_created":
+            case "project_created", "project_changed":
                 guard let request = event["request"] as? String else { return }
                 projectRequests.removeValue(forKey: request)?(event["project"] as? String, event["notice"] as? String)
             case "chats":
