@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Launcher for the Provider Hub compute CLI (see Source/hub_compute.py).
+
+Resolves its own symlink, so ``~/.local/bin/hub-compute`` can point at the
+checkout.  The module is looked up in $HUB_COMPUTE_SOURCE, ../Source (checkout),
+next to this file (flat bundle) and ../lib/provider-hub (installed layout).
+"""
+import os
+import sys
+
+_here = os.path.dirname(os.path.realpath(__file__))
+_candidates = [os.environ.get("HUB_COMPUTE_SOURCE") or "",
+               os.path.join(_here, "..", "Source"),
+               _here,
+               os.path.join(_here, "..", "lib", "provider-hub")]
+for _dir in _candidates:
+    if _dir and os.path.isfile(os.path.join(_dir, "hub_compute.py")):
+        sys.path.insert(0, os.path.abspath(_dir))
+        break
+else:
+    sys.stderr.write("hub-compute: cannot find hub_compute.py "
+                     "(set HUB_COMPUTE_SOURCE)\n")
+    sys.exit(69)
+
+from hub_compute import main  # noqa: E402
+
+sys.exit(main())
