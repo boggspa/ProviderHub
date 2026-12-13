@@ -58,6 +58,58 @@ class StoreCase(unittest.TestCase):
         return self.store.load(identifier)["team"]["members"]
 
 
+class LazyMessageTests(StoreCase):
+    def test_large_history_load_is_bounded_and_rename_keeps_unread_messages(self):
+        record = team_chat()
+        record["messages"] = history("🌙", 4 * MiB)
+        self.store.save(record)
+        tracemalloc.start()
+        try:
+            loaded = self.store.load(record["id"])
+            warm = self.store.load(record["id"])
+            load_peak = tracemalloc.get_traced_memory()[1]
+            loaded["title"] = "Renamed"
+            self.store.save(loaded)
+            save_peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(load_peak, MiB)
+        # TranscriptSource.copy can hold two consecutive 1 MiB chunks.
+        self.assertLess(save_peak, 3 * MiB)
+        self.assertEqual(loaded["entries"], record["entries"])
+        self.assertEqual(loaded["messages"], record["messages"])
+        loaded["messages"][0]["content"] = "Edited"
+        self.assertEqual(warm["messages"], record["messages"])
+        reopened = self.store.load(record["id"])
+        self.assertEqual(reopened["title"], "Renamed")
+        self.assertEqual(reopened["messages"], record["messages"])
+        self.assertEqual(reopened["team"]["members"][0]["messages"], history("one"))
+
+    def test_mixed_row_formats_and_split_utf8_survive_a_save(self):
+        record = team_chat()
+        self.store._DISK_HISTORY_THRESHOLD = 0
+        self.store._READ_CHUNK = len(self.store._MESSAGE_PREFIX) + 2
+        path = self.store.path(record["id"])
+        header = json.dumps({"type": "metadata", "value": {"id": record["id"]}}).encode()
+        path.write_bytes(b"\r\n" + header + b"\r\n" + self.store._MESSAGE_PREFIX + '"🌙"}  \r\n'.encode()
+                         + b'{"type":"message","value":"legacy"}\n' + self.store._MESSAGE_PREFIX + b'"last"}')
+        loaded = self.store.load(record["id"])
+        self.store.save(loaded)
+        self.assertEqual(self.store.load(record["id"])["messages"], ["🌙", "legacy", "last"])
+
+    def test_invalid_utf8_and_truncated_messages_fail_before_rename(self):
+        record = team_chat()
+        self.store._DISK_HISTORY_THRESHOLD = 0
+        path = self.store.path(record["id"])
+        self.store.save(record)
+        initial = path.read_bytes()
+        for suffix in (b'"\xff"}\n', b'"unfinished'):
+            with self.subTest(suffix=suffix):
+                path.write_bytes(initial + self.store._MESSAGE_PREFIX + suffix)
+                with self.assertRaises(ValueError):
+                    self.store.load(record["id"])
+
+
 class LazyMemberTests(StoreCase):
     def test_a_member_row_puts_its_history_last_and_older_loaders_read_it_whole(self):
         record = team_chat()

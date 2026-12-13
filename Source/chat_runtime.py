@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import KeysView
 from concurrent.futures import Future
+import codecs
 import copy
 from datetime import datetime, timezone
 import errno
@@ -635,6 +636,10 @@ Archived provider histories live in their own append-only file beside it
 history stays in the transcript until something reads it (`LazyMember`).
 """
     _MESSAGE_PREFIX = b'{"type": "message", "value": '
+    # Small transcripts keep message bytes inline to avoid pinning a file
+    # descriptor per chat. Keep charging both forms against the cache budget.
+    _DISK_HISTORY_THRESHOLD = 1024 * 1024
+    _READ_CHUNK = 64 * 1024
     # Recently opened chats stay decoded, so switching back is instant. The
     # limits count what a cached chat holds in memory: Team members' histories
     # and archives stay on disk, so their bytes are left out. Counting chats
@@ -713,8 +718,13 @@ history stays in the transcript until something reads it (`LazyMember`).
                 for row in head_rows:
                     write_row(row)
                 if raw_messages is not None:
+                    stream.flush()
                     for line in raw_messages:
-                        stream.write(line + "\n")
+                        if isinstance(line, chat_archives.SavedRange):
+                            line.copy(stream.buffer.write)
+                        else:
+                            stream.buffer.write(line)
+                        stream.buffer.write(b"\n")
                 else:
                     for row in message_rows:
                         write_row(row)
@@ -775,6 +785,25 @@ history stays in the transcript until something reads it (`LazyMember`).
             jsig = None
         return (info.st_mtime_ns, info.st_size, info.st_ino, jsig), info.st_size
 
+    def _message_size(self, stream, chunk):
+        """Validate UTF-8 without expanding a large JSONL message into one string."""
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        size = end = 0
+        last = None
+        while chunk:
+            decoder.decode(chunk)
+            trimmed = chunk.rstrip()
+            if trimmed:
+                end, last = size + len(trimmed), trimmed[-1]
+            size += len(chunk)
+            if chunk.endswith(b"\n"):
+                break
+            chunk = stream.readline(self._READ_CHUNK)
+        decoder.decode(b"", final=True)
+        if last != ord("}"):
+            raise ValueError("This saved chat has an incomplete message.")
+        return end, size
+
     def load(self, identifier):
         target = self.path(identifier)
         sig, byte_size = self._stat_signature(target, identifier)
@@ -789,72 +818,69 @@ history stays in the transcript until something reads it (`LazyMember`).
                 if eager_msgs is not None:
                     chat["messages"] = copy.deepcopy(eager_msgs)
                 return chat
-        raw_messages, inline_archives, rows, deferred = [], [], [], []
-        nonstandard_messages = False
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
-        try:
-            # Read as bytes, so an older transcript's inline archive rows and
-            # Team members' histories are noted by position and never held;
-            # `fd` keeps them readable.
-            with os.fdopen(os.dup(fd), "rb") as stream:
-                offset = 0
-                for raw in stream:
-                    start, offset = offset, offset + len(raw)
-                    stripped = raw.strip()
-                    if not stripped:
-                        continue
-                    lead = start + len(raw) - len(raw.lstrip())
-                    if rows and not nonstandard_messages and stripped.startswith(self._MESSAGE_PREFIX) and stripped.endswith(b"}"):
-                        raw_messages.append(stripped.decode("utf-8"))
-                    elif rows and stripped.startswith(chat_archives.ROW_PREFIX) and stripped.endswith(b"}"):
-                        inline_archives.append((lead, len(stripped)))
-                    elif rows and (found := _member_history(stripped)) is not None:
-                        fields, at, length = found
-                        deferred.append((len(rows), lead + at, length))
-                        rows.append({"type": "team_member", "value": fields})
-                    else:
-                        parsed = json.loads(stripped)
-                        kind = parsed.get("type") if isinstance(parsed, dict) else None
-                        if rows and kind == "message":
-                            nonstandard_messages = True
-                            raw_messages.append(json.dumps({"type": "message", "value": parsed["value"]}, ensure_ascii=False))
-                        elif rows and kind == "archive":
-                            inline_archives.append((lead, len(stripped)))
-                        else:
-                            rows.append(parsed)
-            if not rows or rows[0].get("type") != "metadata":
+        raw_messages, inline_archives = [], []
+        rows = {kind: [] for kind in ("entry", "agent", "team", "team_member", "pending_update", "scheduled")}
+        held = byte_size
+        on_disk = byte_size >= self._DISK_HISTORY_THRESHOLD
+        with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            source = chat_archives.TranscriptSource(os.dup(stream.fileno()))
+            first = next((line for line in stream if not line.isspace()), None)
+            header = json.loads(first) if first else None
+            if not isinstance(header, dict) or header.get("type") != "metadata":
                 raise ValueError("This saved chat is incomplete.")
-            base = rows[0]["value"]
+            base = header["value"]
             if base.get("id") != identifier:
                 raise ValueError("The saved chat's identity does not match its filename.")
-            source = None
-            if inline_archives or deferred:
-                source, fd = chat_archives.TranscriptSource(fd), -1
-            for index, at, length in deferred:
-                rows[index]["value"] = LazyMember(rows[index]["value"], chat_archives.SavedRange(source, at, length))
-            saved_archives = chat_archives.from_transcript(self.root, identifier, base.pop("archiveLog", None),
-                                                           inline_archives, source)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        held = byte_size - sum(length for _, _, length in deferred) - sum(length for _, length in inline_archives)
+            offset = stream.tell()
+            while raw := stream.readline(self._READ_CHUNK):
+                if on_disk and raw.startswith(self._MESSAGE_PREFIX):
+                    length, consumed = self._message_size(stream, raw)
+                    raw_messages.append(chat_archives.SavedRange(source, offset, length))
+                    offset += consumed
+                    continue
+                if not raw.endswith(b"\n"):
+                    raw += stream.readline()
+                offset += len(raw)
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                lead = offset - len(raw.lstrip())
+                if stripped.startswith(self._MESSAGE_PREFIX) and stripped.endswith(b"}"):
+                    stripped.decode("utf-8")
+                    raw_messages.append(stripped)
+                elif stripped.startswith(chat_archives.ROW_PREFIX) and stripped.endswith(b"}"):
+                    inline_archives.append((lead, len(stripped)))
+                elif (found := _member_history(stripped)) is not None:
+                    fields, at, length = found
+                    held -= length
+                    rows["team_member"].append(LazyMember(fields, chat_archives.SavedRange(source, lead + at, length)))
+                else:
+                    parsed = json.loads(stripped)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("This saved chat has a damaged row.")
+                    kind = parsed.get("type")
+                    if kind == "message":
+                        raw_messages.append(json.dumps({"type": "message", "value": parsed["value"]}, ensure_ascii=False).encode())
+                    elif kind == "archive":
+                        inline_archives.append((lead, len(stripped)))
+                    elif kind in rows:
+                        rows[kind].append(parsed["value"])
+        saved_archives = chat_archives.from_transcript(self.root, identifier, base.pop("archiveLog", None),
+                                                       inline_archives, source)
+        held -= sum(length for _, length in inline_archives)
         if base.get("approvalMode") not in APPROVAL_MODES:
             base["approvalMode"] = "manual"
-        entries = [row["value"] for row in rows[1:] if row.get("type") == "entry"]
-        base["agents"] = [row["value"] for row in rows[1:] if row.get("type") == "agent"] or base.get("agents", [])
-        teams = [row["value"] for row in rows[1:] if row.get("type") == "team"]
-        if teams:
-            base["team"] = {**teams[-1], "members": [row["value"] for row in rows[1:] if row.get("type") == "team_member"]}
-        pending = [row["value"] for row in rows[1:] if row.get("type") == "pending_update"]
-        if pending: base["pending_update"] = pending[-1]
+        base["agents"] = rows["agent"] or base.get("agents", [])
+        if rows["team"]:
+            base["team"] = {**rows["team"][-1], "members": rows["team_member"]}
+        if rows["pending_update"]: base["pending_update"] = rows["pending_update"][-1]
         # A live chat derives the list's clock from its rows; never keep a stale copy.
         for key in chat_schedule.HEADER: base.pop(key, None)
         base.pop("board", None)
         base.pop("_transcriptToken", None)
-        scheduled = [row["value"] for row in rows[1:] if row.get("type") == "scheduled"]
-        if scheduled: base["scheduled"] = scheduled
+        if rows["scheduled"]: base["scheduled"] = rows["scheduled"]
         token = uuid.uuid4().hex
-        chat = _LazyChat(base, entries=entries, raw_messages=tuple(raw_messages),
+        chat = _LazyChat(base, entries=rows["entry"], raw_messages=tuple(raw_messages),
                          archives=chat_archives.ArchiveList(saved_archives), token=token)
         chat_team.load_journal(self, chat)
         team = chat.get("team")
@@ -946,8 +972,10 @@ access here ever loads them all."""
 
     def _materialize(self, key="messages"):
         if key == "messages" and self._raw_messages is not None:
-            raw, self._raw_messages = self._raw_messages, None
-            super().__setitem__("messages", [json.loads(line)["value"] for line in raw])
+            messages = [json.loads(line.read() if isinstance(line, chat_archives.SavedRange) else line)["value"]
+                        for line in self._raw_messages]
+            super().__setitem__("messages", messages)
+            self._raw_messages = None
 
     def __getitem__(self, key):
         if key == "messages":
