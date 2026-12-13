@@ -391,4 +391,112 @@ final class TranscriptTests: XCTestCase {
         XCTAssertTrue(view.document.keys.contains { $0.id == "h10" })
         XCTAssertNotEqual(view.page.window, ChatTranscriptWindow())
     }
+
+    func testSwitchingFromALongChatToOpeningRebuildsWithoutMidEditLayoutManagerNotification() {
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        defer { window.close() }
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        window.contentView = view
+        window.contentView?.wantsLayer = true
+        view.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+
+        // Populate a tall chat containing a Markdown table and scrolled to the end,
+        // with a selection past the 22-character opening placeholder.
+        var rich = entries(40)
+        rich.append(RemoteEntry(id: "tbl", role: "assistant",
+                                text: "| Col A | Col B |\n| --- | --- |\n| one | two |\n| three | four |\n\n" + Fixtures.reply,
+                                summary: "", detail: "", tool: "", memberName: "", isError: false))
+        view.show(snapshot(rich, hasOlder: false))
+        window.displayIfNeeded()
+        XCTAssertGreaterThan(view.document.storage.length, 1000)
+        XCTAssertGreaterThan(view.textView.frame.height, view.scroll.contentSize.height)
+        view.textView.setSelectedRange(NSRange(location: view.document.storage.length - 40, length: 20))
+
+        var sawEdit = false
+        var layoutManagersDuringRebuild = -1
+        var resizableDuringRebuild = true
+        var editingFlagDuringRebuild = false
+        let observer = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification,
+                                                              object: view.document.storage, queue: nil) { _ in
+            sawEdit = true
+            layoutManagersDuringRebuild = view.document.storage.layoutManagers.count
+            resizableDuringRebuild = view.textView.isVerticallyResizable
+            editingFlagDuringRebuild = view.textView.isEditingStorage
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        var opening = TranscriptSnapshot(chat: RemoteChat(id: "other-chat", title: "Other", status: "Ready", busy: false, pendingApproval: false))
+        opening.opening = true
+        view.show(opening)
+        window.displayIfNeeded()
+
+        XCTAssertTrue(sawEdit)
+        XCTAssertEqual(layoutManagersDuringRebuild, 0, "rebuild must detach the layout manager before replacing text")
+        XCTAssertFalse(resizableDuringRebuild, "text view must not resize inside storage mutation")
+        XCTAssertTrue(editingFlagDuringRebuild)
+        XCTAssertEqual(view.document.storage.string, "Opening conversation…\n")
+        XCTAssertEqual(view.document.storage.length, 22)
+        XCTAssertEqual(view.textView.selectedRange(), NSRange(location: 0, length: 0))
+        XCTAssertTrue(view.textView.isVerticallyResizable)
+        XCTAssertFalse(view.textView.isEditingStorage)
+        XCTAssertTrue(view.textView.textStorage === view.document.storage)
+        XCTAssertTrue(view.textView.layoutManager === view.document.layoutManager)
+        XCTAssertFalse(view.document.layoutManager.allowsNonContiguousLayout)
+        XCTAssertEqual(view.textView.frame.height, view.scroll.contentSize.height, accuracy: 1)
+
+        // Clearing to nil must also detach, reset selection, and settle cleanly.
+        view.show(nil)
+        window.displayIfNeeded()
+        XCTAssertEqual(view.document.storage.length, 0)
+        XCTAssertTrue(view.textView.isVerticallyResizable)
+        XCTAssertFalse(view.textView.isEditingStorage)
+    }
+
+    func testIncrementalShrinkGuardsAgainstMidEditResizeAndLayout() {
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        defer { window.close() }
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        window.contentView = view
+        window.contentView?.wantsLayer = true
+        view.layoutSubtreeIfNeeded()
+
+        let long = entries(80)
+        view.show(snapshot(long, hasOlder: false))
+        window.displayIfNeeded()
+        let tallHeight = view.textView.frame.height
+        XCTAssertGreaterThan(tallHeight, view.scroll.contentSize.height)
+
+        // Even if TextKit attempts to recalculate container usage mid-edit, the
+        // text view must not resize or force layout until the edit finishes.
+        var sawEdit = false
+        var heightDuringEdit: CGFloat = 0
+        var resizableDuringEdit = true
+        var editingDuringEdit = false
+        let observer = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification,
+                                                              object: view.document.storage, queue: nil) { _ in
+            sawEdit = true
+            heightDuringEdit = view.textView.frame.height
+            resizableDuringEdit = view.textView.isVerticallyResizable
+            editingDuringEdit = view.textView.isEditingStorage
+            // Simulating AppKit's layer-geometry setNeedsDisplay(true) mid-edit must stay safe.
+            view.textView.setNeedsDisplay(view.textView.bounds, avoidAdditionalLayout: false)
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        view.show(snapshot(Array(long.prefix(1)), hasOlder: false))
+        window.displayIfNeeded()
+
+        XCTAssertTrue(sawEdit)
+        XCTAssertEqual(heightDuringEdit, tallHeight, accuracy: 0.5)
+        XCTAssertFalse(resizableDuringEdit)
+        XCTAssertTrue(editingDuringEdit)
+        XCTAssertTrue(view.textView.isVerticallyResizable)
+        XCTAssertFalse(view.textView.isEditingStorage)
+        XCTAssertEqual(view.textView.frame.height, view.scroll.contentSize.height, accuracy: 1)
+    }
 }

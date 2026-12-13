@@ -75,7 +75,19 @@ final class TranscriptDocument {
         TableCache.shared.removeAll()
         fonts = TranscriptFonts.at(zoom)
         let made = Self.attributed(next, fonts: fonts)
-        storage.setAttributedString(made.text)
+        withStorageMutation {
+            if let textView = container.textView,
+               textView.selectedRanges.count != 1 || textView.selectedRange() != NSRange(location: 0, length: 0) {
+                textView.setSelectedRange(NSRange(location: 0, length: 0))
+            }
+            // Detaching the layout manager avoids feeding a large negative
+            // changeInLength through NSLayoutManager.textStorage(_:edited:...)
+            // and resets prior glyph, layout-hole and table-block state before
+            // the replacement text is attached.
+            storage.removeLayoutManager(layoutManager)
+            storage.setAttributedString(made.text)
+            storage.addLayoutManager(layoutManager)
+        }
         keys = next
         lengths = made.lengths
     }
@@ -105,14 +117,37 @@ final class TranscriptDocument {
         let tail = commonSuffix(range, replacement, limit: min(range.length, replacement.length) - head)
         let edit = Edit(location: start + head, removed: range.length - head - tail, inserted: replacement.length - head - tail)
         if edit.removed > 0 || edit.inserted > 0 {
-            storage.beginEditing()
-            storage.replaceCharacters(in: NSRange(location: edit.location, length: edit.removed),
-                                      with: replacement.attributedSubstring(from: NSRange(location: head, length: edit.inserted)))
-            storage.endEditing()
+            withStorageMutation {
+                storage.beginEditing()
+                storage.replaceCharacters(in: NSRange(location: edit.location, length: edit.removed),
+                                          with: replacement.attributedSubstring(from: NSRange(location: head, length: edit.inserted)))
+                storage.endEditing()
+            }
         }
         lengths.replaceSubrange(prefix..<(old.count - suffix), with: made)
         keys = next
         return edit
+    }
+
+    /// TextKit 1 on macOS 11 resizes a vertically resizable text view inside
+    /// `NSLayoutManager.textStorage(_:edited:...)` via `_enableTextViewResizing`.
+    /// On a layer-backed view, `setFrameSize` updates layer geometry and calls
+    /// `setNeedsDisplay(true)` (`avoidAdditionalLayout: false`), re-entering
+    /// `_NSFastFillAllLayoutHolesForGlyphRange` while the edit is still in
+    /// flight and underflowing the character range when the text shrinks. Keep
+    /// the text view from resizing or running layout until the edit ends;
+    /// callers lay out and fit the view immediately afterwards (`settle`).
+    private func withStorageMutation(_ edit: () -> Void) {
+        let textView = container.textView
+        let transcriptView = textView as? TranscriptTextView
+        let wasResizable = textView?.isVerticallyResizable ?? false
+        transcriptView?.isEditingStorage = true
+        textView?.isVerticallyResizable = false
+        defer {
+            textView?.isVerticallyResizable = wasResizable
+            transcriptView?.isEditingStorage = false
+        }
+        edit()
     }
 
     func layout() { layoutManager.ensureLayout(for: container) }
@@ -191,8 +226,16 @@ final class TranscriptTextView: NSTextView {
     var onEscape: (() -> Void)?
     private var clicked = 0
     private var hoverArea: NSTrackingArea?
+    /// True while `TranscriptDocument` is mutating `textStorage`. Prevents
+    /// AppKit layer-geometry updates from re-entering TextKit 1 layout mid-edit.
+    var isEditingStorage = false
 
     // MARK: The row under the pointer
+
+    override func setNeedsDisplay(_ rect: NSRect, avoidAdditionalLayout flag: Bool) {
+        let editing = isEditingStorage || (textStorage?.editedMask.rawValue ?? 0) != 0
+        super.setNeedsDisplay(rect, avoidAdditionalLayout: flag || editing)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -451,9 +494,11 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         }
         guard let next else {
             guard chatID != nil || document.storage.length > 0 else { return }
-            snapshot = nil; chatID = nil
+            snapshot = nil; chatID = nil; pinned = true
             outline = TranscriptOutline(); shown = TranscriptLayout(); page = TranscriptPage()
+            textView.forgetHover()
             document.rebuild([], zoom: style.zoom)
+            settle(anchor: nil)
             return
         }
         let previous = snapshot
