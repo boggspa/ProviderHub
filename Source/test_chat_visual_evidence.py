@@ -57,15 +57,15 @@ def fixtures(root):
     write("edits", {**edits, "totals": {"moved_vertices": 1}, "files": {"sheets": ["edits.png"]}})
     (root / "edits/edits.png").write_bytes(png(90, 30))
     write("no-sheets", {**edits, "files": {"sheets": []}})
-    fields = {"tool": "visual-verify", "command": "fields", "version": "0.4.0",
-              "asset": str(root / "effect.json"), "summary": {**clear, "warn": 1, "verdict": "WARN"},
-              "findings": [{"severity": "WARN", "code": "FIELD_RANGE", "subject": "density",
-                            "message": "Value outside the expected range"}], "incomplete": []}
-    write("fields", {**fields, "files": {"sheets": ["fields.png"]}})
+    gas = str(root / "gas.json")
+    fields = {"tool": "visual-verify", "command": "fields", "version": "0.5.0",
+              "asset": {"name": "gas.json", "argument": gas, "source": gas, "kind": "gas"},
+              "summary": {**clear, "info": 1, "incomplete": False}, "incomplete": [],
+              "findings": [{"severity": "INFO", "code": "FIELD_SAMPLES", "subject": "gas",
+                            "stage": "fields", "message": "4 of 4 frames measured."}]}
+    write("fields", {**fields, "files": {"report": "report.json", "sheets": ["fields.png"]}})
     (root / "fields/fields.png").write_bytes(png(80, 40))
-    write("fields-no-sheets", {**fields, "files": {"sheets": []}, "incomplete": [{"what": "Preview skipped"}]})
-    write("relative-asset", {**fields, "asset": "effect.json"})
-    write("edits-path", {**edits, "asset": fields["asset"]})
+    write("fields-no-sheets", {**fields, "files": {"report": "report.json", "sheets": []}})
     write("unknown-command", {**edits, "command": "unsupported"})
     write("foreign", {**report, "tool": "other"})
     write("contradictory", {**report, "summary": clear})
@@ -121,14 +121,13 @@ CASES = r'''
         let noSheets = try await reader.report(at: report("no-sheets"))
         precondition(noSheets.sheets.isEmpty && noSheets.summary.info == 1)
         let fields = try await reader.report(at: report("fields"))
-        precondition(fields.asset?.name == "effect.json" && fields.verdict == "WARN" && !fields.partial)
+        precondition(fields.asset?.name == "gas.json" && fields.findings.first?.code == "FIELD_SAMPLES")
         precondition(fields.sheets.map(\.kind) == ["Fields"] && fields.sheets[0].name == "fields.png")
         let preview = try await reader.image(fields.sheets[0].name, beside: report("fields"))
         precondition(preview.width == 80 && preview.height == 40)
         let noPreview = try await reader.report(at: report("fields-no-sheets"))
-        precondition(noPreview.sheets.isEmpty && noPreview.partial && noPreview.findings.first?.code == "FIELD_RANGE")
-        for folder in ["foreign", "unknown-command", "relative-asset", "edits-path", "contradictory",
-                       "redirect", "oversize", "invalid", "absent"] {
+        precondition(noPreview.sheets.isEmpty && noPreview.verdict == "CLEAN" && noPreview.summary.info == 1)
+        for folder in ["foreign", "unknown-command", "contradictory", "redirect", "oversize", "invalid", "absent"] {
             let rejected = try? await reader.report(at: report(folder))
             precondition(rejected == nil, "accepted \(folder)")
         }

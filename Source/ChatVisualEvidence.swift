@@ -18,25 +18,7 @@ struct ChatVisualEvidence: Decodable {
         let remaining: Int
         let worse, notRechecked, notInBaseline: [Problem]?
     }
-    enum Asset: Decodable {
-        case named(String), path(String)
-        private enum Keys: String, CodingKey { case name }
-
-        init(from decoder: Decoder) throws {
-            if let path = try? decoder.singleValueContainer().decode(String.self) {
-                self = .path(path)
-            } else {
-                self = .named(try decoder.container(keyedBy: Keys.self).decode(String.self, forKey: .name))
-            }
-        }
-
-        var name: String {
-            switch self {
-            case .named(let name): name
-            case .path(let path): (path as NSString).lastPathComponent
-            }
-        }
-    }
+    struct Asset: Decodable { let name: String }
     struct Mesh: Decodable { let triangles, materials: Int? }
     struct Workflow: Decodable { let stage: String?; let profiles: [String]? }
     struct Inputs: Decodable { let fingerprint: String }
@@ -130,9 +112,6 @@ actor ChatEvidenceReader {
               report.summary.warn == report.findings.filter({ $0.severity == "WARN" }).count,
               report.summary.info == report.findings.filter({ $0.severity == "INFO" }).count,
               report.findings.allSatisfy({ ["FAIL", "WARN", "INFO", "PASS"].contains($0.severity) }) else { throw Failure.invalidReport }
-        if case .path(let path) = report.asset {
-            guard report.command == "fields", path.hasPrefix("/") else { throw Failure.invalidReport }
-        }
         let expected = report.summary.fail > 0 ? "FAIL" : report.summary.warn > 0 ? "WARN" : report.partial ? "INCOMPLETE" : "CLEAN"
         guard report.verdict == expected else { throw Failure.invalidReport }
         return report
