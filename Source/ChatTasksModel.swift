@@ -46,7 +46,10 @@ final class ChatTasksModel: ObservableObject {
     /// "Open in Code": the app switches to Code and selects the chat.
     var openInCode: ((String) -> Void)?
 
-    private enum Origin { case sheet, board }
+    private enum Origin {
+        case sheet, worktree, board
+        var isSheet: Bool { self != .board }
+    }
     private let write: ([String: Any]) -> Bool
     private var requests: [String: Origin] = [:]
     /// What a request leads to once the Host accepts it: an edit, then the give.
@@ -81,7 +84,7 @@ final class ChatTasksModel: ObservableObject {
         case "tasks_board":
             snapshot = Self.board(event)
             loaded = true
-            settle(request: event["request"] as? String, refusal: event["notice"] as? String ?? "")
+            settle(request: event["request"] as? String, refusal: event["notice"] as? String ?? "", created: event["created"] as? String)
         case "tasks_archive":
             if let request = event["request"] as? String, request != archiveRequest { return }
             archive = (event["rows"] as? [[String: Any]] ?? []).compactMap(Self.archived)
@@ -90,12 +93,12 @@ final class ChatTasksModel: ObservableObject {
         }
     }
 
-    private func settle(request: String?, refusal: String) {
+    private func settle(request: String?, refusal: String, created: String?) {
         guard let request, let origin = requests.removeValue(forKey: request) else { return }
         let next = followUps.removeValue(forKey: request)
         if !refusal.isEmpty {
             switch origin {
-            case .sheet: sheetPending = false; sheetNotice = refusal
+            case .sheet, .worktree: sheetPending = false; sheetNotice = refusal
             case .board: notice = refusal
             }
             return
@@ -110,7 +113,8 @@ final class ChatTasksModel: ObservableObject {
                 return
             }
         }
-        if origin == .sheet { sheetPending = false; sheetNotice = ""; sheetDone += 1 }
+        if origin == .worktree { requestedChat = created }
+        if origin.isSheet { sheetPending = false; sheetNotice = ""; sheetDone += 1 }
     }
 
     /// Send one command with a fresh request; `then` follows once it is accepted.
@@ -120,10 +124,10 @@ final class ChatTasksModel: ObservableObject {
         command["request"] = request
         requests[request] = origin
         if let then { followUps[request] = then }
-        if origin == .sheet { sheetPending = true; sheetNotice = "" } else { notice = "" }
+        if origin.isSheet { sheetPending = true; sheetNotice = "" } else { notice = "" }
         guard write(command) else {
             requests[request] = nil; followUps[request] = nil
-            if origin == .sheet { sheetPending = false; sheetNotice = "Chat is disconnected." } else { notice = "Chat is disconnected." }
+            if origin.isSheet { sheetPending = false; sheetNotice = "Chat is disconnected." } else { notice = "Chat is disconnected." }
             return false
         }
         return true
@@ -131,7 +135,7 @@ final class ChatTasksModel: ObservableObject {
 
     /// A sheet closed without waiting: whatever it sent still answers, on the board.
     func closeSheet() {
-        for (request, origin) in requests where origin == .sheet { requests[request] = .board }
+        for (request, origin) in requests where origin.isSheet { requests[request] = .board }
         sheetPending = false; sheetNotice = ""
     }
 
@@ -184,6 +188,17 @@ final class ChatTasksModel: ObservableObject {
     func give(_ task: String, to team: String, owner: String = "") {
         dispatch(["command": "task_give", "task": task, "team": team, "owner": owner], .board)
     }
+
+    func runInWorktree(_ task: ChatTaskItem, workspace: String, baseBranch: String, approvalMode: String,
+                       seats: [ChatRosterSeat], run: ChatRosterRun) {
+        var command = teamSettings(approvalMode: approvalMode, seats: seats, run: run)
+        command["command"] = "task_run_worktree"
+        command["task"] = task.id
+        command["expectedUpdated"] = task.stamp
+        command["workspace"] = workspace
+        command["baseBranch"] = baseBranch
+        dispatch(command, .worktree)
+    }
     /// A Team task dragged between lanes: the inspector's own command.
     func assign(_ task: ChatTaskItem, to owner: String) {
         guard let team = task.team, owner != task.owner else { return }
@@ -216,14 +231,21 @@ final class ChatTasksModel: ObservableObject {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.count <= 120 else { sheetNotice = "Name the Team (at most 120 characters)."; return }
         guard !folders.isEmpty else { sheetNotice = "Choose folders that exist."; return }
+        var command = teamSettings(approvalMode: approvalMode, seats: seats, run: run)
+        command["command"] = "team_create"
+        command["name"] = clean
+        command["folders"] = folders
+        dispatch(command, .sheet)
+    }
+
+    private func teamSettings(approvalMode: String, seats: [ChatRosterSeat], run: ChatRosterRun) -> [String: Any] {
         // The members exactly as Code's roster picker sends them (configure_team).
         let members: [[String: Any]] = seats.map { seat in
             ["name": seat.name, "choice": seat.choice, "effort": seat.effort, "speed": seat.speed, "responsibility": seat.responsibility]
         }
         let execution = ChatTeamExecution(mode: run.mode, contextTokens: run.contextTokens, processes: run.processes,
                                           minutes: run.minuteLimit, tokens: run.tokenLimit)
-        dispatch(["command": "team_create", "name": clean, "folders": folders, "approvalMode": approvalMode,
-                  "members": members, "execution": execution.wire], .sheet)
+        return ["approvalMode": approvalMode, "members": members, "execution": execution.wire]
     }
     /// A board Team's own folders beyond its primary (idle only).
     func setFolders(team: String, folders: [String]) {
@@ -335,6 +357,7 @@ final class ChatTasksModel: ObservableObject {
         var approvalMode: String?; var mode: String?; var enabled: Bool?; var state: String?; var waitReason: String?
         var failure: String?; var busy: Bool?; var active: Bool?; var members: [WireSeat]?; var approval: WireApproval?
         var held: Int?
+        var taskWorktree: ChatTasksTeam.Worktree?
     }
 
     private static func decode<T: Decodable>(_ type: T.Type, _ raw: Any?) -> T? {
@@ -395,7 +418,7 @@ final class ChatTasksModel: ObservableObject {
                                        approval: approval, approvalSeat: asker, mode: wire.mode ?? "task",
                                        updated: date(wire.updated) ?? Date(), waitReason: wire.waitReason ?? "",
                                        failure: wire.failure ?? "", held: wire.held ?? 0, busy: wire.busy ?? false,
-                                       enabled: wire.enabled ?? true))
+                                       enabled: wire.enabled ?? true, taskWorktree: wire.taskWorktree))
             let rows = ((raw as? [String: Any])?["tasks"] as? [Any] ?? []).compactMap { decode(WireTask.self, $0) }
             tasks += rows.map { task($0, team: wire.chat) }
         }

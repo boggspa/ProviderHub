@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ import uuid
 from urllib.parse import urlsplit
 
 import chat_execution
+import chat_inspector
 import chat_schedule
 import chat_team
 import chat_todos
@@ -43,7 +45,7 @@ from chat_attachments import MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES, prepare
 
 VERSION = 1
 COMMANDS = {"tasks_subscribe", "task_create", "task_update", "task_give", "task_take_back", "task_delete",
-            "task_send_now", "team_create", "team_folders", "board_add", "board_remove", "board_order",
+            "task_send_now", "task_run_worktree", "team_create", "team_folders", "board_add", "board_remove", "board_order",
             "board_limit", "tasks_archive", "archive_clear"}
 MAX_TITLE = chat_todos.MAX_CONTENT
 MAX_DETAIL = chat_todos.MAX_DETAIL
@@ -206,8 +208,12 @@ def _slim(chat, *, saved):
         return None
     ended = chat.get("lastTaskRunEnded")
     updated = max([ended if isinstance(ended, str) else "", *(lane["updated"] for lane in lanes)])
+    launch = chat.get("taskWorktree")
+    keys = ("repository", "branch", "baseBranch", "baseCommit")
+    worktree = ({key: launch[key] for key in keys} if isinstance(launch, dict) and launch.get("path") == chat.get("workspace")
+                and all(isinstance(launch.get(key), str) for key in keys) else None)
     return {"teamTasks": rows if saved else copy.deepcopy(rows), "board": board, "folders": own,
-            "activity": lanes, "activityUpdated": updated}
+            "activity": lanes, "activityUpdated": updated, "taskWorktree": worktree}
 
 
 def _completed(slim):
@@ -474,6 +480,7 @@ class Board:
                         "detail": _clip(approval.get("detail"), 2000), "member": member}
         return {"chat": identifier, "service": service, "title": header_row.get("title") or "",
                 "updated": header_row.get("updated") or "", "workspace": workspace,
+                "taskWorktree": slim.get("taskWorktree"),
                 "folders": list(dict.fromkeys([workspace, *own, *attached])),
                 # The Team's own folders past its primary, as the Mac's board
                 # lets them be taken away: not the primary's attached project folders.
@@ -547,6 +554,8 @@ class Board:
                           "busy": view["busy"], "active": view["active"], "members": copy.deepcopy(view["members"]),
                           "approval": view["approval"], "held": len(view["held"]), "counts": view["counts"],
                           "tasks": [_task_out(row, names) for row in view["rows"]]})
+            if view["taskWorktree"]:
+                teams[-1]["taskWorktree"] = view["taskWorktree"]
         return {"event": "tasks_board", "version": VERSION, "limit": limit, "ceiling": self.host.max_active,
                 "running": sum(view["active"] for view in views), "archived": archived,
                 "inbox": [_inbox_out(task) for task in inbox], "teams": teams,
@@ -789,6 +798,80 @@ before its entry exists, the marks are put back.
         service = self._team(command.get("team"))
         with self.lock: self.refused.pop(service.chat["id"], None)
         self.deliver(service.chat["id"], now=True)
+
+    def _task_run_worktree(self, command):
+        task_id = command.get("task")
+        stamp = command.get("expectedUpdated")
+        if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+            raise ValueError(NOT_IN_INBOX)
+        if not isinstance(stamp, str) or not 1 <= len(stamp) <= 128:
+            raise ValueError(CHANGED)
+        identifier = hashlib.sha256((task_id + "\n" + stamp).encode()).hexdigest()[:32]
+        host = self.host
+        task = self._inbox_task(task_id)
+        existing = host.session(identifier) if identifier in host.headers else None
+        previous = (existing.chat.get("taskWorktree") or {}) if existing else {}
+        if task is None:
+            if previous.get("inboxUpdated") == stamp and previous.get("task") == task_id and identifier in self.teams:
+                return identifier
+            raise ValueError(NOT_IN_INBOX)
+        if task["updated"] != stamp:
+            raise ValueError(CHANGED)
+        workspace, = _folders([command.get("workspace")], 1)
+        mode = command.get("approvalMode")
+        if mode not in APPROVAL_MODES:
+            raise ValueError(MODE)
+        members = command.get("members")
+        execution = chat_execution.settings(command.get("execution"))
+        service = host.new_session({"workspace": workspace})
+        chat_team.validate_members(service, members)
+        if existing and (previous.get("task") != task_id or previous.get("inboxUpdated") != stamp
+                         or existing.chat["entries"] or host.active(existing)):
+            raise ValueError("A chat already uses this task's worktree. Open that chat to continue.")
+        launch = chat_inspector.task_worktree(workspace, command.get("baseBranch", ""), identifier,
+                                              self.root.parent / "worktrees")
+        launch.update(task=task_id, chat=identifier, inboxUpdated=stamp)
+        if existing and (previous != launch or existing.chat["workspace"] != launch["path"]):
+            raise ValueError("Use the repository and base from this task's previous launch.")
+        try:
+            if existing:
+                service = existing
+            else:
+                service.create(members[0]["choice"], launch["path"], approval_mode=mode, task_worktree=launch)
+                host.sessions[identifier] = service
+            with service._mutex:
+                service.chat["title"] = _clip(task["title"], MAX_TEAM_NAME)
+                service.chat["approvalMode"] = mode
+                chat_team.configure(service, {"enabled": True, "members": members, "execution": execution})
+            if not any(row["id"] == task_id for row in chat_todos.tasks(service.chat)):
+                source, target = self.inbox_folder(task_id), self.chat_folder(identifier, task_id)
+                references = copy.deepcopy(task["references"])
+                if source.is_dir():
+                    shutil.copytree(source, target, dirs_exist_ok=True)
+                    for ref in references:
+                        if ref.get("path"):
+                            ref["path"] = str(target / ref["id"] / Path(ref["path"]).name)
+                self._add_row(service, {**task, "references": references}, "", _now())
+
+            def enroll():
+                self.teams.append(identifier)
+                self.inbox = [item for item in self.inbox if item["id"] != task_id]
+
+            self._commit(enroll)
+        except Exception as exc:
+            # The Inbox and its files are still authoritative. Keep the new Git
+            # worktree so a retry can reuse it and a failed save never drops files.
+            if service.chat and service.chat.get("taskWorktree") == launch:
+                host.sessions.pop(identifier, None)
+                try:
+                    host.session_store.delete(identifier)
+                except OSError:
+                    pass
+            host.publish_summaries()
+            raise ValueError(f"{exc} The task is still in the Inbox. Retry to reuse the worktree at {launch['path']}.") from exc
+        shutil.rmtree(self.inbox_folder(task_id), ignore_errors=True)
+        self.feed()
+        return identifier
 
     def _task_create(self, command):
         title = _title(command.get("title"))

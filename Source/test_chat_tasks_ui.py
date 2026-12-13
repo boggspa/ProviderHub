@@ -56,7 +56,7 @@ class TasksViewDesignTests(unittest.TestCase):
     def test_new_team_sheet_embeds_the_roster_picker_as_a_board_team(self):
         team = between(self.sheets, "struct ChatTasksNewTeam: View {", "\n/// Manual, Accept Edits or YOLO")
         self.assertIn("ChatSharedRosterPicker(choices: routes, roster: roster", team)
-        self.assertIn('commitTitle: "Create Team"', team)
+        self.assertIn('commitTitle: worktreeTask == nil ? "Create Team" : "Run in New Worktree"', team)
         self.assertIn("pending: pending, notice: notice", team)
         self.assertIn("ChatTasksApprovalSwitch(mode: $approval)", team)
         # The app's roster for a new Team is a board Team, so one seat stays one.
@@ -67,8 +67,8 @@ class TasksViewDesignTests(unittest.TestCase):
     def test_yolo_is_acknowledged_once_per_folder_before_team_create(self):
         team = between(self.sheets, "struct ChatTasksNewTeam: View {", "\n/// Manual, Accept Edits or YOLO")
         commit = between(team, "private func commit(_ commit: ChatRosterCommit) {", "\n    }\n")
-        self.assertIn('if approval == "yolo", !unacknowledged.isEmpty { confirming = (seats, run); return }', commit)
-        self.assertLess(commit.index("confirming = (seats, run)"), commit.index("create(clean, folders, approval, seats, run)"))
+        self.assertIn('if approval == "yolo", worktreeTask != nil || !unacknowledged.isEmpty { confirming = (seats, run); return }', commit)
+        self.assertLess(commit.index("confirming = (seats, run)"), commit.index("submit(seats, run)"))
         self.assertIn("folders.filter { !ChatYoloAcknowledgement.contains($0) }", team)
         self.assertIn("for folder in folders { ChatYoloAcknowledgement.record(folder) }", team)
 
@@ -140,13 +140,15 @@ class TasksWiringTests(unittest.TestCase):
 
     def test_model_sends_every_board_command(self):
         for command in ("task_create", "task_update", "task_give", "task_take_back", "task_delete", "task_send_now",
-                        "team_create", "team_folders", "board_remove", "board_limit", "tasks_archive", "archive_clear"):
+                        "team_folders", "board_remove", "board_limit", "tasks_archive", "archive_clear"):
             self.assertIn(f'"command": "{command}"', self.model, command)
+        for command in ("team_create", "task_run_worktree"):
+            self.assertIn(f'command["command"] = "{command}"', self.model, command)
         # Every board write carries a request, so a refusal lands where it was sent from.
         dispatch = between(self.model, "@discardableResult private func dispatch(", "\n    }\n")
         self.assertIn('command["request"] = request', dispatch)
-        settle = between(self.model, "private func settle(request: String?, refusal: String) {", "\n    }\n")
-        self.assertIn("case .sheet: sheetPending = false; sheetNotice = refusal", settle)
+        settle = between(self.model, "private func settle(request: String?, refusal: String, created: String?) {", "\n    }\n")
+        self.assertIn("case .sheet, .worktree: sheetPending = false; sheetNotice = refusal", settle)
         self.assertIn("case .board: notice = refusal", settle)
 
     def test_approvals_answer_any_chat_with_code_s_command(self):
@@ -294,6 +296,7 @@ import SwiftUI
                             "status": "pending", "source": "user", "delivery": ["state": "held"],
                             "created": "2026-12-01T11:00:00+00:00", "updated": "2026-12-01T11:00:01+00:00"]]],
                 ["chat": "c2", "title": "Queued", "state": "queued", "waitReason": "The board starts up to 1 Team at once.",
+                 "taskWorktree": ["repository": "/work", "branch": "ph/task-one", "baseBranch": "release", "baseCommit": "23"],
                  "members": [], "tasks": []],
                 ["chat": 7]]]
         model.consume(board)
@@ -315,6 +318,7 @@ import SwiftUI
         check(kamino.workspaces == ["/Users/x/Developer/BF2", "/Users/x/Developer/msh"] && kamino.held == 1, "folders or held wrong")
         check(snapshot.tasks(of: "c1").first?.isHeld == true, "a held row did not read as held")
         check(snapshot.teams[1].state == .waiting && snapshot.teams[1].waitReason.hasPrefix("The board starts"), "queued reason lost")
+        check(snapshot.teams[1].taskWorktree?.baseBranch == "release", "worktree context was lost")
         check(snapshot.limit == nil && snapshot.running == 1 && snapshot.archived == 3, "limit, running or archived wrong")
 
         // A new Inbox task from the sheet; the refusal stays in the sheet.
@@ -359,6 +363,17 @@ import SwiftUI
         let members = sent.last?["members"] as? [[String: Any]]
         check(sent.last?["command"] as? String == "team_create" && members?.first?.keys.sorted() == ["choice", "effort", "name", "responsibility", "speed"],
               "team_create members must be configure_team's")
+        model.closeSheet()
+        let inbox = snapshot.inbox[0]
+        model.runInWorktree(inbox, workspace: "/Users/x/Developer/BF2", baseBranch: "release", approvalMode: "manual",
+                            seats: [ChatRosterSeat(name: "Sol", choice: "sol")], run: ChatRosterRun())
+        check(sent.last?["command"] as? String == "task_run_worktree" && sent.last?["task"] as? String == inbox.id
+              && sent.last?["expectedUpdated"] as? String == inbox.stamp && sent.last?["baseBranch"] as? String == "release",
+              "worktree launch did not send the selected base and task revision")
+        accepted["request"] = sent.last?["request"]
+        accepted["created"] = "worktree-chat"
+        model.consume(accepted)
+        check(model.requestedChat == "worktree-chat" && !model.sheetPending, "worktree launch did not focus its Team")
         model.consume(["event": "tasks_archive", "rows": [["id": "x", "chat": "c1", "team": "Kamino", "title": "Done",
                                                          "completedAt": "2026-12-01T12:00:00+00:00"]]])
         check(model.archive.count == 1 && model.archive[0].completedAt != nil, "archive rows did not decode")
