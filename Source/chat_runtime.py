@@ -1692,6 +1692,7 @@ class ChatService:
         self._branch_working = False
         self.max_rounds = MAX_ROUNDS
         self.context_projection = chat_context.ContextProjection()
+        self._pending_preview = None
         self.team_context_projections = {}
         self._delegations = 0
         self.models = []
@@ -1894,6 +1895,7 @@ class ChatService:
             self.chat["status"] = "ready"
         self.chat["usage"] = None
         self.context_projection.reset()
+        self._pending_preview = None
         summary = ("Earlier user messages carried over. Replies and tool results are available in chat history." if claude else
                    "Conversation and tool results carried over; earlier provider reasoning kept in the saved log.")
         self.add(entry("notice", "Switched to " + choice["label"] + ". " + summary, choice["route"]))
@@ -2564,6 +2566,8 @@ class ChatService:
             self.add(entry("notice", "Older images removed from model context. Their thumbnails and original files are kept here.", chat["route"]))
             self.save()
         tools = list(TOOL_DEFINITIONS) if choice["supportsTools"] else []
+        if choice.get("vision") is False:
+            tools = [tool for tool in tools if tool["name"] != "view_image"]
         if tools and self.capabilities:
             tools.extend(self.capabilities.definitions(self))
         peer_tools = self.peers.definitions(self) if tools and self.peers else []
@@ -2720,6 +2724,8 @@ class ChatService:
 
         if bounded:
             reserve = estimated_tokens({"messages": [memory]}) if memory else 0
+            if self._pending_preview:
+                reserve += estimated_tokens({"messages": [{"content": [self._pending_preview[1]]}]})
             budget = max(1, int(context * .85) - payload["max_tokens"] - reserve)
             # Trim to a lower watermark rather than shaving one tool cycle
             # from a full history on every round (which defeats CLI reuse).
@@ -2750,6 +2756,11 @@ class ChatService:
             # Projection only: never duplicate notebook text in saved provider
             # history. Reserve its budget before trimming complete tool cycles.
             payload = {**payload, "messages": [memory, *payload["messages"]]}
+        if self._pending_preview:
+            payload["messages"] = self.context_projection.with_preview(
+                payload["messages"], self._pending_preview, native=chat_context.native_context(choice))
+        if self._pending_preview or self.context_projection.preview_results:
+            payload["messages"], _ = bound_image_history(payload["messages"])
         local = LOCAL_OUTPUT.get(choice.get("route", "").split("/", 1)[0]) if choice.get("source") != "cli" else None
         if local and type(choice.get("max_output")) is not int:
             # The gateway reserves the requested output before it compacts, so
@@ -3033,6 +3044,7 @@ class ChatService:
                 try:
                     with chat_team.model_request(self):
                         message = self.request_round(chat_team.round_payload(self, choice, round_index), current, delta)
+                        self._pending_preview = None
                 except _LiveConfigChanged:
                     if self.cancel.is_set(): raise InterruptedError("Stopped")
                     if self._has_pending_model_switch():
@@ -3181,6 +3193,10 @@ class ChatService:
                                 description = self.peers.describe(self, name, arguments)
                             elif self.role in {"side", "lane"} and name not in {"read_file", "search_files"}:
                                 raise ValueError("This read-only conversation only has read_file and search_files.")
+                            elif name == "view_image" and (choice.get("vision") is False or not choice["supportsTools"]):
+                                raise ValueError("Image inspection needs an image-capable model with tools.")
+                            elif name == "view_image" and self._pending_preview:
+                                raise ValueError("Inspect one image per round. Request another after reviewing this preview.")
                             elif self.capabilities and self.capabilities.handles(name):
                                 description = self.capabilities.describe(self, name, arguments)
                                 # Keep the browser tab shown for approval even if
@@ -3276,6 +3292,10 @@ class ChatService:
                     visible = entry("tool", route=chat["route"], tool=name, id=display_id, summary=result["summary"], detail=detail,
                                     isError=result["is_error"], changedFiles=result.get("changed_files") or [], workspace=chat["workspace"], recorded=True)
                     provider_content = result["content"]
+                    if name == "view_image" and not result["is_error"]:
+                        label, preview = provider_content
+                        self._pending_preview = (call["id"], preview)
+                        provider_content = [label]
                     if hinted_chat and name in _GROK_CHECK_TOOLS:
                         owner = self.team_parent if self.role == "team" else self
                         member_id = self.team_member["id"] if self.role == "team" else None
@@ -3353,6 +3373,7 @@ class ChatService:
             else:
                 self.add(entry("notice" if stopped else "error", text, chat["route"], isError=not stopped))
         finally:
+            self._pending_preview = None
             # Approval requests own their slot until settled. A background
             # helper may still be waiting when this model finishes its turn.
             if self.role == "parent":

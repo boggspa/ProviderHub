@@ -1,0 +1,229 @@
+"""Workspace image inspection: confinement, pixel bounds and transient delivery."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+import zlib
+
+import chat_blackboard
+from chat_tools import ChatToolRunner
+from cli_images import image_bytes, image_dimensions
+from test_chat_agents import call
+import test_chat_runtime as fixtures
+import test_chat_solo_live_edit as live_fixtures
+import test_chat_team as team_fixtures
+
+
+def sheet(width=240, height=160, *, noise=False):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    generator = random.Random(37)
+    rows = []
+    for row in range(height):
+        color = b"\xff\0\0" if row < height // 2 else b"\0\0\xff"
+        rows.append(b"\0" + (generator.randbytes(width * 3) if noise else color * width))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"tEXt", b"Comment\0private-test-metadata")
+            + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+
+
+class InspectionToolsTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        self.extra = self.root / "extra"
+        self.extra.mkdir()
+        self.runner = ChatToolRunner(str(self.workspace), roots=[self.extra])
+        self.raw = sheet()
+        (self.workspace / "sheet.png").write_bytes(self.raw)
+
+    def inspect(self, path="sheet.png", **arguments):
+        return self.runner.execute("view_image", {"path": str(path), **arguments})
+
+    def test_refuses_special_files_invalid_bounds_and_bad_inputs_before_decode(self):
+        (self.root / "outside.png").write_bytes(self.raw)
+        (self.workspace / "alias").symlink_to("sheet.png")
+        (self.workspace / "link").symlink_to(self.extra, target_is_directory=True)
+        (self.workspace / "partial").write_bytes(self.raw[:-10])
+        (self.workspace / "text.png").write_text("not an image")
+        os.mkfifo(self.workspace / "pipe")
+        with patch("chat_tools.subprocess.run") as helper:
+            for path in ("../outside.png", self.root / "outside.png", "partial", "text.png", "pipe", "alias",
+                         self.workspace / "alias", self.workspace / "link" / "inside.png", "https://example.test/a.png"):
+                with self.subTest(path=path):
+                    self.assertTrue(self.inspect(path)["is_error"])
+            for args in ({"x": 0}, {"width": 15, "height": 15}, {"max_edge": 63}, {"max_edge": 1537},
+                         {"x": True, "y": 0, "width": 15, "height": 15}, {"extra": 1}):
+                with self.subTest(args=args):
+                    self.assertTrue(self.inspect(**args)["is_error"])
+            with patch("chat_attachments.MAX_FILE_BYTES", len(self.raw) - 1):
+                self.assertTrue(self.inspect()["is_error"])
+            helper.assert_not_called()
+
+    def test_attached_root_is_read_once_and_never_passed_to_the_decoder(self):
+        picture = self.extra / "private image.png"
+        picture.write_bytes(self.raw)
+        with patch("chat_tools.subprocess.run") as helper:
+            helper.return_value.stdout = b"240 160\n" + sheet(3, 2)
+            result = self.inspect(picture, x=12, y=5, width=3, height=2)
+            self.assertFalse(result["is_error"], result["summary"])
+            self.assertEqual(helper.call_args.args[0][1:], ["--view-image", "1024", "12", "5", "3", "2"])
+            self.assertEqual(helper.call_args.kwargs["input"], self.raw)
+            self.assertEqual(image_dimensions(result["content"][1]), (3, 2))
+            self.assertNotIn("reply_attachment", result)
+            self.assertEqual(result["changed_files"], [])
+            helper.return_value.stdout = b"240 160\n" + b"a" * (1024 * 1024 + 1)
+            self.assertTrue(self.inspect()["is_error"])
+            helper.side_effect = subprocess.TimeoutExpired("helper", 8)
+            self.assertIn("timed out", self.inspect()["content"][0]["text"])
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires macOS ImageIO")
+    def test_real_decoder_crops_in_source_pixels_and_strips_metadata(self):
+        helper = self.root / "blackboard-pdf"
+        subprocess.run(["xcrun", "swiftc", "-framework", "PDFKit", str(Path(__file__).with_name("ChatBlackboardPDF.swift")),
+                        "-o", str(helper)], check=True, capture_output=True, timeout=60)
+        with patch.object(chat_blackboard, "PDF_HELPER", helper):
+            label, image = self.inspect(max_edge=120)["content"]
+            self.assertEqual(image_dimensions(image), (120, 80))
+            self.assertIn("240×160", label["text"])
+            self.assertIn(hashlib.sha256(self.raw).hexdigest()[:16], label["text"])
+            self.assertNotIn(b"private-test-metadata", image_bytes(image))
+            for top, expected in ((0, b"\xff\0\0"), (121, b"\0\0\xff")):
+                label, image = self.inspect(x=180, y=top, width=50, height=31, max_edge=64)["content"]
+                self.assertEqual(image_dimensions(image), (50, 31))
+                encoded = image_bytes(image)
+                first_row = zlib.decompress(encoded.split(b"IDAT", 1)[1])
+                self.assertEqual(first_row[1:4], expected)
+            self.assertTrue(self.inspect(x=1, y=150, width=20, height=11)["is_error"])
+            self.assertEqual((self.workspace / "sheet.png").read_bytes(), self.raw)
+            jpeg = self.workspace / "portrait.jpg"
+            subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", str(self.workspace / "sheet.png"),
+                            "--out", str(jpeg)], check=True, capture_output=True, timeout=10)
+            original = jpeg.read_bytes()
+            orientation = b"Exif\0\0II" + struct.pack("<HIHHHIII", 42, 8, 1, 0x112, 3, 1, 6, 0)
+            jpeg.write_bytes(original[:2] + b"\xff\xe1" + struct.pack(">H", len(orientation) + 2) + orientation + original[2:])
+            label, image = self.inspect(jpeg, x=0, y=100, width=32, height=32)["content"]
+            self.assertIn("160×240", label["text"])
+            pixel = zlib.decompress(image_bytes(image).split(b"IDAT", 1)[1])[1:4]
+            self.assertGreater(pixel[2], 245)
+            self.assertLess(pixel[0], 10)
+            (self.workspace / "noise.png").write_bytes(sheet(1280, 1280, noise=True))
+            _, preview = self.inspect("noise.png", max_edge=1536)["content"]
+            self.assertLessEqual(len(image_bytes(preview)), 1024 * 1024)
+            self.assertLess(max(image_dimensions(preview)), 1280)
+            (self.workspace / "wide.png").write_bytes(sheet(16385, 1))
+            self.assertTrue(self.inspect("wide.png")["is_error"])
+
+
+class InspectionDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.pixels = base64.b64encode(sheet(10, 6)).decode("ascii")
+        def render(args):
+            return [{"type": "text", "text": "Source 10×6 px; preview 10×6 px."},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": self.pixels}}]
+        decoder = patch.object(ChatToolRunner, "_view_image", side_effect=render)
+        self.render = decoder.start()
+        self.addCleanup(decoder.stop)
+
+    def assert_no_persisted_pixels(self, fixture):
+        self.assertNotIn(self.pixels, json.dumps(fixture.events))
+        for path in fixture.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(self.pixels.encode(), path.read_bytes(), str(path))
+
+    def chat(self, script, *, vision=True, cli=False):
+        fixture = fixtures.ChatRuntimeTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        service, transport = fixture.service(script, route="codex/test" if cli else "ollama/test")
+        service.models[0].update(vision=vision, source="cli" if cli else "keychain")
+        fixture.send(service)
+        fixture.finish(service)
+        self.assertEqual(service.chat["status"], "ready", service.chat["entries"][-1])
+        self.assert_no_persisted_pixels(fixture)
+        self.assertFalse((service.attachment_root() / "attachments").exists())
+        return transport.requests
+
+    def test_one_preview_per_batch_and_no_saved_or_replayed_pixels(self):
+        first = call("view_image", {"path": "one.png"}, "first")
+        first["content"].extend(call("view_image", {"path": "two.png"}, "second")["content"])
+        requests = self.chat([first, call("search_files", {"pattern": "other"}), fixtures.response()])
+        self.assertIn("view_image", {tool["name"] for tool in requests[0]["tools"]})
+        results = requests[1]["messages"][-1]["content"]
+        self.assertEqual(results[0]["content"][1]["source"]["data"], self.pixels)
+        self.assertTrue(results[1]["is_error"])
+        self.render.assert_called_once()
+        self.assertNotIn(self.pixels, json.dumps(requests[2]))
+        self.assertIn("Source 10", json.dumps(requests[2]))
+
+    def test_text_only_routes_do_not_advertise_or_execute_inspection(self):
+        requests = self.chat([call("view_image", {"path": "one.png"}), fixtures.response()], vision=False)
+        self.assertNotIn("view_image", {tool["name"] for tool in requests[0]["tools"]})
+        self.assertTrue(requests[1]["messages"][-1]["content"][0]["is_error"])
+        self.render.assert_not_called()
+
+    def test_retry_uses_the_same_pixels_without_reopening_the_file(self):
+        correction = fixtures.ModelRequestError("The model returned an empty response.", code="empty_response")
+        requests = self.chat([call("view_image", {"path": "sheet.png"}), correction, fixtures.response()])
+        self.assertEqual([json.dumps(item).count(self.pixels) for item in requests], [0, 1, 1])
+        self.render.assert_called_once()
+
+    def test_model_switch_drops_an_undelivered_preview(self):
+        fixture = live_fixtures.SoloLiveEditTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        identifier = fixture.create()
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        render = self.render.side_effect
+
+        def blocked(args):
+            entered.set()
+            self.assertTrue(release.wait(4))
+            return render(args)
+
+        self.render.side_effect = blocked
+        service, transport = fixture.send(identifier, [call("view_image", {"path": "sheet.png"}), fixtures.response()])
+        self.assertTrue(entered.wait(3))
+        fixture.host.handle({"command": "configure", "chat": identifier, "id": identifier,
+                             "choice": fixture.models[1]["id"], "effort": "high"})
+        release.set()
+        fixture.wait(lambda: not service.busy)
+        self.assertEqual(transport.requests[-1]["model"], "ollama/other")
+        self.assertNotIn(self.pixels, json.dumps(transport.requests))
+        self.assert_no_persisted_pixels(fixture)
+
+    def test_live_cli_prefix_keeps_at_most_a_comparison_pair(self):
+        requests = self.chat([call("view_image", {"path": "one.png"}, "one"),
+                              call("view_image", {"path": "two.png"}, "two"),
+                              call("view_image", {"path": "three.png"}, "three"), fixtures.response()], cli=True)
+        self.assertEqual([json.dumps(item).count(self.pixels) for item in requests], [0, 1, 2, 2])
+        first = requests[1]["messages"]
+        self.assertEqual(first, requests[2]["messages"][:len(first)])
+        self.assertNotIn(self.pixels, json.dumps(requests[3]["messages"][:len(first)]))
+
+    def test_team_preview_reaches_only_the_requesting_member(self):
+        fixture = team_fixtures.TeamTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        service = fixture.service([[call("view_image", {"path": "sheet.png"}), fixtures.response()], [fixtures.response()]])
+        fixture.configure(service)
+        fixture.send(service)
+        fixture.finish(service)
+        self.assertIn(self.pixels, json.dumps(fixture.transports[0].requests[1]))
+        self.assertNotIn(self.pixels, json.dumps(fixture.transports[1].requests))
+        self.assert_no_persisted_pixels(fixture)

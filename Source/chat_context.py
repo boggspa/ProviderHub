@@ -157,9 +157,38 @@ class ContextProjection:
         self.count = 0
         self.prefix = None
         self.projected = []
+        self.preview_results = []
         self.reference = None
         # Header line -> digest of the text last delivered, for change-only updates.
         self.parts = None
+
+    def with_preview(self, messages, pending, *, native):
+        """Deliver pixels on the fresh result, never on the saved history.
+
+        Live CLIs need an unchanged prefix to resume. Keep at most a before/after
+        pair in that in-memory projection. Other transports get one request only.
+        """
+        wire = self.projected if native else deepcopy(messages)
+        identifier, image = pending
+        for message in reversed(wire):
+            if message.get("role") != "user":
+                break
+            if not isinstance(message.get("content"), list):
+                continue
+            for result in message["content"]:
+                if result.get("type") != "tool_result" or result.get("tool_use_id") != identifier:
+                    continue
+                parts = result.get("content")
+                if result.get("is_error") or not isinstance(parts, list) or any(part.get("type") == "image" for part in parts):
+                    return messages
+                parts.append(image)
+                if native:
+                    self.preview_results.append(result)
+                    if len(self.preview_results) > 2:
+                        oldest = self.preview_results.pop(0)
+                        oldest["content"] = [part for part in oldest["content"] if part.get("type") != "image"]
+                return wire
+        return messages
 
     def rebase(self, before, after, *, key):
         """Re-anchor after the host trimmed saved history from ``before`` to ``after``.
@@ -237,6 +266,7 @@ class ContextProjection:
         else:
             projected = fresh
             self.projected = deepcopy(fresh)
+            self.preview_results.clear()
         self.key, self.count, self.prefix = key, len(base), full_digest
         self.reference = fingerprint
         return projected

@@ -6,9 +6,11 @@ Background shells (chat_processes.py) keep running after the call returns.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import fnmatch
 import difflib
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -25,6 +27,7 @@ import uuid
 MAX_OUTPUT = 40_000
 MAX_FILE = 2_000_000
 MAX_SCAN = 5_000
+CROP_KEYS = ("x", "y", "width", "height")
 _SHELL_EXTRA_ENV = threading.local()
 
 
@@ -69,6 +72,9 @@ TOOL_DEFINITIONS = [
     _tool("read_file", "Read UTF-8 file in workspace or attached folder (1-based offset, bounded limit). Non-UTF-8 files are refused; inspect those with run_shell.", {
         "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 1},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000}}, ["path"]),
+    _tool("view_image", "Inspect one PNG or JPEG per round from the workspace or an attached folder (≤8 MiB, 24 MP). Sends a preview to the model without attaching it to the reply. To crop before resizing, supply x, y, width and height together in upright source pixels from the top left. max_edge defaults to 1024.", {
+        "path": {"type": "string"}, "max_edge": {"type": "integer", "minimum": 64, "maximum": 1536},
+        **{key: {"type": "integer", "minimum": 0 if key in ("x", "y") else 1, "maximum": 16384} for key in CROP_KEYS}}, ["path"]),
     _tool("attach_image", "Show a workspace or attached PNG/JPEG/GIF/WebP image beneath your reply (once per image).", {
         "path": {"type": "string"}}, ["path"]),
     _tool("search_files", "Search literal text in UTF-8 workspace files, or filenames when names_only:true. Bounded scan; excludes symlinks and .git.", {
@@ -150,13 +156,13 @@ class ChatToolRunner:
         if self.cancel_event.is_set():
             raise ValueError("Tool execution cancelled")
 
-    def _resolve(self, value):
+    def _resolve(self, value, *, strict=False):
         """Resolve a tool path to (root, relative path) within the allowed roots."""
         if not isinstance(value, str) or not value or "\x00" in value:
             raise ValueError("Path must be a nonempty string")
         path = Path(value)
         if path.is_absolute():
-            resolved = path.expanduser().resolve()
+            resolved = path if strict else path.expanduser().resolve()
             # Nested roots resolve to the most specific one.
             matches = [root for root in self.roots if _within(resolved, root)]
             if not matches:
@@ -254,6 +260,10 @@ class ChatToolRunner:
                     raise ValueError(f"{key} is out of range")
         if name in ("read_file", "search_files", "attach_image"):
             self._resolve(args.get("path", "."))
+        if name == "view_image":
+            self._resolve(args["path"], strict=True)
+            if any(key in args for key in CROP_KEYS) and not all(key in args for key in CROP_KEYS):
+                raise ValueError("A crop requires x, y, width and height together in original pixels.")
         if name == "apply_patch":
             return self._plan_patch(args["patch"])
         return None
@@ -279,6 +289,8 @@ class ChatToolRunner:
             summary = "Apply patch:\n" + "\n".join(operations)
         elif name == "attach_image":
             summary = f"Attach image {args['path']}"
+        elif name == "view_image":
+            summary = f"Inspect image {args['path']}"
         elif name == "read_file":
             summary = f"Read {args['path']} (line {args.get('offset', 1)}, limit {args.get('limit', 500)})"
         else:
@@ -294,6 +306,10 @@ class ChatToolRunner:
         try:
             self._cancel()
             summary = self.describe(name, args)["summary"]
+            if name == "view_image":
+                content = self._view_image(args)
+                return {"content": content, "is_error": False, "summary": summary, "changed_files": [],
+                        "duration_ms": int((time.monotonic() - start) * 1000)}
             if name == "attach_image":
                 from chat_attachments import MAX_FILE_BYTES, save_output_image
                 if attachment_root is None:
@@ -332,6 +348,42 @@ class ChatToolRunner:
         return {"content": [{"type": "text", "text": _bounded(output)}], "is_error": error,
                 "summary": summary, "changed_files": changed,
                 "duration_ms": int((time.monotonic() - start) * 1000)}
+
+    def _view_image(self, args):
+        from chat_attachments import MAX_FILE_BYTES, image_media
+        from chat_blackboard import PDF_HELPER
+        from cli_images import image_dimensions
+
+        raw, _ = self._read_bytes(*self._resolve(args["path"], strict=True), MAX_FILE_BYTES)
+        media = image_media(raw)
+        if not ((media == "image/png" and raw.endswith(b"IEND\xaeB`\x82")) or
+                (media == "image/jpeg" and raw.endswith(b"\xff\xd9"))):
+            raise ValueError("Choose a complete, single-frame PNG or JPEG.")
+        edge = args.get("max_edge", 1024)
+        crop = [str(args[key]) for key in CROP_KEYS if key in args]
+        try:
+            rendered = subprocess.run([str(PDF_HELPER), "--view-image", str(edge), *crop], input=raw,
+                                      capture_output=True, timeout=8, check=True).stdout
+        except subprocess.CalledProcessError as exc:
+            raise ValueError({2: "Crop falls outside the upright image. Use original source pixels.",
+                              3: "Source exceeds 24 megapixels or 16384 pixels per side."}.get(
+                                  exc.returncode, "Could not decode a single-frame PNG or JPEG.")) from exc
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("The image preview helper was unavailable or timed out.") from exc
+        self._cancel()
+        header, _, png = rendered.partition(b"\n")
+        if not re.fullmatch(rb"[1-9][0-9]{0,4} [1-9][0-9]{0,4}", header) or len(png) > 1024 * 1024:
+            raise ValueError("Invalid or oversized image preview.")
+        width, height = map(int, header.split())
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": base64.b64encode(png).decode("ascii")}}
+        size = image_dimensions(image)
+        if not size or min(size) < 1 or max(size) > edge:
+            raise ValueError("Invalid image preview dimensions.")
+        region = f" · crop x,y,w,h={','.join(crop)}" if crop else ""
+        label = (f"Source {width}×{height} px (SHA-256 {hashlib.sha256(raw).hexdigest()[:16]}…){region} · "
+                 f"preview {size[0]}×{size[1]} px. Only text is saved in chat. Reopen if pixels are absent.")
+        return [{"type": "text", "text": label}, image]
 
     def _background(self, name, args):
         owner = getattr(self.cancel_event, "owner", None)
