@@ -18,6 +18,28 @@ The launcher follows its own symlink and finds `hub_compute.py` via
 `$HUB_COMPUTE_SOURCE`, `../Source`, its own directory, then
 `../lib/provider-hub`.
 
+## How callers find it
+
+- Preferred: `hub-compute` on `PATH`. `install` links it into `~/.local/bin`;
+  check with `command -v hub-compute`.
+- Otherwise call the full path, `$HOME/.local/bin/hub-compute`, or the
+  checkout's `scripts/hub-compute`. Apps started from a GUI often do not
+  inherit a shell's `PATH`, so use the full path there.
+- The launcher resolves its symlink, so the link keeps working while the
+  checkout stays put. If the checkout moves, rerun `install --force` from the
+  new location.
+- Claude Code and other shell-based agents: their shell tool uses the `PATH`
+  they were started with, so use the full path if `~/.local/bin` is not on it.
+  Vibe: the same rule applies; this checkout does not verify Vibe's own
+  environment, so its owner should confirm the `PATH` it passes.
+- No launcher means no queue. Callers run the work directly, as visual-verify
+  does, and must not report it as queued.
+
+```sh
+hc="$(command -v hub-compute || echo "$HOME/.local/bin/hub-compute")"
+if [ -x "$hc" ]; then "$hc" status --json; else echo "hub-compute not installed: run directly"; fi
+```
+
 ## Running work
 
 Kinds: `blender mesh heavy render verify texture build capture generic`.
@@ -31,7 +53,8 @@ hub-compute submit build --wait -- make -j4                # wait, use job exit 
 
 Options for `run` and `submit`: `--label`, `--timeout SECONDS`, `--threads N`
 (policy may lower it), `--cwd DIR`, `--env KEY=VALUE` (repeatable),
-`--artifact PATH` (repeatable), `--no-inherit-env` (send only `--env`).
+`--artifact PATH` (repeatable), `--no-inherit-env` (send only `--env`), and
+`--asset`, `--out`, `--vv` for verify (below).
 
 ### `run` (synchronous)
 
@@ -59,6 +82,27 @@ Prints the job id (or `{"job": ...}` with `--json`) and returns. With `--wait`
 it waits and exits with the job's mapped code: succeeded 0, failed = child
 code, cancelled 130, timed_out 124, interrupted 75.
 
+### `verify` shortcut
+
+`verify` with `--asset` and `--out` builds `vv check ASSET --out OUT` for you:
+
+```sh
+hub-compute submit verify --asset .models/crate.glb --out .checks/crate/after --wait
+hub-compute run verify --asset .models/crate.glb --out .checks/crate/after -- --contract edit.json
+```
+
+- `--asset` (a file or bundle folder) and `--out` (a report folder) resolve
+  from the caller's cwd, or `--cwd`, and are made absolute.
+- `OUT` is recorded as the job's artifact, so `hub-compute get ID` lists it.
+- Text after `--` goes to `vv check` unchanged. `--out` after `--` is refused.
+- `--vv PATH` picks the launcher. The default is
+  `~/.agents/skills/visual-verify/scripts/vv`; a missing launcher is a usage
+  error (exit 2) and nothing is queued.
+- `--asset`, `--out` and `--vv` apply only to `KIND verify`. The plain form,
+  `verify -- vv check ...`, still works.
+- The exit code is vv's own. Read the report and its `report.json` before you
+  rely on it.
+
 ## Inspecting the queue
 
 These never start the daemon. With the daemon down they exit 3 (`--json` prints
@@ -81,7 +125,8 @@ used by the desktop Compute inspector.
 
 ## Environment
 
-- `HUB_COMPUTE_HOME`: state directory (daemon-owned).
+- `HUB_COMPUTE_HOME`: state directory, absolute and private. Default
+  `~/.local/state/provider-hub/compute`.
 - `HUB_COMPUTE_SOURCE`: where the launcher finds `hub_compute.py`.
 - `HUB_COMPUTE_LAUNCHER`: launcher path used by `install`/`uninstall`.
 - Set by the daemon for every job: `HUB_COMPUTE_ACTIVE=1`,

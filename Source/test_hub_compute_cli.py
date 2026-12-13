@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -326,6 +327,115 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(target.exists())
             self.assertEqual(run_cli(["install", "--dir", tmp, "--force"])[0], 0)
             self.assertTrue(target.is_symlink())
+
+
+class VerifyShortcutTests(unittest.TestCase):
+    """``submit|run verify --asset ... --out ...`` builds vv check; OUT is an artifact."""
+
+    def setUp(self):
+        self.daemon = FakeDaemon()
+        hub_compute.set_daemon(self.daemon)
+        self.addCleanup(hub_compute.set_daemon, None)
+        self.tmp = tempfile.mkdtemp(prefix="hc-verify-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.vv = os.path.join(self.tmp, "vv")
+        with open(self.vv, "w") as stream:
+            stream.write("#!/bin/sh\nexit 0\n")
+        os.chmod(self.vv, 0o755)
+        with open(os.path.join(self.tmp, "model.obj"), "w") as stream:
+            stream.write("v 0 0 0\n")
+
+    def test_submit_verify_runs_vv_check_with_absolute_paths(self):
+        self.daemon.replies["submit"] = {"job": {"id": "j1", "status": "queued"}}
+        code, out, _ = run_cli(["submit", "verify", "--cwd", self.tmp, "--asset", "model.obj",
+                                "--out", "report", "--vv", self.vv])
+        self.assertEqual((code, out), (0, "j1\n"))
+        payload, autostart = self.daemon.calls[0]
+        self.assertTrue(autostart)
+        self.assertEqual(payload["kind"], "verify")
+        self.assertEqual(payload["cwd"], self.tmp)
+        self.assertEqual(payload["argv"], [self.vv, "check", os.path.join(self.tmp, "model.obj"),
+                                           "--out", os.path.join(self.tmp, "report")])
+        self.assertEqual(payload["artifacts"], [os.path.join(self.tmp, "report")])
+        self.assertEqual(payload["label"], "verify model.obj")
+
+    def test_run_verify_forwards_extra_args_and_exit_code(self):
+        self.daemon.foreground_result = 3
+        code, _, _ = run_cli(["run", "verify", "--cwd", self.tmp, "--asset", "model.obj",
+                              "--out", "report", "--vv", self.vv, "--", "--contract", "c.json"])
+        self.assertEqual(code, 3)
+        payload = self.daemon.foreground[0]
+        self.assertEqual(payload["argv"], [self.vv, "check", os.path.join(self.tmp, "model.obj"),
+                                           "--out", os.path.join(self.tmp, "report"),
+                                           "--contract", "c.json"])
+        self.assertEqual(payload["artifacts"], [os.path.join(self.tmp, "report")])
+
+    def test_out_after_dashdash_is_rejected_before_the_daemon(self):
+        code, _, err = run_cli(["submit", "verify", "--cwd", self.tmp, "--asset", "model.obj",
+                                "--out", "report", "--vv", self.vv, "--", "--out", "other"])
+        self.assertEqual(code, 2)
+        self.assertIn("--out", err)
+        self.assertEqual(self.daemon.calls, [])
+
+    def test_missing_asset_or_launcher_is_a_usage_error(self):
+        code, _, err = run_cli(["submit", "verify", "--cwd", self.tmp, "--asset", "nope.obj",
+                                "--out", "report", "--vv", self.vv])
+        self.assertEqual((code, "no such asset" in err), (2, True))
+        code, _, err = run_cli(["run", "verify", "--cwd", self.tmp, "--asset", "model.obj",
+                                "--out", "report", "--vv", os.path.join(self.tmp, "missing")])
+        self.assertEqual((code, "launcher not found" in err), (2, True))
+        self.assertEqual((self.daemon.calls, self.daemon.foreground), ([], []))
+
+    def test_asset_flags_need_verify_kind_and_both_paths(self):
+        code, _, err = run_cli(["submit", "generic", "--asset", "model.obj", "--out", "report",
+                                "--", "/bin/echo", "x"])
+        self.assertEqual(code, 2)
+        self.assertIn("apply only to KIND verify", err)
+        code, _, err = run_cli(["submit", "verify", "--cwd", self.tmp, "--asset", "model.obj",
+                                "--vv", self.vv])
+        self.assertEqual(code, 2)
+        self.assertIn("needs both --asset and --out", err)
+        self.assertEqual(self.daemon.calls, [])
+
+    def test_explicit_verify_command_is_unchanged(self):
+        self.daemon.replies["submit"] = {"job": {"id": "j"}}
+        code, _, _ = run_cli(["submit", "verify", "--cwd", self.tmp, "--", sys.executable, "-V"])
+        self.assertEqual(code, 0)
+        payload = self.daemon.calls[0][0]
+        self.assertEqual(payload["argv"][1:], ["-V"])
+        self.assertNotIn("artifacts", payload)
+
+    def test_submit_verify_wait_returns_the_report_job_exit_code(self):
+        self.daemon.replies["submit"] = {"job": {"id": "v1", "status": "queued"}}
+        self.daemon.replies["get"] = {"job": {
+            "id": "v1", "status": "failed", "exit_code": 2, "kind": "verify",
+            "label": "verify model.obj", "submitted": 1.0, "started": 1.0, "ended": 2.0}}
+        code, _, _ = run_cli(["submit", "verify", "--cwd", self.tmp, "--asset", "model.obj",
+                              "--out", "report", "--vv", self.vv, "--wait",
+                              "--poll-interval", "0.01"])
+        self.assertEqual(code, 2)
+
+
+class VerifyBuilderTests(unittest.TestCase):
+    def test_paths_are_normalised_and_out_equals_form_is_refused(self):
+        import hub_compute_verify
+        with tempfile.TemporaryDirectory() as tmp:
+            vv = os.path.join(tmp, "vv")
+            with open(vv, "w") as stream:
+                stream.write("#!/bin/sh\n")
+            os.chmod(vv, 0o755)
+            with open(os.path.join(tmp, "a.glb"), "w") as stream:
+                stream.write("")
+            with self.assertRaises(hub_compute_verify.VerifyError):
+                hub_compute_verify.verify_job("a.glb", "r", cwd=tmp, vv=vv, extra=["--out=x"])
+            argv, artifacts = hub_compute_verify.verify_job(
+                "./a.glb", "sub/../r", cwd=tmp, vv=vv)
+            self.assertEqual(argv, [vv, "check", os.path.join(tmp, "a.glb"), "--out",
+                                    os.path.join(tmp, "r")])
+            self.assertEqual(artifacts, [os.path.join(tmp, "r")])
+            os.chmod(vv, 0o644)
+            with self.assertRaises(hub_compute_verify.VerifyError):
+                hub_compute_verify.verify_job("a.glb", "r", cwd=tmp, vv=vv)
 
 
 if __name__ == "__main__":

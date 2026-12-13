@@ -8,6 +8,9 @@ next to this file (flat bundle) and ../lib/provider-hub (installed layout).
 import os
 import sys
 
+# Never write __pycache__ into a checkout or a packaged app bundle.
+sys.dont_write_bytecode = True
+
 _here = os.path.dirname(os.path.realpath(__file__))
 _candidates = [os.environ.get("HUB_COMPUTE_SOURCE") or "",
                os.path.join(_here, "..", "Source"),

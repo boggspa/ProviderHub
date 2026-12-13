@@ -25,6 +25,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import hub_compute_verify
+
 DEFAULT_KINDS = ("blender", "mesh", "heavy", "render", "verify",
                  "texture", "build", "capture", "generic")
 DEFAULT_TERMINAL = frozenset(
@@ -269,6 +271,32 @@ def build_payload(args: argparse.Namespace, command: List[str],
     return payload
 
 
+def _verify_requested(args: argparse.Namespace) -> bool:
+    """True when --asset, --out or --vv asks for the visual-verify shortcut."""
+    return any(getattr(args, key, None) is not None for key in ("asset", "out", "vv"))
+
+
+def _expand_verify(args: argparse.Namespace,
+                   command: Optional[List[str]]) -> List[str]:
+    """``verify --asset ... --out ...`` becomes ``vv check``; OUT is recorded as an artifact.
+
+    Text after ``--`` is passed to ``vv check`` unchanged.
+    """
+    if args.kind != "verify":
+        raise CliError(EXIT_USAGE, "hub-compute: --asset, --out and --vv apply only to KIND verify")
+    if not args.asset or not args.out:
+        raise CliError(EXIT_USAGE, "hub-compute: verify needs both --asset and --out")
+    cwd, _ = _job_context(args)
+    try:
+        argv, artifacts = hub_compute_verify.verify_job(
+            args.asset, args.out, cwd=cwd, vv=args.vv, extra=command or [])
+    except hub_compute_verify.VerifyError as exc:
+        raise CliError(EXIT_USAGE, "hub-compute: %s" % exc)
+    args.label = args.label or "verify " + os.path.basename(os.path.normpath(args.asset))
+    args.artifact = list(args.artifact) + artifacts
+    return argv
+
+
 # --------------------------------------------------------------------------
 # commands
 
@@ -403,6 +431,8 @@ def cmd_wait(args, out, err) -> int:
 
 
 def cmd_submit(args, out, err, command: List[str]) -> int:
+    if _verify_requested(args):
+        command = _expand_verify(args, command)
     cwd, extra = _job_context(args)
     resolved, _, _ = _resolve_command(command, cwd, _search_env(args, extra))
     payload = build_payload(args, command, resolved=resolved)
@@ -441,6 +471,8 @@ def _run_direct(args, command: List[str], out, err) -> int:
 
 
 def cmd_run(args, out, err, command: List[str]) -> int:
+    if _verify_requested(args):
+        command = _expand_verify(args, command)
     if os.environ.get("HUB_COMPUTE_ACTIVE") == "1":
         return _run_direct(args, command, out, err)
     cwd, extra = _job_context(args)
@@ -526,6 +558,12 @@ def _job_options() -> argparse.ArgumentParser:
                    help="output file the job produces (repeatable)")
     p.add_argument("--no-inherit-env", action="store_true",
                    help="send only --env, not this shell's environment")
+    p.add_argument("--asset", metavar="PATH",
+                   help="verify: model or bundle to check (builds vv check)")
+    p.add_argument("--out", metavar="DIR",
+                   help="verify: report folder, also recorded as an artifact")
+    p.add_argument("--vv", metavar="PATH",
+                   help="verify: visual-verify launcher (default: the installed skill)")
     return p
 
 
@@ -535,7 +573,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Queue and run heavy local jobs through the shared "
                     "Provider Hub compute daemon.",
         epilog="submit and run take the command after '--': "
-               "hub-compute run verify -- vv check model.blend")
+               "hub-compute run verify -- vv check model.blend. "
+               "Or: hub-compute submit verify --asset model.glb --out DIR")
     parser.add_argument("--json", action="store_true", default=False,
                         help="print the daemon reply as JSON")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -610,7 +649,7 @@ def main(argv: Optional[Sequence[str]] = None, *, out: Any = None,
     except SystemExit as exc:
         return int(exc.code or 0)
     wants_command = args.command in ("submit", "run")
-    if wants_command and not command:
+    if wants_command and not command and not _verify_requested(args):
         err.write("hub-compute: %s needs a command after '--'\n" % args.command)
         return EXIT_USAGE
     if command is not None and not wants_command:
