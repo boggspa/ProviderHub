@@ -75,7 +75,7 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     private lazy var fast = BarButton("Fast", symbol: "bolt.fill", target: self, action: #selector(cycleSpeed(_:)))
     private let effortTitle = NSTextField(labelWithString: "")
     private lazy var reset = BarButton("Default", symbol: "arrow.counterclockwise", target: self, action: #selector(resetEffort(_:)))
-    private lazy var slider = EffortSlider(target: self, action: #selector(slideEffort(_:)))
+    private lazy var slider = PickerSlider(.effort, target: self, action: #selector(slideEffort(_:)))
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -158,7 +158,7 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
     static let searchHeight: CGFloat = 40
 
     /// The effort bar's height: its words, and the slider under them where the model has efforts.
-    private var barHeight: CGFloat { (choice?.efforts.isEmpty ?? true) ? 44 : 44 + EffortSlider.height + 10 }
+    private var barHeight: CGFloat { (choice?.efforts.isEmpty ?? true) ? 44 : 44 + PickerSlider.height + 10 }
 
     override func layout() {
         super.layout()
@@ -194,7 +194,7 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
         let side = max(fastWidth, resetWidth) + 12
         let titleHeight = ceil(effortTitle.intrinsicContentSize.height)
         effortTitle.frame = NSRect(x: 8 + side, y: rowY + (26 - titleHeight) / 2, width: max(0, width - 16 - side * 2), height: titleHeight)
-        slider.frame = NSRect(x: 16, y: rowY + 34, width: max(0, width - 32), height: EffortSlider.height)
+        slider.frame = NSRect(x: 16, y: rowY + 34, width: max(0, width - 32), height: PickerSlider.height)
     }
 
     private func layoutStrip() {
@@ -361,7 +361,7 @@ final class ModelBrowser: FillView, NSTextFieldDelegate {
         change(PickerSelection(choice: selection.choice, effort: selection.effort, speed: ChatPickerList.nextSpeed(after: selection.speed, on: choice)))
     }
     @objc private func resetEffort(_ sender: Any?) { change(PickerSelection(choice: selection.choice, effort: "", speed: selection.speed)) }
-    @objc private func slideEffort(_ sender: EffortSlider) {
+    @objc private func slideEffort(_ sender: PickerSlider) {
         guard let index = sender.selected, let efforts = choice?.efforts, efforts.indices.contains(index) else { return }
         change(PickerSelection(choice: selection.choice, effort: efforts[index], speed: selection.speed))
     }
@@ -682,25 +682,26 @@ private final class BarButton: HoverButton {
     }
 }
 
-/// The reasoning effort as a pill track with a stop per effort, lowest at
-/// the left, a sparkle at a Max or Ultra stop, a knob on the chosen one
-/// (none while the model's Default is in force) and the stops' names under
-/// it, as ChatEffortSlider draws it in SwiftUI. Click or drag to choose;
-/// the arrow keys step while it has the keyboard.
-private final class EffortSlider: NSControl {
+/// The model and Team pickers share stop geometry, keyboard and VoiceOver steps.
+/// Only Effort can step below the first stop to the provider's default.
+final class PickerSlider: NSSlider {
+    enum Kind { case effort, context }
+    private let kind: Kind
     static let track: CGFloat = 26
     static let height: CGFloat = track + 5 + 14
     private(set) var selected: Int?
     private var values: [String] = []
     private var accent = Theme.secondaryInk
 
-    init(target: AnyObject, action: Selector) {
+    init(_ kind: Kind, target: AnyObject, action: Selector) {
+        self.kind = kind
         super.init(frame: .zero)
         self.target = target
         self.action = action
         setAccessibilityElement(true)
         setAccessibilityRole(.slider)
-        setAccessibilityLabel("Reasoning effort")
+        setAccessibilityLabel(kind == .effort ? "Reasoning effort" : "Context per member")
+        allowsTickMarkValuesOnly = true
     }
     required init?(coder: NSCoder) { nil }
 
@@ -709,8 +710,15 @@ private final class EffortSlider: NSControl {
         self.values = values
         self.selected = selected
         self.accent = accent
-        setAccessibilityValue(ChatSharedEffort.title(selected.map { values[$0] } ?? ""))
+        numberOfTickMarks = values.count
+        maxValue = Double(max(0, values.count - 1))
+        updateValue()
         needsDisplay = true
+    }
+
+    private func updateValue() {
+        integerValue = selected ?? 0
+        if kind == .effort { setAccessibilityValueDescription(ChatSharedEffort.title(selected.map { values[$0] } ?? "")) }
     }
 
     override var isFlipped: Bool { true }
@@ -729,15 +737,15 @@ private final class EffortSlider: NSControl {
     }
 
     private func pick(_ index: Int?) {
-        guard index != selected else { return }
+        guard isEnabled, index != selected else { return }
         selected = index
-        setAccessibilityValue(ChatSharedEffort.title(index.map { values[$0] } ?? ""))
+        updateValue()
         needsDisplay = true
         sendAction(action, to: target)
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !values.isEmpty else { return }
+        guard isEnabled, !values.isEmpty else { return }
         var location = convert(event.locationInWindow, from: nil)
         pick(nearest(location.x))
         while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
@@ -749,20 +757,21 @@ private final class EffortSlider: NSControl {
 
     override func keyDown(with event: NSEvent) {
         switch event.specialKey {
-        case .rightArrow?, .upArrow?: accessibilityPerformIncrement()
-        case .leftArrow?, .downArrow?: accessibilityPerformDecrement()
+        case .rightArrow?, .upArrow?: _ = accessibilityPerformIncrement()
+        case .leftArrow?, .downArrow?: _ = accessibilityPerformDecrement()
         default: super.keyDown(with: event)
         }
     }
 
     override func accessibilityPerformIncrement() -> Bool {
-        guard !values.isEmpty else { return false }
-        pick(min(values.count - 1, (selected ?? -1) + 1))
+        let next = (selected ?? -1) + 1
+        guard isEnabled, values.indices.contains(next) else { return false }
+        pick(next)
         return true
     }
     /// Below the lowest effort is the model's Default.
     override func accessibilityPerformDecrement() -> Bool {
-        guard let selected else { return false }
+        guard isEnabled, let selected, selected > 0 || kind == .effort else { return false }
         pick(selected > 0 ? selected - 1 : nil)
         return true
     }
@@ -810,7 +819,7 @@ private final class EffortSlider: NSControl {
         for (index, value) in values.enumerated() where shown.contains(index) {
             let picked = index == selected
             let colour = picked ? accent : ChatSharedEffort.isTopSpecial(value) ? specialInk : Theme.secondaryInk
-            let text = NSAttributedString(string: ChatSharedEffort.shortTitle(value), attributes: [.font: Theme.font(10, picked ? .semibold : .medium), .foregroundColor: colour])
+            let text = NSAttributedString(string: kind == .effort ? ChatSharedEffort.shortTitle(value) : value, attributes: [.font: Theme.font(10, picked ? .semibold : .medium), .foregroundColor: colour])
             let width = ceil(text.size().width)
             let x: CGFloat
             if values.count == 1 { x = (bounds.width - width) / 2 }

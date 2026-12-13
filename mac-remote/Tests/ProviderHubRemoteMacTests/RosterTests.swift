@@ -270,17 +270,22 @@ final class RosterTests: RemoteTestCase {
         XCTAssertFalse(picker.shown.enabled)
     }
 
-    func testTheOptionsMenuOffersRunSettingsPresetsAndTeamOff() {
+    func testPresetsAndTeamOffHaveDedicatedHeaderControls() throws {
         let (model, _) = make("picker-six")
         let store = defaults()
-        let preset = ChatTeamPreset(name: "Kamino crew", seats: Array(model.roster.seats.prefix(3)), run: model.roster.run)!
+        var custom = model.roster.run
+        custom.contextTokens = 400_000
+        custom.processes = 5
+        let preset = ChatTeamPreset(name: "Kamino crew", seats: Array(model.roster.seats.prefix(3)), run: custom)!
         ChatTeamPresets.store([preset], in: store)
         let picker = picker(model, presets: store)
-        let menu = picker.optionsMenu()
-        XCTAssertEqual(menu.items.map(\.title), ["Run settings…", "Team presets", "", "Turn Team off"])
-        XCTAssertTrue(menu.items[1].isEnabled)
-        XCTAssertTrue(menu.items[3].isEnabled)
-        let presets = menu.items[1].submenu!
+        func button(_ picker: RosterPicker, _ symbol: String) throws -> GlyphButton {
+            picker.view.layoutSubtreeIfNeeded()
+            return try XCTUnwrap(views(GlyphButton.self, in: picker.view).first { $0.symbol == symbol && !$0.isHiddenOrHasHiddenAncestor })
+        }
+        XCTAssertTrue(try button(picker, "bookmark").isEnabled)
+        XCTAssertTrue(try button(picker, "power").isEnabled)
+        let presets = picker.presetsMenu()
         XCTAssertEqual(presets.items.map(\.title), ["Save as preset…", "", "Kamino crew", "", "Delete preset"])
 
         // A preset drafts its seats as new members, with its run settings.
@@ -291,22 +296,64 @@ final class RosterTests: RemoteTestCase {
         var sent: [ChatRosterCommit] = []
         picker.onCommit = { sent.append($0) }
         picker.perform(NSSelectorFromString("turnTeamOff:"), with: nil)
-        guard case let .team(enabled, seats, _)? = sent.last else { return XCTFail("no Team commit") }
+        guard case let .team(enabled, seats, run)? = sent.last else { return XCTFail("no Team commit") }
         XCTAssertFalse(enabled, "off keeps the roster, so it can be restored as it is")
+        XCTAssertEqual(run, custom, "Opening a custom ceiling does not snap it to a different value")
         XCTAssertEqual(seats.count, 3)
 
         // A working Team keeps its presets until it stops, and cannot be switched off.
         let (working, _) = make("picker-team")
-        let busy = self.picker(working).optionsMenu()
-        XCTAssertFalse(busy.items[1].isEnabled)
-        XCTAssertFalse(busy.items[3].isEnabled)
+        let busy = self.picker(working)
+        XCTAssertFalse(try button(busy, "bookmark").isEnabled)
+        XCTAssertFalse(try button(busy, "power").isEnabled)
     }
 
-    func testRunSettingsAreTheSecondPageAndEscapeComesBack() {
+    func testContextUsesTheEffortSliderAndPreservesTheProcessLimit() throws {
+        let (solo, _) = make("picker-solo")
+        let picker = picker(solo)
+        picker.view.layoutSubtreeIfNeeded()
+        let context = try XCTUnwrap(views(PickerSlider.self, in: picker.view).first { $0.accessibilityLabel() == "Context per member" })
+        XCTAssertTrue(context.isHidden)
+        picker.perform(NSSelectorFromString("addSeat:"), with: nil)
+        picker.view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(context.isHidden)
+        XCTAssertGreaterThan(context.frame.minY, picker.browser.frame.maxY)
+        XCTAssertTrue(context.allowsTickMarkValuesOnly)
+        XCTAssertEqual(context.numberOfTickMarks, ChatRosterRun.contextPresets.count)
+        XCTAssertTrue(views(NSStepper.self, in: picker.view).isEmpty)
+        let mode = try XCTUnwrap(views(NSPopUpButton.self, in: picker.view).first { $0.accessibilityLabel() == "Work mode" })
+        mode.selectItem(at: 1)
+        mode.sendAction(mode.action, to: mode.target)
+        for _ in ChatRosterRun.contextPresets { _ = context.accessibilityPerformDecrement() }
+        XCTAssertEqual(context.selected, 0)
+        var commit: ChatRosterCommit?
+        picker.onCommit = { commit = $0 }
+        for (index, tokens) in ChatRosterRun.contextPresets.enumerated() {
+            if index > 0 { XCTAssertTrue(context.accessibilityPerformIncrement()) }
+            XCTAssertEqual(context.selected, index)
+            XCTAssertEqual(context.accessibilityValueDescription(), Theme.grouped(tokens) + " tokens")
+            picker.perform(NSSelectorFromString("commit:"), with: nil)
+            guard case let .team(_, _, run)? = commit else { return XCTFail("no Team commit") }
+            XCTAssertEqual(run.contextTokens, tokens)
+            XCTAssertEqual(run.mode, "contribution")
+            XCTAssertEqual(run.processes, 16)
+        }
+        XCTAssertFalse(context.accessibilityPerformIncrement())
+        XCTAssertEqual(context.selected, ChatRosterRun.contextPresets.count - 1)
+    }
+
+    func testEllipsisOpensOnlyBudgetsAndEscapeComesBack() throws {
         let (model, _) = make("picker-run")
         let picker = picker(model)
-        picker.showSettings(true)
+        picker.view.layoutSubtreeIfNeeded()
+        let context = try XCTUnwrap(views(PickerSlider.self, in: picker.view).first { $0.accessibilityLabel() == "Context per member" })
+        XCTAssertTrue(context.accessibilityPerformIncrement())
+        let more = try XCTUnwrap(views(GlyphButton.self, in: picker.view).first { $0.symbol == "ellipsis" })
+        more.performClick(nil)
+        picker.view.layoutSubtreeIfNeeded()
         XCTAssertTrue(picker.shown.settings)
+        XCTAssertTrue(context.isHidden)
+        XCTAssertTrue(views(NSPopUpButton.self, in: picker.view).allSatisfy(\.isHiddenOrHasHiddenAncestor))
         let fields = views(NSTextField.self, in: picker.view).filter { $0.placeholderString == "No limit" }
         XCTAssertEqual(fields.map(\.stringValue), ["60", "4000000"])
         // The page's fields answer to the page, which hands the picker the new settings.
@@ -314,8 +361,17 @@ final class RosterTests: RemoteTestCase {
         fields[0].delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: fields[0]))
         XCTAssertEqual(picker.shown.status, "Use whole numbers: 1–10,080 minutes or 1–2 billion tokens. Leave run limits blank for no limit.")
         XCTAssertFalse(picker.shown.enabled)
+        fields[0].stringValue = "45"
+        fields[0].delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: fields[0]))
         picker.cancelOperation(nil)
         XCTAssertFalse(picker.shown.settings)
+        var commit: ChatRosterCommit?
+        picker.onCommit = { commit = $0 }
+        picker.perform(NSSelectorFromString("commit:"), with: nil)
+        guard case let .team(_, _, run)? = commit else { return XCTFail("no Team commit") }
+        XCTAssertEqual(run.contextTokens, 325_000)
+        XCTAssertEqual(run.minutes, "45")
+        XCTAssertEqual(run.processes, 8, "Preserve an explicit saved process limit")
     }
 
     // MARK: The popover

@@ -5,11 +5,6 @@ import ProviderHubRemoteCore
 /// draws it on the Mac and iOS. A solo chat shows only the model browser: a
 /// choice applies at once (`onApplySolo`) without closing, and the footer
 /// offers borderless `+ Team` (and `Restore · N` for a Team saved but off).
-/// A Team adds a header: a sideways-scrolling strip of seats with `+` and `⋯`
-/// pinned to its end, then the selected seat's Name field and the control that
-/// takes it off; one button commits the whole roster. `⋯` holds run settings
-/// (a second page), Team presets and turning the Team off. The roster's rules
-/// are ChatRoster's, shared with the other two; this draws them.
 final class RosterPicker: NSViewController, NSTextFieldDelegate {
     var onCommit: ((ChatRosterCommit) -> Void)?
     /// When set, a solo model, account, effort or speed choice applies at once
@@ -51,14 +46,22 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
     private let stripFade = CAGradientLayer()
     private var chips: [SeatChip] = []
     private lazy var add = GlyphButton("plus", size: 12.5, weight: .semibold, side: 28, label: "Add a member", target: self, action: #selector(addSeat(_:)))
-    private lazy var more = GlyphButton("ellipsis", size: 13, side: 28, label: "Team options", target: self, action: #selector(showOptions(_:)))
+    private lazy var bookmarks = GlyphButton("bookmark", size: 13, side: 28, label: "Team presets", target: self, action: #selector(showPresets(_:)))
+    private lazy var off = GlyphButton("power", size: 13, side: 28, label: "Turn Team off", target: self, action: #selector(confirmTeamOff(_:)))
+    private lazy var more = GlyphButton("ellipsis", size: 13, side: 28, label: "Time and token limits", target: self, action: #selector(openSettings(_:)))
+    private let mode = NSPopUpButton(frame: .zero, pullsDown: false)
     private let nameLabel = Make.label("Name", Theme.font(11.5, .medium), Theme.secondaryInk)
     private let nameWell = FieldWell()
     private let name = NSTextField()
     private lazy var remove = GlyphButton("minus.circle", size: 14, weight: .regular, side: 28, label: "Remove member", target: self, action: #selector(removeSeat(_:)))
     private let topRule = RuleView(), footRule = RuleView()
     let browser = ModelBrowser()
-    private let page = RunSettingsPage()
+    private let contextRule = RuleView()
+    private let contextLabel = Make.label("Context per member", Theme.font(12, .medium), Theme.ink)
+    private let contextValue = Make.label("", Theme.font(12, .semibold), Theme.ink)
+    private static let contextLabels = ChatRosterRun.contextPresets.map { $0 >= 1_000_000 ? "\($0 / 1_000_000)M" : "\($0 / 1_000)K" }
+    private lazy var context = PickerSlider(.context, target: self, action: #selector(changeContext(_:)))
+    private let page = BudgetPage()
     // The footer.
     private let status = Make.label("", Theme.font(11), Theme.secondaryInk, lines: 2)
     private let dot = StatusDot()
@@ -97,7 +100,13 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         stripFade.endPoint = CGPoint(x: 1, y: 0.5)
         stripFade.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
         add.toolTip = "Add a member"
-        more.toolTip = "Run settings, presets, Team off"
+        mode.addItems(withTitles: ["Task mode", "One contribution"])
+        mode.target = self
+        mode.action = #selector(changeMode(_:))
+        mode.setAccessibilityLabel("Work mode")
+        mode.font = Theme.font(12)
+        context.toolTip = "Uses the smaller of this ceiling and the model’s window; space is reserved for output and notes."
+        contextValue.alignment = .right
         restore.toolTip = "Bring back the Team saved with this chat"
         startTeam.toolTip = "Add a member to start a Team"
         startTeam.strong = true
@@ -121,10 +130,15 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         browser.onCommit = { [weak self] in self?.returnPressed() }
         browser.onEscape = { [weak self] in self?.onClose?() }
         page.onBack = { [weak self] in self?.showSettings(false) }
-        page.onChange = { [weak self] run in self?.run = run; self?.refresh() }
+        page.onChange = { [weak self] minutes, tokens in
+            self?.run.minutes = minutes
+            self?.run.tokens = tokens
+            self?.refresh()
+        }
         status.alignment = .left
         commitButton.keyEquivalent = "\r"
-        for view in [stripScroll, add, more, nameLabel, nameWell, remove, topRule, browser, page, footRule,
+        for view in [stripScroll, add, bookmarks, off, more, mode, nameLabel, nameWell, remove, topRule, browser,
+                     contextRule, contextLabel, contextValue, context, page, footRule,
                      status, dot, restore, startTeam, spinner, commitButton] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = true
             root.addSubview(view)
@@ -174,10 +188,18 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         }
         remove.isEnabled = seats.count > 1
         remove.alphaValue = seats.count > 1 ? 1 : 0.3
+        bookmarks.isEnabled = !roster.working
+        off.isEnabled = !(roster.working || disabled || problem != nil || pending)
+        mode.selectItem(at: run.mode == "task" ? 0 : 1)
+        mode.toolTip = run.mode == "task" ? "Keep working through checkpoints until finished or stopped."
+            : "One contribution per member; members can request another."
+        context.isEnabled = !disabled
+        context.show(values: Self.contextLabels, selected: run.contextStopIndex, accent: accent)
+        showContextValue()
         browser.note = team ? "Tool-ready" : ""
         browser.update(choices: browsed, models: models, selection: PickerSelection(choice: seat?.choice ?? "", effort: seat?.effort ?? "", speed: seat?.speed ?? ""),
                        refreshable: !disabled)
-        page.show(run)
+        page.show(minutes: run.minutes, tokens: run.tokens)
         let state = ChatRoster.status(problem: problem, blocked: blocked, refusal: committed == request ? notice : "", roster: roster)
         statusText = state.text
         statusWarning = state.warning
@@ -348,21 +370,21 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
 
         page.isHidden = !onPage
         browser.isHidden = onPage
-        for view in [stripScroll, add, more, nameLabel, nameWell, remove, topRule] as [NSView] { view.isHidden = !header }
+        for view in [stripScroll, bookmarks, more, mode, nameLabel, nameWell, remove, topRule,
+                     contextRule, contextLabel, contextValue, context] as [NSView] { view.isHidden = !header }
         add.isHidden = !header || !canAdd
+        off.isHidden = !header || !roster.teamOn
         if onPage {
             page.frame = NSRect(x: 0, y: 0, width: width, height: bottom)
             return
         }
         var y: CGFloat = 0
         if header {
-            // The strip: chips scroll sideways; `+` and `⋯` stay at its end.
             let row: CGFloat = 10
-            more.frame = NSRect(x: width - 10 - 28, y: row + 1, width: 28, height: 28)
-            var stripRight = more.frame.minX - 4
-            if !add.isHidden {
-                add.frame = NSRect(x: stripRight - 28, y: row + 1, width: 28, height: 28)
-                stripRight = add.frame.minX - 4
+            var stripRight = width - 10
+            for button in [more, off, bookmarks, add] where !button.isHidden {
+                button.frame = NSRect(x: stripRight - 28, y: row + 1, width: 28, height: 28)
+                stripRight = button.frame.minX - 4
             }
             stripScroll.frame = NSRect(x: 10, y: row, width: max(0, stripRight - 10), height: 30)
             var x: CGFloat = 2
@@ -386,29 +408,47 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
             let labelWidth = Make.fitWidth(nameLabel)
             nameLabel.frame = NSRect(x: 12, y: y + (28 - 15) / 2, width: labelWidth, height: 15)
             remove.frame = NSRect(x: width - 12 - 28, y: y, width: 28, height: 28)
-            nameWell.frame = NSRect(x: nameLabel.frame.maxX + 8, y: y, width: max(60, remove.frame.minX - 8 - nameLabel.frame.maxX - 8), height: 28)
+            mode.frame = NSRect(x: remove.frame.minX - 154, y: y, width: 148, height: 28)
+            nameWell.frame = NSRect(x: nameLabel.frame.maxX + 8, y: y, width: max(60, mode.frame.minX - nameLabel.frame.maxX - 16), height: 28)
             let fieldHeight = ceil(name.intrinsicContentSize.height)
             name.frame = NSRect(x: 8, y: (28 - fieldHeight) / 2, width: nameWell.bounds.width - 16, height: fieldHeight)
             y += Self.nameHeight
             topRule.frame = NSRect(x: 0, y: y, width: width, height: 1)
             y += 1
+            let trackY = bottom - PickerSlider.height - 8
+            contextRule.frame = NSRect(x: 0, y: trackY - 30, width: width, height: 1)
+            contextLabel.frame = NSRect(x: 16, y: trackY - 22, width: width / 2 - 16, height: 16)
+            contextValue.frame = NSRect(x: width / 2, y: trackY - 22, width: width / 2 - 16, height: 16)
+            context.frame = NSRect(x: 16, y: trackY, width: width - 32, height: PickerSlider.height)
         }
-        browser.frame = NSRect(x: 0, y: y, width: width, height: max(0, bottom - y))
+        browser.frame = NSRect(x: 0, y: y, width: width, height: max(0, (header ? contextRule.frame.minY : bottom) - y))
     }
 
     // MARK: Options, run settings and presets
 
-    @objc private func showOptions(_ sender: NSButton) {
-        let menu = optionsMenu()
+    @objc private func changeMode(_ sender: NSPopUpButton) {
+        run.mode = sender.indexOfSelectedItem == 0 ? "task" : "contribution"
+        refresh()
+    }
+
+    private func showContextValue() {
+        contextValue.stringValue = Theme.grouped(run.contextTokens) + " tokens"
+        context.setAccessibilityValueDescription(contextValue.stringValue)
+    }
+
+    @objc private func changeContext(_ sender: PickerSlider) {
+        guard let index = sender.selected else { return }
+        run.contextTokens = ChatRosterRun.contextPresets[index]
+        // Only a refusal tied to a previous draft can change the footer here.
+        if committed != nil && !notice.isEmpty { refresh() } else { showContextValue() }
+    }
+
+    @objc private func showPresets(_ sender: NSButton) {
+        let menu = presetsMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
     }
 
-    /// Run settings, the presets kept on this Mac, and turning the Team off.
-    func optionsMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.addItem(item("Run settings…", #selector(openSettings(_:))))
-        let presetsItem = NSMenuItem(title: "Team presets", action: nil, keyEquivalent: "")
+    func presetsMenu() -> NSMenu {
         let submenu = NSMenu()
         submenu.autoenablesItems = false
         let save = item("Save as preset…", #selector(savePreset(_:)))
@@ -425,18 +465,8 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
             delete.submenu = deletions
             submenu.addItem(delete)
         }
-        presetsItem.submenu = submenu
-        presetsItem.isEnabled = !roster.working
-        menu.addItem(presetsItem)
-        if roster.teamOn {
-            menu.addItem(.separator())
-            // Off keeps the roster, so it can be restored as it is.
-            let off = item("Turn Team off", #selector(turnTeamOff(_:)))
-            off.isEnabled = !(roster.working || disabled || problem != nil)
-            menu.addItem(off)
-        }
-        menu.font = Theme.font(13)
-        return menu
+        submenu.font = Theme.font(13)
+        return submenu
     }
 
     private func item(_ title: String, _ action: Selector, _ value: String? = nil) -> NSMenuItem {
@@ -455,7 +485,16 @@ final class RosterPicker: NSViewController, NSTextFieldDelegate {
         view.window?.makeFirstResponder(on ? page : browser.searchField)
     }
 
-    @objc private func turnTeamOff(_ sender: Any?) { send(.team(enabled: false, seats: seats, run: run)) }
+    @objc private func confirmTeamOff(_ sender: NSButton) {
+        let menu = NSMenu()
+        menu.addItem(item("Turn Team off", #selector(turnTeamOff(_:))))
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
+    }
+
+    @objc private func turnTeamOff(_ sender: Any?) {
+        guard roster.teamOn, off.isEnabled else { return }
+        send(.team(enabled: false, seats: seats, run: run))
+    }
 
     @objc private func applyPreset(_ sender: NSMenuItem) {
         guard let preset = presets.first(where: { $0.id == sender.representedObject as? String }) else { return }
@@ -674,32 +713,19 @@ final class TextButton: NSButton {
     }
 }
 
-/// A Team's run settings, the roster picker's second page, as
-/// ChatRosterRunSettings words them, with the control that goes back.
-private final class RunSettingsPage: FillView, NSTextFieldDelegate {
+/// Only the two budget fields are editable on this page.
+private final class BudgetPage: FillView, NSTextFieldDelegate {
     var onBack: (() -> Void)?
-    var onChange: ((ChatRosterRun) -> Void)?
-    private var run = ChatRosterRun()
+    var onChange: ((String, String) -> Void)?
     private let scroll = PaneScrollView()
     private let column = Column(spacing: 12, insets: NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16))
     private lazy var back = TextButton("Roster", symbol: "chevron.left", target: self, action: #selector(goBack(_:)))
-    private let mode = NSSegmentedControl(labels: ["Task", "One contribution"], trackingMode: .selectOne, target: nil, action: nil)
-    private let modeNote = Make.label("", Theme.font(11), Theme.secondaryInk, lines: 0)
     private let minutes = NSTextField()
     private let tokens = NSTextField()
-    private let context = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let processes = Make.label("", Theme.font(12), Theme.ink)
-    private let stepper = NSStepper()
 
     init() {
         super.init(Theme.pane)
         back.setAccessibilityLabel("Back to the roster")
-        mode.target = self
-        mode.action = #selector(changeMode(_:))
-        mode.setAccessibilityLabel("Work mode")
-        // Two even halves, as the Mac's segmented picker draws them.
-        mode.segmentDistribution = .fillEqually
-        mode.widthAnchor.constraint(equalToConstant: 246).isActive = true
         for (field, label) in [(minutes, "Time limit in minutes"), (tokens, "Reported token limit")] {
             // The Mac's .roundedBorder fields: AppKit's standard bezel.
             field.bezelStyle = .squareBezel
@@ -709,38 +735,16 @@ private final class RunSettingsPage: FillView, NSTextFieldDelegate {
             field.setAccessibilityLabel(label)
             field.translatesAutoresizingMaskIntoConstraints = false
         }
-        context.target = self
-        context.action = #selector(changeContext(_:))
-        context.font = Theme.font(12)
-        context.setAccessibilityLabel("Context per member")
-        context.toolTip = "Uses the smaller of this ceiling and the model’s window; space is reserved for output and notes."
-        stepper.minValue = Double(ChatRosterRun.processRange.lowerBound)
-        stepper.maxValue = Double(ChatRosterRun.processRange.upperBound)
-        stepper.increment = 1
-        stepper.valueWraps = false
-        stepper.target = self
-        stepper.action = #selector(changeProcesses(_:))
-        stepper.setAccessibilityLabel("Background processes")
-        stepper.toolTip = "Shared across this Team. Extra launches reserve capacity for active peers; 128 processes maximum across all chats."
-
-        let heading = Make.label("Run settings", Theme.font(14, .semibold), Theme.ink)
+        let heading = Make.label("Time and token limits", Theme.font(14, .semibold), Theme.ink)
         let footnote = Make.label("A new message or Resume starts a fresh run allowance; updates to active work keep it. Limits are checked between requests and actions, so work already running can go over. A token limit pauses if usage is unavailable. Spending limits are unavailable because providers do not report reliable charges.",
                                   Theme.font(10.5), Theme.secondaryInk, lines: 0)
         back.translatesAutoresizingMaskIntoConstraints = false
-        mode.translatesAutoresizingMaskIntoConstraints = false
-        context.translatesAutoresizingMaskIntoConstraints = false
-        stepper.translatesAutoresizingMaskIntoConstraints = false
         column.add(back, fill: false)
         column.add(heading)
-        column.add(mode, fill: false)
-        column.add(modeNote)
         column.add(row("Time limit (minutes)", minutes))
         column.add(row("Reported token limit", tokens))
-        column.add(row("Context per member", context, fills: false))
-        column.add(Make.stack(.horizontal, spacing: 6, [processes, stepper, Make.spacer()]))
         column.add(footnote)
         column.setCustomSpacing(6, after: back)
-        column.setCustomSpacing(8, after: mode)
 
         let document = FillView()
         document.addSubview(column)
@@ -766,46 +770,21 @@ private final class RunSettingsPage: FillView, NSTextFieldDelegate {
     override var acceptsFirstResponder: Bool { true }
     override func cancelOperation(_ sender: Any?) { onBack?() }
 
-    private func row(_ title: String, _ control: NSView, fills: Bool = true) -> NSView {
+    private func row(_ title: String, _ control: NSView) -> NSView {
         let label = Make.label(title, Theme.font(12), Theme.ink)
         label.widthAnchor.constraint(equalToConstant: 150).isActive = true
-        return Make.stack(.horizontal, spacing: 12, fills ? [label, control] : [label, control, Make.spacer()])
+        return Make.stack(.horizontal, spacing: 12, [label, control])
     }
 
-    func show(_ next: ChatRosterRun) {
-        run = next
-        mode.selectedSegment = next.mode == "task" ? 0 : 1
-        modeNote.stringValue = next.mode == "task" ? "Keep working through checkpoints until finished or stopped."
-            : "One contribution per member; members can request another."
-        if minutes.currentEditor() == nil, minutes.stringValue != next.minutes { minutes.stringValue = next.minutes }
-        if tokens.currentEditor() == nil, tokens.stringValue != next.tokens { tokens.stringValue = next.tokens }
-        let values = Array(Set(ChatRosterRun.contextPresets + [next.contextTokens])).sorted()
-        if context.itemArray.compactMap({ $0.representedObject as? Int }) != values {
-            context.removeAllItems()
-            for value in values {
-                context.addItem(withTitle: Theme.grouped(value) + " tokens")
-                context.lastItem?.representedObject = value
-            }
-        }
-        context.selectItem(at: values.firstIndex(of: next.contextTokens) ?? 0)
-        processes.stringValue = "Background processes: \(next.processes)"
-        stepper.integerValue = next.processes
-    }
-
-    private func change(_ edit: (inout ChatRosterRun) -> Void) {
-        var next = run
-        edit(&next)
-        show(next)
-        onChange?(next)
+    func show(minutes: String, tokens: String) {
+        if self.minutes.currentEditor() == nil, self.minutes.stringValue != minutes { self.minutes.stringValue = minutes }
+        if self.tokens.currentEditor() == nil, self.tokens.stringValue != tokens { self.tokens.stringValue = tokens }
     }
 
     @objc private func goBack(_ sender: Any?) { onBack?() }
-    @objc private func changeMode(_ sender: Any?) { change { $0.mode = mode.selectedSegment == 0 ? "task" : "contribution" } }
-    @objc private func changeContext(_ sender: Any?) { change { $0.contextTokens = context.selectedItem?.representedObject as? Int ?? $0.contextTokens } }
-    @objc private func changeProcesses(_ sender: Any?) { change { $0.processes = stepper.integerValue } }
 
     func controlTextDidChange(_ notification: Notification) {
-        change { $0.minutes = minutes.stringValue; $0.tokens = tokens.stringValue }
+        onChange?(minutes.stringValue, tokens.stringValue)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
