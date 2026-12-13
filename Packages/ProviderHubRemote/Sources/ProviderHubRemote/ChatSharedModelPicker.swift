@@ -739,7 +739,9 @@ struct ChatSharedModelBrowser<Choice: ChatPickerChoice, Mark: View>: View {
                     .padding(.horizontal, 2)
 
                     if hasEfforts {
-                        ChatEffortSlider(efforts: choice.efforts, effort: $effort, accent: choice.accent, disabled: disabled) {
+                        ChatPickerSlider(stops: choice.efforts, selection: $effort, accent: choice.accent, disabled: disabled,
+                                         label: "Reasoning effort", valueText: ChatSharedEffort.title(effort),
+                                         tickText: ChatSharedEffort.shortTitle, special: ChatSharedEffort.isTopSpecial, reset: "") {
                             onSelectionChange?()
                         }
                         if effort == "persistent" {
@@ -798,17 +800,21 @@ struct ChatSpeedGlyph: View {
     }
 }
 
-/// Horizontal pill-track reasoning effort slider with evenly spaced stops,
-/// a violet sparkle at top tiers (Max/Ultra), and non-crowding tick labels.
-struct ChatEffortSlider: View {
-    var efforts: [String]
-    @Binding var effort: String
+/// A shared fixed-stop track. Spacing follows the order of the options, even
+/// for unevenly spaced token counts. Only reasoning has an automatic setting.
+struct ChatPickerSlider<Value: Equatable>: View {
+    var stops: [Value]
+    @Binding var selection: Value
     var accent: Color
     var disabled = false
+    var label: String
+    var valueText: String
+    var tickText: (Value) -> String
+    var special: (Value) -> Bool = { _ in false }
+    var reset: Value? = nil
     var onCommit: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dragging = false
 
     #if os(iOS)
     private let trackHeight: CGFloat = 36
@@ -816,13 +822,13 @@ struct ChatEffortSlider: View {
     private let trackHeight: CGFloat = 32
     #endif
     private var knobSize: CGFloat { trackHeight - 6 }
-    private var selectedIndex: Int? { efforts.firstIndex(of: effort) }
+    private var selectedIndex: Int? { stops.firstIndex(of: selection) }
     private var specialInk: Color {
         scheme == .dark ? Color(red: 0.76, green: 0.56, blue: 1.0) : Color(red: 0.48, green: 0.28, blue: 0.82)
     }
 
     var body: some View {
-        let labelIndices = ChatSharedEffort.sliderLabelIndices(count: efforts.count, selectedIndex: selectedIndex)
+        let labelIndices = ChatSharedEffort.sliderLabelIndices(count: stops.count, selectedIndex: selectedIndex)
         VStack(spacing: 5) {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
@@ -870,7 +876,7 @@ struct ChatEffortSlider: View {
                             ),
                             lineWidth: 0.85
                         )
-                    ForEach(Array(efforts.enumerated()), id: \.offset) { index, value in
+                    ForEach(Array(stops.enumerated()), id: \.offset) { index, value in
                         let x = stopX(index, width: width, inset: inset)
                         let covered = selectedIndex.map { index <= $0 } ?? false
                         if index != selectedIndex {
@@ -904,17 +910,15 @@ struct ChatEffortSlider: View {
                     DragGesture(minimumDistance: 0)
                         .onChanged { gesture in
                             guard !disabled else { return }
-                            dragging = true
-                            let next = efforts[nearestIndex(for: gesture.location.x, width: width, inset: inset)]
-                            if next != effort {
-                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.08)) { effort = next }
+                            let next = stops[nearestIndex(for: gesture.location.x, width: width, inset: inset)]
+                            if next != selection {
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.08)) { selection = next }
                             }
                         }
                         .onEnded { gesture in
                             guard !disabled else { return }
-                            let next = efforts[nearestIndex(for: gesture.location.x, width: width, inset: inset)]
-                            effort = next
-                            dragging = false
+                            let next = stops[nearestIndex(for: gesture.location.x, width: width, inset: inset)]
+                            selection = next
                             onCommit()
                         }
                 )
@@ -925,7 +929,7 @@ struct ChatEffortSlider: View {
                 let width = max(1, geo.size.width)
                 let inset = trackHeight / 2
                 ZStack(alignment: .leading) {
-                    ForEach(Array(efforts.enumerated()), id: \.offset) { index, value in
+                    ForEach(Array(stops.enumerated()), id: \.offset) { index, value in
                         if labelIndices.contains(index) {
                             tickLabel(value: value, index: index, width: width, inset: inset)
                         }
@@ -936,17 +940,17 @@ struct ChatEffortSlider: View {
             .frame(height: 14)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Reasoning effort")
-        .accessibilityValue(ChatSharedEffort.title(effort))
+        .accessibilityLabel(Text(label))
+        .accessibilityValue(Text(valueText))
         .accessibilityAdjustableAction { direction in
-            guard !disabled, !efforts.isEmpty else { return }
+            guard !disabled, !stops.isEmpty else { return }
             switch direction {
             case .increment:
-                let next = min(efforts.count - 1, (selectedIndex ?? -1) + 1)
-                effort = efforts[next]; onCommit()
+                let next = min(stops.count - 1, (selectedIndex ?? -1) + 1)
+                selection = stops[next]; onCommit()
             case .decrement:
                 if let current = selectedIndex {
-                    effort = current > 0 ? efforts[current - 1] : ""
+                    selection = current > 0 ? stops[current - 1] : (reset ?? stops[0])
                     onCommit()
                 }
             @unknown default: break
@@ -954,8 +958,8 @@ struct ChatEffortSlider: View {
         }
     }
 
-    @ViewBuilder private func stopMarker(value: String, covered: Bool) -> some View {
-        if ChatSharedEffort.isTopSpecial(value) {
+    @ViewBuilder private func stopMarker(value: Value, covered: Bool) -> some View {
+        if special(value) {
             Image(systemName: "sparkles")
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(covered ? Color.white : specialInk)
@@ -967,15 +971,15 @@ struct ChatEffortSlider: View {
         }
     }
 
-    @ViewBuilder private func tickLabel(value: String, index: Int, width: CGFloat, inset: CGFloat) -> some View {
+    @ViewBuilder private func tickLabel(value: Value, index: Int, width: CGFloat, inset: CGFloat) -> some View {
         let isSelected = index == selectedIndex
-        let color: Color = isSelected ? accent : (ChatSharedEffort.isTopSpecial(value) ? specialInk : .secondary)
+        let color: Color = isSelected ? accent : (special(value) ? specialInk : .secondary)
         let text = Button {
             guard !disabled else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.1)) { effort = value }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.1)) { selection = value }
             onCommit()
         } label: {
-            Text(ChatSharedEffort.shortTitle(value))
+            Text(tickText(value))
                 .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
                 .foregroundStyle(color)
                 .lineLimit(1)
@@ -983,11 +987,11 @@ struct ChatEffortSlider: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        if efforts.count == 1 {
+        if stops.count == 1 {
             text.frame(maxWidth: .infinity, alignment: .center)
         } else if index == 0 {
             text.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 2)
-        } else if index == efforts.count - 1 {
+        } else if index == stops.count - 1 {
             text.frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, 2)
         } else {
             text.position(x: stopX(index, width: width, inset: inset), y: 7)
@@ -995,15 +999,15 @@ struct ChatEffortSlider: View {
     }
 
     private func stopX(_ index: Int, width: CGFloat, inset: CGFloat) -> CGFloat {
-        guard efforts.count > 1 else { return width / 2 }
+        guard stops.count > 1 else { return width / 2 }
         let usable = max(1, width - inset * 2)
-        return inset + usable * CGFloat(index) / CGFloat(efforts.count - 1)
+        return inset + usable * CGFloat(index) / CGFloat(stops.count - 1)
     }
 
     private func nearestIndex(for x: CGFloat, width: CGFloat, inset: CGFloat) -> Int {
-        guard efforts.count > 1 else { return 0 }
+        guard stops.count > 1 else { return 0 }
         let usable = max(1, width - inset * 2)
         let fraction = min(max((x - inset) / usable, 0), 1)
-        return Int((fraction * CGFloat(efforts.count - 1)).rounded())
+        return Int((fraction * CGFloat(stops.count - 1)).rounded())
     }
 }

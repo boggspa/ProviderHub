@@ -13,7 +13,7 @@ import SwiftUI
 /// remove control while in Team mode, then the single-column model browser for
 /// that seat. Solo chats apply selections immediately and offer borderless
 /// `+ Team` in the footer; Team mode commits the whole roster with one button.
-/// A `⋯` menu holds run settings (a second page), Team presets and Team off.
+/// Team context sits under effort. The ellipsis opens time and token limits.
 struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     var choices: [Choice]
     var roster: ChatRosterState
@@ -36,7 +36,8 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     @State private var seats: [ChatRosterSeat]
     @State private var selected: String
     @State private var run: ChatRosterRun
-    @State private var settings = false
+    @State private var showingLimits = false
+    @State private var confirmingOff = false
     @State private var naming = false
     @State private var presetName = ""
     /// The last commit, so the Host's answer shows only while it still
@@ -73,7 +74,7 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     var body: some View {
         let activeAccent = choices.first { $0.id == seat?.choice }?.accent ?? .clear
         VStack(spacing: 0) {
-            if settings { ChatRosterRunSettings(run: $run) { settings = false } } else {
+            if showingLimits { ChatRosterLimits(run: $run) { showingLimits = false } } else {
                 if showsTeamHeader {
                     VStack(spacing: 0) {
                         strip
@@ -85,6 +86,10 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
                 ChatSharedModelBrowser(choices: choices, choiceID: field(\.choice),
                                        effort: field(\.effort), speed: field(\.speed), disabled: disabled,
                                        toolReadyOnly: team, refresh: refresh, onSelectionChange: handleBrowserChange, mark: mark)
+                if team {
+                    ChatPickerDivider()
+                    contextSlider(accent: activeAccent == .clear ? .accentColor : activeAccent)
+                }
             }
             ChatPickerDivider()
             footer
@@ -210,7 +215,17 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
                 .help("Add a member")
                 .accessibilityLabel("Add a member")
             }
-            options
+            presetMenu
+            if roster.teamOn {
+                Button { confirmingOff = true } label: { actionIcon("power") }
+                    .buttonStyle(.plain).help("Turn Team off").accessibilityLabel("Turn Team off")
+                    .disabled(roster.working || disabled || pending || problem != nil)
+                    .confirmationDialog("Turn Team off?", isPresented: $confirmingOff, titleVisibility: .visible) {
+                        Button("Turn Team off") { send(.team(enabled: false, seats: seats, run: run)) }
+                    } message: { Text("You can restore this roster later.") }
+            }
+            Button { showingLimits = true } label: { actionIcon("ellipsis") }
+                .buttonStyle(.plain).help("Time and token limits").accessibilityLabel("Time and token limits")
         }
         .padding(.horizontal, 10)
         .padding(.top, 10)
@@ -259,6 +274,12 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
                 .background(fieldShape.fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.06)))
                 .overlay(fieldShape.strokeBorder(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08), lineWidth: 0.5))
                 .accessibilityLabel("Member name")
+            Picker("Work mode", selection: $run.mode) {
+                Text("Task").tag("task")
+                Text("One contribution").tag("contribution")
+            }
+            .pickerStyle(.menu).labelsHidden().controlSize(.small).fixedSize()
+            .help(run.mode == "task" ? "Keep working until finished or stopped." : "Each member contributes once and can request another turn.")
             Button(role: .destructive, action: removeSeat) {
                 Image(systemName: "minus.circle")
                     .font(.system(size: 14))
@@ -275,32 +296,44 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
         .padding(.bottom, 9)
     }
 
-    /// Run settings, presets and turning the Team off: quiet until there is a Team to act on.
-    private var options: some View {
+    private func actionIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.secondary).frame(width: 28, height: 30).contentShape(Rectangle())
+    }
+
+    private var presetMenu: some View {
         Menu {
-            Button("Run settings…") { settings = true }
-            Menu("Team presets") {
-                Button("Save as preset…") { presetName = ""; naming = true }.disabled(problem != nil)
-                if !presets.presets.isEmpty {
-                    Divider()
-                    ForEach(presets.presets) { preset in Button(preset.name) { apply(preset) } }
-                    Divider()
-                    Menu("Delete preset") {
-                        ForEach(presets.presets) { preset in Button(preset.name, role: .destructive) { presets.remove(preset) } }
-                    }
-                }
-            }.disabled(roster.working)
-            if roster.teamOn {
+            Button("Save as preset…") { presetName = ""; naming = true }.disabled(problem != nil)
+            if !presets.presets.isEmpty {
                 Divider()
-                // Off keeps the roster, so it can be restored as it is.
-                Button("Turn Team off") { send(.team(enabled: false, seats: seats, run: run)) }
-                    .disabled(roster.working || disabled || problem != nil)
+                ForEach(presets.presets) { preset in Button(preset.name) { apply(preset) } }
+                Divider()
+                Menu("Delete preset") {
+                    ForEach(presets.presets) { preset in Button(preset.name, role: .destructive) { presets.remove(preset) } }
+                }
             }
-        } label: {
-            Image(systemName: "ellipsis").font(.system(size: 13, weight: .medium)).frame(width: 30, height: 30).contentShape(Rectangle())
-        }
+        } label: { actionIcon("bookmark") }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-        .foregroundStyle(.secondary).help("Run settings, presets, Team off").accessibilityLabel("Team options")
+        .disabled(roster.working).help("Team presets").accessibilityLabel("Team presets")
+    }
+
+    private func contextSlider(accent: Color) -> some View {
+        let stops = ChatRosterRun.contextPresets
+        let tokens = run.contextTokens.formatted() + " tokens"
+        let selection = Binding(get: { stops[run.contextStopIndex] }, set: { run.contextTokens = $0 })
+        return VStack(spacing: 6) {
+            HStack {
+                Text("Context per member").foregroundStyle(.secondary)
+                Spacer()
+                Text(tokens).monospacedDigit().fontWeight(.semibold)
+            }
+            .font(.system(size: 12, weight: .medium))
+            ChatPickerSlider(stops: stops, selection: selection, accent: accent, disabled: disabled,
+                             label: "Context per member", valueText: tokens,
+                             tickText: { $0 >= 1_000_000 ? "\($0 / 1_000_000)M" : "\($0 / 1_000)K" })
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .help("Applies to every member up to their model’s context window. Space is reserved for output and notes.")
     }
 
     /// The selected seat's field. A seat still named after its model takes the
@@ -338,9 +371,8 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     }
 }
 
-/// A Team's run settings, the roster picker's second page, with the control
-/// that goes back to the roster.
-struct ChatRosterRunSettings: View {
+/// The optional budgets shared across a Team run.
+struct ChatRosterLimits: View {
     @Binding var run: ChatRosterRun
     var back: () -> Void
 
@@ -350,26 +382,10 @@ struct ChatRosterRunSettings: View {
                 Button(action: back) { Label("Roster", systemImage: "chevron.left") }
                     .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                     .keyboardShortcut(.cancelAction)
-                Text("Run settings").font(.system(size: 14, weight: .semibold))
-                Picker("Work mode", selection: $run.mode) {
-                    Text("Task").tag("task")
-                    Text("One contribution").tag("contribution")
-                }.pickerStyle(.segmented).labelsHidden()
-                Text(run.mode == "task" ? "Keep working through checkpoints until finished or stopped." :
-                     "One contribution per member; members can request another.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                Text("Time and token limits").font(.system(size: 14, weight: .semibold))
                 setting("Time limit (minutes)") { limit($run.minutes, label: "Time limit in minutes") }
                 setting("Reported token limit") { limit($run.tokens, label: "Reported token limit") }
-                setting("Context per member") {
-                    Picker("Context per member", selection: $run.contextTokens) {
-                        ForEach(Array(Set(ChatRosterRun.contextPresets + [run.contextTokens])).sorted(), id: \.self) { value in
-                            Text(value.formatted() + " tokens").tag(value)
-                        }
-                    }.labelsHidden().fixedSize()
-                }.help("Uses the smaller of this ceiling and the model’s window; space is reserved for output and notes.")
-                Stepper("Background processes: \(run.processes)", value: $run.processes, in: ChatRosterRun.processRange)
-                    .help("Shared across this Team. Extra launches reserve capacity for active peers; 128 processes maximum across all chats.")
-                Text("A new message or Resume starts a fresh run allowance; updates to active work keep it. Limits are checked between requests and actions, so work already running can go over. A token limit pauses if usage is unavailable. Spending limits are unavailable because providers do not report reliable charges.")
+                Text("Leave either field blank for no limit. A new message or Resume resets the allowance. Limits are checked between requests and actions, so work in progress can go over. A token limit pauses the run if usage is unavailable.")
                     .font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.font(.system(size: 12)).padding(.horizontal, 16).padding(.vertical, 12)
         }

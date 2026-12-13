@@ -288,7 +288,7 @@ struct ChatTeamExecution: Decodable, Equatable {
     static let maxProcesses = 16
     var mode: String = "task"
     var contextTokens: Int = 200_000
-    var processes: Int = 8
+    var processes: Int = Self.maxProcesses
     var minutes: Int?
     var tokens: Int?
     var isValid: Bool {

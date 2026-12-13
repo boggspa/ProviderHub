@@ -77,7 +77,7 @@ Teams support twelve members and safe model replacements while peers keep workin
 The worker-wide model-request gate allows twelve requests. Adjacent desktop
 launches reuse a matching gateway without interrupting active work.
 Build 66 introduced continuous Team work across checkpoints and `@Name` routing.
-Optional time and reported-token limits remain in the Team's Run settings.
+In the Team picker, adjust Context per member below Effort. Open **⋯** for time and reported-token limits.
 See [Team in Chat](docs/chat-team.md). Build 65 brought four-member Teams, a
 turn close-out table and block Markdown in replies, and warns when a Desktop
 project uses the whole disk as its folder; see

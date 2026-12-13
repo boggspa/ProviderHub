@@ -339,8 +339,14 @@ public struct ChatRosterRun: Equatable {
     public var contextTokens: Int
     public var processes: Int
 
-    public init(mode: String = "task", minutes: String = "", tokens: String = "", contextTokens: Int = 200_000, processes: Int = 8) {
+    public init(mode: String = "task", minutes: String = "", tokens: String = "", contextTokens: Int = 200_000, processes: Int = ChatRosterRun.processRange.upperBound) {
         self.mode = mode; self.minutes = minutes; self.tokens = tokens; self.contextTokens = contextTokens; self.processes = processes
+    }
+
+    /// A saved custom ceiling stays intact until the user moves the slider.
+    public var contextStopIndex: Int {
+        let stops = Self.contextPresets
+        return stops.indices.min { abs(stops[$0] - contextTokens) < abs(stops[$1] - contextTokens) } ?? 0
     }
 
     public var minuteLimit: Int? { Int(minutes.trimmingCharacters(in: .whitespaces)) }

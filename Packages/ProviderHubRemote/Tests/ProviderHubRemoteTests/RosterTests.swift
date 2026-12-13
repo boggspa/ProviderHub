@@ -62,6 +62,25 @@ final class RosterTests: XCTestCase {
         XCTAssertFalse(ChatRoster.isDefault("Lin", label: ""))
     }
 
+    func testContextStopsAndProcessAllowance() throws {
+        var run = ChatRosterRun()
+        XCTAssertEqual(run.processes, 16)
+        XCTAssertEqual(run.contextTokens, 200_000)
+        XCTAssertEqual(ChatRosterRun.contextPresets, [16_000, 32_000, 64_000, 120_000, 128_000, 200_000, 325_000, 500_000, 650_000, 1_000_000, 2_000_000])
+        for (index, tokens) in ChatRosterRun.contextPresets.enumerated() {
+            run.contextTokens = tokens
+            XCTAssertEqual(run.contextStopIndex, index)
+            XCTAssertEqual(CompanionRoster.execution(run)["contextTokens"], .number(Double(tokens)))
+        }
+        run = ChatRosterRun(minutes: "45", tokens: "9000", contextTokens: 127_000, processes: 4)
+        XCTAssertEqual(ChatRosterRun.contextPresets[run.contextStopIndex], 128_000)
+        XCTAssertEqual(run.contextTokens, 127_000)
+        run.contextTokens = 325_000
+        let preset = try XCTUnwrap(ChatTeamPreset(name: "Review", seats: [seat("Sol")], run: run))
+        XCTAssertEqual(preset.run, run)
+        XCTAssertEqual(CompanionRoster.execution(preset.run)["processes"], .number(4))
+    }
+
     func testRosterProblemsMatchTheHostsRules() {
         let run = ChatRosterRun()
         XCTAssertNil(ChatRoster.problem([seat("Sol")], run: run, team: false, choices: choices))
