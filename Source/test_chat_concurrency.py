@@ -492,6 +492,35 @@ class ConcurrentChatTests(unittest.TestCase):
         self.assertNotIn(b, self.host.sessions)
         self.assertEqual(self.host.sessions[a].chat["id"], a)
 
+    def test_concurrent_summaries_share_catalogue_and_workspace_lookups_per_refresh(self):
+        class Catalogue(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        chats = [self.create() for _ in range(4)]
+        first = self.host.models[0]
+        self.host.models = Catalogue([{**first, "account": "other", "label": "Wrong account"},
+                                      {**first, "label": "First", "presentation": {"displayProvider": "Test", "accent": "gold"}},
+                                      {**first, "label": "Duplicate"}])
+        self.events.clear()
+        with patch.object(self.host.workspaces, "display_path", wraps=self.host.workspaces.display_path) as display:
+            self.host.publish_summaries()
+            self.assertEqual(display.call_count, 1)
+        self.assertEqual(self.host.models.scans, 1)
+        rows = self.events[-1]["chats"]
+        self.assertEqual({row["id"] for row in rows}, set(chats))
+        self.assertEqual({(row["modelLabel"], row["providerLabel"], row["accent"]) for row in rows},
+                         {("First", "Test", "gold")})
+        self.host.publish_summaries()
+        self.assertEqual(len(self.events), 1)
+        self.host.models = []
+        self.host.publish_summaries()
+        self.assertTrue(all("modelLabel" not in row for row in self.events[-1]["chats"]))
+        self.assertEqual(rows[0]["modelLabel"], "First")
+
     def test_read_only_turn_does_not_spawn_git_for_concurrency_bookkeeping(self):
         identifier = self.create()
         with patch("chat_sessions.subprocess.run", side_effect=AssertionError("Unexpected Git lookup")):

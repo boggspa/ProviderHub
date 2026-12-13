@@ -706,8 +706,16 @@ class ChatHost:
 
     def publish_summaries(self):
         summaries = self.session_store.headers()
+        choices = {}
+        for item in self.models:
+            choices.setdefault((item.get("route"), item.get("account")), item)
+        paths = {}
         for row in summaries:
-            row["workspace"] = self.workspaces.display_path(row["workspace"])
+            workspace = row["workspace"]
+            if isinstance(workspace, str):
+                if workspace not in paths:
+                    paths[workspace] = self.workspaces.display_path(workspace)
+                row["workspace"] = paths[workspace]
             service = self.sessions.get(row["id"])
             row["busy"] = bool(service and service.busy)
             row["active"] = bool(service and self.active(service))
@@ -715,8 +723,10 @@ class ChatHost:
             pending = service.pending_solo_change() if service else None
             if pending:
                 row["pendingChange"] = pending
-            choice = next((item for item in self.models if item.get("route") == row.get("route")
-                           and item.get("account") == row.get("account")), None)
+            try:
+                choice = choices.get((row.get("route"), row.get("account")))
+            except TypeError:
+                choice = None
             if choice:
                 presentation = choice.get("presentation") or {}
                 row["modelLabel"] = choice.get("label") or ""
