@@ -269,11 +269,16 @@ The right-hand **inspector** has six views, each using the whole pane:
   a rerun, or reveal the full report in Finder. This view does not run
   `vv receipt`, verify the asset's current bytes or certify visual quality.
 
-Evidence opens `vv check`, `vv textures`, `vv stack` and `vv edits` reports up to 8 MiB.
+Evidence opens `vv check`, `vv textures`, `vv stack`, `vv edits` and `vv fields`
+reports up to 8 MiB.
 For a mesh comparison, run `vv edits before.obj after.obj --out .checks/edits`
 and open `.checks/edits` in **Evidence**. Filter findings for `EDITS_MOVED`,
 `EDITS_LOOP_CUT` or `EDITS_MERGED`. Choose **Edits** in the sheet menu to
-inspect the overlay when available. Reports without sheets still show findings.
+inspect the overlay when available. To check an effect, run
+`vv fields effect.json --out .checks/fields` and open `.checks/fields` in
+**Evidence**. Enter `FIELD_` in **Filter findings** to see `FIELD_*` codes.
+Choose **Fields** in the sheet menu to inspect `fields.png` when available.
+Reports without sheets still show findings.
 
 The inspector loads sheets on demand.
 It reads only the selected PNG (20 MiB, 16 megapixels and 8,192 pixels per

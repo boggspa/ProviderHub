@@ -57,6 +57,15 @@ def fixtures(root):
     write("edits", {**edits, "totals": {"moved_vertices": 1}, "files": {"sheets": ["edits.png"]}})
     (root / "edits/edits.png").write_bytes(png(90, 30))
     write("no-sheets", {**edits, "files": {"sheets": []}})
+    fields = {"tool": "visual-verify", "command": "fields", "version": "0.4.0",
+              "asset": str(root / "effect.json"), "summary": {**clear, "warn": 1, "verdict": "WARN"},
+              "findings": [{"severity": "WARN", "code": "FIELD_RANGE", "subject": "density",
+                            "message": "Value outside the expected range"}], "incomplete": []}
+    write("fields", {**fields, "files": {"sheets": ["fields.png"]}})
+    (root / "fields/fields.png").write_bytes(png(80, 40))
+    write("fields-no-sheets", {**fields, "files": {"sheets": []}, "incomplete": [{"what": "Preview skipped"}]})
+    write("relative-asset", {**fields, "asset": "effect.json"})
+    write("edits-path", {**edits, "asset": fields["asset"]})
     write("unknown-command", {**edits, "command": "unsupported"})
     write("foreign", {**report, "tool": "other"})
     write("contradictory", {**report, "summary": clear})
@@ -111,7 +120,15 @@ CASES = r'''
         precondition(overlay.width == 90 && overlay.height == 30)
         let noSheets = try await reader.report(at: report("no-sheets"))
         precondition(noSheets.sheets.isEmpty && noSheets.summary.info == 1)
-        for folder in ["foreign", "unknown-command", "contradictory", "redirect", "oversize", "invalid", "absent"] {
+        let fields = try await reader.report(at: report("fields"))
+        precondition(fields.asset?.name == "effect.json" && fields.verdict == "WARN" && !fields.partial)
+        precondition(fields.sheets.map(\.kind) == ["Fields"] && fields.sheets[0].name == "fields.png")
+        let preview = try await reader.image(fields.sheets[0].name, beside: report("fields"))
+        precondition(preview.width == 80 && preview.height == 40)
+        let noPreview = try await reader.report(at: report("fields-no-sheets"))
+        precondition(noPreview.sheets.isEmpty && noPreview.partial && noPreview.findings.first?.code == "FIELD_RANGE")
+        for folder in ["foreign", "unknown-command", "relative-asset", "edits-path", "contradictory",
+                       "redirect", "oversize", "invalid", "absent"] {
             let rejected = try? await reader.report(at: report(folder))
             precondition(rejected == nil, "accepted \(folder)")
         }
