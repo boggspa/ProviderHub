@@ -4,13 +4,34 @@ import SwiftUI
 @MainActor
 final class ChatWorkspaceController: ObservableObject {
     @Published var layout: ChatWorkspaceLayout {
-        didSet { if let data = try? layout.save() { UserDefaults.standard.set(data, forKey: Self.defaultsKey) } }
+        didSet {
+            guard layout != oldValue else { return }
+            splitThresholds = nil
+            if let data = try? layout.save() { UserDefaults.standard.set(data, forKey: Self.defaultsKey) }
+        }
     }
     @Published var focusedOnly = false
     /// An explicit keyboard command; ordinary focus and streamed updates never move the caret.
     @Published var keyboardFocusRequest: (pane: UUID, token: UUID)?
     @Published var notice = ""
-    var area = CGSize.zero
+    private var splitThresholds: [CGSize]?
+    var area = CGSize.zero {
+        willSet {
+            guard newValue != area, !focusedOnly, case .split = layout.root else { return }
+            if splitThresholds == nil {
+                splitThresholds = layout.panes.flatMap { pane in
+                    [layout.root.minimumSize(splitting: pane.id, along: .horizontal),
+                     layout.root.minimumSize(splitting: pane.id, along: .vertical)]
+                }
+            }
+            func fits(_ size: CGSize, _ minimum: CGSize) -> Bool {
+                size.width >= minimum.width && size.height >= minimum.height
+            }
+            if splitThresholds?.contains(where: { fits(area, $0) != fits(newValue, $0) }) == true {
+                objectWillChange.send()
+            }
+        }
+    }
     private var restored = false
     private var hasSavedLayout = false
     private var restoringChat: String?
@@ -164,17 +185,15 @@ struct ChatWorkspaceContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            GeometryReader { proxy in
-                let area = proxy.size
-                ChatSplitWorkspace(layout: $workspace.layout,
-                    focusedPaneID: Binding(get: { workspace.layout.focusedPaneID }, set: { if let id = $0 { workspace.focus(id, model: model) } }),
-                    leafContent: { id, assignment in leaf(id, assignment, area: area) },
-                    onFocus: { workspace.focus($0, model: model) },
-                    onDropChat: { pane, zone, chat in workspace.drop(chat: chat, pane: pane, zone: zone, model: model) },
-                    focusedOnly: workspace.focusedOnly, keyboardFocusRequest: workspace.keyboardFocusRequest)
-                    .onAppear { workspace.area = area; registerCommands() }
-                    .onChange(of: area) { _, size in workspace.area = size }
-            }
+            ChatSplitWorkspace(layout: $workspace.layout,
+                focusedPaneID: Binding(get: { workspace.layout.focusedPaneID }, set: { if let id = $0 { workspace.focus(id, model: model) } }),
+                leafContent: { id, assignment in leaf(id, assignment) },
+                onFocus: { workspace.focus($0, model: model) },
+                onDropChat: { pane, zone, chat in workspace.drop(chat: chat, pane: pane, zone: zone, model: model) },
+                focusedOnly: workspace.focusedOnly, keyboardFocusRequest: workspace.keyboardFocusRequest)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { workspace.area = $0 }
+                .onAppear { registerCommands() }
             if !workspace.notice.isEmpty {
                 Text(workspace.notice).font(.caption).foregroundStyle(.secondary).padding(5)
             }
@@ -185,9 +204,9 @@ struct ChatWorkspaceContent: View {
         .onChange(of: model.connected) { _, connected in if connected { workspace.reconcile(model) } }
     }
 
-    @ViewBuilder private func leaf(_ id: UUID, _ assignment: ChatPaneAssignment?, area: CGSize) -> some View {
+    @ViewBuilder private func leaf(_ id: UUID, _ assignment: ChatPaneAssignment?) -> some View {
         VStack(spacing: 0) {
-            if workspace.layout.panes.count > 1 || workspace.focusedOnly { paneHeader(id, assignment, area: area) }
+            if workspace.layout.panes.count > 1 || workspace.focusedOnly { paneHeader(id, assignment) }
             switch assignment {
             case .chat(let chat):
                 ChatPane(model: model.paneModel(for: chat), usage: usage,
@@ -204,16 +223,16 @@ struct ChatWorkspaceContent: View {
     }
     /// Each pane names what it shows, with a menu of what can be done to the
     /// pane itself; the focused pane's name is in full ink, the others recede.
-    private func paneHeader(_ id: UUID, _ assignment: ChatPaneAssignment?, area: CGSize) -> some View {
+    private func paneHeader(_ id: UUID, _ assignment: ChatPaneAssignment?) -> some View {
         let focused = id == workspace.layout.focusedPaneID
         let chat: ChatSummary? = { if case .chat(let chat) = assignment { return model.chats.first { $0.id == chat } }; return nil }()
         let route = chat.flatMap { chat in model.models.first { $0.route == chat.route && $0.account == chat.account } }
         return HStack(spacing: 6) {
             Menu {
                 Button("Split Right") { workspace.focus(id, model: model); workspace.split(.right, pane: id); model.setPaneFocus(nil) }
-                    .disabled(!workspace.canSplit(.right, pane: id, in: area))
+                    .disabled(!workspace.canSplit(.right, pane: id))
                 Button("Split Below") { workspace.focus(id, model: model); workspace.split(.bottom, pane: id); model.setPaneFocus(nil) }
-                    .disabled(!workspace.canSplit(.bottom, pane: id, in: area))
+                    .disabled(!workspace.canSplit(.bottom, pane: id))
                 Divider()
                 Button(workspace.focusedOnly ? "Show All Panes" : "Maximize Pane") {
                     workspace.focus(id, model: model); workspace.focusedOnly.toggle()

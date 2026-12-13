@@ -120,6 +120,25 @@ struct ChatSummary { var id:String }
   owner.models = ["route"]; narrow.layout = .initial()
   opener.beside()
   check(owner.creations == 1 && narrow.layout.panes.count == 1 && narrow.notice.isEmpty,"empty pane reused for new chat")
+  let resizing = ChatWorkspaceController()
+  resizing.layout = .initial(chatID:"a")
+  let target = resizing.layout.focusedPaneID
+  resizing.layout.splitRight(target,assignment:.chat(id:"b"))
+  let threshold = resizing.layout.root.minimumSize(splitting:target,along:.horizontal)
+  resizing.area = CGSize(width:threshold.width-200,height:800)
+  var updates = 0
+  let subscription = resizing.objectWillChange.sink { updates += 1 }
+  for offset in 1...199 { resizing.area.width = threshold.width-200+CGFloat(offset) }
+  check(updates == 0 && !resizing.canSplit(.right,pane:target),"no pane invalidations within a split size band")
+  resizing.area.width = threshold.width
+  check(updates == 1 && resizing.canSplit(.right,pane:target),"right split becomes available at minimum width")
+  resizing.area.height = resizing.layout.root.minimumSize(splitting:target,along:.vertical).height-1
+  check(updates == 2 && !resizing.canSplit(.bottom,pane:target),"below split disables below minimum height")
+  resizing.layout.splitRight(target)
+  updates = 0
+  resizing.area.width += 428
+  check(updates == 1 && resizing.canSplit(.right,pane:target),"a new pane invalidates the old width threshold")
+  subscription.cancel()
   exit(failed == 0 ? 0 : 1)
  }
 }
