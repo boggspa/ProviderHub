@@ -54,7 +54,7 @@ hub-compute submit build --wait -- make -j4                # wait, use job exit 
 Options for `run` and `submit`: `--label`, `--timeout SECONDS`, `--threads N`
 (policy may lower it), `--cwd DIR`, `--env KEY=VALUE` (repeatable),
 `--artifact PATH` (repeatable), `--no-inherit-env` (send only `--env`), and
-`--asset`, `--out`, `--vv` for verify (below).
+`--asset`, `--out`, `--vv` for verify or Blender/render/batch flags (below).
 
 ### `run` (synchronous)
 
@@ -102,6 +102,39 @@ hub-compute run verify --asset .models/crate.glb --out .checks/crate/after -- --
   `verify -- vv check ...`, still works.
 - The exit code is vv's own. Read the report and its `report.json` before you
   rely on it.
+
+### `blender` / `render` / batch shortcuts
+
+For kinds `blender`, `mesh`, `heavy` and `render`, `hub-compute` can build
+validated headless Blender commands (backed by `Source/hub_compute_blender.py`)
+that automatically apply the daemon's admission-time `HUB_COMPUTE_THREADS`
+budget to Blender's `--threads` flag via an in-place `os.execv` launcher:
+
+```sh
+hub-compute submit blender --script build_interior.py -- --out interior.glb
+hub-compute run blender --blend base.blend --script refine.py
+hub-compute submit render --scene interior.blend --frame 1 --render-output out/shot_#### --render-format PNG
+hub-compute submit blender --script a.py --script b.py --script c.py --wait
+hub-compute submit blender --batch tasks.json --max-tasks 4 --max-rss-mb 2048 --wait
+```
+
+- **Single script or render:** `--script PATH`, `--blend PATH` (or `--scene PATH`),
+  `--scene-name NAME` (`-S`), `--python-expr EXPR`, `--blender PATH`, `--frame N`
+  (`-f`), `--anim` (`-a`), `--frame-start N`, `--frame-end N`, `--engine NAME`,
+  `--render-output PATH` (`-o`, recorded as an artifact when not `//`-relative),
+  `--render-format FMT` (`-F`), `--allow-autoexec`, `--no-factory-startup`.
+  `submit render --scene FILE.blend` without `--frame`/`--anim` defaults to
+  rendering frame 1 (or `-a` if `--frame-start`/`--frame-end` is given).
+  Arguments after `--` are passed to the script after Blender's `--`.
+- **Safe script batching:** repeat `--script` or pass `--batch MANIFEST.json`
+  (JSON list or `{"tasks": [...]}`). Compatible `blender`/`mesh` tasks pack into
+  one headless Blender worker (up to `--max-tasks`, default 8) with clean
+  `read_factory_settings` + `orphans_purge` between tasks, optional adjacent
+  `--reuse-blend` on the same `.blend`, `--fail-fast`, and live RSS worker
+  recycling (`--max-rss-mb`, default 2048; exits `78` with remaining tasks
+  recorded in the JSONL results artifact). Unsafe/heavy/render/autoexec/isolated
+  (`--isolate`) tasks automatically run in separate Blender processes.
+- Plain `submit|run blender -- /path/to/Blender ...` continues to work unchanged.
 
 ## Inspecting the queue
 

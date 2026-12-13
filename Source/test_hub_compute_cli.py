@@ -438,5 +438,123 @@ class VerifyBuilderTests(unittest.TestCase):
                 hub_compute_verify.verify_job("a.glb", "r", cwd=tmp, vv=vv)
 
 
+class BlenderShortcutTests(unittest.TestCase):
+    """``submit|run blender|render`` shortcuts & safe batching via CLI."""
+
+    def setUp(self):
+        self.daemon = FakeDaemon()
+        hub_compute.set_daemon(self.daemon)
+        self.addCleanup(hub_compute.set_daemon, None)
+        self.tmp = tempfile.mkdtemp(prefix="hc-blender-cli-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.blender = os.path.join(self.tmp, "fake-blender")
+        with open(self.blender, "w", encoding="utf-8") as stream:
+            stream.write("#!/bin/sh\nexit 0\n")
+        os.chmod(self.blender, 0o755)
+        self.script_a = os.path.join(self.tmp, "build_a.py")
+        self.script_b = os.path.join(self.tmp, "build_b.py")
+        self.scene = os.path.join(self.tmp, "interior.blend")
+        for path in (self.script_a, self.script_b, self.scene):
+            Path(path).write_text("# stub\n", encoding="utf-8")
+
+    def test_submit_blender_script_shortcut_uses_dynamic_exec_shim(self):
+        self.daemon.replies["submit"] = {"job": {"id": "b1", "status": "queued"}}
+        code, out, err = run_cli([
+            "submit", "blender", "--cwd", self.tmp, "--blender", self.blender,
+            "--script", "build_a.py", "--", "--out", "mesh.glb",
+        ])
+        self.assertEqual((code, out, err), (0, "b1\n", ""))
+        payload, autostart = self.daemon.calls[0]
+        self.assertTrue(autostart)
+        self.assertEqual(payload["kind"], "blender")
+        self.assertEqual(payload["cwd"], os.path.realpath(self.tmp) if payload["cwd"] != self.tmp else self.tmp)
+        self.assertEqual(payload["label"], "blender:build_a.py")
+        argv = payload["argv"]
+        self.assertIn("--exec-blender", argv)
+        self.assertIn(self.blender, argv)
+        self.assertIn("--python", argv)
+        self.assertIn(os.path.join(self.tmp, "build_a.py"), argv)
+        self.assertEqual(argv[-3:], ["--", "--out", "mesh.glb"])
+
+    def test_submit_render_scene_shortcut_defaults_frame_1_and_records_artifact(self):
+        self.daemon.replies["submit"] = {"job": {"id": "r1", "status": "queued"}}
+        code, out, err = run_cli([
+            "submit", "render", "--cwd", self.tmp, "--blender", self.blender,
+            "--scene", "interior.blend", "--engine", "CYCLES",
+            "--render-output", "renders/frame_####", "--render-format", "PNG",
+        ])
+        self.assertEqual((code, out, err), (0, "r1\n", ""))
+        payload = self.daemon.calls[0][0]
+        self.assertEqual(payload["kind"], "render")
+        argv = payload["argv"]
+        self.assertIn(self.scene, argv)
+        self.assertIn("-E", argv)
+        self.assertIn("CYCLES", argv)
+        self.assertIn("-f", argv)
+        self.assertIn("1", argv)
+        self.assertIn(os.path.join(self.tmp, "renders"), payload["artifacts"])
+
+    def test_submit_multi_script_batch_packs_into_one_job_and_supports_split(self):
+        ids = iter(["j1", "j2"])
+        self.daemon.replies["submit"] = lambda p: {"job": {"id": next(ids), "status": "queued", "kind": p["kind"]}}
+        batch_dir = os.path.join(self.tmp, "batches")
+        code, out, err = run_cli([
+            "submit", "blender", "--cwd", self.tmp, "--blender", self.blender,
+            "--batch-dir", batch_dir, "--script", "build_a.py", "--script", "build_b.py",
+        ])
+        self.assertEqual((code, out, err), (0, "j1\n", ""))
+        self.assertEqual(len(self.daemon.calls), 1)
+        payload = self.daemon.calls[0][0]
+        self.assertEqual(payload["label"], "blender:batch(2)")
+        self.assertIn("--run-batch", payload["argv"])
+        self.assertTrue(any(a.endswith(".jsonl") for a in payload["artifacts"]))
+
+        # With --max-tasks 1, splits into two submitted jobs and returns both IDs.
+        self.daemon.calls.clear()
+        ids = iter(["j3", "j4"])
+        code, out, err = run_cli([
+            "submit", "blender", "--cwd", self.tmp, "--blender", self.blender,
+            "--batch-dir", batch_dir, "--max-tasks", "1", "--json",
+            "--script", "build_a.py", "--script", "build_b.py",
+        ])
+        self.assertEqual((code, err), (0, ""))
+        data = json.loads(out)
+        self.assertEqual([j["id"] for j in data["jobs"]], ["j3", "j4"])
+        self.assertEqual(len(data["batches"]), 2)
+
+    def test_run_blender_manifest_batch_uses_foreground(self):
+        manifest = os.path.join(self.tmp, "tasks.json")
+        Path(manifest).write_text(json.dumps({
+            "tasks": [{"script": "build_a.py"}, {"script": "build_b.py", "isolate": True}]
+        }), encoding="utf-8")
+        self.daemon.foreground_result = 0
+        code, _, err = run_cli([
+            "run", "blender", "--cwd", self.tmp, "--blender", self.blender,
+            "--batch-dir", os.path.join(self.tmp, "b"), "--batch", manifest,
+        ])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(self.daemon.foreground), 2)
+
+    def test_blender_shortcut_validation_errors(self):
+        # Wrong kind
+        code, _, err = run_cli(["submit", "verify", "--script", self.script_a, "--blender", self.blender])
+        self.assertEqual(code, 2)
+        self.assertIn("blender, mesh, heavy or render", err)
+        # Combined verify + blender flags
+        code, _, err = run_cli(["submit", "verify", "--asset", self.scene, "--out", "r", "--script", self.script_a])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be combined", err)
+        # Missing script rejected before daemon
+        code, _, err = run_cli(["submit", "blender", "--cwd", self.tmp, "--blender", self.blender,
+                                "--script", "missing.py"])
+        self.assertEqual(code, 2)
+        self.assertIn("not found", err)
+        # Generic explicit blender command still works untouched
+        self.daemon.replies["submit"] = {"job": {"id": "g1", "status": "queued"}}
+        code, out, _ = run_cli(["submit", "blender", "--", self.blender, "--version"])
+        self.assertEqual((code, out), (0, "g1\n"))
+        self.assertEqual(self.daemon.calls[0][0]["argv"], [self.blender, "--version"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,11 +20,16 @@ import importlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+try:
+    import hub_compute_blender
+except ImportError:  # pragma: no cover - packaged without optional blender helper
+    hub_compute_blender = None  # type: ignore[assignment]
 import hub_compute_verify
 
 DEFAULT_KINDS = ("blender", "mesh", "heavy", "render", "verify",
@@ -297,6 +302,25 @@ def _expand_verify(args: argparse.Namespace,
     return argv
 
 
+def _blender_requested(args: argparse.Namespace) -> bool:
+    """True when any Blender, render or script-batch shortcut flag was supplied."""
+    return hub_compute_blender is not None and hub_compute_blender.has_cli_shortcut(args)
+
+
+def _expand_blender(args: argparse.Namespace,
+                    command: Optional[List[str]]
+                    ) -> List[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]]:
+    """Expand Blender/render/batch shortcut flags into daemon submit payloads."""
+    assert hub_compute_blender is not None
+    cwd, extra = _job_context(args)
+    try:
+        return hub_compute_blender.expand_cli_shortcut(
+            args, command, cwd=cwd, env=extra,
+            inherit_env=not args.no_inherit_env)
+    except hub_compute_blender.BlenderError as exc:
+        raise CliError(EXIT_USAGE, "hub-compute: %s" % exc)
+
+
 # --------------------------------------------------------------------------
 # commands
 
@@ -433,6 +457,60 @@ def cmd_wait(args, out, err) -> int:
 def cmd_submit(args, out, err, command: List[str]) -> int:
     if _verify_requested(args):
         command = _expand_verify(args, command)
+    elif _blender_requested(args):
+        expanded = _expand_blender(args, command)
+        if len(expanded) == 1:
+            payload, _ = expanded[0]
+            reply = daemon_call(payload, autostart=True)
+            job = reply.get("job") or {}
+            if args.wait:
+                job_id = job.get("id")
+                if not job_id:
+                    raise CliError(1, "hub-compute: daemon returned no job id")
+                args.timeout = None
+                final = wait_for_job(job_id, poll=args.poll_interval)
+                return _finish_wait(args, final, out, err)
+            if args.json:
+                _emit_json(out, reply)
+            else:
+                out.write("%s\n" % job.get("id", ""))
+            return 0
+        submitted: List[Dict[str, Any]] = []
+        batches: List[Dict[str, Any]] = []
+        for payload, meta in expanded:
+            reply = daemon_call(payload, autostart=True)
+            job = reply.get("job") or {}
+            submitted.append(job)
+            if meta is not None:
+                batches.append(dict(meta, job_id=job.get("id")))
+        if args.wait:
+            finals: List[Dict[str, Any]] = []
+            first_code = 0
+            for job in submitted:
+                job_id = job.get("id")
+                if not job_id:
+                    raise CliError(1, "hub-compute: daemon returned no job id")
+                final = wait_for_job(job_id, poll=args.poll_interval)
+                if final is None:
+                    first_code = first_code or EXIT_TIMEOUT
+                    continue
+                finals.append(final)
+                code = exit_code_for_job(final)
+                if code != 0 and first_code == 0:
+                    first_code = code
+            if args.json:
+                _emit_json(out, {"jobs": finals, "batches": batches})
+            else:
+                now = time.time()
+                for final in finals:
+                    out.write(format_job_line(final, now) + "\n")
+            return first_code
+        if args.json:
+            _emit_json(out, {"jobs": submitted, "batches": batches})
+        else:
+            for job in submitted:
+                out.write("%s\n" % job.get("id", ""))
+        return 0
     cwd, extra = _job_context(args)
     resolved, _, _ = _resolve_command(command, cwd, _search_env(args, extra))
     payload = build_payload(args, command, resolved=resolved)
@@ -470,9 +548,65 @@ def _run_direct(args, command: List[str], out, err) -> int:
     return 0  # pragma: no cover - execve does not return
 
 
+def _run_direct_payload(payload: Dict[str, Any], out, err, *, exec_in_place: bool) -> int:
+    command = list(payload["argv"])
+    cwd = payload["cwd"]
+    env = dict(os.environ) if payload.get("inherit_env", True) else {}
+    env.update(payload.get("env") or {})
+    for key in ("HUB_COMPUTE_ACTIVE", "HUB_COMPUTE_JOB_ID", "HUB_COMPUTE_THREADS"):
+        if key in os.environ and key not in env:
+            env[key] = os.environ[key]
+    path, code, message = _resolve_command(command, cwd, env)
+    if path is None:
+        err.write("hub-compute: %s\n" % message)
+        return code
+    out.flush()
+    err.flush()
+    try:
+        if exec_in_place:
+            os.chdir(cwd)
+            os.execve(path, command, env)
+        done = subprocess.run([path] + command[1:], cwd=cwd, env=env)
+        return done.returncode if done.returncode >= 0 else 128 - done.returncode
+    except OSError as exc:
+        err.write("hub-compute: %s: %s\n" % (command[0], exc))
+        return EXIT_CANNOT_EXEC
+
+
 def cmd_run(args, out, err, command: List[str]) -> int:
     if _verify_requested(args):
         command = _expand_verify(args, command)
+    elif _blender_requested(args):
+        expanded = _expand_blender(args, command)
+        if os.environ.get("HUB_COMPUTE_ACTIVE") == "1":
+            if len(expanded) == 1:
+                return _run_direct_payload(expanded[0][0], out, err, exec_in_place=True)
+            first_code = 0
+            for payload, _ in expanded:
+                rc = _run_direct_payload(payload, out, err, exec_in_place=False)
+                if rc != 0 and first_code == 0:
+                    first_code = rc
+                if rc in (EXIT_CANCELLED, EXIT_TIMEOUT) or (rc != 0 and getattr(args, "fail_fast", False)):
+                    break
+            return first_code
+        mod = load_daemon()
+        err_type = getattr(mod, "ComputeError", RuntimeError)
+        first_code = 0
+        for payload, _ in expanded:
+            out.flush()
+            err.flush()
+            try:
+                rc = int(mod.run_foreground(payload))
+            except KeyboardInterrupt:
+                return EXIT_CANCELLED
+            except (err_type, OSError) as exc:
+                err.write("hub-compute: %s\n" % exc)
+                return EXIT_UNAVAILABLE if _is_unreachable(mod, exc) else 1
+            if rc != 0 and first_code == 0:
+                first_code = rc
+            if rc in (EXIT_CANCELLED, EXIT_TIMEOUT) or (rc != 0 and getattr(args, "fail_fast", False)):
+                break
+        return first_code
     if os.environ.get("HUB_COMPUTE_ACTIVE") == "1":
         return _run_direct(args, command, out, err)
     cwd, extra = _job_context(args)
@@ -564,6 +698,8 @@ def _job_options() -> argparse.ArgumentParser:
                    help="verify: report folder, also recorded as an artifact")
     p.add_argument("--vv", metavar="PATH",
                    help="verify: visual-verify launcher (default: the installed skill)")
+    if hub_compute_blender is not None:
+        hub_compute_blender.add_cli_arguments(p)
     return p
 
 
@@ -574,7 +710,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "Provider Hub compute daemon.",
         epilog="submit and run take the command after '--': "
                "hub-compute run verify -- vv check model.blend. "
-               "Or: hub-compute submit verify --asset model.glb --out DIR")
+               "Shortcuts: hub-compute submit verify --asset model.glb --out DIR; "
+               "hub-compute submit blender --script build.py; "
+               "hub-compute submit render --scene interior.blend")
     parser.add_argument("--json", action="store_true", default=False,
                         help="print the daemon reply as JSON")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -649,7 +787,10 @@ def main(argv: Optional[Sequence[str]] = None, *, out: Any = None,
     except SystemExit as exc:
         return int(exc.code or 0)
     wants_command = args.command in ("submit", "run")
-    if wants_command and not command and not _verify_requested(args):
+    if wants_command and _verify_requested(args) and _blender_requested(args):
+        err.write("hub-compute: verify flags cannot be combined with Blender/render flags\n")
+        return EXIT_USAGE
+    if wants_command and not command and not _verify_requested(args) and not _blender_requested(args):
         err.write("hub-compute: %s needs a command after '--'\n" % args.command)
         return EXIT_USAGE
     if command is not None and not wants_command:
