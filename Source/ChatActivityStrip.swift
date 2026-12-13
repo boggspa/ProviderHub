@@ -120,9 +120,15 @@ struct ChatActivity: Identifiable, Equatable {
 
 struct ChatActivityStrip: View {
     @ObservedObject var model: ChatModel
+    @ObservedObject private var textUpdates: ChatModel.TranscriptTextUpdates
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded = false
+
+    init(model: ChatModel) {
+        self.model = model
+        self.textUpdates = model.transcriptTextUpdates
+    }
 
     var body: some View {
         let rows = ChatActivity.current(entries: model.entries, team: model.team, busy: model.busy,

@@ -249,6 +249,7 @@ final class ChatTranscriptDisclosures: ObservableObject {
 @MainActor
 struct ChatTranscript: View {
     @ObservedObject var model: ChatModel
+    @ObservedObject private var textUpdates: ChatModel.TranscriptTextUpdates
     @State private var searching = false
     /// Bumped by Cmd-F so an open find bar takes focus again.
     @State private var searchFocusRequest = 0
@@ -258,6 +259,7 @@ struct ChatTranscript: View {
 
     init(model: ChatModel) {
         self.model = model
+        self.textUpdates = model.transcriptTextUpdates
         self.disclosures = model.transcriptDisclosures
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

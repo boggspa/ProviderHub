@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import PDFKit
 
@@ -360,7 +361,7 @@ final class ChatInvalidationGate {
     /// How much of the activity a held signal stands for. A weaker signal
     /// is held by more things; `state` is held only by menus.
     enum Kind: Int, Comparable {
-        /// A streamed delta to a transcript row that already exists.
+        case textDelta
         case stream
         /// A task or sidebar snapshot changes underneath the open control.
         case background
@@ -375,7 +376,7 @@ final class ChatInvalidationGate {
     private static let popoverGrace: TimeInterval = 0.4
     private static let poll: TimeInterval = 0.15
 
-    private struct Held { var kind: Kind; var send: () -> Void }
+    private struct Held { let kind: Kind; weak var model: ChatModel? }
     private var held: [ObjectIdentifier: Held] = [:]
     private var queue: [(kind: Kind, run: () -> Void)] = []
     private let menus = NSHashTable<NSMenu>.weakObjects()
@@ -421,14 +422,19 @@ final class ChatInvalidationGate {
     /// Tell `model`'s views it changed, now or once nothing holds `kind`.
     func publish(_ model: ChatModel, kind: Kind) {
         let id = ObjectIdentifier(model)
-        if !holds(kind) {
-            // Sending now redraws everything a held signal stood for.
+        let pending = max(kind, held[id]?.kind ?? kind)
+        if !holds(pending) {
             held[id] = nil
-            model.objectWillChange.send()
+            send(model, kind: pending)
             return
         }
-        held[id] = Held(kind: max(kind, held[id]?.kind ?? kind)) { [weak model] in model?.objectWillChange.send() }
+        held[id] = Held(kind: pending, model: model)
         flushSoon(after: Self.poll)
+    }
+
+    private func send(_ model: ChatModel, kind: Kind) {
+        if kind == .textDelta { model.transcriptTextUpdates.objectWillChange.send() }
+        else { model.objectWillChange.send() }
     }
 
     /// Run `work` now, or, while `kind` is held, after everything already
@@ -444,7 +450,7 @@ final class ChatInvalidationGate {
     func flush() {
         for (id, entry) in held where !holds(entry.kind) {
             held[id] = nil
-            entry.send()
+            if let model = entry.model { send(model, kind: entry.kind) }
         }
         while let first = queue.first, !holds(first.kind) {
             queue.removeFirst()
@@ -528,6 +534,10 @@ struct ChatAttention: Equatable {
 
 @MainActor
 final class ChatModel: ObservableObject {
+    final class TranscriptTextUpdates: ObservableObject {
+        let objectWillChange = ObservableObjectPublisher()
+    }
+    let transcriptTextUpdates = TranscriptTextUpdates()
     let transcriptDisclosures = ChatTranscriptDisclosures()
     private var chatSummaries: [ChatSummary] = []
     /// Thread summaries can change when a streamed turn completes. Hold their
@@ -924,7 +934,7 @@ final class ChatModel: ObservableObject {
     private func invalidateSession(_ chat: String?, rowChanged: Bool, kind: ChatInvalidationGate.Kind = .state) {
         let gate = ChatInvalidationGate.shared
         let pane = chat.flatMap { paneModels[$0] }
-        let windowReads = kind != .stream || pane == nil || chats.isEmpty
+        let windowReads = kind > .stream || pane == nil || chats.isEmpty
         if rowChanged || (chat == selectedID && windowReads) { gate.publish(self, kind: rowChanged ? .state : kind) }
         if let pane { gate.publish(pane, kind: kind) }
     }
@@ -2119,7 +2129,7 @@ final class ChatModel: ObservableObject {
         state.lastDeltaEntryID = id
         state.lastDeltaVersion = state.transcriptVersion
         let owner = paneOwner ?? self
-        owner.invalidateSession(chatID, rowChanged: false, kind: .stream)
+        owner.invalidateSession(chatID, rowChanged: false, kind: .textDelta)
         sessions[chatID] = state
     }
 

@@ -1526,8 +1526,41 @@ import Combine
         check(paneA.draft.isEmpty && paneA.attachments.isEmpty && paneB.draft == "From B",
               "Accepted send did not clear only the sending pane's draft")
         try paneEvent(["event":"entry", "chat":"A", "entry":["id":"pane-reply", "kind":"assistant", "text":"One", "route":"ollama/test", "isError":false, "changedFiles":[]]])
-        try paneEvent(["event":"delta", "chat":"A", "id":"pane-reply", "text":" two", "offset":3])
-        check(paneA.entries.last?.text == "One two" && paneB.entries.isEmpty, "Subscribed stream escaped pane")
+        do {
+            var textUpdates = 0, paneUpdates = 0, unrelatedUpdates = 0
+            let observers = [
+                paneA.transcriptTextUpdates.objectWillChange.sink { textUpdates += 1 },
+                paneA.objectWillChange.sink { paneUpdates += 1 },
+                shared.objectWillChange.sink { unrelatedUpdates += 1 },
+                paneB.objectWillChange.sink { unrelatedUpdates += 1 },
+                paneB.transcriptTextUpdates.objectWillChange.sink { unrelatedUpdates += 1 },
+            ]
+            defer { observers.forEach { $0.cancel() } }
+            let delta: [String: Any] = ["event":"delta", "chat":"A", "id":"pane-reply", "text":" two", "offset":3]
+            try paneEvent(delta)
+            try paneEvent(delta)
+            check(paneA.entries.last?.text == "One two" && paneB.entries.isEmpty, "Subscribed stream escaped pane")
+            check(textUpdates == 1 && paneUpdates == 0 && unrelatedUpdates == 0, "Text invalidated more than its readers or published a replay")
+
+            let menu = NSMenu()
+            let gate = ChatInvalidationGate.shared
+            let next: [String: Any] = ["event":"delta", "chat":"A", "id":"pane-reply", "text":"!"]
+            NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+            try paneEvent(next)
+            try paneEvent(next)
+            check(textUpdates == 1 && paneA.entries.last?.text == "One two!!", "Menu must delay publication, not the text itself")
+            NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
+            gate.flush()
+            check(textUpdates == 2 && paneUpdates == 0, "Held text should flush once to its readers")
+
+            NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+            paneA.status = "Working"
+            try paneEvent(next)
+            NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
+            try paneEvent(next)
+            gate.flush()
+            check(textUpdates == 2 && paneUpdates == 1 && unrelatedUpdates == 0, "A new delta must not swallow a held pane update")
+        }
         try paneEvent(["event":"approval", "chat":"A", "approval":["id":"pane-approval", "summary":"click", "workspace":"/tmp"]])
         check(paneA.approval?.id == "pane-approval" && paneB.approval == nil, "Pane approval crossed ownership")
         paneA.decideApproval(allow: true)
