@@ -381,6 +381,8 @@ final class ChatInvalidationGate {
     private var queue: [(kind: Kind, run: () -> Void)] = []
     private let menus = NSHashTable<NSMenu>.weakObjects()
     private var menuBegan = Date.distantPast
+    private let resizeSources = NSHashTable<NSObject>.weakObjects()
+    private var resizeBegan = Date.distantPast
     private let popovers = NSHashTable<NSPopover>.weakObjects()
     private var popoverRequested = Date.distantPast
     private var polling = false
@@ -406,6 +408,33 @@ final class ChatInvalidationGate {
             if let popover = note.object as? NSPopover { gate.popovers.remove(popover) }
             gate.flushSoon()
         }
+        for name in [NSWindow.willStartLiveResizeNotification, Notification.Name("ProviderHub.chatDividerDidBeginTracking")] {
+            observe(name) { gate, note in
+                guard let source = note.object as? NSObject else { return }
+                gate.resizeSources.add(source)
+                gate.resizeBegan = Date()
+            }
+        }
+        for name in [NSWindow.didEndLiveResizeNotification, NSWindow.willCloseNotification, Notification.Name("ProviderHub.chatDividerDidEndTracking")] {
+            observe(name) { gate, note in
+                guard let source = note.object as? NSObject, gate.resizeSources.contains(source) else { return }
+                gate.resizeSources.remove(source)
+                gate.finishResize()
+            }
+        }
+        observe(NSApplication.didResignActiveNotification) { gate, _ in
+            gate.resizeSources.removeAllObjects()
+            gate.finishResize()
+        }
+    }
+
+    private func finishResize() {
+        guard !held.isEmpty, !resizing else { return }
+        DispatchQueue.main.async { self.flush() }
+    }
+
+    private var resizing: Bool {
+        Date().timeIntervalSince(resizeBegan) < Self.menuLimit && resizeSources.anyObject != nil
     }
 
     var menuTracking: Bool {
@@ -423,7 +452,7 @@ final class ChatInvalidationGate {
     func publish(_ model: ChatModel, kind: Kind) {
         let id = ObjectIdentifier(model)
         let pending = max(kind, held[id]?.kind ?? kind)
-        if !holds(pending) {
+        if !resizing && !holds(pending) {
             held[id] = nil
             send(model, kind: pending)
             return
@@ -448,7 +477,7 @@ final class ChatInvalidationGate {
 
     /// Release whatever nothing holds any more.
     func flush() {
-        for (id, entry) in held where !holds(entry.kind) {
+        for (id, entry) in held where !resizing && !holds(entry.kind) {
             held[id] = nil
             if let model = entry.model { send(model, kind: entry.kind) }
         }
@@ -1786,7 +1815,7 @@ final class ChatModel: ObservableObject {
             preparedFields = parsed.fields
             defer {
                 preparedFields = [:]; eventLine = Data()
-                if ["ready", "catalogue", "chats", "plugins", "remote", "tasks_board"].contains(event["event"] as? String ?? "") { synchronizePaneMetadata() }
+                if ["ready", "catalogue", "plugins", "remote", "tasks_board"].contains(event["event"] as? String ?? "") { synchronizePaneMetadata() }
             }
             if let seq = event["seq"] as? Int {
                 lastHostSeq = max(lastHostSeq ?? seq, seq)
@@ -1924,7 +1953,10 @@ final class ChatModel: ObservableObject {
             case "chats":
                 let previous = Dictionary(uniqueKeysWithValues: chats.map { ($0.id, $0.workspace) })
                 let listed = (try? payload([ChatSummary].self, "chats")) ?? []
-                if listed != chats { chats = listed }
+                if listed != chats {
+                    chats = listed
+                    for pane in paneModels.values { pane.chats = listed }
+                }
                 var contextTargets = observedChats
                 if let selectedID { contextTargets.insert(selectedID) }
                 for id in contextTargets {

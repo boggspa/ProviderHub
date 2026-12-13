@@ -65,6 +65,15 @@ import SwiftUI
 @main struct Cases {
     @MainActor static func main() {
         let view = ChatPaneDivider.DividerView()
+        let beginDrag = Notification.Name("ProviderHub.chatDividerDidBeginTracking")
+        let endDrag = Notification.Name("ProviderHub.chatDividerDidEndTracking")
+        let tracking = NSMutableArray()
+        let observers = [beginDrag, endDrag].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: view, queue: nil) { note in
+                tracking.add(note.name.rawValue)
+            }
+        }
+        defer { observers.forEach { NotificationCenter.default.removeObserver($0) } }
         var widths: [CGFloat] = []
         var resets = 0
         view.width = 190
@@ -78,6 +87,7 @@ import SwiftUI
         view.mouseDragged(with: event(.leftMouseDragged, 160))
         view.mouseDragged(with: event(.leftMouseDragged, 190))
         precondition(widths == [250, 280], "Drag must use the original width, not compound deltas")
+        precondition(tracking.isEqual(to: [beginDrag.rawValue]))
         view.mouseUp(with: event(.leftMouseUp, 190))
         view.mouseDragged(with: event(.leftMouseDragged, 220))
         precondition(widths.count == 2, "Released drag still moved the divider")
@@ -85,6 +95,7 @@ import SwiftUI
         precondition(resets == 1 && view.width == 190, "Double-click did not reset")
         view.mouseDragged(with: event(.leftMouseDragged, 250))
         precondition(widths.count == 2, "Double-click also began a drag")
+        precondition(tracking.isEqual(to: [beginDrag.rawValue, endDrag.rawValue]))
         view.direction = -1; view.width = 400
         view.mouseDown(with: event(.leftMouseDown, 200))
         view.mouseDragged(with: event(.leftMouseDragged, 250))
@@ -93,6 +104,11 @@ import SwiftUI
         precondition(view.accessibilityPerformIncrement() && view.width == 360)
         precondition(view.accessibilityPerformDecrement() && view.width == 350)
         precondition(view.accessibilityRole() == .splitter)
+        view.mouseDown(with: event(.leftMouseDown, 200))
+        view.viewDidMoveToWindow()
+        view.mouseUp(with: event(.leftMouseUp, 250))
+        precondition(tracking.isEqual(to: Array(repeating: [beginDrag.rawValue, endDrag.rawValue], count: 3).flatMap { $0 }),
+                     "Detaching a divider must finish tracking exactly once")
         print("native divider events passed")
     }
 }

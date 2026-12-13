@@ -31,15 +31,22 @@ struct ChatPaneDivider: NSViewRepresentable {
             NSRect(x: bounds.midX - 0.5, y: bounds.minY, width: 1, height: bounds.height).fill()
         }
         override func mouseDown(with event: NSEvent) {
-            if event.clickCount >= 2 { origin = nil; reset(); return }
+            endTracking()
+            if event.clickCount >= 2 { reset(); return }
             origin = (width, event.locationInWindow.x)
+            NotificationCenter.default.post(name: Notification.Name("ProviderHub.chatDividerDidBeginTracking"), object: self)
         }
         override func mouseDragged(with event: NSEvent) {
             guard let origin else { return }
             resize(origin.width + direction * (event.locationInWindow.x - origin.x))
         }
-        override func mouseUp(with event: NSEvent) { origin = nil }
-        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); origin = nil }
+        private func endTracking() {
+            guard origin != nil else { return }
+            origin = nil
+            NotificationCenter.default.post(name: Notification.Name("ProviderHub.chatDividerDidEndTracking"), object: self)
+        }
+        override func mouseUp(with event: NSEvent) { endTracking() }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); endTracking() }
         override func isAccessibilityElement() -> Bool { true }
         override func accessibilityRole() -> NSAccessibility.Role? { .splitter }
         override func accessibilityValue() -> Any? { "\(Int(width)) points" }

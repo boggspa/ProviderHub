@@ -1560,6 +1560,45 @@ import Combine
             try paneEvent(next)
             gate.flush()
             check(textUpdates == 2 && paneUpdates == 1 && unrelatedUpdates == 0, "A new delta must not swallow a held pane update")
+
+            let center = NotificationCenter.default
+            let divider = NSView(), window = NSObject()
+            let beginDrag = Notification.Name("ProviderHub.chatDividerDidBeginTracking")
+            let endDrag = Notification.Name("ProviderHub.chatDividerDidEndTracking")
+            let initialVersion = paneA.transcriptVersion
+            center.post(name: beginDrag, object: divider)
+            for _ in 0..<120 { try paneEvent(next) }
+            check(paneA.transcriptVersion == initialVersion + 120 && gate.waiting == 1 && textUpdates == 2,
+                  "Dragging must apply every delta but retain just one redraw")
+            center.post(name: NSWindow.willStartLiveResizeNotification, object: window)
+            center.post(name: endDrag, object: divider)
+            gate.flush()
+            check(textUpdates == 2, "A still-resizing window released the divider's redraw early")
+            center.post(name: NSWindow.didEndLiveResizeNotification, object: window)
+            try await Task.sleep(nanoseconds: 20_000_000)
+            check(textUpdates == 3 && gate.waiting == 0, "Releasing resize did not flush text promptly")
+
+            center.post(name: beginDrag, object: divider)
+            reconfiguredA["title"] = "Renamed while dragging"
+            let refreshedChats: [String: Any] = ["event":"chats", "chats":[reconfiguredA, summary("B")]]
+            try paneEvent(refreshedChats)
+            try paneEvent(next)
+            check(paneA.selected?.title == "Renamed while dragging" && paneUpdates == 1 && unrelatedUpdates == 0,
+                  "Thread metadata must stay current without refreshing every pane while dragging")
+            center.post(name: NSMenu.didBeginTrackingNotification, object: menu)
+            center.post(name: endDrag, object: divider)
+            gate.flush()
+            check(paneUpdates == 1 && unrelatedUpdates == 0, "Resize end bypassed menu tracking")
+            center.post(name: NSMenu.didEndTrackingNotification, object: menu)
+            gate.flush()
+            check(textUpdates == 3 && paneUpdates == 2 && unrelatedUpdates == 2, "Merged summary and text should redraw each model once")
+            try paneEvent(refreshedChats)
+            check(paneUpdates == 2 && unrelatedUpdates == 2, "An identical thread list republished pane metadata")
+            center.post(name: beginDrag, object: divider)
+            try paneEvent(next)
+            center.post(name: NSApplication.didResignActiveNotification, object: nil)
+            gate.flush()
+            check(textUpdates == 4 && gate.waiting == 0, "Lost mouse-up left the stream suspended")
         }
         try paneEvent(["event":"approval", "chat":"A", "approval":["id":"pane-approval", "summary":"click", "workspace":"/tmp"]])
         check(paneA.approval?.id == "pane-approval" && paneB.approval == nil, "Pane approval crossed ownership")
