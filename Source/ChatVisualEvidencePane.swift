@@ -119,14 +119,23 @@ private struct ChatEvidenceRun: View {
             Text(verbatim: report.verdict).bold()
                 .foregroundStyle(report.verdict == "FAIL" ? Color.red : report.verdict == "CLEAN" ? Color.primary : Color.orange)
             Text("\(report.summary.fail) fail · \(report.summary.warn) warn · \(report.summary.info) info").monospacedDigit()
+            if report.isRigExport {
+                Text("Exported skeleton. Check the source .blend for IK constraints, drivers and helper controls.")
+                    .foregroundStyle(.secondary)
+            }
             if report.partial {
                 Label("Incomplete checks", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                 ForEach(Array((report.incomplete ?? []).prefix(8).enumerated()), id: \.offset) { _, gap in
                     Text(verbatim: String(gap.what.prefix(300)))
                 }
                 if (report.incomplete?.count ?? 0) > 8 { Text("More gaps in report.json").foregroundStyle(.secondary) }
-            } else if report.verdict == "CLEAN" {
-                Text("No defects detected. Visual review still required.").foregroundStyle(.secondary)
+            } else if report.verdict == "CLEAN" && !report.isRigExport {
+                if report.command == "rig" {
+                    Text("No defects detected in the checks run. Review the joints through their full range of motion.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No defects detected. Visual review still required.").foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -209,14 +218,25 @@ private struct ChatEvidenceImage: View {
 private struct ChatEvidenceFindings: View {
     let findings: [ChatVisualEvidence.Finding]
     @State private var search = ""
+    @State private var filter: ChatVisualEvidence.Finding.Filter?
 
     var body: some View {
         let matches = findings.indices.filter { index in
             let item = findings[index]
+            if let filter, !filter.matches(item) { return false }
             return search.isEmpty || [item.code, item.subject, item.message, item.severity].contains { $0.localizedCaseInsensitiveContains(search) }
         }
         LazyVStack(alignment: .leading, spacing: 8) {
             TextField("Filter findings", text: $search).textFieldStyle(.roundedBorder)
+            if let filter {
+                Button { self.filter = nil } label: {
+                    HStack {
+                        Text(verbatim: String(filter.value.prefix(200))).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "xmark.circle")
+                    }
+                }.buttonStyle(.plain).foregroundStyle(.secondary).help("Clear exact filter")
+                    .accessibilityLabel("Clear filter for \(filter.value.prefix(200))")
+            }
             if matches.isEmpty { Text("No matching findings.").foregroundStyle(.secondary) }
             if matches.count > 100 { Text("First 100 of \(matches.count) matches").foregroundStyle(.secondary) }
             ForEach(matches.prefix(100), id: \.self) { index in
@@ -227,6 +247,18 @@ private struct ChatEvidenceFindings: View {
                     Text(verbatim: String(item.message.prefix(1000)))
                     if let fix = item.fix { Text(verbatim: "Fix: " + fix.prefix(600)).foregroundStyle(.secondary) }
                 }.textSelection(.enabled)
+                .contextMenu {
+                    if !item.subject.isEmpty {
+                        Button("Filter by this subject") { filter = .subject(item.subject) }
+                    }
+                    Button("Filter by this code") { filter = .code(item.code) }
+                    if filter != nil || !search.isEmpty {
+                        Button("Show all findings") {
+                            filter = nil
+                            search = ""
+                        }
+                    }
+                }
                 Divider()
             }
         }

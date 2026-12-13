@@ -66,6 +66,19 @@ def fixtures(root):
     write("fields", {**fields, "files": {"report": "report.json", "sheets": ["fields.png"]}})
     (root / "fields/fields.png").write_bytes(png(80, 40))
     write("fields-no-sheets", {**fields, "files": {"report": "report.json", "sheets": []}})
+    rig = {"tool": "visual-verify", "command": "rig", "version": "0.8.0",
+           "asset": {"name": "walk.blend"}, "summary": {**clear, "verdict": "WARN", "warn": 2},
+           "findings": [{"severity": "WARN", "code": "RIG_IK_POLE", "subject": "shin.L",
+                         "message": "Inspect the knee bend direction", "fix": "Check the pole target"},
+                        {"severity": "WARN", "code": "RIG_IK_POLE_ANGLE", "subject": "shin.L.001",
+                         "message": "Compare the helper direction with shin.L"}]}
+    write("rig", {**rig, "files": {"sheets": ["rig.png"]}})
+    (root / "rig/rig.png").write_bytes(png(96, 72))
+    write("rig-export", {**rig, "asset": {"name": "walk.GLB"}, "summary": {**clear, "info": 1},
+                         "findings": [{"severity": "INFO", "code": "RIG_EXPORT", "subject": "walk",
+                                       "message": "Source IK constraints unavailable"}], "files": {"sheets": []}})
+    write("rig-partial", {**rig, "summary": {**clear, "incomplete": True}, "findings": [],
+                          "incomplete": [{"what": "IK sample budget exceeded"}], "files": {"sheets": []}})
     write("unknown-command", {**edits, "command": "unsupported"})
     write("foreign", {**report, "tool": "other"})
     write("contradictory", {**report, "summary": clear})
@@ -127,6 +140,21 @@ CASES = r'''
         precondition(preview.width == 80 && preview.height == 40)
         let noPreview = try await reader.report(at: report("fields-no-sheets"))
         precondition(noPreview.sheets.isEmpty && noPreview.verdict == "CLEAN" && noPreview.summary.info == 1)
+        let rig = try await reader.report(at: report("rig"))
+        precondition(!rig.isRigExport && rig.verdict == "WARN" && rig.findings.first?.subject == "shin.L")
+        precondition(rig.sheets.map(\.kind) == ["Rig"] && rig.findings.first?.fix == "Check the pole target")
+        let subject = ChatVisualEvidence.Finding.Filter.subject("shin.L")
+        let code = ChatVisualEvidence.Finding.Filter.code("RIG_IK_POLE")
+        precondition(rig.findings.filter(subject.matches).map(\.subject) == ["shin.L"])
+        precondition(rig.findings.filter(code.matches).map(\.code) == ["RIG_IK_POLE"])
+        let skeleton = try await reader.image(rig.sheets[0].name, beside: report("rig"))
+        precondition(skeleton.width == 96 && skeleton.height == 72)
+        let exportedRig = try await reader.report(at: report("rig-export"))
+        precondition(exportedRig.isRigExport && exportedRig.verdict == "CLEAN" && exportedRig.sheets.isEmpty)
+        precondition(exportedRig.findings.first?.message == "Source IK constraints unavailable")
+        let partialRig = try await reader.report(at: report("rig-partial"))
+        precondition(partialRig.partial && partialRig.verdict == "INCOMPLETE" && partialRig.sheets.isEmpty)
+        precondition(partialRig.incomplete?.first?.what == "IK sample budget exceeded")
         for folder in ["foreign", "unknown-command", "contradictory", "redirect", "oversize", "invalid", "absent"] {
             let rejected = try? await reader.report(at: report(folder))
             precondition(rejected == nil, "accepted \(folder)")
@@ -138,12 +166,14 @@ CASES = r'''
         }
 
         _ = NSApplication.shared
-        for width: CGFloat in [260, 500] {
+        let layouts: [(CGFloat, URL)] = [(260, selected), (500, selected), (260, report("rig")),
+                                         (260, report("rig-export")), (500, report("rig-partial"))]
+        for (width, selection) in layouts {
             let view = VStack(spacing: 0) {
                 ChatSharedInspectorTabs(items: ChatInspectorTab.allCases.map {
                     .init(id: $0.rawValue, label: $0.label, title: $0.title, icon: $0.icon, count: $0 == .processes ? 12 : 0)
                 }, selected: "evidence", accent: .blue) { _ in }
-                ChatVisualEvidencePane(workspace: root.path, latestEntry: nil, selection: .constant(selected)) { [output] }
+                ChatVisualEvidencePane(workspace: root.path, latestEntry: nil, selection: .constant(selection)) { [output] }
             }
             let hosting = NSHostingView(rootView: view)
             let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: width, height: 640),

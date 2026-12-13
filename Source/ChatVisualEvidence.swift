@@ -11,6 +11,19 @@ struct ChatVisualEvidence: Decodable {
     struct Finding: Decodable {
         let severity, code, subject, message: String
         let fix: String?
+
+        enum Filter {
+            case subject(String), code(String)
+            var value: String {
+                switch self { case .subject(let value), .code(let value): value }
+            }
+            func matches(_ finding: Finding) -> Bool {
+                switch self {
+                case .subject(let subject): finding.subject == subject
+                case .code(let code): finding.code == code
+                }
+            }
+        }
     }
     struct Delta: Decodable {
         struct Problem: Decodable { let code, subject: String }
@@ -48,13 +61,25 @@ struct ChatVisualEvidence: Decodable {
     }
     var verdict: String { partial && summary.verdict == "CLEAN" ? "INCOMPLETE" : summary.verdict }
 
-    var sheets: [Sheet] {
-        let kind = switch command {
+    var isRigExport: Bool {
+        guard command == "rig", let name = asset?.name else { return false }
+        return ["glb", "gltf", "fbx"].contains((name as NSString).pathExtension.lowercased())
+    }
+
+    var sheetKind: String? {
+        switch command {
+        case "check": "Views"
+        case "textures": "Textures"
         case "stack": "Stack"
         case "edits": "Edits"
         case "fields": "Fields"
-        default: "Views"
+        case "rig": "Rig"
+        default: nil
         }
+    }
+
+    var sheets: [Sheet] {
+        guard let kind = sheetKind else { return [] }
         let groups = [(kind, files?.sheets), ("Topology", files?.topologySheets), ("Textures", files?.textureSheets)]
         var seen = Set<String>()
         return groups.flatMap { kind, names in
@@ -107,7 +132,7 @@ actor ChatEvidenceReader {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let report = try? decoder.decode(ChatVisualEvidence.self, from: data),
-              report.tool == "visual-verify", ["check", "textures", "stack", "edits", "fields"].contains(report.command),
+              report.tool == "visual-verify", report.sheetKind != nil,
               report.summary.fail == report.findings.filter({ $0.severity == "FAIL" }).count,
               report.summary.warn == report.findings.filter({ $0.severity == "WARN" }).count,
               report.summary.info == report.findings.filter({ $0.severity == "INFO" }).count,
