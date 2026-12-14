@@ -8,10 +8,12 @@ struct ChatInspector: View {
     var browserStore: ChatBrowserStore? = nil
     var browserInPane = false
     @State private var evidence: [String: URL] = [:]
+    @StateObject private var compute = ChatComputeModel()
     var body: some View {
         VStack(spacing: 0) {
             ChatSharedInspectorTabs(items: ChatInspectorTab.allCases.map {
-                .init(id: $0.rawValue, label: $0.label, title: $0.title, icon: $0.icon, count: $0 == .processes ? model.runningProcessCount : 0)
+                let count = $0 == .processes ? model.runningProcessCount : ($0 == .compute ? compute.activeJobCount : 0)
+                return .init(id: $0.rawValue, label: $0.label, title: $0.title, icon: $0.icon, count: count)
             }, selected: model.inspectorTab.rawValue, accent: model.activeAccent) {
                 if let tab = ChatInspectorTab(rawValue: $0) { model.inspectorTab = tab }
             }
@@ -36,6 +38,14 @@ struct ChatInspector: View {
                         }
                     }.id(key)
                 } else { ChatInspectorEmpty(icon: "photo.stack", text: "Choose a chat to review local evidence.") }
+            case .compute:
+                ChatComputePane(
+                    compute: compute,
+                    workspace: model.selected?.workspace,
+                    accent: model.activeAccent,
+                    canPreviewMesh: { ChatMeshLoader.isSupported(path: $0) },
+                    onPreviewMesh: { _ = ChatMeshViewer.shared.show(path: $0) }
+                )
             }
         }.frame(maxHeight: .infinity, alignment: .top)
     }

@@ -11,7 +11,9 @@ def check(worker, python):
     # missing shipped module must not be rescued by the developer's machine.
     result = subprocess.run([str(python), "-I", "-B", "-c",
                              "import sys; sys.path.insert(0, sys.argv[1]); "
-                             "import gateway, chat_runtime, chat_sessions, chat_host",
+                             "import gateway, chat_runtime, chat_sessions, chat_host, "
+                             "hub_compute, hub_compute_blender, hub_compute_daemon, "
+                             "hub_compute_policy, hub_compute_verify",
                              str(worker)], capture_output=True, text=True, timeout=30)
     if result.returncode:
         raise ValueError("Packaged worker import check failed:\n" + result.stderr[-8192:])

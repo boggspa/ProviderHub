@@ -286,6 +286,19 @@ side maximum), not the HTML gallery or source asset. Symlinks are refused.
 The viewer creates no attachments or transcript entries and sends no pixels
 to the model. For agent review, use [image inspection](chat-image-inspection.md)
 on the specific sheet or crop instead.
+- **Compute** monitors and controls the shared local `hub-compute` job scheduler
+  across Provider Hub, `visual-verify`, headless Blender helpers, and external
+  CLI agents. It displays live CPU, memory pressure, GPU, thermal state and
+  adaptive thread/job budgets (falling back to native macOS telemetry while the
+  daemon is in standby), summary counters (running, queued, completed, failed or
+  cache hits), active workloads grouped by class (`Blender`, `Heavy Mesh`,
+  `Rendering`, `Verification`, `Mesh`, `Textures`, `Build`, `Capture`,
+  `Compute`), queued jobs with admission wait reasons, and recent job history.
+  Expand any job to inspect its working directory, output artifacts (including
+  one-click **3D** mesh preview or Finder reveal), and bounded log tail, or
+  pause/resume the queue and cancel individual jobs. Compute status and logs
+  stay strictly local and never enter model context or chat history. See
+  [`docs/hub-compute-cli.md`](hub-compute-cli.md).
 
 Drag the hairline at either side of the conversation to resize the workspace
 rail (150–360 points, default 232) or inspector (at least 260 points, at most

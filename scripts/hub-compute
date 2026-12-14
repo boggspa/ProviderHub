@@ -14,6 +14,7 @@ sys.dont_write_bytecode = True
 _here = os.path.dirname(os.path.realpath(__file__))
 _candidates = [os.environ.get("HUB_COMPUTE_SOURCE") or "",
                os.path.join(_here, "..", "Source"),
+               os.path.join(_here, "..", "worker"),
                _here,
                os.path.join(_here, "..", "lib", "provider-hub")]
 for _dir in _candidates:
