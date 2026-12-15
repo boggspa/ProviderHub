@@ -210,28 +210,12 @@ class AgyConversationTests(unittest.TestCase):
         self.assertEqual(len(sessions),1)
         self.assertIn('REAL HOST RESULT',sessions[0].frames[1]['message']['content'])
 
-    def test_pooled_invalid_structured_json_preserves_code_and_triggers_protocol_retry(self):
-        from cli_structured_reply import reply_schema
-        sessions=[]
+    def _bad_then_good(self, sessions):
         class BadThenGoodSession(AgySession):
-            def __init__(inner,argv,**kwargs):
-                super().__init__(argv,**kwargs);inner.prompt_text=''
-            def __enter__(inner): return inner
-            def __exit__(inner,*_): inner.close(); return False
-            def write(inner,text): inner.stdin.write(text)
-            def close_stdin(inner):
-                inner.prompt_text=inner.stdin.getvalue();inner.stdin.close()
             def events(inner,timeout=None):
-                idx=len(sessions)
-                if inner.argv[inner.argv.index('--input-format')+1]!='stream-json':
-                    inner.turns+=1
-                    yield {'event':'result','result':{'conversation_id':'synthetic-agy','status':'SUCCESS',
-                        'response':json.dumps({'text':'Recovered','tool_calls':[
-                            {'name':'exec_command','arguments':{'cmd':'grep x'}}]})}}
-                    return
                 for event in super().events(timeout=timeout):
-                    if idx==1:
-                        # Simulates the double-encoded invalid \escape failure on a pooled turn.
+                    if inner.turns==1:
+                        # Simulates the double-encoded invalid \\escape failure on a pooled turn.
                         event['result']['response']=json.dumps({'text':'Running','tool_calls':[
                             {'name':'exec_command','arguments':'{"cmd":"grep \\|x"}'}]})
                     else:
@@ -240,29 +224,64 @@ class AgyConversationTests(unittest.TestCase):
                     yield event
         def spawn(argv,**kwargs):
             session=BadThenGoodSession(argv,**kwargs);sessions.append(session);return session
+        from cli_structured_reply import reply_schema
         schema=reply_schema(grok_fixture._HOST_TOOLS,inline_arguments=True)
         request={'model':'gemini-3.1-pro','conversation':'chat:retry','history':TASK,
                  'messages':[{'role':'user','content':'First exact request'}],
                  'tools':grok_fixture._HOST_TOOLS,'host_tool_schema':schema}
+        return spawn, request
+
+    def test_pooled_invalid_structured_reply_keeps_its_process_for_the_correction(self):
+        sessions=[]
+        spawn,request=self._bad_then_good(sessions)
+        with patch.object(agy,'StdioSession',side_effect=spawn):
+            direct=list(agy.run_turn(request,pool=self.pool))
+        self.assertEqual(direct[-1]['type'],'error')
+        self.assertEqual(direct[-1]['code'],'invalid_cli_tool_call')
+        lease,=self.pool.leases
+        self.assertEqual(lease.state,'idle')
+        self.assertTrue(lease.pending['rejected'])
+        self.assertFalse(sessions[0].closed)
+        # The request was never answered, so it may be sent again.
+        self.assertEqual(self.pool.completed,{})
+        # Only the original history plus host text continues it; real host turns start fresh.
+        note={'role':'user','content':'Correction'}
+        self.assertEqual(agy._matching_delta(lease,TASK+[note]),
+                         [{'role':'user','content':[{'type':'text','text':'Correction'}]}])
+        self.assertIsNone(agy._matching_delta(lease,TASK))
+        self.assertIsNone(agy._matching_delta(lease,next_history()))
+
+    def test_protocol_retry_sends_only_the_correction_to_the_same_process(self):
+        sessions=[]
+        spawn,request=self._bad_then_good(sessions)
         with patch.object(agy,'StdioSession',side_effect=spawn), \
                 patch.object(agy,'_CONVERSATIONS',self.pool):
-            # Direct adapter call preserves invalid_cli_tool_call and closes the unhealthy session.
-            direct=list(agy.run_turn(request,pool=self.pool))
-            self.assertEqual(direct[-1]['type'],'error')
-            self.assertEqual(direct[-1]['code'],'invalid_cli_tool_call')
-            self.assertFalse(any(lease.pending or lease.state=='idle' for lease in self.pool.leases))
-
-            # Through _tool_turn, the error triggers one fresh correction retry and succeeds.
-            sessions.clear()
             events=[e for e in cli_routes._tool_turn(agy,request,timeout=10) if e['type']!='ping']
-        self.assertEqual(len(sessions),2)
+        self.assertEqual(len(sessions),1)
+        # The usage covers both attempts, so the rejected reply is still counted.
+        self.assertEqual(events[0],{'type':'usage','usage':{
+            'input_tokens':200,'output_tokens':20,'cache_read_input_tokens':300}})
+        events=events[1:]
         self.assertEqual([e['type'] for e in events],['text_delta','tool_call','message_stop'])
         self.assertEqual(events[1]['input'],{'cmd':'grep x'})
-        # Second attempt ran cold (conversation=None) so the correction note reached the model.
-        self.assertEqual(sessions[1].argv[sessions[1].argv.index('--input-format')+1],'text')
-        self.assertIn('structured reply contains invalid JSON',sessions[1].prompt_text)
+        correction=sessions[0].frames[1]['message']['content']
+        self.assertIn('structured reply contains invalid JSON',correction)
+        self.assertNotIn('First exact request',correction)
         self.pool.close()
         self.assertTrue(sessions[0].closed)
+
+    def test_retry_is_skipped_when_too_little_turn_time_remains(self):
+        sessions=[]
+        spawn,request=self._bad_then_good(sessions)
+        with patch.object(agy,'StdioSession',side_effect=spawn), \
+                patch.object(agy,'_CONVERSATIONS',self.pool), \
+                patch.object(cli_routes,'CLI_RETRY_MIN_SECONDS',0.0), \
+                patch.object(cli_routes.time,'monotonic',side_effect=[0.0]+[1e9]*50):
+            events=[e for e in cli_routes._tool_turn(agy,request,timeout=10) if e['type']!='ping']
+        self.assertEqual(len(sessions),1)
+        self.assertEqual(len(sessions[0].frames),1)
+        self.assertEqual(events[-1]['code'],'invalid_cli_tool_call')
+        self.assertIn('Too little of the turn',events[-1]['message'])
 
     def test_cancelled_delivery_is_not_reusable_and_workspace_is_cleaned(self):
         events=agy.run_turn({'model':'gemini-3.1-pro','conversation':'cancel','history':TASK,

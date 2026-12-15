@@ -756,10 +756,21 @@ def _without_thinking(events):
 #: ended without a host call. The same session's other steps ran 5 to 21.
 CLI_SEARCH_BUDGET = 8
 
+#: Least turn time a restart (correction, redirect or search stop) must have
+#: left, capped at a quarter of the turn's budget. A retry handed the last
+#: 181 s of a turn on 14 Dec 2026 re-read its context, restarted the same
+#: large reply and was killed mid-answer; failing at once says why instead.
+CLI_RETRY_MIN_SECONDS = 240
+
 
 def _tool_turn(adapter, request, *, timeout):
     """Allow one protocol correction and one search stop, never replaying host calls."""
     deadline = time.monotonic() + timeout
+    retry_floor = min(CLI_RETRY_MIN_SECONDS, timeout / 4)
+
+    def can_retry():
+        return deadline - time.monotonic() >= retry_floor
+
     native = getattr(adapter, "HOST_TOOL_TRANSPORT", None) == "dynamic"
     corrections = 0 if native else 1
     # One redirect for a CLI stopped on its own tool's approval (muse's native
@@ -791,31 +802,34 @@ def _tool_turn(adapter, request, *, timeout):
         try:
             for event in events:
                 if event.get("code") == "invalid_cli_tool_call" and corrections \
-                        and time.monotonic() < deadline:
+                        and can_retry():
                     restart = "protocol"
                     redirect_detail = event.get("message", "")
                     break
+                if event.get("code") == "invalid_cli_tool_call" and corrections:
+                    event = {**event, "message": (event.get("message") or "").rstrip()
+                             + " Too little of the turn's time was left to ask the model again."}
                 if event.get("type") == "bracket_tool_call":
-                    if corrections and time.monotonic() < deadline:
+                    if corrections and can_retry():
                         restart = "protocol"
                         redirect_detail = (f"the {event.get('name')} call was written as bracketed transcript "
                                            "text, which the host cannot run")
                         break
                     continue
                 if event.get("code") == "vibe_runaway_output" and corrections \
-                        and time.monotonic() < deadline:
+                        and can_retry():
                     restart = "runaway"
                     redirect_detail = event.get("message", "")
                     break
                 if event.get("code") in {"cli_native_approval", "devin_native_tool_redirect"} and approval_redirects \
-                        and time.monotonic() < deadline:
+                        and can_retry():
                     restart = event["code"]
                     redirect_detail = event.get("message", "")
                     break
                 kind = event.get("type")
                 if kind == "web_search" and not native and current.get("web_search") is not None:
                     searches.add(event.get("id"))
-                    if len(searches) > CLI_SEARCH_BUDGET and time.monotonic() < deadline:
+                    if len(searches) > CLI_SEARCH_BUDGET and can_retry():
                         # Host calls are released only at message_stop, so
                         # cutting here leaves nothing half-executed.
                         restart = "search"
@@ -900,8 +914,15 @@ def _tool_turn(adapter, request, *, timeout):
         if shown:
             note += (" The text you wrote before that point has already been shown to the user; "
                      "do not repeat it.")
-        current = {**current, "messages": [*current.get("messages", []), {"role": "user", "content": note}]}
-        if getattr(adapter, "PROVIDER_ID", None) in {"devin-cli", "antigravity"}:
+        correction = {"role": "user", "content": note}
+        current = {**current, "messages": [*current.get("messages", []), correction]}
+        provider = getattr(adapter, "PROVIDER_ID", None)
+        if provider == "antigravity" and isinstance(current.get("history"), list):
+            # AntiGravity keeps the process whose reply was rejected and sends
+            # only this note to it; any other restart misses that match and
+            # starts fresh from the full render, as before.
+            current["history"] = [*current["history"], correction]
+        elif provider in {"devin-cli", "antigravity"}:
             # The correction exists only in this render, so deliver it in a fresh prompt.
             current["conversation"] = None
 
