@@ -262,7 +262,7 @@ struct ChatApproval: Decodable, Identifiable {
     var detail: String?
     var chat: String?
 }
-struct ChatGitStatus: Decodable {
+struct ChatGitStatus: Decodable, Equatable {
     var files: Int
     var added: Int
     var deleted: Int
@@ -270,6 +270,8 @@ struct ChatGitStatus: Decodable {
     var behind: Int?
     var upstream: String?
     var branch: String
+    var filesPartial: Bool?
+    var statsUnavailable: Bool?
 }
 
 /// One local worker owns Chat's transcripts and execution loops. Its transport
@@ -2155,9 +2157,11 @@ final class ChatModel: ObservableObject {
             }
             scheduleState = state
         case "git_status":
-            if (event["workspace"] as? String).map({ $0 == selected?.workspace }) ?? true { gitStatus = decode(ChatGitStatus.self, event["status"]) }
+            if let workspace = event["workspace"] as? String, workspace != selected?.workspace { return }
+            let status = preparedFields["status"] as? ChatGitStatus
+            if status != gitStatus { gitStatus = status }
         case "git_overview", "git_pull_requests": consumeGitOverview(event)
-        default: consumeInspector(event)
+        default: consumeInspector(event, changes: preparedFields["changes"] as? ChatChanges)
         }
     }
 
@@ -2305,6 +2309,8 @@ struct ChatParsedEvent {
         case "chats": fields["chats"] = field([ChatSummary].self, "chats") ?? []
         case "team": fields["team"] = field(ChatTeamSnapshot.self, "team")
         case "blackboard": fields["blackboard"] = field(ChatBlackboardSnapshot.self, "blackboard")
+        case "git_status": fields["status"] = field(ChatGitStatus.self, "status")
+        case "git_changes": fields["changes"] = field(ChatChanges.self, "changes")
         default: break
         }
     }

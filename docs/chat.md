@@ -199,7 +199,10 @@ The header's unboxed Git indicator shows changed files, tracked added/deleted
 lines, and gold/blue ahead/behind counts against the cached upstream. It never
 fetches a remote. With no upstream, only a positive local-commit count appears;
 its tooltip labels that distinction. Git inspection runs separately from the
-conversation loop so it cannot block Stop.
+conversation loop so it cannot block Stop. Header polls have a shared three-second
+budget. Git computes tracked line totals separately from the file list. A plus
+sign after the file count means it is a lower bound. Large untracked folders
+can count as one entry each, and slow or oversized lists can be incomplete.
 Team chats keep the folder, branch and Git totals together on a second header
 row, leaving room for every member's context ring.
 
@@ -221,7 +224,10 @@ The right-hand **inspector** has six views, each using the whole pane:
 
 - **File Changes** lists file diff counts and expandable patches with three
   context lines, then the commits made since this turn started. It includes
-  untracked files and reports binary or truncated changes. While a turn is
+  untracked files and reports binary or truncated changes. A partial preview
+  shows up to 100 entries, with tracked files first. Patch previews are limited
+  to 64,000 bytes each and 512,000 bytes in total for the working tree. Tracked
+  line counts remain available when the patches exceed that budget. While a turn is
   running it refreshes after a completed patch, shell or other file edit,
   about every few seconds, and again when the turn finishes. A file edit that
   arrives as that refresh decides the list is idle still schedules a trailing

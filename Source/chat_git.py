@@ -2,46 +2,79 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import re
 import subprocess
+import time
+
+from chat_inspector import _git, _untracked
+
+
+def _tracked_count(raw):
+    records = iter(raw.split(b"\0"))
+    count = 0
+    for record in records:
+        if not record:
+            continue
+        count += 1
+        if b"R" in record[:2] or b"C" in record[:2]:
+            next(records, None)
+    return count
 
 
 def git_status(workspace):
-    folder = str(Path(workspace).resolve())
-    def git(*args, required=True):
-        result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", folder, *args],
-            capture_output=True, timeout=3, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat"})
-        if result.returncode or len(result.stdout) > 2_000_000:
-            if required: raise ValueError("Git status unavailable")
+    # One budget for the whole poll. A slow optional read must not erase the
+    # branch or the tracked diff, or keep the next poll queued behind it.
+    deadline = time.monotonic() + 3
+
+    def git(*args, unborn=False, timeout=3):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return None
-        return result.stdout.decode("utf-8", errors="replace")
-    try:
-        git("rev-parse", "--show-toplevel")
-        raw = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
-        records = raw.split("\0"); count = index = 0
-        while index < len(records):
-            record = records[index]
-            if record:
-                count += 1
-                if "R" in record[:2] or "C" in record[:2]: index += 1
-            index += 1
-        added = deleted = 0
-        stat = git("diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "HEAD", required=False)
-        if stat is None:
-            stat = git("diff", "--cached", "--no-ext-diff", "--no-textconv", "--numstat", "-z")
-        for record in stat.split("\0"):
-            parts = record.split("\t", 2)
-            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-                added += int(parts[0]); deleted += int(parts[1])
-        upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", required=False)
-        ahead = behind = 0
-        if upstream:
-            counts = git("rev-list", "--left-right", "--count", "HEAD...@{upstream}")
-            ahead, behind = map(int, counts.split())
-        else:
-            ahead = int((git("rev-list", "--count", "HEAD", required=False) or "0").strip())
-        return {"files": count, "added": added, "deleted": deleted, "ahead": ahead,
-                "behind": behind if upstream else None, "upstream": upstream.strip() if upstream else None,
-                "branch": (git("branch", "--show-current") or "").strip() or "Detached HEAD"}
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        try:
+            raw, clipped, code = _git(workspace, *args, timeout=min(timeout, remaining), allow_failure=True)
+            if unborn and code == 1 and not clipped:
+                return b""
+            return None if clipped or code else raw
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    root = git("rev-parse", "--show-toplevel")
+    if not root:
         return None
+    workspace = os.fsdecode(root.removesuffix(b"\n"))
+    branch = git("branch", "--show-current")
+    if branch is None:
+        return None
+    result = {"branch": branch.decode("utf-8", "replace").strip() or "Detached HEAD",
+              "files": 0, "added": 0, "deleted": 0, "ahead": 0, "behind": None, "upstream": None}
+    # Git aggregates the same tracked totals as --numstat without emitting a
+    # pathname per file. _git fixes LC_ALL=C. Only an unborn HEAD uses the index.
+    head = git("rev-parse", "--verify", "--quiet", "HEAD", unborn=True)
+    stat = None if head is None else git("diff", "--no-ext-diff", "--no-textconv", "--shortstat",
+                                        "HEAD" if head else "--cached", "--", timeout=2)
+    if stat is None:
+        result["statsUnavailable"] = True
+    else:
+        for key, label in (("files", b"file"), ("added", b"insertion"), ("deleted", b"deletion")):
+            match = re.search(rb"(\d+) " + label, stat)
+            if match:
+                result[key] = int(match[1])
+
+    upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+    if upstream:
+        result["upstream"] = upstream.decode("utf-8", "replace").strip()
+        counts = git("rev-list", "--left-right", "--count", "HEAD...@{upstream}")
+        if counts:
+            result["ahead"], result["behind"] = map(int, counts.split())
+    else:
+        result["ahead"] = int(git("rev-list", "--count", "HEAD") or 0)
+
+    # Porcelain includes index-only changes that cancel out in the combined diff.
+    tracked = git("status", "--porcelain=v1", "-z", "--untracked-files=no")
+    if tracked is not None:
+        result["files"] = _tracked_count(tracked)
+    others, partial = _untracked(workspace, deadline)
+    result["files"] += len(others)
+    if tracked is None or partial:
+        result["filesPartial"] = True
+    return result

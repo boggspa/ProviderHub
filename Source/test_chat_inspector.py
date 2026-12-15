@@ -8,6 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import chat_inspector
 from chat_inspector import (git_changes, git_branches, switch_branch, create_branch,
                             create_worktree, switch_worktree, decode_branch, turn_revision,
                             _commits_since)
@@ -252,14 +253,55 @@ class InspectorTests(unittest.TestCase):
         marker.write_text("---\n" + lease + f"\npid: {os.getpid()}\nworktree: {self.root.parent / 'different'}\n---\n")
         self.assertEqual(create_branch(self.root, "new")["current"], "new")
 
+    def test_partial_listings_drop_incomplete_paths_and_keep_tracked_stats(self):
+        (self.root / "keep").write_text("before\n"); self.commit()
+        (self.root / "keep").write_text("after\n")
+        (self.root / "other").write_text("new\n")
+        (self.root / "prefix").write_text("not the actual path\n")
+        run = chat_inspector._git
+        def clipped(root, *args, **kwargs):
+            if "--raw" in args:
+                return b":100644 100644 a b M\0keep\0:100644 100644 a b R100\0old\0prefix", True, -9
+            if args[0] == "ls-files":
+                return b"other\0prefix", True, -9
+            if args[0] == "status":
+                return b"", True, -9
+            return run(root, *args, **kwargs)
+        with patch("chat_inspector._git", side_effect=clipped):
+            result = git_changes(self.root)
+            with self.assertRaisesRegex(ValueError, "inspection limit"):
+                create_branch(self.root, "blocked")
+        self.assertTrue(result["truncated"])
+        self.assertEqual([(f["path"], f["added"]) for f in result["files"]], [("keep", 1), ("other", 1)])
+        self.assertEqual(self.git("branch", "--show-current").strip(), b"main")
+
+    def test_numstats_survive_patch_exhaustion_and_slow_untracked_lookup(self):
+        for name in ("one", "two"):
+            (self.root / name).write_text("before\n")
+        self.commit()
+        for name in ("one", "two"):
+            (self.root / name).write_text("after\n")
+        run = chat_inspector._git
+        def slow(root, *args, **kwargs):
+            if args[0] == "ls-files":
+                raise subprocess.TimeoutExpired(args, 1)
+            return run(root, *args, **kwargs)
+        with patch("chat_inspector._git", side_effect=slow) as calls, patch("chat_inspector.MAX_TOTAL", 32):
+            result = git_changes(self.root)
+        self.assertTrue(result["truncated"])
+        self.assertEqual([(f["added"], f["deleted"]) for f in result["files"]], [(1, 1), (1, 1)])
+        self.assertLessEqual(sum(len(f["diff"].encode()) for f in result["files"]), 32)
+        self.assertEqual(sum("--numstat" in call.args for call in calls.call_args_list), 1)
+
     def test_non_utf8_paths_stay_lossless_for_git_and_valid_for_json(self):
         seen = []
         raw_names = [b"bad-\xff", b"bad-\\xff"]
         def git(root, *args, **kwargs):
+            if args[0] == "rev-parse": return b"a" * 40, False, 0
             if "--raw" in args:
                 return b"".join(b":100644 100644 a b M\0" + path + b"\0" for path in raw_names), False, 0
             if args[0] == "ls-files": return b"", False, 0
-            if "--numstat" in args: return b"1\t1\t" + os.fsencode(args[-1]) + b"\0", False, 0
+            if "--numstat" in args: return b"".join(b"1\t1\t" + os.fsencode(path) + b"\0" for path in args[args.index("--") + 1:]), False, 0
             if "--unified=3" in args:
                 seen.append(os.fsencode(args[-1]))
                 return b"@@ -1 +1 @@\n-before\n+after\n", False, 0

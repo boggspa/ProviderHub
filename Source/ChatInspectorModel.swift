@@ -437,13 +437,9 @@ struct ChatTeamSnapshot: Decodable, Equatable {
     func scheduleChangesRefresh(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard connected, stateChatID != nil else { return }
         let clock = changesActivity
-        if gitChangesLoading {
-            // One follow-up when this refresh is already due; hold the rest for the pane's flush.
-            if now >= clock.notBefore { changesRefreshPending = true; clock.dirty = false }
-            else { clock.dirty = true }
-            return
-        }
-        if now < clock.notBefore {
+        // A slow live read should still reach the pane. Only explicit requests
+        // supersede an in-flight result. The next visible tick flushes edits.
+        if gitChangesLoading || now < clock.notBefore {
             clock.dirty = true
             return
         }
@@ -471,16 +467,13 @@ struct ChatTeamSnapshot: Decodable, Equatable {
         clock.notBefore = now + ChangesLiveClock.interval
         clock.dirty = false
     }
-    func fileAuthor(path: String) -> ChatFileAuthor? {
-        fileAuthors()[path]
-    }
     func presentation(for author: ChatFileAuthor) -> ProviderPresentation? {
         if let member = team?.members.first(where: { $0.id == author.memberID }) {
             return models.first { $0.route == member.route && $0.account == member.account }?.presentation
         }
         return models.first { $0.route == author.route }?.presentation
     }
-    private func fileAuthors() -> [String: ChatFileAuthor] {
+    func fileAuthors() -> [String: ChatFileAuthor] {
         var authors: [String: ChatFileAuthor] = [:]
         for entry in entries where entry.kind == "tool" && entry.detail != "Running\u{2026}" {
             guard let memberID = entry.memberID, !memberID.isEmpty else { continue }
@@ -571,7 +564,7 @@ struct ChatTeamSnapshot: Decodable, Equatable {
         processes = []; processesNotice = ""
         if let stateChatID { blackboard.reset(stateChatID) }
     }
-    func consumeInspector(_ event: [String: Any]) {
+    func consumeInspector(_ event: [String: Any], changes: ChatChanges?) {
         guard let chat = event["chat"] as? String, chat == stateChatID else { return }
         func decoded<T: Decodable>(_ value: Any?, as type: T.Type) -> T? {
             guard let value, JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
@@ -613,7 +606,7 @@ struct ChatTeamSnapshot: Decodable, Equatable {
             if let workspace = event["workspace"] as? String, workspace != selected?.workspace { return }
             guard event["request"] as? String == changesRequest else { return }
             if changesRefreshPending { gitChangesLoading = false; refreshChanges(now: ProcessInfo.processInfo.systemUptime); return }
-            gitChanges = decoded(event["changes"], as: ChatChanges.self); gitChangesLoading = false
+            gitChanges = changes; gitChangesLoading = false
             changesRequest = nil
             inspectorNotice = event["notice"] as? String ?? ""
         case "branches":

@@ -280,12 +280,17 @@ struct ChatGitIndicator: View {
     }
     private func values(_ git: ChatGitStatus) -> some View {
         HStack(spacing: 4) {
-            if git.files > 0 {
+            if git.filesPartial == true {
+                Text(git.files > 0 ? "\(git.files)+ files" : "Partial").foregroundStyle(.secondary)
+            } else if git.files > 0 {
                 Text("\(git.files) \(git.files == 1 ? "file" : "files")").foregroundStyle(.secondary)
             } else {
                 Text("Changes").foregroundStyle(.secondary)
             }
-            if git.added > 0 || git.deleted > 0 {
+            if git.statsUnavailable == true {
+                separator
+                Text("Stats unavailable").foregroundStyle(.secondary)
+            } else if git.added > 0 || git.deleted > 0 {
                 separator
                 Text("+\(git.added)").foregroundStyle(Color(nsColor: .systemGreen))
                 Text("−\(git.deleted)").foregroundStyle(Color(nsColor: .systemRed))
@@ -301,9 +306,10 @@ struct ChatGitIndicator: View {
                                   dark: NSColor(red: 1, green: 0.77, blue: 0.28, alpha: 1))
     }
     private func explanation(_ git: ChatGitStatus) -> String {
-        let comparison = git.upstream.map { "Ahead/behind cached " + $0 + "; tracked diff totals" }
-            ?? "↑ counts local commits; no upstream; tracked diff totals"
-        return git.branch + " · " + comparison
+        let comparison = git.upstream.map { "Ahead/behind cached " + $0 } ?? "↑ counts local commits without an upstream"
+        let totals = git.statsUnavailable == true ? "Tracked diff unavailable" : "Line totals cover tracked files"
+        let partial = git.filesPartial == true ? " · File count is a lower bound. Untracked folders may be grouped." : ""
+        return git.branch + " · " + comparison + " · " + totals + partial
     }
     private var separator: some View { Text("|").foregroundStyle(.tertiary) }
 }

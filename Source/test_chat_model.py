@@ -1237,9 +1237,9 @@ import Combine
         procs.entries.append(toolEntry("later", "apply_patch", "Applied", ["A.swift"], "m-new", "New"))
         procs.noteCompletedFileTools(now: 59)
         check(processCommands.count == beforeLive + 3 && procs.changesActivityDirty, "an edit inside the interval was sent immediately")
-        check(procs.fileAuthor(path: "A.swift")?.memberID == "m-new" && procs.fileAuthor(path: "A.swift")?.name == "New", "latest member did not win the path")
-        check(procs.fileAuthor(path: "B.swift")?.name == "Old", "an earlier path lost its author")
-        check(procs.fileAuthor(path: "missing.swift") == nil, "an untouched path was attributed")
+        check(procs.fileAuthors()["A.swift"]?.memberID == "m-new" && procs.fileAuthors()["A.swift"]?.name == "New", "latest member did not win the path")
+        check(procs.fileAuthors()["B.swift"]?.name == "Old", "an earlier path lost its author")
+        check(procs.fileAuthors()["missing.swift"] == nil, "an untouched path was attributed")
         let beforeIdle = processCommands.count
         procs.flushScheduledChanges(now: 60.5)
         check(processCommands.count == beforeIdle + 1 && processCommands.last?["command"] as? String == "inspect_git", "a throttled edit never refreshed")
@@ -1256,7 +1256,7 @@ import Combine
         check(processCommands.count == beforeTrail + 1 && processCommands.last?["command"] as? String == "inspect_git" && processCommands.last?["id"] as? String == "A", "trailing refresh waited for another tool or the end of the turn")
         let trailRequest = processCommands.last?["request"] as! String
         try processEvent(["event":"git_changes", "chat":"A", "workspace":"/tmp", "request":trailRequest, "changes":["files":[], "truncated":false]])
-        check(procs.fileAuthor(path: "C.swift")?.memberID == "m-trail", "the trailing edit lost its author")
+        check(procs.fileAuthors()["C.swift"]?.memberID == "m-trail", "the trailing edit lost its author")
         let beforeDue = processCommands.count
         procs.entries.append(toolEntry("due", "run_shell", "Finished", []))
         procs.inspectorVisible = false
@@ -1281,6 +1281,16 @@ import Combine
         let commitRow: [String: Any] = ["hash":String(repeating: "ab", count: 20), "subject":"Keep the edit", "author":"Ada", "time":"2026-10-11T00:04:00Z", "files":[commitFile], "truncated":false]
         try processEvent(["event":"git_changes", "chat":"A", "workspace":"/tmp", "request":commitRequest, "changes":["files":[commitFile], "truncated":false, "commits":[commitRow]]])
         check(procs.gitChanges?.commits.count == 1 && procs.gitChanges?.commits.first?.subject == "Keep the edit" && procs.gitChanges?.commits.first?.files.first?.added == 3 && procs.gitChanges?.files.first?.added == 3, "commit payload did not decode")
+        procs.refreshChanges(now: 100)
+        let slowRead = processCommands.last?["request"] as! String
+        procs.scheduleChangesRefresh(now: 103)
+        procs.scheduleChangesRefresh(now: 104)
+        try processEvent(["event":"git_changes", "chat":"A", "workspace":"/tmp", "request":slowRead, "changes":["files":[commitFile], "truncated":true]])
+        check(procs.gitChanges?.truncated == true && !procs.gitChangesLoading && procs.changesActivityDirty, "edits starved a slow live snapshot")
+        let beforeFlush = processCommands.count
+        procs.flushScheduledChanges(now: 105)
+        procs.flushScheduledChanges(now: 106)
+        check(processCommands.count == beforeFlush + 1, "live edits did not coalesce into one follow-up")
         procs.disconnected("Transport gone")
         check(procs.processes.isEmpty && procs.processesNotice.contains("may still be running"), "disconnect kept rows or hid possible orphans")
         let largeEntries: [[String: Any]] = (0..<5000).map { index in
@@ -1340,6 +1350,10 @@ import Combine
         check((parsedPane.fields["entries"] as? [ChatEntry])?.count == 5000, "pane snapshot decoding fell back to the main actor")
         let preparedBoard = ChatParsedEvent(line: Data(#"{"event":"blackboard","chat":"large","blackboard":{"posts":[],"attachments":[],"limits":{"posts":96,"bodyBytes":16384,"boardBytes":524288,"usedBytes":0,"attachments":24,"attachmentBytes":20971520}}}"#.utf8))!
         check(preparedBoard.fields["blackboard"] is ChatBlackboardSnapshot, "Blackboard decoding fell back to the main actor")
+        let preparedGit = ChatParsedEvent(line: Data(#"{"event":"git_changes","changes":{"files":[],"truncated":true}}"#.utf8))!
+        check((preparedGit.fields["changes"] as? ChatChanges)?.truncated == true, "Git changes were not prepared by the event reader")
+        let preparedStatus = ChatParsedEvent(line: Data(#"{"event":"git_status","status":{"branch":"main","files":100,"filesPartial":true,"added":8,"deleted":4,"ahead":1}}"#.utf8))!
+        check((preparedStatus.fields["status"] as? ChatGitStatus)?.filesPartial == true, "Partial Git counts lost their marker")
 
         // The Team Blackboard is per-chat inspector state: snapshots, correlated commands, no active work.
         var boardCommands: [[String: Any]] = []

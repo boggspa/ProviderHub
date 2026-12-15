@@ -19,6 +19,7 @@ enum HubTheme {
 struct ChatGitStatus {
     var files = 3; var added = 105; var deleted = 7; var ahead = 2
     var behind: Int? = 0; var upstream: String? = "origin/main"; var branch = "main"
+    var filesPartial: Bool?; var statsUnavailable: Bool?
 }
 struct HeaderSummary { var workspace: String }
 @MainActor final class ChatModel: ObservableObject {

@@ -94,7 +94,7 @@ private struct ChatChangesPane: View {
     private var summary: String {
         guard let changes = model.gitChanges else { return "File Changes" }
         let count = changes.files.count
-        var text = "\(count) changed \(count == 1 ? "file" : "files")"
+        var text = changes.truncated ? "Partial preview · \(count) shown" : "\(count) changed \(count == 1 ? "file" : "files")"
         if !changes.commits.isEmpty {
             let commits = changes.commits.count
             text += " · \(commits) \(commits == 1 ? "commit" : "commits") this turn"
@@ -127,12 +127,20 @@ private struct ChatChangesPane: View {
             }.padding(.horizontal, 14).padding(.vertical, 10)
             if !model.inspectorNotice.isEmpty { ChatInspectorEmpty(icon: "exclamationmark.circle", text: model.inspectorNotice) }
             else if let changes = model.gitChanges {
-                if changes.files.isEmpty && changes.commits.isEmpty { ChatInspectorEmpty(icon: "plusminus", text: "No file changes.") }
+                if changes.files.isEmpty && changes.commits.isEmpty {
+                    ChatInspectorEmpty(icon: "plusminus", text: changes.truncated ? "Couldn’t finish reading changes." : "No file changes.")
+                }
                 else {
+                    let authors = model.fileAuthors()
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
                             ForEach(changes.files) { file in
-                                fileDisclosure(id: "work:\(file.path)", path: file.path, oldPath: file.oldPath, status: file.status, added: file.added, deleted: file.deleted, binary: file.binary, diff: file.diff, showAuthor: true)
+                                if file.status == "?", file.path.hasSuffix("/") {
+                                    Label(file.path, systemImage: "folder").font(.system(size: 12))
+                                        .lineLimit(1).truncationMode(.middle).help("Untracked folder · " + file.path)
+                                } else {
+                                    fileDisclosure(id: "work:\(file.path)", path: file.path, oldPath: file.oldPath, status: file.status, added: file.added, deleted: file.deleted, binary: file.binary, diff: file.diff, author: authors[file.path])
+                                }
                             }
                             if !changes.commits.isEmpty {
                                 Text("Committed this turn")
@@ -142,7 +150,7 @@ private struct ChatChangesPane: View {
                                     commitDisclosure(commit)
                                 }
                             }
-                            if changes.truncated { Text("Large changes are truncated.").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk) }
+                            if changes.truncated { Text("Some files or patches are omitted. Untracked folders may be grouped.").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk) }
                         }.padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 14)
                     }
                 }
@@ -159,7 +167,7 @@ private struct ChatChangesPane: View {
             await pollLiveChanges()
         }
         .onChange(of: model.gitChanges?.files.map(\.path)) { _, paths in
-            if expanded.isEmpty, let first = paths?.first { expanded.insert("work:\(first)") }
+            if expanded.isEmpty, model.gitChanges?.truncated == false, let first = paths?.first { expanded.insert("work:\(first)") }
         }
     }
 
@@ -213,7 +221,7 @@ private struct ChatChangesPane: View {
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(commit.files) { file in
-                            fileDisclosure(id: commit.hash + ":" + file.path, path: file.path, oldPath: file.oldPath, status: file.status, added: file.added, deleted: file.deleted, binary: file.binary, diff: file.diff, showAuthor: false)
+                            fileDisclosure(id: commit.hash + ":" + file.path, path: file.path, oldPath: file.oldPath, status: file.status, added: file.added, deleted: file.deleted, binary: file.binary, diff: file.diff, author: nil)
                         }
                     }.padding(.leading, 10)
                 }
@@ -221,11 +229,11 @@ private struct ChatChangesPane: View {
         }
     }
 
-    @ViewBuilder private func fileDisclosure(id: String, path: String, oldPath: String?, status: String, added: Int, deleted: Int, binary: Bool, diff: String, showAuthor: Bool) -> some View {
+    @ViewBuilder private func fileDisclosure(id: String, path: String, oldPath: String?, status: String, added: Int, deleted: Int, binary: Bool, diff: String, author: ChatFileAuthor?) -> some View {
         ChatSharedDiffDisclosure(path: path, oldPath: oldPath, status: status, added: added, deleted: deleted, binary: binary, diff: diff,
                                  ink: Semantic.ink, secondary: Semantic.secondaryInk, fill: Semantic.cardFill, rim: Semantic.hairline,
                                  expanded: expansion(id)) {
-            if showAuthor, let author = model.fileAuthor(path: path) {
+            if let author {
                 ChatProviderIcon(presentation: model.presentation(for: author), size: 12)
                 if !author.name.isEmpty { Text(author.name).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1) }
             }

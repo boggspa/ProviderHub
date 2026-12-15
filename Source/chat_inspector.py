@@ -79,6 +79,57 @@ def _text(data):
     return os.fsdecode(data)
 
 
+def _preview_git(root, deadline, *args, limit=MAX_OUTPUT, timeout=10):
+    """Optional preview reads can fail independently. Never use for mutations."""
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        try:
+            return _git(root, *args, timeout=min(timeout, remaining), limit=limit, allow_failure=True)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return b"", True, -1
+
+
+def _small_directories(root, directories, deadline):
+    # Git can walk the entire tree before writing the first byte. Only ask
+    # for recursive expansion after a bounded check, never following links.
+    if len(directories) > MAX_FILES:
+        return False
+    pending = [os.path.join(root, path.rstrip('/')) for path in directories]
+    remaining = MAX_FILES
+    try:
+        while pending:
+            folder = pending.pop()
+            if os.path.islink(folder) or time.monotonic() >= deadline:
+                return False
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not remaining:
+                        return False
+                    remaining -= 1
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+    except OSError:
+        return False
+    return True
+
+
+def _untracked(root, deadline):
+    """Return complete paths only. A trailing slash represents a grouped tree."""
+    paths = []
+    for options in (("--directory", "--no-empty-directory"), ()):
+        raw, clipped, code = _preview_git(root, deadline, "ls-files", "--others", "--exclude-standard",
+                                          "-z", *options, timeout=1)
+        if code and (not clipped or not raw):
+            return paths, True
+        paths = [_text(p) for p in raw.split(b"\0")[:-1] if p]
+        directories = [path for path in paths if path.endswith("/")]
+        if clipped or not directories:
+            return paths, clipped
+        if not options or not _small_directories(root, directories, deadline):
+            return paths, True
+
+
 def _display_path(path):
     # Git paths remain lossless surrogateescaped strings until all Git/file
     # operations finish. Only presentation uses escaped byte spelling. Escape
@@ -119,30 +170,27 @@ def turn_revision(workspace):
     return text if re.fullmatch(r"[0-9a-fA-F]{40}", text) else None
 
 
-def _commit_range(root, since):
+def _commit_range(root, since, head, deadline):
     if since is None:
         return None
     if since != "" and not re.fullmatch(r"[0-9a-fA-F]{40}", since):
         return None
-    data, truncated, code = _git(root, "rev-parse", "--verify", "--quiet", "HEAD", allow_failure=True)
-    if truncated or code or not data.strip():
-        return None
-    head = data.strip().decode("ascii", "replace")
     if not re.fullmatch(r"[0-9a-fA-F]{40}", head):
         return None
     if since and since.lower() == head.lower():
         return ""
     if since:
-        _, anc_truncated, ancestor = _git(root, "merge-base", "--is-ancestor", since, head, allow_failure=True)
+        _, anc_truncated, ancestor = _preview_git(root, deadline, "merge-base", "--is-ancestor", since, head)
         if anc_truncated or ancestor:
             return None
         return since + ".." + head
     return head
 
 
-def _commit_rows(data):
-    rows, tokens, index = [], data.split(b"\0"), 0
-    while index < len(tokens) and tokens[index]:
+def _numstat_rows(data, limit):
+    # Drop any unterminated pathname when the bounded reader stops mid-record.
+    rows, tokens, index = [], data.split(b"\0", 3 * limit)[:-1], 0
+    while index < len(tokens) and tokens[index] and len(rows) < limit:
         fields = tokens[index].split(b"\t", 2); index += 1
         if len(fields) != 3:
             continue
@@ -159,12 +207,12 @@ def _commit_rows(data):
 def _commit_files(root, sha, deadline, used):
     if time.monotonic() >= deadline:
         return [], True, used
-    data, clipped, code = _git(root, "diff-tree", "--root", "--no-commit-id", "--numstat", "-r", "-z",
-        "--find-renames", "--no-ext-diff", "--no-textconv", sha, allow_failure=True)
-    if clipped or code:
+    data, clipped, code = _preview_git(root, deadline, "diff-tree", "--root", "--no-commit-id", "--numstat", "-r", "-z",
+        "--find-renames", "--no-ext-diff", "--no-textconv", sha)
+    if code and not clipped:
         return [], True, used
-    rows = _commit_rows(data)
-    truncated = len(rows) > MAX_COMMIT_FILES
+    rows = _numstat_rows(data, MAX_COMMIT_FILES + 1)
+    truncated = clipped or len(rows) > MAX_COMMIT_FILES
     files = []
     for added, deleted, path, old in rows[:MAX_COMMIT_FILES]:
         if time.monotonic() >= deadline or used >= MAX_COMMIT_TOTAL:
@@ -176,9 +224,9 @@ def _commit_files(root, sha, deadline, used):
         diff, suffix = "", ""
         if not binary and used < MAX_COMMIT_TOTAL:
             cap = min(MAX_COMMIT_DIFF, MAX_COMMIT_TOTAL - used)
-            blob, diff_clipped, _ = _git(root, "diff-tree", "--root", "--no-commit-id", "-p", "--unified=3",
-                "--no-ext-diff", "--no-textconv", "--find-renames", sha, "--", path, limit=cap, allow_failure=True)
-            suffix = "\n[Diff truncated]" if diff_clipped or len(blob) > cap else ""
+            blob, diff_clipped, code = _preview_git(root, deadline, "diff-tree", "--root", "--no-commit-id", "-p", "--unified=3",
+                "--no-ext-diff", "--no-textconv", "--find-renames", sha, "--", path, limit=cap)
+            suffix = "\n[Diff truncated]" if code or diff_clipped or len(blob) > cap else ""
             diff = blob[:max(0, cap - len(suffix.encode()))].decode("utf-8", "ignore") + suffix[:cap]
             used += len(diff.encode("utf-8"))
             truncated |= bool(suffix)
@@ -190,19 +238,23 @@ def _commit_files(root, sha, deadline, used):
     return files, truncated, used
 
 
-def _commits_since(root, since, deadline):
-    revision = _commit_range(root, since)
+def _commits_since(root, since, deadline, head=None):
+    if time.monotonic() >= deadline:
+        return [], True
+    if head is None:
+        return [], False
+    revision = _commit_range(root, since, head, deadline)
     if revision is None:
         return [], False
     if revision == "":
         return [], False
     if time.monotonic() >= deadline:
         return [], True
-    data, clipped, code = _git(root, "log", "-n", str(MAX_COMMITS + 1), "-z",
-        "--format=%H%x1f%an%x1f%aI%x1f%s", revision, allow_failure=True)
-    records = [item for item in data.split(b"\0") if item]
+    data, clipped, code = _preview_git(root, deadline, "log", "-n", str(MAX_COMMITS + 1), "-z",
+        "--format=%H%x1f%an%x1f%aI%x1f%s", revision)
+    records = [item for item in data.split(b"\0")[:-1] if item]
     if code and not records:
-        return [], False
+        return [], True
     truncated = clipped or len(records) > MAX_COMMITS
     commits, used = [], 0
     for record in records[:MAX_COMMITS]:
@@ -224,80 +276,103 @@ def _commits_since(root, since, deadline):
 
 
 def git_changes(workspace, since=None):
+    deadline = time.monotonic() + 30
     root = _root(workspace)
-    _, _, code = _git(root, "rev-parse", "--verify", "HEAD", allow_failure=True)
-    base = ["HEAD"] if not code else []
+    head, clipped, code = _git(root, "rev-parse", "--verify", "--quiet", "HEAD", allow_failure=True)
+    if clipped or code not in (0, 1):
+        raise ValueError("Could not read the current Git revision.")
+    base = head.strip().decode("ascii") if not code else None
     # --cached against an unborn HEAD represents the empty-tree baseline.
-    raw_args = ["diff", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--find-renames"]
-    if base:
-        raw = _complete(root, *raw_args, *base, "--")
-    else:
-        raw = _complete(root, *raw_args, "--cached", "--")
-    tokens = raw.split(b"\0")
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--find-renames", "--no-color"]
+    raw, truncated, _ = _git(root, *args, "--raw", "-z", base or "--cached", "--",
+                              timeout=min(10, max(0, deadline - time.monotonic())))
+    # Clipping can split a filename or leave half a rename. Never use an
+    # incomplete path to request a diff, even when it happens to exist.
+    tokens = raw.split(b"\0", 3 * MAX_FILES + 1)[:-1]
     records, i = [], 0
-    while i < len(tokens) and tokens[i]:
+    while i + 1 < len(tokens) and tokens[i] and len(records) < MAX_FILES:
         status = tokens[i].split()[-1].decode("ascii")
         path = _text(tokens[i + 1]); i += 2
         row = {"path": path, "status": status[0]}
         if status[0] in {"R", "C"}:
+            if i >= len(tokens):
+                truncated = True
+                break
             row["oldPath"] = path
             row["path"] = _text(tokens[i]); i += 1
         records.append(row)
-    known = {row["path"] for row in records}
-    untracked = _complete(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
-    records.extend({"path": _text(path), "status": "?"} for path in untracked if path and _text(path) not in known)
-    files, used, truncated = [], 0, len(records) > MAX_FILES
-    deadline = time.monotonic() + 30
+    truncated |= i < len(tokens)
+    # Request counts once for the visible paths. A full patch budget must not
+    # remove later tracked rows or cause another repository-wide diff per file.
+    stats = {}
+    if base and records:
+        paths = [row[key] for row in records for key in ("oldPath", "path") if key in row]
+        data, clipped, code = _preview_git(root, deadline, *args, "--numstat", "-z", base, "--", *paths)
+        truncated |= clipped or bool(code)
+        for added, deleted, path, _ in _numstat_rows(data, MAX_FILES):
+            binary = added == b"-" or deleted == b"-"
+            stats[path] = (0 if binary else int(added), 0 if binary else int(deleted), binary)
+    if not truncated or len(records) < MAX_FILES:
+        known = {row["path"] for row in records}
+        untracked, partial = _untracked(root, deadline)
+        truncated |= partial or len(records) + len(untracked) > MAX_FILES
+        records.extend({"path": path, "status": "?"} for path in untracked[:MAX_FILES] if path not in known)
+    files, used = [], 0
     for row in records[:MAX_FILES]:
-        if used >= MAX_TOTAL or time.monotonic() >= deadline:
+        tracked = base and row["status"] != "?"
+        if not tracked and (used >= MAX_TOTAL or time.monotonic() >= deadline):
             truncated = True
             break
         cap = min(MAX_DIFF, MAX_TOTAL - used)
-        if row["status"] == "?" or not base:
-            path = Path(root) / row["path"]
-            if not path.exists() and not path.is_symlink():
+        if row["status"] == "?" and row["path"].endswith("/"):
+            row.update(added=0, deleted=0, binary=False)
+            patch, clipped = "Untracked folder. Contents omitted.", False
+        elif row["status"] == "?" or not base:
+            try:
+                path = Path(root) / row["path"]
+                if not path.exists() and not path.is_symlink():
+                    continue
+                if path.is_symlink():
+                    content = os.fsencode(os.readlink(path)); clipped = len(content) > cap
+                    content = content[:cap]
+                elif path.is_file():
+                    with path.open("rb") as stream:
+                        content = stream.read(cap + 1)
+                    clipped = len(content) > cap; content = content[:cap]
+                else:
+                    content, clipped = b"", False
+                binary = b"\0" in content
+                lines = content.decode("utf-8", "replace").splitlines(keepends=True)
+                patch = "Binary file" if binary else "".join(difflib.unified_diff([], lines, fromfile="/dev/null", tofile=row["path"], n=3))
+                row.update(added=0 if binary else len(lines), deleted=0, binary=binary)
+                if clipped and path.is_file() and not path.is_symlink():
+                    counts, count_clipped, count_code = _preview_git(root, deadline, "diff", "--no-index", "--no-ext-diff",
+                        "--no-textconv", "--numstat", "-z", "--", "/dev/null", str(path), timeout=3)
+                    if count_clipped or count_code not in {0, 1}:
+                        truncated = True
+                        continue
+                    fields = counts.split(b"\t", 2)
+                    if len(fields) == 3:
+                        binary = fields[0] == b"-"
+                        row.update(added=0 if binary else int(fields[0]), deleted=0, binary=binary)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                truncated = True
                 continue
-            if path.is_symlink():
-                content = os.fsencode(os.readlink(path)); clipped = len(content) > cap
-                content = content[:cap]
-            elif path.is_file():
-                with path.open("rb") as stream:
-                    content = stream.read(cap + 1)
-                clipped = len(content) > cap; content = content[:cap]
-            else:
-                content, clipped = b"", False
-            binary = b"\0" in content
-            lines = content.decode("utf-8", "replace").splitlines(keepends=True)
-            patch = "Binary file" if binary else "".join(difflib.unified_diff([], lines, fromfile="/dev/null", tofile=row["path"], n=3))
-            row.update(added=0 if binary else len(lines), deleted=0, binary=binary)
-            if clipped and path.is_file() and not path.is_symlink():
-                counts, count_clipped, count_code = _git(root, "diff", "--no-index", "--no-ext-diff",
-                    "--no-textconv", "--numstat", "-z", "--", "/dev/null", str(path), allow_failure=True)
-                if count_clipped or count_code not in {0, 1}:
-                    raise ValueError("Could not inspect the complete file counts within the Git limit.")
-                fields = counts.split(b"\t", 2)
-                if len(fields) == 3:
-                    binary = fields[0] == b"-"
-                    row.update(added=0 if binary else int(fields[0]), deleted=0, binary=binary)
         else:
-            paths = [row["oldPath"], row["path"]] if "oldPath" in row else [row["path"]]
-            args = ["diff", "--no-ext-diff", "--no-textconv", "--find-renames", "--no-color"]
-            data, clipped, _ = _git(root, *args, "--unified=3", "HEAD", "--", *paths, limit=cap)
-            patch = data.decode("utf-8", "replace")
-            stats = _complete(root, *args, "--numstat", "-z", "HEAD", "--", *paths).split(b"\0")
-            added = deleted = 0; binary = False
-            index = 0
-            while index < len(stats):
-                stat = stats[index]; index += 1
-                fields = stat.split(b"\t", 2)
-                if len(fields) == 3:
-                    if not fields[2]:
-                        # A rename has two additional NUL-delimited filenames.
-                        index += 2
-                    if fields[0] == b"-": binary = True
-                    elif fields[0].isdigit() and fields[1].isdigit():
-                        added += int(fields[0]); deleted += int(fields[1])
-            row.update(added=added, deleted=deleted, binary=binary)
+            counts = stats.get(row["path"])
+            if counts is None:
+                truncated = True
+                continue
+            row.update(added=counts[0], deleted=counts[1], binary=counts[2])
+            patch, clipped = "", False
+            if not row["binary"]:
+                paths = [row[key] for key in ("oldPath", "path") if key in row]
+                if cap > 0:
+                    data, clipped, code = _preview_git(root, deadline, *args, "--unified=3", base, "--", *paths, limit=cap)
+                    clipped |= bool(code)
+                    patch = data.decode("utf-8", "replace")
+                else:
+                    clipped = True
         encoded = patch.encode("utf-8", "replace")
         clipped = clipped or len(encoded) > cap
         suffix = "\n[Diff truncated]" if clipped else ""
@@ -306,7 +381,7 @@ def git_changes(workspace, since=None):
         if "oldPath" in row: row["oldPath"] = _display_path(row["oldPath"])
         used += len(row["diff"].encode("utf-8")); truncated |= clipped
         files.append(row)
-    commits, commit_truncated = _commits_since(root, since, deadline)
+    commits, commit_truncated = _commits_since(root, since, deadline, base)
     return {"files": files, "truncated": truncated or commit_truncated, "commits": commits}
 
 
