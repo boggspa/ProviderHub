@@ -87,11 +87,13 @@ final class LiveStateTests: XCTestCase {
         XCTAssertEqual(buckets[2].participants.map(\.name), ["Luna"])
         XCTAssertFalse(buckets[2].live)
         XCTAssertEqual(buckets[5].participants.map(\.id), ["m6"])
+        XCTAssertEqual(ChatActivityBuckets.overview(buckets), "5 working · 1 waiting")
         let stopping = CompanionActivity.current(entries: [shell, edit, reply], members: members, teamEnabled: true, busy: true, transition: "Stopping…")
         let stopped = ChatActivityBuckets.group(stopping.map {
             ChatActivityBuckets.Row(id: $0.id, name: $0.name, route: $0.route, verb: $0.description.verb, live: $0.description.live)
         })
         XCTAssertEqual(stopped.map(\.title), ["Stopping"])
+        XCTAssertEqual(ChatActivityBuckets.overview(stopped), "6 stopping")
         XCTAssertEqual(stopped[0].participants.map(\.name), ["Sol", "Flash", "Luna", "Opus", "Ivy", "Nova"])
     }
 

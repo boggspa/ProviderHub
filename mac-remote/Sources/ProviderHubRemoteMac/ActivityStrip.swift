@@ -31,7 +31,7 @@ final class ActivityStrip: NSView {
     /// `brands` is each route's look; `note` a line of the remote's own, such as an upload.
     func update(rows: [Activity], brands: [String: Presentation], note: String, zoom: CGFloat) {
         guard rows != self.rows || note != self.note || zoom != self.zoom || brands != self.brands else { return }
-        if rows.count <= 1 { expanded = false }
+        if rows.isEmpty { expanded = false }
         self.rows = rows
         self.brands = brands
         self.note = note
@@ -98,7 +98,8 @@ final class ActivityStrip: NSView {
         hits.append((NSRect(x: 0, y: y, width: bounds.width, height: lineHeight), row.entryID.isEmpty ? "" : row.entryID))
     }
 
-    /// The collapsed Team: a disclosure, then each state's members' marks and count.
+    /// Keep the distinct verbs for a small team where they fit. Every member
+    /// keeps their full activity in the expanded rows and accessibility value.
     private func summary(at y: CGFloat) {
         let chevron = Symbols.tinted(expanded ? "chevron.down" : "chevron.right", size: 9 * zoom, weight: .bold, color: Theme.secondaryInk)
         let box = 28 * zoom
@@ -107,18 +108,30 @@ final class ActivityStrip: NSView {
                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         var x = box + 4 * zoom
         let mark = 13 * zoom
-        for bucket in ActivityBucket.group(rows) {
+        let buckets = ActivityBucket.group(rows)
+        let font = Theme.font(11.5 * zoom, .medium)
+        let width = buckets.reduce(CGFloat.zero) { sum, bucket in
+            let title = "\(bucket.people.count) \(bucket.title)" as NSString
+            return sum + ceil(title.size(withAttributes: [.font: font]).width) + CGFloat(bucket.people.count) * (mark + 2 * zoom) + 12 * zoom
+        }
+        hits.append((NSRect(x: 0, y: y, width: bounds.width, height: lineHeight), nil))
+        if rows.count >= 4 || x + width > bounds.width {
+            let text = NSAttributedString(string: ActivityBucket.overview(buckets), attributes: [.font: font, .foregroundColor: Theme.ink])
+            text.draw(with: NSRect(x: x, y: y + (lineHeight - text.size().height) / 2, width: max(0, bounds.width - x), height: lineHeight),
+                      options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+            return
+        }
+        for bucket in buckets {
             for person in bucket.people {
                 ProviderMark.draw(brand(person.route), in: NSRect(x: x, y: y + (lineHeight - mark) / 2, width: mark, height: mark))
                 x += mark + 2 * zoom
             }
             x += 2 * zoom
             let tone = bucket.live ? bucket.people.first.map { brand($0.route).accent } ?? Theme.ink : Theme.secondaryInk
-            let text = NSAttributedString(string: "\(bucket.people.count) \(bucket.title)", attributes: [.font: Theme.font(11.5 * zoom, .medium), .foregroundColor: tone])
+            let text = NSAttributedString(string: "\(bucket.people.count) \(bucket.title)", attributes: [.font: font, .foregroundColor: tone])
             text.draw(at: NSPoint(x: x, y: y + (lineHeight - text.size().height) / 2))
             x += ceil(text.size().width) + 10 * zoom
         }
-        hits.append((NSRect(x: 0, y: y, width: bounds.width, height: lineHeight), nil))
     }
 
     override func mouseDown(with event: NSEvent) {

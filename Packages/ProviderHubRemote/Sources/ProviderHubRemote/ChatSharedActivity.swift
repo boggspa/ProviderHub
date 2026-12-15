@@ -83,6 +83,22 @@ enum ChatActivityBuckets {
         }
     }
 
+    /// Large teams share one line. Keep explicit transitions such as Stop
+    /// visible even if other members are still working.
+    static func overview(_ buckets: [ChatActivityBucket]) -> String {
+        var working = 0, waiting = 0, stopping = 0, interrupting = 0
+        for bucket in buckets {
+            switch bucket.title {
+            case "Waiting": waiting += bucket.count
+            case "Stopping": stopping += bucket.count
+            case "Interrupting for your update": interrupting += bucket.count
+            default: working += bucket.count
+            }
+        }
+        return [(working, "working"), (waiting, "waiting"), (stopping, "stopping"), (interrupting, "interrupting for your update")]
+            .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
+    }
+
     /// "Running" is only the live shell phrasing from `ChatToolDisplay`.
     static func title(for verb: String) -> String {
         switch verb {
@@ -192,12 +208,26 @@ struct ChatSharedActivitySummary<Mark: View>: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(expanded ? "Hide individual activity" : "Show individual activity")
-            ViewThatFits(in: .horizontal) {
-                chips
-                ScrollView(.horizontal, showsIndicators: false) { chips }
-                    .fixedSize(horizontal: false, vertical: true)
+            if buckets.reduce(0, { $0 + $1.count }) >= 4 {
+                overview
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    chips
+                    overview
+                }
             }
         }
+    }
+
+    private var overview: some View {
+        Button(action: onToggle) {
+            Text(ChatActivityBuckets.overview(buckets))
+                .font(.system(size: 11.5 * scale, weight: .medium))
+                .foregroundStyle(ink).multilineTextAlignment(.leading)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(buckets.map(\.accessibilityLabel).joined(separator: ", "))
+        .accessibilityHint(expanded ? "Hide individual activity" : "Show individual activity")
     }
 
     private var chips: some View {

@@ -127,6 +127,20 @@ struct ActivityBucket: Equatable {
         default: return verb.hasSuffix("…") ? String(verb.dropLast()) : verb
         }
     }
+
+    static func overview(_ buckets: [ActivityBucket]) -> String {
+        var working = 0, waiting = 0, stopping = 0, interrupting = 0
+        for bucket in buckets {
+            switch bucket.title {
+            case "Waiting": waiting += bucket.people.count
+            case "Stopping": stopping += bucket.people.count
+            case "Interrupting for your update": interrupting += bucket.people.count
+            default: working += bucket.people.count
+            }
+        }
+        return [(working, "working"), (waiting, "waiting"), (stopping, "stopping"), (interrupting, "interrupting for your update")]
+            .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
+    }
 }
 
 /// The Mac's to-do snapshot (its "todos" control panel) as lanes: the chat's
