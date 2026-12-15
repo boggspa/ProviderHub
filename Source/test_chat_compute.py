@@ -155,6 +155,23 @@ SWIFT_CASES = r'''
         check(snap.queuedJobs.map(\.id) == ["job_queue_1", "job_queue_2"], "Queued FIFO order wrong")
         // Terminal newest-first order: job_fail_1 (1699999960) before job_done_1 (1699999916)
         check(snap.terminalJobs.map(\.id) == ["job_fail_1", "job_done_1"], "Terminal order wrong")
+        let history = ChatComputeHistory(snapshot: snap, workspace: nil)
+        check(history.failureCount == 2 && history.failures.count == 1, "Keep aggregate failures with cache hits")
+        let scoped = ChatComputeHistory(snapshot: snap, workspace: wsPath)
+        check(scoped.failureCount == 0 && scoped.recent.map(\.id) == ["job_done_1"], "Workspace history leaked another failure")
+        var backlog = snap
+        for (i, status) in (["timed_out", "interrupted", "cancelled", "cancelling"] + Array(repeating: "succeeded", count: 21)).enumerated() {
+            var copy = history.recent[0]
+            copy.id = "copy_\(i)"
+            copy.ended = 1700000000 + Double(i)
+            copy.status = status
+            backlog.jobs.append(copy)
+        }
+        let busy = ChatComputeHistory(snapshot: backlog, workspace: nil)
+        check(busy.failures.map(\.status) == ["interrupted", "timed_out", "failed"], "Failure lost below history limit")
+        check(busy.recent.count == 23 && busy.recent.contains { $0.status == "cancelled" }, "Cancellation history mismatch")
+        check(busy.preview(expanded: []).count == 20, "Default preview length")
+        check(busy.preview(expanded: ["job_done_1"]).last?.id == "job_done_1", "An inspected job disappeared after refresh")
         check(snap.jobs.first(where: { $0.id == "job_verify_1" })?.foreground == true, "Foreground flag lost")
         check(snap.jobs.first(where: { $0.id == "job_verify_1" })?.belongsToWorkspace(wsPath) == true, "Subfolder workspace match")
         check(snap.jobs.first(where: { $0.id == "job_render_1" })?.belongsToWorkspace(wsPath) == false, "Unrelated workspace matched")

@@ -61,6 +61,16 @@ struct ChatVisualEvidence: Decodable {
     }
     var verdict: String { partial && summary.verdict == "CLEAN" ? "INCOMPLETE" : summary.verdict }
 
+    /// Keep qualifications beside the verdict even when the source details are closed.
+    var toolWarnings: [String] {
+        var warnings: [String] = []
+        if toolState?.modified == true { warnings.append("Verification tool modified") }
+        if toolState?.versioned != true || toolState?.commit?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            warnings.append("No versioned tool recorded")
+        }
+        return warnings
+    }
+
     var isRigExport: Bool {
         guard command == "rig", let name = asset?.name else { return false }
         return ["glb", "gltf", "fbx"].contains((name as NSString).pathExtension.lowercased())

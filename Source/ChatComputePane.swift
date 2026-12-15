@@ -3,6 +3,26 @@ import SwiftUI
 
 private typealias Semantic = HubTheme.Semantic
 
+/// Split before paging so even an old failure stays in the default view.
+struct ChatComputeHistory {
+    let failures: [ChatComputeJob]
+    let failureCount: Int
+    let recent: [ChatComputeJob]
+
+    init(snapshot: ChatComputeSnapshot, workspace: String?) {
+        let jobs = snapshot.terminalJobs.filter { workspace == nil || $0.belongsToWorkspace(workspace) }
+        failures = jobs.filter(\.isFailed)
+        failureCount = workspace == nil ? max(snapshot.failedCount, failures.count) : failures.count
+        recent = jobs.filter { !$0.isFailed }
+    }
+
+    func preview(expanded: Set<String>) -> ArraySlice<ChatComputeJob> {
+        // A refresh can push the last inspected job past the preview boundary.
+        let last = recent.lastIndex { expanded.contains($0.id) } ?? -1
+        return recent.prefix(max(20, last + 1))
+    }
+}
+
 struct ChatComputePane: View {
     @ObservedObject var compute: ChatComputeModel
     var workspace: String? = nil
@@ -13,8 +33,8 @@ struct ChatComputePane: View {
     @State private var expandedJobs = Set<String>()
     @State private var workspaceOnly = false
     @State private var showAllRecent = false
-
-    private static let recentPreviewLimit = 20
+    @State private var showResources = false
+    @State private var showHistory = false
 
     private var snapshot: ChatComputeSnapshot {
         compute.snapshot ?? .standby()
@@ -37,10 +57,6 @@ struct ChatComputePane: View {
 
     private var filteredQueued: [ChatComputeJob] {
         snapshot.queuedJobs.filter(matchesFilter)
-    }
-
-    private var filteredRecent: [ChatComputeJob] {
-        snapshot.terminalJobs.filter(matchesFilter)
     }
 
     private var hasWorkspaceJobs: Bool {
@@ -70,8 +86,8 @@ struct ChatComputePane: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    let history = ChatComputeHistory(snapshot: snapshot, workspace: workspaceOnly ? workspace : nil)
                     resourcesCard
-                    countersGrid
 
                     ForEach(filteredRunningGroups) { group in
                         sectionHeader(icon: group.icon, title: group.title, count: group.jobs.count)
@@ -91,34 +107,17 @@ struct ChatComputePane: View {
                         }
                     }
 
-                    if !filteredRecent.isEmpty {
-                        let shown = showAllRecent ? filteredRecent : Array(filteredRecent.prefix(Self.recentPreviewLimit))
-                        sectionHeader(icon: "clock.arrow.circlepath", title: "Recent", count: filteredRecent.count)
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(shown) { job in
-                                jobCard(job)
-                            }
-                            if filteredRecent.count > shown.count {
-                                Button("Show \(filteredRecent.count - shown.count) earlier jobs") {
-                                    showAllRecent = true
-                                }
-                                .buttonStyle(.plain)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Semantic.secondaryInk)
-                                .padding(.top, 2)
-                            }
-                        }
+                    if history.failureCount > 0 {
+                        Label("Failed · \(history.failureCount)", systemImage: "exclamationmark.triangle")
+                            .font(.system(size: 11, weight: .semibold)).foregroundStyle(Semantic.contextCritical)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(history.failures) { job in jobCard(job) }
                     }
-
-                    if filteredRunningGroups.isEmpty && filteredQueued.isEmpty && filteredRecent.isEmpty {
+                    if !history.recent.isEmpty {
+                        historyDisclosure(history)
+                    } else if filteredRunningGroups.isEmpty && filteredQueued.isEmpty && history.failureCount == 0 {
                         emptyStateCard
                     }
-
-                    Text("Local only. Shared across Provider Hub, visual-verify, Blender helpers, and hub-compute without adding output to chat context.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Semantic.secondaryInk)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -127,7 +126,15 @@ struct ChatComputePane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .task(id: workspace ?? "") {
             workspaceOnly = false
+            showAllRecent = false
             await compute.refresh()
+        }
+        .onChange(of: snapshot.jobs.filter(\.isActive).map(\.id)) { old, _ in
+            // Keep an open log on screen when an active job finishes.
+            let inspected = expandedJobs.intersection(old)
+            if !inspected.isEmpty && snapshot.jobs.contains(where: {
+                inspected.contains($0.id) && !$0.isActive && !$0.isFailed && matchesFilter($0)
+            }) { showHistory = true }
         }
         .task(id: "\(compute.activeJobCount > 0)|\(snapshot.serviceRunning)") {
             let intervalNs: UInt64 = compute.activeJobCount > 0 ? 1_500_000_000 : 6_000_000_000
@@ -159,7 +166,7 @@ struct ChatComputePane: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(Semantic.ink)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
             if compute.loading && compute.snapshot != nil {
@@ -172,6 +179,7 @@ struct ChatComputePane: View {
             if let ws = workspace, !ws.isEmpty, (hasWorkspaceJobs || workspaceOnly) {
                 Button {
                     workspaceOnly.toggle()
+                    showAllRecent = false
                 } label: {
                     Image(systemName: workspaceOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                         .font(.system(size: 12))
@@ -250,92 +258,106 @@ struct ChatComputePane: View {
         return "Ready"
     }
 
+    private func historyDisclosure(_ history: ChatComputeHistory) -> some View {
+        DisclosureGroup(isExpanded: $showHistory) {
+            let shown = showAllRecent ? history.recent[...] : history.preview(expanded: expandedJobs)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(shown) { job in jobCard(job) }
+                if history.recent.count > shown.count {
+                    Button("Show \(history.recent.count - shown.count) earlier jobs") { showAllRecent = true }
+                        .buttonStyle(.plain).font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Semantic.secondaryInk).padding(.top, 2)
+                }
+            }.padding(.top, 4)
+        } label: {
+            Text("Job history · \(history.recent.count)").font(.system(size: 11.5, weight: .medium))
+        }
+    }
+
     private var resourcesCard: some View {
         let res = snapshot.resources
         return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Text("LOCAL COMPUTE")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Semantic.secondaryInk)
-                Spacer(minLength: 4)
-                if let budget = res.budgetSummaryText {
-                    Text(budget)
-                        .font(.system(size: 10.5))
-                        .monospacedDigit()
-                        .foregroundStyle(res.throttled ? Semantic.contextWarn : Semantic.secondaryInk)
-                        .lineLimit(1)
-                } else if let cores = res.cpuCount {
-                    Text("\(cores) cores")
-                        .font(.system(size: 10.5))
-                        .monospacedDigit()
-                        .foregroundStyle(Semantic.secondaryInk)
+            DisclosureGroup(isExpanded: $showResources) {
+                VStack(alignment: .leading, spacing: 7) {
+                    resourceReadings(res, expanded: true)
+                    countersGrid
+                    Text("Local jobs are shared across apps. Their output stays out of the chat.")
+                        .font(.caption).foregroundStyle(Semantic.secondaryInk)
+                }.padding(.top, 4)
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Resources").font(.system(size: 11.5, weight: .medium))
+                    Spacer(minLength: 2)
+                    if let budget = res.budgetSummaryText ?? res.cpuCount.map({ "\($0) cores" }) {
+                        Text(budget).font(.system(size: 10.5)).monospacedDigit()
+                            .foregroundStyle(res.throttled ? Semantic.contextWarn : Semantic.secondaryInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
-
-            if let cpu = res.cpuPercent {
-                meterRow(
-                    label: "CPU",
-                    valueText: String(format: "%.0f%%", cpu),
-                    fraction: min(1, max(0, cpu / 100.0)),
-                    tone: cpu >= 95 ? Semantic.contextCritical : (cpu >= 85 ? Semantic.contextWarn : accent)
-                )
-            } else if let load = res.load1m {
-                let coresText = res.cpuCount.map { " / \($0) cores" } ?? ""
-                statRow(label: "CPU load", valueText: String(format: "%.2f", load) + coresText, tone: Semantic.ink)
-            }
-
-            let pressureLabel = res.memoryPressure.capitalized
-            let memDetail = res.memorySummaryText.map { "\(pressureLabel) · \($0)" } ?? pressureLabel
-            statRow(
-                label: "Memory",
-                valueText: memDetail,
-                tone: pressureTone(res.memoryPressure)
-            )
-
-            if let gpu = res.gpuPercent {
-                meterRow(
-                    label: "GPU",
-                    valueText: String(format: "%.0f%%", gpu),
-                    fraction: min(1, max(0, gpu / 100.0)),
-                    tone: gpu >= 95 ? Semantic.contextWarn : accent
-                )
-            }
-
-            if res.thermal != "unknown" && res.thermal != "nominal" {
-                statRow(
-                    label: "Thermal",
-                    valueText: res.thermal.capitalized,
-                    tone: res.thermal == "critical" ? Semantic.contextCritical : Semantic.contextWarn
-                )
-            } else if res.gpuPercent == nil && res.thermal == "nominal" {
-                statRow(label: "Thermal", valueText: "Nominal", tone: Semantic.secondaryInk)
-            }
-
-            if let swap = res.swapOutMBPerSec, swap >= 1.0 {
-                statRow(
-                    label: "Swap out",
-                    valueText: String(format: "%.1f MB/s", swap),
-                    tone: swap >= 8.0 ? Semantic.contextWarn : Semantic.secondaryInk
-                )
-            }
-
+            // Adaptive scheduling already names the pressure conditions. When
+            // it is off, surface the warning readings themselves instead.
             if res.throttled && !res.reasons.isEmpty {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Image(systemName: "bolt.horizontal.circle")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Semantic.contextWarn)
-                    Text("Adaptive throttle: " + res.reasons.joined(separator: " · "))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Semantic.contextWarn)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.top, 2)
+                let prefix = snapshot.paused || !snapshot.serviceRunning ? "Throttled · " : ""
+                let critical = res.memoryPressure == "critical" || res.thermal == "critical"
+                Label(prefix + res.reasons.joined(separator: " · "), systemImage: "bolt.horizontal.circle")
+                    .font(.system(size: 10.5)).foregroundStyle(critical ? Semantic.contextCritical : Semantic.contextWarn)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !showResources {
+                resourceReadings(res, expanded: false)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.cardFill))
         .overlay(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).strokeBorder(Semantic.hairline, lineWidth: 0.5))
+    }
+
+    @ViewBuilder private func resourceReadings(_ res: ChatComputeResources, expanded: Bool) -> some View {
+        if let cpu = res.cpuPercent, expanded || cpu >= 85 {
+            meterRow(
+                label: "CPU",
+                valueText: String(format: "%.0f%%", cpu),
+                fraction: min(1, max(0, cpu / 100.0)),
+                tone: cpu >= 95 ? Semantic.contextCritical : (cpu >= 85 ? Semantic.contextWarn : accent)
+            )
+        } else if expanded, let load = res.load1m {
+            let coresText = res.cpuCount.map { " / \($0) cores" } ?? ""
+            statRow(label: "CPU load", valueText: String(format: "%.2f", load) + coresText, tone: Semantic.ink)
+        }
+
+        if expanded || res.memoryPressure == "warning" || res.memoryPressure == "critical" {
+            let pressure = res.memoryPressure.capitalized
+            let detail = expanded ? res.memorySummaryText.map { " · " + $0 } ?? "" : ""
+            statRow(label: "Memory", valueText: pressure + detail, tone: pressureTone(res.memoryPressure))
+        }
+
+        if let gpu = res.gpuPercent, expanded || gpu >= 95 {
+            meterRow(
+                label: "GPU",
+                valueText: String(format: "%.0f%%", gpu),
+                fraction: min(1, max(0, gpu / 100.0)),
+                tone: gpu >= 95 ? Semantic.contextWarn : accent
+            )
+        }
+
+        if res.thermal != "unknown" && res.thermal != "nominal" {
+            statRow(
+                label: "Thermal",
+                valueText: res.thermal.capitalized,
+                tone: res.thermal == "critical" ? Semantic.contextCritical : Semantic.contextWarn
+            )
+        } else if expanded && res.thermal == "nominal" {
+            statRow(label: "Thermal", valueText: "Nominal", tone: Semantic.secondaryInk)
+        }
+
+        if let swap = res.swapOutMBPerSec, swap >= (expanded ? 1.0 : 8.0) {
+            statRow(
+                label: "Swap out",
+                valueText: String(format: "%.1f MB/s", swap),
+                tone: swap >= 8.0 ? Semantic.contextWarn : Semantic.secondaryInk
+            )
+        }
     }
 
     private func meterRow(label: String, valueText: String, fraction: Double, tone: Color) -> some View {
@@ -398,7 +420,8 @@ struct ChatComputePane: View {
             counterTile(title: "Completed", value: snapshot.completedCount, highlight: nil)
             if let hits = snapshot.cacheHits {
                 counterTile(title: "Cache hits", value: hits, highlight: nil)
-            } else {
+            }
+            if snapshot.failedCount > 0 || snapshot.cacheHits == nil {
                 counterTile(
                     title: "Failed",
                     value: snapshot.failedCount,
@@ -460,18 +483,11 @@ struct ChatComputePane: View {
                         Text(job.displayTitle)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Semantic.ink)
-                            .lineLimit(1)
+                            .lineLimit(isExpanded ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: true)
                             .truncationMode(.middle)
                         Spacer(minLength: 4)
-                        if job.threads > 1 {
-                            Text("\(job.threads)t")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(Semantic.secondaryInk)
-                                .padding(.horizontal, 4.5)
-                                .padding(.vertical, 1)
-                                .background(Semantic.raisedSurface, in: Capsule())
-                        }
-                        jobClockOrBadge(job)
+                        jobClockOrBadge(job).fixedSize()
                         Image(systemName: "chevron.right")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(Semantic.secondaryInk)

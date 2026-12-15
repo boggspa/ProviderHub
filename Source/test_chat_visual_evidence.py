@@ -43,6 +43,8 @@ def fixtures(root):
         (folder / "report.json").write_text(json.dumps(payload))
 
     write("after run", report)
+    write("modified-no-commit", {**report, "tool_state": {"modified": True, "versioned": True, "commit": " "}})
+    write("versioned", {**report, "tool_state": {"modified": False, "versioned": True, "commit": "abc123"}})
     clear = {"verdict": "CLEAN", "fail": 0, "warn": 0, "info": 0}
     write("textures", {"tool": "visual-verify", "command": "textures", "version": "0.1.0",
                        "summary": clear, "findings": [], "files": {"texture_sheets": ["textures.png"]}})
@@ -115,6 +117,11 @@ CASES = r'''
         let run = try await reader.report(at: selected)
         precondition(run.summary.warn == 1 && run.verdict == "WARN" && run.partial)
         precondition(run.incomplete?.first?.what == "Missing pose" && run.toolState?.modified == true)
+        precondition(run.toolWarnings == ["Verification tool modified"])
+        let untracked = try await reader.report(at: report("modified-no-commit"))
+        precondition(untracked.toolWarnings == ["Verification tool modified", "No versioned tool recorded"])
+        let versioned = try await reader.report(at: report("versioned"))
+        precondition(versioned.toolWarnings.isEmpty)
         precondition(run.baseline?.notRechecked?.count == 1 && run.baseline?.fixed.isEmpty == true)
         precondition(run.baseline?.notInBaseline?.first?.code == "TOPO_OPEN")
         precondition(run.sheets.map(\.name) == ["sheet.png", "topology_form.png", "textures.png"])
@@ -122,6 +129,7 @@ CASES = r'''
         precondition(image.width == 60 && image.height == 45)
         let textures = try await reader.report(at: report("textures"))
         precondition(textures.verdict == "CLEAN" && textures.sheets.count == 1)
+        precondition(textures.toolWarnings == ["No versioned tool recorded"])
         let missing = try await reader.report(at: report("missing"))
         precondition(missing.verdict == "INCOMPLETE" && missing.sheets.isEmpty)
         let stack = try await reader.report(at: report("stack"))

@@ -83,18 +83,18 @@ private struct ChatEvidenceRun: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Text(verbatim: url.deletingLastPathComponent().path).lineLimit(2).truncationMode(.middle)
-                    .foregroundStyle(.secondary).textSelection(.enabled).help(url.path)
                 if let report {
                     summary(report)
                     if let delta = report.baseline { baseline(delta) }
+                    provenance(report)
                     if report.sheets.isEmpty { Text("No sheets listed in this report.").foregroundStyle(.secondary) }
                     else { ChatEvidenceSheets(url: url, sheets: report.sheets) }
                     Divider()
-                    provenance(report)
                     ChatEvidenceFindings(findings: report.findings)
-                } else if let failure { Text(failure).foregroundStyle(.secondary) }
-                else { ProgressView("Reading report…").controlSize(.small) }
+                } else if let failure {
+                    Text(failure).foregroundStyle(.orange).textSelection(.enabled)
+                    Text(verbatim: url.path).foregroundStyle(.secondary).textSelection(.enabled)
+                } else { ProgressView("Reading report…").controlSize(.small) }
             }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
         }.task {
             do {
@@ -119,6 +119,10 @@ private struct ChatEvidenceRun: View {
             Text(verbatim: report.verdict).bold()
                 .foregroundStyle(report.verdict == "FAIL" ? Color.red : report.verdict == "CLEAN" ? Color.primary : Color.orange)
             Text("\(report.summary.fail) fail · \(report.summary.warn) warn · \(report.summary.info) info").monospacedDigit()
+            Text("Report only · receipt not checked").font(.caption).foregroundStyle(.secondary)
+            ForEach(report.toolWarnings, id: \.self) { warning in
+                Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
             if report.isRigExport {
                 Text("Exported skeleton. Check the source .blend for IK constraints, drivers and helper controls.")
                     .foregroundStyle(.secondary)
@@ -154,14 +158,18 @@ private struct ChatEvidenceRun: View {
     }
 
     private func provenance(_ report: ChatVisualEvidence) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: "vv \(report.version)" + (report.madeAt.map { " · " + $0 } ?? ""))
-            if let inputs = report.inputs { Text(verbatim: "Inputs: " + inputs.fingerprint.prefix(16)).monospaced() }
-            if let state = report.toolState, state.versioned == true, let commit = state.commit {
-                Text(verbatim: "Tool: " + commit.prefix(16) + (state.modified == true ? " · MODIFIED" : ""))
-            } else { Text("No versioned tool recorded") }
-            Text("Report only · receipt not checked")
-        }.font(.system(size: 11)).textSelection(.enabled).foregroundStyle(.secondary)
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: url.path)
+                Text(verbatim: "vv \(report.version)" + (report.madeAt.map { " · " + $0 } ?? ""))
+                if let inputs = report.inputs { Text(verbatim: "Inputs · " + inputs.fingerprint.prefix(128)).monospaced() }
+                if let commit = report.toolState?.commit, !commit.isEmpty { Text(verbatim: "Tool · " + commit.prefix(128)).monospaced() }
+            }.textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+        } label: {
+            Text(verbatim: "Provenance · " + url.deletingLastPathComponent().lastPathComponent)
+                .lineLimit(1).truncationMode(.middle).help(url.path)
+        }.font(.system(size: 11)).foregroundStyle(.secondary)
     }
 }
 
