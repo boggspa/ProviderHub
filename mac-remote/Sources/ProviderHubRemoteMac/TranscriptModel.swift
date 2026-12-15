@@ -16,24 +16,11 @@ struct TranscriptItem: ChatTranscriptItem {
     var isError: Bool { entry.isError }
     var presentationRole: String? { entry.presentationRole }
     var contributionID: String? { entry.contributionID.isEmpty ? nil : entry.contributionID }
-    var hasReactions = false
     var memberID: String? { entry.memberID.isEmpty ? (entry.memberName.isEmpty ? nil : entry.memberName) : entry.memberID }
     var memberName: String? { entry.memberName.isEmpty ? nil : entry.memberName }
     var agentID: String? { entry.agentID.isEmpty ? nil : entry.agentID }
     var agentIDs: [String]? { nil }
     var changedFiles: [String] { entry.changedFiles }
-
-    /// RemoteEntry omits the message's reactions. Each successful reaction tool
-    /// result records the list after the change, including withdrawals.
-    static func outlineItems(_ entries: [RemoteEntry]) -> [TranscriptItem] {
-        var reacted = Set<String>()
-        for entry in entries where entry.role == "tool" && entry.tool == "react_to_message" && !entry.isError {
-            guard let result = try? JSONSerialization.jsonObject(with: Data(entry.detail.utf8)) as? [String: Any],
-                  let id = result["entry_id"] as? String, let reactions = result["reactions"] as? [[String: Any]] else { continue }
-            if reactions.isEmpty { reacted.remove(id) } else { reacted.insert(id) }
-        }
-        return entries.map { TranscriptItem(entry: $0, hasReactions: reacted.contains($0.id)) }
-    }
 }
 
 /// What the transcript draws from: the selected chat as the store holds it.
@@ -181,7 +168,7 @@ enum TranscriptBuilder {
     static func outline(_ snapshot: TranscriptSnapshot) -> TranscriptOutline {
         guard !snapshot.opening else { return TranscriptOutline() }
         let live = Activity.liveEntryIDs(entries: snapshot.entries, runIsOpen: snapshot.runIsOpen, activities: snapshot.activities)
-        return TranscriptOutline(segments: ChatTranscriptSegment.outline(TranscriptItem.outlineItems(snapshot.entries), open: snapshot.runIsOpen,
+        return TranscriptOutline(segments: ChatTranscriptSegment.outline(snapshot.entries.map(TranscriptItem.init), open: snapshot.runIsOpen,
                                                                          isLive: { live.contains($0.id) }), live: live)
     }
 
@@ -282,7 +269,11 @@ enum TranscriptBuilder {
                                  brand: items.first.map(brand) ?? Presentation(.null))
                 key.live = items.map(\.id).filter(live.contains)
                 key.openTools = items.map(\.id).filter(expansion.tools.contains)
-                key.open = expansion.folds[segment.id] ?? !key.openTools.isEmpty
+                // An earlier update can join the work when the answer arrives,
+                // moving the old first row (and its fold ID) into the middle.
+                key.open = expansion.folds[segment.id] ?? (!key.openTools.isEmpty || items.dropFirst().contains {
+                    expansion.folds["fold-" + $0.id] == true
+                })
                 key.openSources = items.map(\.id).filter(expansion.sources.contains)
                 if let copied = expansion.copied, items.contains(where: { copied.hasPrefix($0.id + "#") }) { key.flags = [copied] }
             case .changes(let items):

@@ -58,8 +58,8 @@ final class TranscriptTests: XCTestCase {
     func testToolRowsUseTheMacsPhrasing() {
         let solo = text(model("chat"))
         XCTAssertTrue(solo.contains("Worked"), solo)
-        XCTAssertTrue(solo.contains("Running"), solo)
-        XCTAssertTrue(solo.contains("grep -n sun BF2-Rework/tools/import_kamino.py"), solo)
+        XCTAssertTrue(solo.contains("Working"), solo)
+        XCTAssertFalse(solo.contains("grep -n sun"), solo)
         XCTAssertTrue(solo.contains("Edited"), solo)
         let team = text(model("team"))
         XCTAssertTrue(team.contains("Sol reached a checkpoint"), team)
@@ -182,6 +182,7 @@ final class TranscriptTests: XCTestCase {
         XCTAssertTrue(rendered(running).string.contains("Working"))
         running.open = true
         let text = rendered(running)
+        XCTAssertTrue(text.string.contains("grep -n sun BF2-Rework/tools/import_kamino.py"))
         XCTAssertEqual(color(text, of: "Running"), Theme.accent(running.brand.accentHex))
         XCTAssertEqual(running.entries[0].detail, "Running…")
         // The speaker above it is working: room for the spinner after the name, and no time in the words.
@@ -223,24 +224,58 @@ final class TranscriptTests: XCTestCase {
         XCTAssertEqual(fold.entries.first?.text, "Checking the **remaining** files.")
     }
 
-    func testRecordedReactionsKeepProgressVisibleUntilWithdrawn() {
-        let progress = RemoteEntry.decode(["id": "p", "role": "assistant", "text": "Checking files.",
-                                           "presentationRole": "progress"], fallback: "missing")
+    func testHostControlsProgressVisibilityEvenWithAnOlderReactionRecord() {
+        // The host omits the progress role on a message with reactions.
+        var progress = RemoteEntry.decode(["id": "p", "role": "assistant", "text": "Checking files."], fallback: "missing")
         let answer = RemoteEntry.decode(["id": "a", "role": "assistant", "text": "Done.",
                                          "presentationRole": "answer"], fallback: "missing")
         let reaction = RemoteEntry.decode(["id": "r", "role": "tool", "tool": "react_to_message",
             "detail": #"{"entry_id":"p","reactions":[{"emoji":"👍","by":"Sol"}]}"#], fallback: "missing")
-        var withdrawal = reaction
-        withdrawal.id = "w"
-        withdrawal.detail = #"{"entry_id":"p","reactions":[]}"#
-        func visible(_ reactions: [RemoteEntry]) -> Bool {
-            let state = snapshot([progress, answer] + reactions, hasOlder: false)
-            return TranscriptBuilder.outline(state).segments.contains { $0.id == progress.id }
+        let reacted = snapshot([progress, answer], hasOlder: false)
+        XCTAssertTrue(TranscriptBuilder.outline(reacted).segments.contains { $0.id == progress.id })
+        progress.presentationRole = "progress"
+        let withdrawn = snapshot([progress, answer, reaction], hasOlder: false)
+        XCTAssertTrue(TranscriptBuilder.outline(withdrawn).segments.contains { $0.id == "fold-p" })
+    }
+
+    func testOpenFoldFollowsItsToolsWhenProgressJoinsAndTotalsMoveToChanges() throws {
+        let progress = RemoteEntry.decode(["id": "p", "role": "assistant", "presentationRole": "progress",
+                                           "text": "Checking files."], fallback: "missing")
+        let patch = RemoteEntry.decode(["id": "edit", "role": "tool", "tool": "apply_patch", "changedFiles": ["a.swift"],
+                                        "detail": "--- a/a.swift\n+++ b/a.swift\n-old\n+new\n+more"], fallback: "missing")
+        var command = RemoteEntry.decode(["id": "check", "role": "tool", "tool": "run_shell",
+                                          "summary": "Run in /tmp:\nswift test", "detail": "Running…"], fallback: "missing")
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
+        var state = snapshot([progress, patch, command], hasOlder: false)
+        state.runIsOpen = true
+        view.show(state)
+        let storage = view.document.storage
+        func toggleFold() throws {
+            let index = try XCTUnwrap(view.document.keys.firstIndex { $0.kind == .fold })
+            let offset = view.document.offset(ofSegment: index)
+            let link = try XCTUnwrap(storage.attribute(.link, at: offset, effectiveRange: nil) as? String)
+            XCTAssertTrue(view.textView(view.textView, clickedOnLink: link, at: offset))
         }
-        XCTAssertTrue(visible([reaction]))
-        XCTAssertFalse(visible([reaction, withdrawal]))
-        withdrawal.isError = true
-        XCTAssertTrue(visible([reaction, withdrawal]))
+        XCTAssertTrue(storage.string.contains("+2 −1"))
+        XCTAssertFalse(storage.string.contains("1 file"))
+        XCTAssertFalse(storage.string.contains("swift test"))
+        XCTAssertFalse(view.document.keys.contains { $0.kind == .changes })
+        try toggleFold()
+        XCTAssertTrue(storage.string.contains("swift test"))
+
+        command.detail = "Passed"
+        let answer = RemoteEntry.decode(["id": "a", "role": "assistant", "presentationRole": "answer", "text": "Done."], fallback: "missing")
+        view.show(snapshot([progress, patch, command, answer], hasOlder: false))
+        let regrouped = try XCTUnwrap(view.document.keys.first { $0.kind == .fold })
+        XCTAssertEqual(regrouped.entries.first?.id, progress.id)
+        XCTAssertTrue(regrouped.open)
+        XCTAssertTrue(storage.string.contains("Checking files."))
+        XCTAssertTrue(storage.string.contains("swift test"))
+        try toggleFold()
+        XCTAssertFalse(storage.string.contains("Checking files."))
+        XCTAssertTrue(storage.string.contains("1 file changed +2 −1"))
+        XCTAssertEqual(storage.string.components(separatedBy: "+2 −1").count, 2)
+        XCTAssertEqual(storage.string.components(separatedBy: "1 file").count, 2)
     }
 
     func testJumpOpensAnOlderFoldAndScrollsToTheRequestedChild() throws {

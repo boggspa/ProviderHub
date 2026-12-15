@@ -448,7 +448,7 @@ enum TranscriptRenderer {
 
     /// A run of tool calls under one "Worked" line, opened in place.
     private static func fold(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
-        let items = key.entries.map { TranscriptItem(entry: $0) }
+        let items = key.entries.map(TranscriptItem.init)
         let summary = ChatToolFoldSummary.collect(items)
         let live = !key.live.isEmpty
         let pen = Pen()
@@ -459,16 +459,13 @@ enum TranscriptRenderer {
         pen.add(fonts.space(7, fonts.verb))
         pen.add(live ? "Working" : "Worked", fonts.verb, live ? Theme.accent(key.brand.accentHex) : Theme.ink)
         pen.add(fonts.space(7, fonts.small))
-        pen.add("· " + summary.activity + (summary.files > 0 ? " · \(summary.files) " + (summary.files == 1 ? "file" : "files") : ""),
-                fonts.small, Theme.secondaryInk)
-        if let counted = summary.stats { counts(counted.added, counted.removed, fonts, pen) }
+        pen.add("· " + summary.activity, fonts.small, Theme.secondaryInk)
+        // The activity strip names the current command. Completed turns
+        // have their own changes summary with file and line totals.
+        if live, let counted = summary.stats { counts(counted.added, counted.removed, fonts, pen) }
         if summary.failed {
             pen.add(fonts.space(7, fonts.caption))
             pen.add(InlineGlyph.symbol("exclamationmark.triangle.fill", tint: .failure, size: fonts.z(10), beside: fonts.verb))
-        }
-        if !key.open, live, !summary.latest.isEmpty {
-            pen.add(fonts.space(7, fonts.small))
-            pen.add(summary.latest, fonts.small, Theme.tertiaryInk)
         }
         append(pen, style: paragraphStyle(before: key.gap, tail: -fonts.z(20), mode: .byTruncatingTail),
                inline: [.link: "phr:fold:" + key.id as NSString], whole: [.disclosure: key.open ? 1 : 0], to: out)
@@ -489,7 +486,7 @@ enum TranscriptRenderer {
     private static func changes(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
         let recorded: [ChatTurnChanges.File]
         if key.summary == .null {
-            recorded = ChatTurnChanges.collect(key.entries.map { TranscriptItem(entry: $0) }).files
+            recorded = ChatTurnChanges.collect(key.entries.map(TranscriptItem.init)).files
         } else {
             recorded = key.summary["files"].rows.map { row in
                 ChatTurnChanges.File(path: row["path"].text, members: row["members"].rows.map(\.text), added: row["added"].int,
