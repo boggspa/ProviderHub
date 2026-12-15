@@ -128,7 +128,7 @@ enum TranscriptRenderer {
         case .entry:
             switch key.entries.first?.role {
             case "user": user(key, fonts, out)
-            case "assistant": assistant(key, fonts, out)
+            case "assistant": assistant(key.entries[0], in: key, fonts, out)
             case "tool":
                 toolRow(key.entries[0], brand: key.brand, live: !key.live.isEmpty, open: key.open, thumbnails: key.thumbnails, gap: key.gap, indent: 0, rail: nil, fonts, out)
             case "question": question(key, fonts, out)
@@ -303,20 +303,24 @@ enum TranscriptRenderer {
         }
     }
 
-    private static func assistant(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
-        let entry = key.entries[0]
+    private static func assistant(_ entry: RemoteEntry, in key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
+        let folded = key.kind == .fold
+        let indent = folded ? fonts.z(20) : 0
+        let gap = folded ? fonts.z(5) : key.gap
+        let open = folded ? key.openSources.contains(entry.id) : key.open
+        let start = out.length
         let reply = ChatReplySources.split(entry.text)
-        if ChatReplySources.isBlank(reply.body) && entry.attachments.isEmpty {
+        if ChatReplySources.isBlank(reply.body) && entry.attachments.isEmpty && reply.links.isEmpty {
             let pen = Pen()
             pen.add("Thinking…", fonts.body, Theme.secondaryInk)
-            append(pen, style: paragraphStyle(before: key.gap), to: out)
+            append(pen, style: paragraphStyle(before: gap, first: indent, head: indent), to: out)
         } else if !ChatReplySources.isBlank(reply.body) {
-            MarkdownRenderer.render(reply.body, id: key.id, gap: key.gap, lenient: entry.isLive || !key.live.isEmpty,
-                                    copied: key.flags.first, fonts: fonts, into: out)
+            MarkdownRenderer.render(reply.body, id: entry.id, gap: gap, lenient: entry.isLive || key.live.contains(entry.id),
+                                    copied: key.flags.first, fonts: fonts, indent: indent, into: out)
         }
         let rest = out.length
-        images(entry, thumbnails: key.thumbnails, gap: out.length == 0 ? key.gap : fonts.z(6), fonts, out)
-        defer { fix(out, from: ChatReplySources.isBlank(reply.body) ? 0 : rest) }
+        images(entry, thumbnails: key.thumbnails, gap: out.length == start ? gap : fonts.z(6), indent: indent, fonts, out)
+        defer { if !folded { fix(out, from: ChatReplySources.isBlank(reply.body) ? start : rest) } }
         guard !reply.links.isEmpty else { return }
         let pen = Pen()
         pen.add(InlineGlyph.symbol("magnifyingglass", tint: .secondary, size: fonts.z(10), beside: fonts.smallMedium))
@@ -324,15 +328,15 @@ enum TranscriptRenderer {
         var hosts: [String] = []
         for link in reply.links where !hosts.contains(link.host) { hosts.append(link.host) }
         pen.add("  " + hosts.prefix(3).joined(separator: " · "), fonts.small, Theme.secondaryInk)
-        append(pen, style: paragraphStyle(before: fonts.z(8), tail: -fonts.z(20), mode: .byTruncatingTail),
-               inline: [.link: "phr:sources:" + entry.id as NSString], whole: [.disclosure: key.open ? 1 : 2], to: out)
-        guard key.open else { return }
+        append(pen, style: paragraphStyle(before: fonts.z(8), first: indent, head: indent, tail: -fonts.z(20), mode: .byTruncatingTail),
+               inline: [.link: "phr:sources:" + entry.id as NSString], whole: [.disclosure: open ? 1 : 2], to: out)
+        guard open else { return }
         for link in reply.links {
             let row = Pen()
             if let url = URL(string: link.url) { row.add(link.title.isEmpty ? link.host : link.title, fonts.small, Theme.link, [.link: url]) }
             else { row.add(link.title, fonts.small, Theme.ink) }
             row.add("  " + link.host, fonts.tiny, Theme.tertiaryInk)
-            append(row, style: paragraphStyle(before: fonts.z(4), first: fonts.z(18), head: fonts.z(18), mode: .byTruncatingTail),
+            append(row, style: paragraphStyle(before: fonts.z(4), first: indent + fonts.z(18), head: indent + fonts.z(18), mode: .byTruncatingTail),
                    whole: [.rail: fonts.z(7)], to: out)
         }
     }
@@ -444,7 +448,7 @@ enum TranscriptRenderer {
 
     /// A run of tool calls under one "Worked" line, opened in place.
     private static func fold(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
-        let items = key.entries.map(TranscriptItem.init)
+        let items = key.entries.map { TranscriptItem(entry: $0) }
         let summary = ChatToolFoldSummary.collect(items)
         let live = !key.live.isEmpty
         let pen = Pen()
@@ -468,33 +472,45 @@ enum TranscriptRenderer {
         }
         append(pen, style: paragraphStyle(before: key.gap, tail: -fonts.z(20), mode: .byTruncatingTail),
                inline: [.link: "phr:fold:" + key.id as NSString], whole: [.disclosure: key.open ? 1 : 0], to: out)
-        guard key.open else { return }
-        for entry in key.entries {
-            toolRow(entry, brand: key.brand, live: key.live.contains(entry.id), open: key.openTools.contains(entry.id), thumbnails: key.thumbnails,
-                    gap: fonts.z(5), indent: fonts.z(20), rail: fonts.z(7), fonts, out)
+        for entry in key.entries where key.open || entry.isError {
+            let start = out.length
+            if entry.role == "assistant" {
+                assistant(entry, in: key, fonts, out)
+                out.addAttribute(.rail, value: fonts.z(7), range: NSRange(location: start, length: out.length - start))
+            } else {
+                toolRow(entry, brand: key.brand, live: key.live.contains(entry.id), open: key.openTools.contains(entry.id), thumbnails: key.thumbnails,
+                        gap: fonts.z(5), indent: fonts.z(20), rail: fonts.z(7), fonts, out)
+            }
+            out.addAttribute(.foldedEntryID, value: entry.id, range: NSRange(location: start, length: out.length - start))
         }
     }
 
-    /// What a Team's turn did to files: one row per file, opened to its diff.
+    /// The full turn summary can cover more than the page of entries held here.
     private static func changes(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
-        var changes = ChatTurnChanges.collect(key.entries.map(TranscriptItem.init))
-        if key.summary != .null {
-            changes.files = key.summary["files"].rows.map { row in
+        let recorded: [ChatTurnChanges.File]
+        if key.summary == .null {
+            recorded = ChatTurnChanges.collect(key.entries.map { TranscriptItem(entry: $0) }).files
+        } else {
+            recorded = key.summary["files"].rows.map { row in
                 ChatTurnChanges.File(path: row["path"].text, members: row["members"].rows.map(\.text), added: row["added"].int,
                                      removed: row["removed"].int, diff: row["diff"].text)
             }
         }
-        let files = key.flags.contains("all") ? changes.files : Array(changes.files.prefix(6))
-        let padX = fonts.z(12), padY = fonts.z(9)
-        let block = BlockStyle(id: key.id, fill: .card, radius: fonts.z(10), padX: padX, padTop: padY, padBottom: padY,
-                               ascent: fonts.verb.ascender, descent: -fonts.small.descender)
-        let start = out.length
+        let total = max(recorded.count, key.summary["totalFiles"].int)
         let header = Pen()
         header.add(InlineGlyph.tool("apply_patch", accentHex: "", size: fonts.z(14), beside: fonts.verb))
-        header.add("  " + (changes.files.count == 1 ? "1 file changed" : "\(changes.files.count) files changed"), fonts.verb, Theme.ink)
-        header.add("  this turn", fonts.small, Theme.secondaryInk)
-        counts(changes.added, changes.removed, fonts, header)
-        append(header, style: paragraphStyle(before: key.gap + padY, first: padX, head: padX, tail: -padX, mode: .byTruncatingTail), to: out)
+        header.add("  " + (total == 1 ? "1 file changed" : "\(total) files changed"), fonts.verb, Theme.ink)
+        if total > recorded.count { header.add("  first \(recorded.count)", fonts.small, Theme.secondaryInk) }
+        counts(recorded.reduce(0) { $0 + $1.added }, recorded.reduce(0) { $0 + $1.removed }, fonts, header)
+        let padX = fonts.z(12), padY = fonts.z(9)
+        let inset = key.open ? padX : 0
+        append(header, style: paragraphStyle(before: key.gap + (key.open ? padY : 0), first: inset, head: inset,
+                                             tail: -(inset + fonts.z(20)), mode: .byTruncatingTail),
+               inline: [.link: "phr:changes:" + key.id as NSString], whole: [.disclosure: key.open ? 1 : 2], to: out)
+        guard key.open else { return }
+        let files = key.flags.contains("all") ? recorded : Array(recorded.prefix(6))
+        let block = BlockStyle(id: key.id, fill: .card, radius: fonts.z(10), padX: padX, padTop: padY, padBottom: padY,
+                               ascent: fonts.verb.ascender, descent: -fonts.small.descender)
         for file in files {
             let open = key.flags.contains(key.id + "|" + file.path)
             let row = Pen()
@@ -519,13 +535,12 @@ enum TranscriptRenderer {
             append(body, style: paragraphStyle(before: fonts.z(5), first: padX + fonts.z(10), head: padX + fonts.z(10), tail: -padX,
                                                lineSpacing: fonts.z(1.5), mode: .byCharWrapping), to: out)
         }
-        if changes.files.count > files.count {
+        if recorded.count > files.count {
             let more = Pen()
-            more.add("Show \(changes.files.count - files.count) more", fonts.small, Theme.secondaryInk, [.link: "phr:changes-all:" + key.id as NSString])
+            more.add("Show \(recorded.count - files.count) more", fonts.small, Theme.secondaryInk, [.link: "phr:changes-all:" + key.id as NSString])
             append(more, style: paragraphStyle(before: fonts.z(7), first: padX, head: padX, tail: -padX), to: out)
         }
-        let whole = NSRange(location: start, length: out.length - start)
-        out.addAttribute(.block, value: block, range: whole)
+        out.addAttribute(.block, value: block, range: NSRange(location: 0, length: out.length))
         // The last paragraph keeps the card's bottom padding clear of what follows.
         let last = (out.string as NSString).paragraphRange(for: NSRange(location: out.length - 1, length: 0))
         if let style = (out.attribute(.paragraphStyle, at: last.location, effectiveRange: nil) as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle {
@@ -658,6 +673,7 @@ struct MarkdownRenderer {
         var id: String
         var previous: Kind
         var lead: CGFloat
+        var indent: CGFloat
         var copied: String?
         var zoom: CGFloat
     }
@@ -670,12 +686,12 @@ struct MarkdownRenderer {
 
     /// A reply's Markdown into `out`. `gap` is the space above its first block.
     static func render(_ source: String, id: String, gap: CGFloat, lenient: Bool, copied: String?, fonts: TranscriptFonts,
-                       into out: NSMutableAttributedString) {
+                       indent: CGFloat = 0, into out: NSMutableAttributedString) {
         let sections = Markdown.sections(source)
         var previous = Kind.none
         for (index, section) in sections.enumerated() {
             let sectionID = id + "#" + String(index), live = lenient && index == sections.count - 1
-            let key = Remembered(source: section, id: sectionID, previous: previous, lead: index == 0 ? gap : -1,
+            let key = Remembered(source: section, id: sectionID, previous: previous, lead: index == 0 ? gap : -1, indent: indent,
                                  copied: copied.flatMap { $0.hasPrefix(sectionID + ".") ? $0 : nil }, zoom: fonts.zoom)
             if !live, let known = remembered[key] {
                 out.append(known.text); previous = known.last
@@ -684,7 +700,7 @@ struct MarkdownRenderer {
             let piece = NSMutableAttributedString()
             var renderer = MarkdownRenderer(fonts: fonts, id: sectionID, copied: key.copied, out: piece)
             renderer.previous = previous
-            renderer.emit(Markdown.parse(section, lenient: live), lead: index == 0 ? gap : nil, indent: 0, quotes: [], color: Theme.prose,
+            renderer.emit(Markdown.parse(section, lenient: live), lead: index == 0 ? gap : nil, indent: indent, quotes: [], color: Theme.prose,
                           marker: nil, depth: 0)
             TranscriptRenderer.fix(piece)
             previous = renderer.previous
@@ -863,7 +879,7 @@ struct MarkdownRenderer {
     private mutating func table(header: [[Markdown.Inline]], alignments: [Markdown.Alignment], rows: [[[Markdown.Inline]]],
                                 before: CGFloat, indent: CGFloat, quotes: [CGFloat], color: NSColor) {
         count += 1
-        let tableID = id + "." + String(count) + "@" + String(Double(fonts.zoom))
+        let tableID = id + "." + String(count) + "@\(fonts.zoom):\(indent)"
         let grid = TableCache.shared.table(tableID, columns: header.count)
         grid.setWidth(before, type: .absoluteValueType, for: .margin, edge: .minY)
         grid.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)

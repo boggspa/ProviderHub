@@ -762,30 +762,40 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         settle(anchor: nil)
     }
 
-    /// Brings a row into view a third of the way down, as the live line's
-    /// jump does; a row inside a closed fold brings the fold. A row outside
-    /// the window brings the rows around it first. False when the row is not
-    /// loaded.
+    /// Bring the entry itself a third of the way down the viewport. Speaker
+    /// headers and change summaries can refer to the very same entry.
     @discardableResult
     func reveal(entry id: String) -> Bool {
-        guard !id.isEmpty else { return false }
-        if !document.keys.contains(where: { $0.id == id || $0.entries.contains { $0.id == id } }) {
-            guard let index = outline.segments.firstIndex(where: { segment in
-                switch segment.content {
-                case .entry(let item): return item.id == id
-                case .fold(let items), .changes(let items): return items.contains { $0.id == id }
-                case .speaker(let item): return item.id == id
-                }
-            }) else { return false }
-            page.window = page.window.around(index, in: outline.segments)
+        guard !id.isEmpty, let targetIndex = outline.segments.firstIndex(where: { segment in
+            switch segment.content {
+            case .entry(let item): return item.id == id
+            case .fold(let items): return items.contains { $0.id == id }
+            case .speaker, .changes: return false
+            }
+        }) else { return false }
+        let segment = outline.segments[targetIndex]
+        let window = page.window.around(targetIndex, in: outline.segments)
+        if case .fold = segment.content { expansion.folds[segment.id] = true }
+        if window != page.window || document.keys.contains(where: { $0.id == segment.id && $0.kind == .fold && !$0.open }) {
+            page.window = window
             pinned = false
-            refresh()
+            refresh(outline)
         }
-        guard let index = document.keys.firstIndex(where: { $0.id == id || $0.entries.contains { $0.id == id } }),
+        guard let index = document.keys.firstIndex(where: { $0.id == segment.id }),
               document.lengths[index] > 0 else { return false }
+        var character = document.offset(ofSegment: index)
+        if case .fold = segment.content {
+            let range = NSRange(location: character, length: document.lengths[index])
+            var found: Int?
+            document.storage.enumerateAttribute(.foldedEntryID, in: range) { value, run, stop in
+                if value as? String == id { found = run.location; stop.pointee = true }
+            }
+            guard let found else { return false }
+            character = found
+        }
         document.layout()
         let manager = document.layoutManager
-        let glyph = manager.glyphIndexForCharacter(at: document.offset(ofSegment: index))
+        let glyph = manager.glyphIndexForCharacter(at: character)
         let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
         let clip = scroll.contentView
         let limit = max(0, textView.frame.height - clip.bounds.height)
@@ -866,6 +876,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
             expansion.folds[argument] = !open
         case "tool": toggle(&expansion.tools, argument)
         case "sources": toggle(&expansion.sources, argument)
+        case "changes": toggle(&expansion.changes, argument)
         case "change": toggle(&expansion.changeFiles, argument)
         case "changes-all": expansion.allChanges.insert(argument)
         case "copy":
@@ -893,13 +904,19 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     private func message(at character: Int) -> String? {
         guard let index = document.segment(at: character) else { return nil }
         let key = document.keys[index]
+        func message(_ entry: RemoteEntry) -> String {
+            if entry.role == "tool" { return [entry.summary, entry.detail].filter { !$0.isEmpty }.joined(separator: "\n") }
+            return entry.text
+        }
         switch key.kind {
         case .entry:
-            guard let entry = key.entries.first else { return nil }
-            if entry.role == "tool" { return [entry.summary, entry.detail].filter { !$0.isEmpty }.joined(separator: "\n") }
-            return entry.text.isEmpty ? nil : entry.text
+            guard let text = key.entries.first.map(message), !text.isEmpty else { return nil }
+            return text
         case .fold:
-            return key.entries.map { [$0.summary, $0.detail].filter { !$0.isEmpty }.joined(separator: "\n") }.joined(separator: "\n\n")
+            if character < document.storage.length,
+               let id = document.storage.attribute(.foldedEntryID, at: character, effectiveRange: nil) as? String,
+               let entry = key.entries.first(where: { $0.id == id }) { return message(entry) }
+            return key.entries.map(message).joined(separator: "\n\n")
         default: return nil
         }
     }

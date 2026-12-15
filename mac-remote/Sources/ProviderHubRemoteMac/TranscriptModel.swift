@@ -14,11 +14,26 @@ struct TranscriptItem: ChatTranscriptItem {
     var summary: String? { entry.summary.isEmpty ? nil : entry.summary }
     var detail: String? { entry.detail.isEmpty ? nil : entry.detail }
     var isError: Bool { entry.isError }
+    var presentationRole: String? { entry.presentationRole }
+    var contributionID: String? { entry.contributionID.isEmpty ? nil : entry.contributionID }
+    var hasReactions = false
     var memberID: String? { entry.memberID.isEmpty ? (entry.memberName.isEmpty ? nil : entry.memberName) : entry.memberID }
     var memberName: String? { entry.memberName.isEmpty ? nil : entry.memberName }
     var agentID: String? { entry.agentID.isEmpty ? nil : entry.agentID }
     var agentIDs: [String]? { nil }
     var changedFiles: [String] { entry.changedFiles }
+
+    /// RemoteEntry omits the message's reactions. Each successful reaction tool
+    /// result records the list after the change, including withdrawals.
+    static func outlineItems(_ entries: [RemoteEntry]) -> [TranscriptItem] {
+        var reacted = Set<String>()
+        for entry in entries where entry.role == "tool" && entry.tool == "react_to_message" && !entry.isError {
+            guard let result = try? JSONSerialization.jsonObject(with: Data(entry.detail.utf8)) as? [String: Any],
+                  let id = result["entry_id"] as? String, let reactions = result["reactions"] as? [[String: Any]] else { continue }
+            if reactions.isEmpty { reacted.remove(id) } else { reacted.insert(id) }
+        }
+        return entries.map { TranscriptItem(entry: $0, hasReactions: reacted.contains($0.id)) }
+    }
 }
 
 /// What the transcript draws from: the selected chat as the store holds it.
@@ -70,6 +85,7 @@ struct TranscriptExpansion: Equatable {
     var folds: [String: Bool] = [:]
     var tools: Set<String> = []
     var sources: Set<String> = []
+    var changes: Set<String> = []
     /// "segment|path" for a file whose diff is showing in a turn's change table.
     var changeFiles: Set<String> = []
     var allChanges: Set<String> = []
@@ -98,6 +114,7 @@ struct SegmentKey: Equatable {
     var live: [String] = []
     var open = false
     var openTools: [String] = []
+    var openSources: [String] = []
     /// A speaker's "live"; the quiet top row's "offline" or "failed"; a
     /// reply's copied block; a change table's open files.
     var flags: [String] = []
@@ -111,8 +128,9 @@ struct SegmentKey: Equatable {
     var summary: RemoteValue = .null
 
     var visibleImages: [RemoteAttachment] {
-        guard kind == .entry || (kind == .fold && open) else { return [] }
-        return entries.filter { $0.role != "tool" || (kind == .entry ? open : openTools.contains($0.id)) }
+        guard kind == .entry || kind == .fold else { return [] }
+        return entries.filter { kind == .entry || open || $0.isError }
+            .filter { $0.role != "tool" || (kind == .entry ? open : openTools.contains($0.id)) }
             .flatMap(\.attachments).filter { $0.kind == "image" }
     }
 }
@@ -163,7 +181,7 @@ enum TranscriptBuilder {
     static func outline(_ snapshot: TranscriptSnapshot) -> TranscriptOutline {
         guard !snapshot.opening else { return TranscriptOutline() }
         let live = Activity.liveEntryIDs(entries: snapshot.entries, runIsOpen: snapshot.runIsOpen, activities: snapshot.activities)
-        return TranscriptOutline(segments: ChatTranscriptSegment.outline(snapshot.entries.map(TranscriptItem.init), open: snapshot.runIsOpen,
+        return TranscriptOutline(segments: ChatTranscriptSegment.outline(TranscriptItem.outlineItems(snapshot.entries), open: snapshot.runIsOpen,
                                                                          isLive: { live.contains($0.id) }), live: live)
     }
 
@@ -265,8 +283,11 @@ enum TranscriptBuilder {
                 key.live = items.map(\.id).filter(live.contains)
                 key.openTools = items.map(\.id).filter(expansion.tools.contains)
                 key.open = expansion.folds[segment.id] ?? !key.openTools.isEmpty
+                key.openSources = items.map(\.id).filter(expansion.sources.contains)
+                if let copied = expansion.copied, items.contains(where: { copied.hasPrefix($0.id + "#") }) { key.flags = [copied] }
             case .changes(let items):
                 key = SegmentKey(id: segment.id, kind: .changes, gap: gap, entries: items.map(\.entry))
+                key.open = expansion.changes.contains(segment.id)
                 let ids = Set(items.map(\.id))
                 key.summary = snapshot.turnSummaries.last { summary in
                     !summary["files"].rows.isEmpty && summary["entryIDs"].rows.contains { ids.contains($0.text) }
@@ -286,6 +307,8 @@ enum TranscriptBuilder {
 // MARK: Attributes the layout manager draws
 
 extension NSAttributedString.Key {
+    /// The original entry inside an expanded fold, for jumping and copying.
+    static let foldedEntryID = NSAttributedString.Key("ProviderHubRemote.foldedEntryID")
     /// A BlockStyle: the rounded fill behind a bubble, a well or a card.
     static let block = NSAttributedString.Key("ProviderHubRemote.block")
     /// The fill colour of an inline chip: code, or a member's tag.

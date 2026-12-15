@@ -175,11 +175,14 @@ final class TranscriptTests: XCTestCase {
     func testARunningCallsVerbTakesTheAccentAndItsSpeakerSpins() {
         let model = model("chat")
         let all = keys(model)
-        guard let running = all.last(where: { $0.kind == .entry && $0.entries.first?.role == "tool" && !$0.live.isEmpty }) else {
+        guard var running = all.last(where: { $0.kind == .fold && $0.entries.first?.role == "tool" && !$0.live.isEmpty }) else {
             return XCTFail("the fixture's grep is not live")
         }
+        XCTAssertFalse(running.open)
+        XCTAssertTrue(rendered(running).string.contains("Working"))
+        running.open = true
         let text = rendered(running)
-        XCTAssertNotEqual(color(text, of: "Running"), Theme.ink)
+        XCTAssertEqual(color(text, of: "Running"), Theme.accent(running.brand.accentHex))
         XCTAssertEqual(running.entries[0].detail, "Running…")
         // The speaker above it is working: room for the spinner after the name, and no time in the words.
         guard let speaker = all[..<all.firstIndex(where: { $0.id == running.id })!].last(where: { $0.kind == .speaker }) else {
@@ -193,6 +196,114 @@ final class TranscriptTests: XCTestCase {
         XCTAssertFalse(header.string.contains(speaker.note), "the time waits for the pointer")
         XCTAssertNotNil(header.attribute(.hoverStamp, at: 0, effectiveRange: nil))
         XCTAssertNotNil(header.attribute(.toolTip, at: 1, effectiveRange: nil))
+    }
+
+    // MARK: Progressive disclosure
+
+    func testCompletedProgressFoldsByContributionAndFailuresStayVisible() throws {
+        let progress = RemoteEntry.decode(["id": "progress", "role": "assistant", "presentationRole": "progress",
+            "contributionID": "one", "text": "Checking the **remaining** files."], fallback: "missing")
+        var answer = RemoteEntry.decode(["id": "answer", "role": "assistant", "presentationRole": "answer",
+            "contributionID": "two", "text": "Finished."], fallback: "missing")
+        let failed = RemoteEntry.decode(["id": "failed", "role": "tool", "tool": "read_file", "summary": "Missing file",
+                                         "isError": true], fallback: "missing")
+        func layout(_ rows: [RemoteEntry]) -> [SegmentKey] {
+            TranscriptBuilder.keys(snapshot(rows, hasOlder: false), expansion: TranscriptExpansion(), style: TranscriptStyle())
+        }
+        XCTAssertTrue(layout([progress, answer]).contains { $0.id == progress.id })
+        answer.contributionID = "one"
+        let keys = layout([failed, progress, answer])
+        XCTAssertTrue(keys.contains { $0.kind == .entry && $0.id == failed.id })
+        XCTAssertTrue(keys.contains { $0.kind == .entry && $0.id == answer.id })
+        var fold = try XCTUnwrap(keys.first { $0.kind == .fold })
+        XCTAssertEqual(fold.entries, [progress])
+        XCTAssertFalse(rendered(fold).string.contains("Checking"))
+        fold.open = true
+        XCTAssertTrue(rendered(fold).string.contains("Checking the remaining files."))
+        XCTAssertEqual(fold.entries.first?.text, "Checking the **remaining** files.")
+    }
+
+    func testRecordedReactionsKeepProgressVisibleUntilWithdrawn() {
+        let progress = RemoteEntry.decode(["id": "p", "role": "assistant", "text": "Checking files.",
+                                           "presentationRole": "progress"], fallback: "missing")
+        let answer = RemoteEntry.decode(["id": "a", "role": "assistant", "text": "Done.",
+                                         "presentationRole": "answer"], fallback: "missing")
+        let reaction = RemoteEntry.decode(["id": "r", "role": "tool", "tool": "react_to_message",
+            "detail": #"{"entry_id":"p","reactions":[{"emoji":"👍","by":"Sol"}]}"#], fallback: "missing")
+        var withdrawal = reaction
+        withdrawal.id = "w"
+        withdrawal.detail = #"{"entry_id":"p","reactions":[]}"#
+        func visible(_ reactions: [RemoteEntry]) -> Bool {
+            let state = snapshot([progress, answer] + reactions, hasOlder: false)
+            return TranscriptBuilder.outline(state).segments.contains { $0.id == progress.id }
+        }
+        XCTAssertTrue(visible([reaction]))
+        XCTAssertFalse(visible([reaction, withdrawal]))
+        withdrawal.isError = true
+        XCTAssertTrue(visible([reaction, withdrawal]))
+    }
+
+    func testJumpOpensAnOlderFoldAndScrollsToTheRequestedChild() throws {
+        var work = (0..<24).map { index in
+            RemoteEntry(id: "tool-\(index)", role: "tool", text: "", summary: "Step \(index)", detail: "done",
+                        tool: "run_shell", memberName: "", isError: false)
+        }
+        let update = String(repeating: "Checking files. ", count: 24) + "Last detail."
+        work.insert(RemoteEntry.decode(["id": "update", "role": "assistant", "text": update, "presentationRole": "progress"],
+                                       fallback: "missing"), at: 18)
+        work.append(RemoteEntry.decode(["id": "done", "role": "assistant", "text": "Done.", "presentationRole": "answer"],
+                                       fallback: "missing"))
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 650, height: 270))
+        view.layoutSubtreeIfNeeded()
+        view.show(snapshot(entries(40) + work + entries(300, from: 40), hasOlder: false))
+        XCTAssertFalse(view.document.keys.contains { $0.kind == .fold })
+        XCTAssertFalse(view.reveal(entry: "missing"))
+        for (id, words) in [("update", update), ("tool-0", "Step 0"), ("tool-22", "Step 22")] {
+            XCTAssertTrue(view.reveal(entry: id))
+            let storage = view.document.storage
+            let location = (storage.string as NSString).range(of: words).location
+            guard location != NSNotFound else { return XCTFail("Missing \(id)") }
+            XCTAssertEqual(storage.attribute(.foldedEntryID, at: location, effectiveRange: nil) as? String, id)
+            let manager = view.document.layoutManager
+            let glyph = manager.glyphIndexForCharacter(at: location)
+            let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let viewport = view.scroll.contentView.bounds
+            XCTAssertEqual(line.minY + view.textView.textContainerOrigin.y - viewport.minY, viewport.height / 3, accuracy: 1)
+        }
+    }
+
+    func testChangesStartWithTotalsAndExpandToFilesAndDiffs() throws {
+        let edit = RemoteEntry.decode(["id": "edit", "role": "tool", "tool": "apply_patch", "changedFiles": ["a.swift"],
+            "detail": "--- a/a.swift\n+++ b/a.swift\n-old\n+new\n+more"], fallback: "missing")
+        var state = snapshot([edit], hasOlder: false)
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 700, height: 500))
+        view.show(state)
+        let storage = view.document.storage
+        func click(_ words: String) throws {
+            let location = (storage.string as NSString).range(of: words).location
+            guard location != NSNotFound else { return XCTFail("Missing \(words)") }
+            let link = try XCTUnwrap(storage.attribute(.link, at: location, effectiveRange: nil) as? String)
+            XCTAssertTrue(view.textView(view.textView, clickedOnLink: link, at: location))
+        }
+        let header = try XCTUnwrap(view.document.keys.first { $0.kind == .changes })
+        XCTAssertFalse(header.open)
+        XCTAssertTrue(rendered(header).string.contains("1 file changed +2 −1"))
+        XCTAssertFalse(storage.string.contains("a.swift"))
+        try click("1 file changed")
+        XCTAssertFalse(storage.string.contains("+more"))
+        try click("a.swift")
+        XCTAssertTrue(storage.string.contains("+more"))
+        try click("1 file changed")
+        XCTAssertFalse(storage.string.contains("a.swift"))
+
+        let files: [RemoteValue] = (1...7).map { .object(["path": .string("file\($0)"), "added": .number(2), "removed": .number(1)]) }
+        state.turnSummaries = [.object(["entryIDs": .array([.string(edit.id)]), "files": .array(files)])]
+        view.show(state)
+        XCTAssertTrue(storage.string.contains("7 files changed +14 −7"))
+        try click("7 files changed")
+        XCTAssertFalse(storage.string.contains("file7"))
+        try click("Show 1 more")
+        XCTAssertTrue(storage.string.contains("file7"))
     }
 
     // MARK: History
