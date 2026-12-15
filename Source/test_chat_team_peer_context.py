@@ -105,7 +105,7 @@ class TeamPeerContextTests(unittest.TestCase):
                 chat_team.consume_update(self.reader, self.choice)
                 self.assertEqual(self.reader.chat["messages"], saved, "A consumed peer update was repeated")
 
-    def test_vibe_resumes_across_peer_updates_but_not_user_steering(self):
+    def test_vibe_resumes_across_peer_updates_and_redirects_user_steering(self):
         import cli_routes
         import vibe_cli_agent
 
@@ -130,7 +130,12 @@ class TeamPeerContextTests(unittest.TestCase):
                     self.assertEqual(before[field], after[field], field)
                 result = vibe_cli_agent._delta(waiting(before["history"], identifier), after["history"])
                 if identifier == "steered":
-                    self.assertIsNone(result)
+                    # The same process takes a new prompt; the user's words
+                    # follow the result and never ride inside it.
+                    self.assertIsInstance(result, list)
+                    self.assertEqual(result[0]["content"][0]["type"], "tool_result")
+                    self.assertNotIn("Change direction now", json.dumps(result[0]))
+                    self.assertIn("Change direction now", json.dumps(result[-1]))
                     self.assertIn("Change direction now", json.dumps(after["history"][-1]))
                 else:
                     self.assertIsNotNone(result)

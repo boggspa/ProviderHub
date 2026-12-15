@@ -642,6 +642,8 @@ class _PromptState:
     #: Announced, approved host calls not yet at the bridge; a later leg hands them over.
     queued: dict = field(default_factory=dict)
     retry_watch: Any = None
+    #: The outstanding prompt already answered (seen while checking for a moved-on prompt).
+    settled: bool = False
 
     def next_leg(self):
         # ACP keeps the same outstanding prompt id through each result batch.
@@ -715,6 +717,11 @@ def _moved_on(live) -> bool:
         if not isinstance(item, dict):
             continue
         if "method" in item and "id" in item:
+            # Never left unanswered: the prompt is redirected or replaced next.
+            _answer_inbound(live.session, item)
+            return True
+        if "id" in item and item["id"] == getattr(live.state, "prompt_id", None):
+            live.state.settled = True
             return True
         if item.get("method") != "session/update":
             return True
@@ -726,8 +733,115 @@ def _moved_on(live) -> bool:
 
 
 def _delta(lease, history):
-    return (completed_delta(lease, history) if lease.pending.get("completed")
-            else cli_live_session.continuation(lease, history, images=False))
+    """How ``history`` continues the lease's Vibe process, or None.
+
+    A completed prompt takes a follow-up prompt; a pending handoff takes its
+    results (a dict), or, when new user text follows them, a redirect (a list
+    of messages, see :func:`_steered`).
+    """
+    if lease.pending.get("completed"):
+        return completed_delta(lease, history)
+    return cli_live_session.continuation(lease, history, images=False) or _steered(lease, history)
+
+
+def _steered(lease, history, *, need_text=True):
+    """The handoff's results plus the user text after them, as messages for a new prompt.
+
+    vibe-acp 3.1.4 has no ACP steer, and a second session/prompt while one is
+    open fails ("A turn is already running"). Team input after a waiting call
+    is routine: a user steer, a teammate's team_call, or the next
+    contribution's lead after team_status(waiting) all arrive as user text
+    behind the results. Refusing them started a fresh Vibe process that
+    re-read the transcript and re-discovered its tools between every peer
+    contribution (Team chat 5777a47c, 15 Dec 2026). The caller instead
+    cancels the waiting prompt and sends these messages, results first, as
+    the next prompt to the same process. The results travel as text, so the
+    user's words never become a tool result. Images fall back to a replay.
+    """
+    pending = lease.pending
+    if not pending or "prefix" not in pending or not isinstance(history, list):
+        return None
+    blocks = history_blocks(history)
+    count = pending["prefix_count"]
+    if len(blocks) <= count or digest(blocks[:count]) != pending["prefix"]:
+        return None
+    calls = pending["calls"]
+    made, results, text = set(), set(), False
+    suffix = []
+    for role, block in blocks[count:]:
+        if not isinstance(block, dict):
+            return None
+        kind = block.get("type")
+        if role == "assistant":
+            if suffix:
+                return None
+            if kind == "tool_use":
+                identifier = block.get("id")
+                call = calls.get(identifier)
+                if call is None or identifier in made or block.get("name") != call["name"]:
+                    return None
+                made.add(identifier)
+            elif kind not in {"text", "thinking"}:
+                return None
+            continue
+        if role != "user":
+            return None
+        if kind == "tool_result":
+            identifier = block.get("tool_use_id")
+            if identifier not in calls or identifier in results or \
+                    cli_live_session.mcp_result(block, images=False) is None:
+                return None
+            results.add(identifier)
+        elif kind == "text" and isinstance(block.get("text"), str):
+            text = text or bool(block["text"].strip())
+        else:
+            return None
+        suffix.append({"role": "user", "content": [block]})
+    if made != set(calls) or results != set(calls) or need_text and not text:
+        return None
+    return suffix
+
+
+#: How long a cancelled Vibe prompt may take to settle before the process is replaced.
+_REDIRECT_SECONDS = 15
+_SUPERSEDED = {"isError": True, "content": [{"type": "text", "text": (
+    "Superseded: new input from the host arrived. The result follows in the next prompt.")}]}
+
+
+def _redirect(live, calls, deadline) -> bool:
+    """End the waiting prompt so the same process can take a new one; False means replay.
+
+    Nothing the model asks for meanwhile runs: permission requests are
+    refused, and the bridge holds no call afterwards, so a later handoff
+    starts clean.
+    """
+    state, session = live.state, live.session
+    if state.queued or live.returncode is not None:
+        return False
+    settled, state.settled = state.settled, False
+    if not settled:
+        try:
+            session.notify("session/cancel", {"sessionId": state.session_id})
+        except Exception:  # noqa: BLE001 - a dead pipe means replay
+            return False
+    limit = min(deadline, time.monotonic() + _REDIRECT_SECONDS)
+    while not settled and time.monotonic() < limit and not getattr(session, "_eof", False):
+        for item in session.events(timeout=min(0.2, max(0.01, limit - time.monotonic()))):
+            if not isinstance(item, dict):
+                continue
+            if "method" in item and "id" in item:
+                _answer_inbound(session, item)
+            elif item.get("id") == state.prompt_id:
+                if not isinstance(item.get("result"), dict):
+                    return False
+                settled = True
+                break
+    if not settled:
+        return False
+    # The cancelled program dropped its MCP calls; release their sockets.
+    for identifier in calls:
+        live.bridge.deliver(identifier, _SUPERSEDED)
+    return live.bridge.check({}) == "ready" and live.returncode is None
 
 
 def _live_turn(request, plan, pool, *, timeout, spawner):
@@ -744,19 +858,40 @@ def _live_turn(request, plan, pool, *, timeout, spawner):
         if reuse == "resumed":
             live = lease.session
             completed = lease.pending.get("completed")
+            calls = lease.pending.get("calls") or {}
             delta = _delta(lease, history)
+            handoff = None if completed or isinstance(delta, list) else _steered(lease, history, need_text=False)
             lease.pending = None
-            if completed:
+            steered = not completed and isinstance(delta, list)
+            if not completed and not steered and _moved_on(live):
+                # Vibe gave up on the call (its 60 s program budget) while the
+                # host still ran it, often behind a teammate's long command in
+                # the workspace's tool gate. The same process takes the real
+                # results as its next prompt rather than a cold replay.
+                delta = handoff
+                steered = delta is not None
+                if not steered:
+                    if timing:
+                        timing.increment("vibe_live_replays")
+                    return "replay"
+                if timing:
+                    timing.increment("vibe_live_redirects")
+            if steered and not _redirect(live, calls, deadline):
+                if timing:
+                    timing.increment("vibe_live_replays")
+                return "replay"
+            if completed or steered:
                 from cli_routes import _messages_for_cli
                 messages, _ = _messages_for_cli(delta, None)
                 live.state.prompt_id = _send(live.session, live.state.session_id,
                                              [{"type": "text", "text": render_prompt(messages, header=False)}])
-            elif _moved_on(live) or not live.resume(delta):
+            elif not live.resume(delta):
                 if timing:
                     timing.increment("vibe_live_replays")
                 return "replay"
             if timing:
-                timing.label(reuse="resumed", continuation_kind="native_session" if completed else "tool_result",
+                timing.label(reuse="resumed", continuation_kind=(
+                                 "native_session" if completed else "steer" if steered else "tool_result"),
                              cli_pid=getattr(live.session.process, "pid", None))
         else:
             try:

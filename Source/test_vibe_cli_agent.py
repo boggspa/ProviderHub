@@ -388,6 +388,126 @@ class LiveTurnTests(unittest.TestCase):
                 pool.close()
 
 
+class SteeredTurnTests(unittest.TestCase):
+    """User text behind a waiting call's result redirects the same Vibe process."""
+
+    HANDOFF = [{"role": "assistant", "content": [{"type": "text", "text": "Reading it."},
+                                                 {"type": "tool_use", "id": "effect-1", "name": "read_file",
+                                                  "input": {"path": "a.txt"}}]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "effect-1", "content": "alpha"}]}]
+
+    def lease(self, history):
+        blocks = vibe.history_blocks(history)
+        return SimpleNamespace(pending={"calls": {"effect-1": {"type": "tool_call", "id": "effect-1",
+                                                               "name": "read_file", "input": {"path": "a.txt"}}},
+                                        "prefix": vibe.digest(blocks), "prefix_count": len(blocks)})
+
+    def test_results_alone_still_resume_the_waiting_call(self):
+        start = [{"role": "user", "content": "Read a.txt"}]
+        delta = vibe._delta(self.lease(start), start + self.HANDOFF)
+        self.assertEqual(delta, {"effect-1": {"content": [{"type": "text", "text": "alpha"}], "isError": False}})
+
+    def test_user_text_after_the_results_becomes_a_redirect(self):
+        start = [{"role": "user", "content": "Read a.txt"}]
+        steer = {"role": "user", "content": [{"type": "text", "text": "[User instruction · source x]"},
+                                             {"type": "text", "text": "Now read b.txt"}]}
+        delta = vibe._delta(self.lease(start), start + self.HANDOFF + [steer])
+        self.assertIsInstance(delta, list)
+        self.assertEqual([m["content"][0]["type"] for m in delta], ["tool_result", "text", "text"])
+
+    def test_changed_history_images_or_missing_results_still_replay(self):
+        start = [{"role": "user", "content": "Read a.txt"}]
+        lease = self.lease(start)
+        text = {"role": "user", "content": "Now read b.txt"}
+        image = {"role": "user", "content": [{"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": "AAAA"}}]}
+        for history in ([{"role": "user", "content": "Other"}, *self.HANDOFF, text],
+                        [*start, self.HANDOFF[0], text],
+                        [*start, *self.HANDOFF, image],
+                        [*start, *self.HANDOFF]):
+            with self.subTest(history=history[-1]["content"]):
+                delta = vibe._steered(lease, history)
+                self.assertIsNone(delta)
+
+    def test_a_redirect_cancels_the_prompt_and_prompts_the_same_process(self):
+        self.redirect(steer=True)
+
+    def test_a_prompt_that_moved_on_takes_the_results_in_the_same_process(self):
+        # vibe-acp cancels a run_typescript program after 60 s; a teammate's
+        # long command ahead in the workspace's tool gate is enough.
+        self.redirect(steer=False)
+
+    def redirect(self, *, steer):
+        from cli_host_bridge import HostCallBridge
+        from cli_routes import _messages_for_cli, relay_cli_turn, run_turn
+        from host_tools_mcp import exchange
+        from threading import Thread
+
+        with tempfile.TemporaryDirectory(prefix="phv-steer-", dir="/tmp") as workspace:
+            fake = LiveFake()
+            notified = []
+            fake.notify = lambda method, params: (notified.append(method), fake.lines.append(
+                {"id": 100, "result": {"stopReason": "cancelled"}}))
+            bridge = HostCallBridge(workspace, lambda served: served)
+            self.addCleanup(bridge.close)
+            state = vibe._PromptState(None, session_id="vibe-session", prompt_id=100)
+            live = vibe.cli_live_session.LiveSession(fake, workspace, bridge, state, interrupt=lambda session: None)
+            pool = vibe.SessionPool(vibe.cli_live_session.dispose, label="test Vibe")
+            try:
+                fake.lines.extend([chunk("Reading it."), native("mcp_host.read_file", {"path": "a.txt"})])
+                replies = []
+                forwarded = {"params": {"name": "read_file", "arguments": {"path": "a.txt"}}}
+                worker = Thread(target=lambda: replies.append(exchange(forwarded, bridge.endpoint)), daemon=True)
+                worker.start()
+                history = [{"role": "user", "content": "Read a.txt"}]
+
+                def round_trip():
+                    messages, _ = _messages_for_cli(history, None)
+                    request = {"model": "mistral-large-4-0", "tools": HOST_TOOLS, "messages": messages,
+                               "history": history, "conversation": "chat:seat"}
+                    turn = run_turn("mistral", request, parse_tool_calls=True, timeout=5)
+                    return relay_cli_turn(turn, [].append, model="mistral-large-4-0"), turn.timing
+
+                with patch.object(vibe, "_POOL", pool), patch.object(vibe, "_spawn_live", return_value=live) as spawn:
+                    result, _ = round_trip()
+                    self.assertEqual(result["stop_reason"], "tool_use")
+                    history.extend(self.HANDOFF)
+                    if steer:
+                        history.append({"role": "user", "content": [
+                            {"type": "text", "text": "Begin your next Team contribution on the latest user request."}]})
+                    else:
+                        fake.lines.append(update({"sessionUpdate": "tool_call_update", "toolCallId": "effect-1",
+                                                  "status": "failed", "rawOutput": {"error": {"code": "tool_timeout"}}}))
+                    fake.sent.clear()
+                    fake._ids = itertools.count(101)
+                    fake.held.extend([chunk("On it."), {"id": 101, "result": {"stopReason": "end_turn"}}])
+                    state.next_leg = lambda: None
+                    original = fake.send
+
+                    def send(data):
+                        original(data)
+                        if json.loads(data).get("method") == "session/prompt":
+                            fake.lines.extend(fake.held)
+                            fake.held.clear()
+                    fake.send = send
+                    result, timing = round_trip()
+                    worker.join(1)
+                    self.assertEqual(result["stop_reason"], "end_turn")
+                    self.assertEqual(notified, ["session/cancel"])
+                    self.assertEqual(timing.values["continuation_kind"], "steer")
+                    self.assertEqual(timing.values.get("vibe_live_redirects"), None if steer else 1)
+                    self.assertTrue(replies[0]["isError"])
+                    prompt = fake.sent[-1]
+                    self.assertEqual(prompt["method"], "session/prompt")
+                    text = prompt["params"]["prompt"][0]["text"]
+                    self.assertIn("alpha", text)
+                    if steer:
+                        self.assertLess(text.index("alpha"), text.index("Begin your next Team contribution"))
+                    spawn.assert_called_once()
+            finally:
+                pool.close()
+
+
 class MovedOnTests(unittest.TestCase):
     def live(self, lines):
         fake = LiveFake()
