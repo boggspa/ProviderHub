@@ -286,38 +286,48 @@ private struct SectionLabel: View {
 }
 
 private struct ModeCard: View {
-    var title: String; var code: String; var selected: Bool; var accent: Color; var action: () -> Void
+    var title: String
+    var selected: Bool
+    var accent: Color
+    var action: () -> Void
+
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack { Text(title).font(.system(size: 11.5, weight: .semibold)); Spacer(); if selected { Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(accent) } }
-                Text(code).font(.system(size: 9.5, design: .monospaced)).foregroundStyle(.tertiary)
+            HStack {
+                Text(title).font(.system(size: 11.5, weight: .semibold))
+                Spacer(minLength: 2)
+                Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(accent)
+                    .opacity(selected ? 1 : 0).accessibilityHidden(true)
             }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 9).fill(selected ? accent.opacity(0.10) : .clear))
             .hubCard(cornerRadius: 9, accent: accent)
-        }.buttonStyle(.plain)
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
-private struct OptionRow: View {
-    var title: String; @Binding var isOn: Bool; var disabled = false; var accent: Color = Chroma.one
-    var body: some View {
-        Toggle(isOn: $isOn) { Text(title).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading) }
-            .toggleStyle(.switch).controlSize(.mini).tint(accent).disabled(disabled)
-    }
-}
-
-/// A preference with its explanation under it.
+/// Keep consequences visible. The explanation is a separate control so
+/// opening it never changes a preference, even when the switch is disabled.
 private struct PreferenceToggle: View {
     var title: String
-    var detail: String?
+    var detail: String? = nil
+    var help: String? = nil
     @Binding var isOn: Bool
     var accent: Color
     var disabled = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            OptionRow(title: title, isOn: $isOn, disabled: disabled, accent: accent)
-            if let detail { Text(detail).font(.system(size: 10)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true) }
+            HStack(spacing: 4) {
+                Text(title).foregroundStyle(.secondary).accessibilityHidden(true)
+                    .onTapGesture { isOn.toggle() }.disabled(disabled)
+                if let help { HubInfoButton(title: title, text: help) }
+                Spacer(minLength: 4)
+                Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch)
+                    .controlSize(.mini).tint(accent).disabled(disabled)
+            }
+            if let detail {
+                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }.padding(.vertical, 2)
     }
 }
@@ -728,17 +738,14 @@ private struct ChatSourceRow: View {
     var provider: ProviderDefinition
     var body: some View {
         let mode = model.settings.providers[provider.id]?.credential_mode
-        let title = mode == "cli" || mode == "vibe" ? "Also list this provider’s API key models in Chat"
-            : provider.id == "mistral" ? "Also list this provider’s Vibe accounts in Chat"
-            : "Also list this provider’s installed CLI models in Chat"
-        VStack(alignment: .leading, spacing: 2) {
-            OptionRow(title: title,
-                      isOn: Binding(get: { model.settings.providers[provider.id]?.chat_both_sources != false },
-                                    set: { model.settings.providers[provider.id]?.chat_both_sources = $0 ? nil : false }),
-                      accent: provider.presentation.color)
-            Text("Chat shows both sources side by side, each row labelled with its source; Claude Desktop and Codex keep the source chosen above. On by default; a source that is not set up lists nothing.")
-                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
-        }.padding(.top, 2)
+        let title = mode == "cli" || mode == "vibe" ? "Also show API key models in Chat"
+            : provider.id == "mistral" ? "Also show Vibe accounts in Chat"
+            : "Also show CLI models in Chat"
+        PreferenceToggle(title: title, detail: "Desktop apps keep using the selected source.",
+            help: "Chat labels each model with its source. Both sources are shown by default once you set them up.",
+            isOn: Binding(get: { model.settings.providers[provider.id]?.chat_both_sources != false },
+                          set: { model.settings.providers[provider.id]?.chat_both_sources = $0 ? nil : false }),
+            accent: provider.presentation.color)
     }
 }
 
@@ -1073,11 +1080,13 @@ struct HubDesktopAppsSettingsView: View {
             case .vibe:
                 PickerCatalogue(model: model, app: .vibe, jump: jump)
                 SectionLabel(text: "Appearance")
-                PreferenceToggle(title: "Provider accent colours and logos", detail: "Launches Vibe through the DevTools-pipe helper that paints provider logos in its model picker and accents its tool steps. Unsupported by Mistral.", isOn: $model.settings.vibe_accent, accent: Chroma.vibe)
+                PreferenceToggle(title: "Provider accent colours and logos", detail: "Uses a helper unsupported by Mistral.",
+                    help: "Provider Hub launches Vibe with a DevTools helper to show logos in the model picker and colour the tool steps.",
+                    isOn: $model.settings.vibe_accent, accent: Chroma.vibe)
             case .antigravity:
                 PickerCatalogue(model: model, app: .antigravity, jump: jump)
                 SectionLabel(text: "Appearance")
-                PreferenceToggle(title: "Provider accent colours and logos", detail: "Shows provider logos and colours in the model picker, composer and tool groups.", isOn: $model.settings.antigravity_accent, accent: Chroma.antigravity)
+                PreferenceToggle(title: "Provider accent colours and logos", isOn: $model.settings.antigravity_accent, accent: Chroma.antigravity)
             }
             if app.recoveryNeeded(model) {
                 SectionLabel(text: "Previous setup")
@@ -1116,9 +1125,9 @@ private struct ClaudeCatalogue: View {
         VStack(alignment: .leading, spacing: 4) {
             SectionLabel(text: "Catalogue", trailing: "\(model.claudeCatalogue.count) listed")
             HStack(spacing: 6) {
-                ModeCard(title: "Everything", code: "curated(auto)", selected: model.claudeMode == "all", accent: Chroma.claude) { model.setClaudeMode("all") }
-                ModeCard(title: "Curate", code: "curated", selected: model.claudeMode == "curate", accent: Chroma.claude) { model.setClaudeMode("curate") }
-                ModeCard(title: "Five slots", code: "mappings", selected: model.claudeMode == "slots", accent: Chroma.claude) { model.setClaudeMode("slots") }
+                ModeCard(title: "All compatible", selected: model.claudeMode == "all", accent: Chroma.claude) { model.setClaudeMode("all") }
+                ModeCard(title: "Custom", selected: model.claudeMode == "curate", accent: Chroma.claude) { model.setClaudeMode("curate") }
+                ModeCard(title: "Five slots", selected: model.claudeMode == "slots", accent: Chroma.claude) { model.setClaudeMode("slots") }
             }
             if model.claudeMode == "slots" {
                 SectionLabel(text: "Slots")
@@ -1144,7 +1153,7 @@ private struct ClaudeCatalogue: View {
                         }
                     }.padding(.horizontal, 8).padding(.vertical, 4).hubCard(cornerRadius: 6, accent: Chroma.claude)
                 }
-                Text("Set a model’s tier in Providers: open its provider and click the model.")
+                Text("Choose a model in Providers to change its tier.")
                     .font(.system(size: 10)).foregroundStyle(.tertiary).padding(.top, 2)
             }
         }
@@ -1156,16 +1165,19 @@ private struct ClaudePreferences: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             SectionLabel(text: "Claude Code")
-            PreferenceToggle(title: "Teach Claude Code the catalogue ids", detail: "A modelPicker row per catalogue model with behavesAs on its tier, written while the profile is active.", isOn: $model.settings.claude_code_settings, accent: Chroma.claude)
-            PreferenceToggle(title: "Enable Ultracode workflows", detail: "Adds enableWorkflows while the profile is active; Fable, Opus and Sonnet tiers only.", isOn: $model.settings.claude_workflows, accent: Chroma.claude)
+            PreferenceToggle(title: "Show Provider Hub models in Claude Code",
+                help: "While the Provider Hub profile is active, Claude Code lists each model in the catalogue and applies its Claude tier.",
+                isOn: $model.settings.claude_code_settings, accent: Chroma.claude)
+            PreferenceToggle(title: "Ultracode workflows", detail: "Available for Fable, Opus and Sonnet.",
+                isOn: $model.settings.claude_workflows, accent: Chroma.claude)
             SectionLabel(text: "Permissions")
-            PreferenceToggle(title: "Auto mode", detail: "Claude chooses its approval reviewer internally.", isOn: $model.settings.auto_mode, accent: Chroma.claude)
-            SectionLabel(text: "Features")
-            PreferenceToggle(title: "Dictation", detail: nil, isOn: $model.settings.claude_features.dictation, accent: Chroma.claude)
-            PreferenceToggle(title: "Built-in browser", detail: nil, isOn: $model.settings.claude_features.builtin_browser, accent: Chroma.claude)
-            PreferenceToggle(title: "Claude in Chrome", detail: nil, isOn: $model.settings.claude_features.claude_in_chrome, accent: Chroma.claude)
-            PreferenceToggle(title: "Scheduled tasks", detail: nil, isOn: $model.settings.claude_features.scheduled_tasks, accent: Chroma.claude)
-            PreferenceToggle(title: "Cowork tab", detail: "Features apply at the next Claude launch.", isOn: $model.settings.claude_features.cowork_tab, accent: Chroma.claude)
+            PreferenceToggle(title: "Auto mode", detail: "Claude chooses who reviews approvals.", isOn: $model.settings.auto_mode, accent: Chroma.claude)
+            SectionLabel(text: "Features", trailing: "Applies at next launch")
+            PreferenceToggle(title: "Dictation", isOn: $model.settings.claude_features.dictation, accent: Chroma.claude)
+            PreferenceToggle(title: "Built-in browser", isOn: $model.settings.claude_features.builtin_browser, accent: Chroma.claude)
+            PreferenceToggle(title: "Claude in Chrome", isOn: $model.settings.claude_features.claude_in_chrome, accent: Chroma.claude)
+            PreferenceToggle(title: "Scheduled tasks", isOn: $model.settings.claude_features.scheduled_tasks, accent: Chroma.claude)
+            PreferenceToggle(title: "Cowork tab", isOn: $model.settings.claude_features.cowork_tab, accent: Chroma.claude)
         }
     }
 }
@@ -1176,30 +1188,42 @@ private struct CodexCatalogue: View {
         VStack(alignment: .leading, spacing: 4) {
             SectionLabel(text: "Catalogue", trailing: "\(model.codexCuratedRoutes.count) listed")
             HStack(spacing: 6) {
-                ModeCard(title: "All compatible", code: "all_compatible", selected: model.codexMode == "all", accent: Chroma.codex) { model.setCodexMode("all") }
-                ModeCard(title: "Custom", code: "custom", selected: model.codexMode == "custom", accent: Chroma.codex) { model.setCodexMode("custom") }
+                ModeCard(title: "All compatible", selected: model.codexMode == "all", accent: Chroma.codex) { model.setCodexMode("all") }
+                ModeCard(title: "Custom", selected: model.codexMode == "custom", accent: Chroma.codex) { model.setCodexMode("custom") }
             }
             SectionLabel(text: "Default model")
-            Picker("", selection: Binding(get: { model.settings.codex_model ?? "" }, set: { model.codexMaterialise(); model.settings.codex_model = $0.isEmpty ? nil : $0 })) {
+            Picker("Default model", selection: Binding(get: { model.settings.codex_model ?? "" }, set: { model.codexMaterialise(); model.settings.codex_model = $0.isEmpty ? nil : $0 })) {
                 Text("Choose a model…").tag("")
                 ForEach(model.codexCuratedRoutes, id: \.self) { route in Text(model.modelLabel(route)).tag(route) }
             }.labelsHidden().controlSize(.small).frame(maxWidth: 260, alignment: .leading)
-            SectionLabel(text: "Subagent priority")
-            ForEach(1...5, id: \.self) { rank in
-                let holders = (model.settings.codex_subagent_rank ?? [:]).filter { $0.value == rank }.map(\.key).sorted()
-                HStack(spacing: 8) {
-                    Text("\(rank)").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(.tertiary).frame(width: 14)
-                    Picker("", selection: Binding(get: { holders.first ?? "" }, set: { route in
-                        model.codexMaterialise()
-                        var ranks = (model.settings.codex_subagent_rank ?? [:]).filter { $0.value != rank }
-                        if !route.isEmpty { ranks[route] = rank }
-                        model.settings.codex_subagent_rank = ranks.isEmpty ? nil : ranks })) {
-                        Text("Automatic").tag("")
-                        ForEach(model.codexCuratedRoutes, id: \.self) { route in Text(model.modelLabel(route)).tag(route) }
-                    }.labelsHidden().controlSize(.small).frame(maxWidth: 320)
-                    if holders.count > 1 { Text("+\(holders.count - 1)").foregroundStyle(Chroma.warn) }
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Rank preferred models first. Unranked models follow automatically.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(1...5, id: \.self) { rank in
+                        let holders = (model.settings.codex_subagent_rank ?? [:]).filter { $0.value == rank }.map(\.key).sorted()
+                        HStack(spacing: 8) {
+                            Text("\(rank)").font(.system(size: 10, weight: .semibold, design: .monospaced)).foregroundStyle(.tertiary).frame(width: 14)
+                            Picker("Subagent priority \(rank)", selection: Binding(get: { holders.first ?? "" }, set: { route in
+                                model.codexMaterialise()
+                                var ranks = (model.settings.codex_subagent_rank ?? [:]).filter { $0.value != rank }
+                                if !route.isEmpty { ranks[route] = rank }
+                                model.settings.codex_subagent_rank = ranks.isEmpty ? nil : ranks })) {
+                                Text("Automatic").tag("")
+                                ForEach(model.codexCuratedRoutes, id: \.self) { route in Text(model.modelLabel(route)).tag(route) }
+                            }.labelsHidden().controlSize(.small).frame(maxWidth: 320)
+                            if holders.count > 1 { Text("+\(holders.count - 1)").foregroundStyle(Chroma.warn) }
+                        }
+                    }
+                }.padding(.vertical, 4)
+            } label: {
+                HStack {
+                    Text("Subagent priorities").fontWeight(.medium)
+                    if let count = model.settings.codex_subagent_rank?.count, count > 0 {
+                        Text("\(count) configured").foregroundStyle(.secondary)
+                    }
                 }
-            }
+            }.padding(.top, 6)
         }
     }
 }
@@ -1209,17 +1233,44 @@ private struct CodexPreferences: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             CodexDiskRootProjectsWarning(model: model)
-            SectionLabel(text: "Native ChatGPT capabilities")
-            PreferenceToggle(title: "Use native ChatGPT capabilities", detail: "Keeps ChatGPT sign-in and enables native Voice and image controls. Availability and OpenAI account limits still apply. Save, then launch.", isOn: $model.settings.codex_chatgpt_account, accent: Chroma.codex)
+            SectionLabel(text: "ChatGPT")
+            PreferenceToggle(title: "Use ChatGPT Voice and image generation",
+                help: "Keeps your ChatGPT sign-in in Codex. Availability depends on your account and workspace. Start Voice in Codex or request an image in chat. If you use the desktop helper, allow microphone access for Provider Hub.",
+                isOn: $model.settings.codex_chatgpt_account, accent: Chroma.codex)
             CodexNativeCapabilitiesStatus(model: model)
             SectionLabel(text: "Appearance")
-            PreferenceToggle(title: "Provider accent colours", detail: "Launches through the DevTools-pipe helper that tints the power slider per model. Unsupported by OpenAI.", isOn: $model.settings.codex_accent_slider, accent: Chroma.codex)
-            PreferenceToggle(title: "Recent-thread quick composer", detail: "Floating prompt popover for recent local chats; same helper.", isOn: $model.settings.codex_quick_composer, accent: Chroma.codex)
-            PreferenceToggle(title: "Hide the ChatGPT usage banner", detail: model.settings.codex_accent_slider ? "Native mode keeps account and unknown usage notices visible." : "Needs provider accent colours.", isOn: $model.settings.codex_hide_usage_banner, accent: Chroma.codex, disabled: !model.settings.codex_accent_slider)
-            PreferenceToggle(title: "Keep sending when usage runs out", detail: model.settings.codex_accent_slider ? "Provider text can continue; native Voice and images retain OpenAI limits." : "Needs provider accent colours.", isOn: $model.settings.codex_unlock_composer, accent: Chroma.codex, disabled: !model.settings.codex_accent_slider)
+            PreferenceToggle(title: "Provider accent colours", isOn: $model.settings.codex_accent_slider, accent: Chroma.codex)
+            PreferenceToggle(title: "Quick composer for recent local chats", isOn: $model.settings.codex_quick_composer, accent: Chroma.codex)
+            HStack(spacing: 4) {
+                Text("Both options use a desktop helper unsupported by OpenAI.").font(.caption).foregroundStyle(.secondary)
+                HubInfoButton(title: "Codex desktop helper", text: "The helper can control Codex through a private DevTools pipe until Codex quits. macOS may attribute permission requests to Provider Hub. Relaunch Codex from Provider Hub after an update to use the helper again.")
+            }
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !model.settings.codex_accent_slider {
+                        Text("Enable provider accent colours to use these options.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    PreferenceToggle(title: "Hide the ChatGPT usage banner",
+                        help: "Native mode still shows account limits and unrecognised usage notices.",
+                        isOn: $model.settings.codex_hide_usage_banner, accent: Chroma.codex, disabled: !model.settings.codex_accent_slider)
+                    PreferenceToggle(title: "Keep sending to providers when ChatGPT usage runs out",
+                        detail: "ChatGPT limits still apply to native models, Voice and images.",
+                        isOn: $model.settings.codex_unlock_composer, accent: Chroma.codex, disabled: !model.settings.codex_accent_slider)
+                }.padding(.vertical, 4)
+            } label: {
+                HStack {
+                    Text("ChatGPT usage limits")
+                    if model.settings.codex_hide_usage_banner || model.settings.codex_unlock_composer {
+                        Text(model.settings.codex_accent_slider ? "Custom" : "Needs accent colours").foregroundStyle(.secondary)
+                    }
+                }
+            }.padding(.top, 4)
             SectionLabel(text: "Tools and goals")
             PreferenceToggle(title: "Patch-based file editing", detail: "Supported edits appear in Review and Undo.", isOn: $model.settings.codex_apply_patch_all, accent: Chroma.codex)
-            PreferenceToggle(title: "Allow goal token budgets", detail: "Off removes token_budget from create_goal and update_goal.", isOn: $model.settings.codex_goal_budget, accent: Chroma.codex)
+            PreferenceToggle(title: "Allow token limits on goals",
+                detail: model.settings.codex_goal_budget ? "A goal can stop unfinished when it reaches its limit." : nil,
+                help: "Models can set a token limit when they create or update a goal. Reaching that limit can stop work before the goal is complete. Your plan’s limits always apply.",
+                isOn: $model.settings.codex_goal_budget, accent: Chroma.codex)
         }
     }
 }
@@ -1247,8 +1298,8 @@ private struct PickerCatalogue: View {
         VStack(alignment: .leading, spacing: 4) {
             SectionLabel(text: "Catalogue", trailing: "\(routes.count) listed")
             HStack(spacing: 6) {
-                ModeCard(title: "All compatible", code: "all_compatible", selected: mode == "all", accent: app.accent) { setMode("all") }
-                ModeCard(title: "Custom", code: "custom", selected: mode == "custom", accent: app.accent) { setMode("custom") }
+                ModeCard(title: "All compatible", selected: mode == "all", accent: app.accent) { setMode("all") }
+                ModeCard(title: "Custom", selected: mode == "custom", accent: app.accent) { setMode("custom") }
             }
             SectionLabel(text: "Default model")
             Picker("", selection: defaultModel) {
@@ -1273,10 +1324,8 @@ struct HubGatewaySettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel(text: "Gateway")
-                VStack(alignment: .leading, spacing: 2) {
-                    OptionRow(title: "Stop the gateway when both apps close", isOn: $model.settings.auto_stop, disabled: false, accent: Chroma.one)
-                    Text("The menu bar app stays available.").font(.system(size: 10)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
-                }.padding(.vertical, 2)
+                PreferenceToggle(title: "Stop the gateway when both apps close", detail: "The menu bar app stays available.",
+                    isOn: $model.settings.auto_stop, accent: Chroma.one)
                 HStack {
                     Text("Port").foregroundStyle(.secondary)
                     TextField("", value: $model.settings.port, format: .number.grouping(.never))

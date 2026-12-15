@@ -345,9 +345,9 @@ struct KeyAccountsSection: View {
                 if model.keyAccountsChecking.contains(provider) { ProgressView().controlSize(.mini) }
                 Spacer()
             }
-            Text("Desktop API requests use the primary key. Chat can choose any registered key independently. Save key writes to the selected slot.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !accounts.isEmpty {
+                Text("Save key updates the selected account. Desktop apps use the primary key. Chat can use any saved key.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 row(id: nil, label: "Default")
                 ForEach(accounts) { row(id: $0.id, label: $0.label) }
             }
@@ -391,6 +391,19 @@ struct CliAccountsSection: View {
     var defaultFolder: String { provider == "antigravity" ? "~/.gemini/antigravity-cli" : (provider == "mistral" ? "VIBE_HOME or ~/.vibe" : (provider == "devin-cli" ? "~/.local/share" : (provider == "claude" ? "~/.claude" : "~/.codex"))) }
     var homeVariable: String { provider == "antigravity" ? "HOME" : (provider == "mistral" ? "VIBE_HOME" : (provider == "devin-cli" ? "XDG_DATA_HOME" : (provider == "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"))) }
 
+    private var accountHelp: String {
+        switch provider {
+        case "antigravity":
+            return "Each extra account has a separate home folder for its login, settings and history. Antigravity stores the login in a private file there instead of Keychain.\n\nOpen the Google link in Terminal and paste the code back. Check sign-in verifies model access. Check the account email in the CLI."
+        case "mistral":
+            return "Each extra account has its own VIBE_HOME folder and Keychain login. Sign in opens Vibe setup in Terminal. Check sign-in asks Vibe which models are available."
+        case "devin-cli":
+            return "Sign in opens Devin’s browser login from Terminal. Each extra account stores its login in the devin subfolder of its own XDG data folder. Provider Hub saves only the folder path."
+        default:
+            return "Sign in opens the CLI’s browser login from Terminal. Each extra account uses a separate folder (\(homeVariable)). Provider Hub saves only the folder path."
+        }
+    }
+
     func state(_ id: String?) -> CliAccountState? {
         model.cliAccountStates[provider]?.first { $0.id == id }
     }
@@ -400,7 +413,7 @@ struct CliAccountsSection: View {
             Picker("Active account", selection: Binding(
                 get: { model.settings.providers[provider]?.cli_account ?? "" },
                 set: { model.settings.providers[provider]?.cli_account = $0.isEmpty ? nil : $0 })) {
-                Text("Default (\(defaultFolder))").tag("")
+                Text("Default").tag("")
                 ForEach(accounts) { Text($0.label).tag($0.id) }
             }
             row(id: nil, label: "Default", folder: nil)
@@ -411,16 +424,12 @@ struct CliAccountsSection: View {
                 Button("Check sign-in") { Task { await model.checkCliAccounts(provider) } }
                     .disabled(model.cliAccountsChecking.contains(provider))
                 if model.cliAccountsChecking.contains(provider) { ProgressView().controlSize(.small) }
+                HubInfoButton(title: "Account sign-in and storage", text: accountHelp)
                 Spacer()
             }
-            Text(provider == "antigravity"
-                 ? "Each extra account uses a separate home folder for its Antigravity login, settings and history; the CLI keeps that login in a private file there, not in Keychain. Sign in opens the official CLI in Terminal: open its Google link and paste the code back. Check sign-in verifies model access through the CLI; verify the account email in the CLI itself. Save to select the account for new requests."
-                 : provider == "mistral"
-                 ? "Each extra account uses its own VIBE_HOME folder and Keychain login. Sign in opens Vibe setup in Terminal. Check sign-in asks Vibe which models the account offers."
-                 : provider == "devin-cli"
-                 ? "Each extra account uses its own XDG data folder; devin keeps its login under <folder>/devin. Sign in opens Terminal on the CLI’s own browser login; the login stays in that folder and the hub only stores the path. Save to switch - the next turn uses the new account without restarting anything."
-                 : "Each extra account is a folder its CLI signs in to (\(homeVariable)). Sign in opens Terminal on the CLI’s own browser login; the login stays in that folder and the hub only stores the path. Save to switch - the next turn uses the new account without restarting anything.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !accounts.isEmpty {
+                Text("Save to use the selected account for new requests.").font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 

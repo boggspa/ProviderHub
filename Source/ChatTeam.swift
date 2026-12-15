@@ -23,7 +23,6 @@ struct ChatTeamControls: View {
     @State private var expandedTasks: Set<String> = []
     /// The member card (or "" for Unassigned) a task chip is over mid-drag.
     @State private var dropTarget: String?
-    @State private var showingGuide = false
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // The header keeps its height whether or not a button sits in it.
@@ -155,18 +154,10 @@ struct ChatTeamControls: View {
     private func guideLine(_ text: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             Text(text).font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk)
-            Button { showingGuide = true } label: { Image(systemName: "info.circle").font(.system(size: 11)) }
-                .buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
-                .help("How a Team works").accessibilityLabel("How a Team works")
-                .popover(isPresented: $showingGuide, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("How a Team works").font(.headline)
-                        Text(model.team?.taskMode == false
-                             ? "One contribution each. Members can continue when more work is needed."
-                             : "Up to \(ChatTeamSnapshot.maxMembers) members working independently on the same task.")
-                        Text("Members think and read together. Workspace changes and approvals queue one at a time, using this chat’s approval mode. Tag @Name in a message to address only those members.")
-                    }.font(.system(size: 12)).fixedSize(horizontal: false, vertical: true).padding(14).frame(width: 300, alignment: .leading)
-                }
+            let mode = model.team?.taskMode == false
+                ? "Each member contributes once and can continue if needed."
+                : "Up to \(ChatTeamSnapshot.maxMembers) members work independently on the same task."
+            HubInfoButton(title: "How a Team works", text: mode + "\n\nMembers can read at the same time. Workspace changes and approvals queue one at a time, using this chat’s approval mode. Tag @Name to address a specific member.")
         }
     }
 

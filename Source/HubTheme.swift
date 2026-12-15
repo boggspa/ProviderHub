@@ -1,6 +1,31 @@
 import AppKit
 import SwiftUI
 
+/// Short, selectable explanations shared by the inspector and Settings.
+struct HubInfoButton: View {
+    let title: String
+    let text: String
+    @State private var showing = false
+
+    var body: some View {
+        Button { showing = true } label: {
+            Image(systemName: "info.circle").font(.system(size: 12))
+                .frame(width: 18, height: 18).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(HubTheme.Semantic.secondaryInk)
+        .help(title).accessibilityLabel(title)
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).font(.headline)
+                Text(text).font(.system(size: 12)).textSelection(.enabled)
+            }
+            .foregroundStyle(HubTheme.Semantic.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(14).frame(width: 300, alignment: .leading)
+        }
+    }
+}
+
 /// A snapshot of existing UI values, with filled-button label ink applied,
 /// plus the appearance preference and the semantic colours that follow it.
 enum HubTheme {

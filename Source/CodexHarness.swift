@@ -536,8 +536,7 @@ struct CodexNativeCapabilitiesStatus: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(accountSummary)
             if model.settings.codex_chatgpt_account || accountMode == "enabled" {
-                Text("Voice and image availability are checked by Desktop using your sign-in, plan, workspace and rollout. Native requests retain ChatGPT account limits.")
-                Text("Start Voice in Desktop; request an image in the chat. With the desktop helper enabled, allow microphone access for Provider Hub.")
+                Text("Voice and images use your ChatGPT account limits.")
             }
         }
         .font(.caption).foregroundStyle(.secondary)

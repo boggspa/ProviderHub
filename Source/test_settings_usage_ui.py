@@ -24,6 +24,29 @@ class SettingsSidebarStructureTests(unittest.TestCase):
         self.assertIn('Toggle("Notify when a chat finishes or needs you", isOn: $notifications)', settings)
         self.assertIn('Toggle("Allow web search"', settings)
 
+    def test_settings_disclosures_keep_actions_and_warnings_outside_help(self):
+        theme = (SOURCE / "HubTheme.swift").read_text()
+        self.assertIn(".accessibilityLabel(title)", theme)
+        self.assertIn(".popover(isPresented: $showing", theme)
+        for surface in ("ChatTeam.swift", "ProviderViews.swift", "HubProviderCards.swift"):
+            self.assertIn("HubInfoButton(", (SOURCE / surface).read_text())
+        cards = (SOURCE / "HubProviderCards.swift").read_text()
+        catalogue = cards.split("private struct CodexCatalogue:", 1)[1].split("private struct CodexPreferences:", 1)[0]
+        defaults, priorities = catalogue.split("DisclosureGroup {", 1)
+        self.assertIn("$0.isEmpty ? nil : $0", defaults)
+        self.assertIn("ForEach(1...5", priorities)
+        self.assertIn("codex_subagent_rank?.count", priorities.split("} label: {", 1)[1])
+        self.assertIn("chat_both_sources = $0 ? nil : false", cards)
+        self.assertNotIn('code: "curated(auto)"', cards)
+        devices = (SOURCE / "ChatDevices.swift").read_text()
+        access, pairing = devices.split("private var pairingControls:", 1)
+        controls, help_text = access.split('DisclosureGroup("Connection help")', 1)
+        self.assertIn("model.startRemote(", controls)
+        self.assertIn("!row.present", controls)
+        self.assertIn("TCP port 8765", help_text)
+        self.assertIn("Codes match · Pair", pairing)
+        self.assertIn('Button("Reject")', pairing)
+
     def test_settings_workspace_embeds_all_sections_inline(self):
         workspace = (SOURCE / "HubSettingsView.swift").read_text()
         for expected in (

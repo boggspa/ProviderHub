@@ -179,15 +179,20 @@ struct ChatDevicesSettings: View {
                 HStack(spacing: 6) {
                     Text(row.kind)
                     Text(row.address).monospacedDigit().foregroundStyle(.secondary)
-                    if !row.present { Text("· not on this Mac now").foregroundStyle(.secondary) }
+                    if !row.present { Text("· unavailable").foregroundStyle(.orange) }
                 }
             }.disabled(listening)
         }
         if rows.isEmpty {
             Text("This Mac has no LAN or Tailscale address right now.").foregroundStyle(.secondary)
+        } else {
+            Text("LAN works on this network. Tailscale also works away from home.")
+                .font(.caption).foregroundStyle(.secondary)
+            if rows.contains(where: { !$0.present }) {
+                Text(listening ? "Turn off remote access to change unavailable addresses." : "Reconnect to the network or deselect unavailable addresses.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
         }
-        Text("LAN reaches devices on this network, including Macs that can’t run Tailscale; Tailscale reaches them anywhere. A router can change a LAN address (DHCP); reserve it in the router for devices that use only the LAN.")
-            .font(.caption).foregroundStyle(.secondary)
         HStack {
             Text(connectionStatus)
                 .font(.caption).foregroundStyle(.secondary)
@@ -197,8 +202,15 @@ struct ChatDevicesSettings: View {
                 else { model.startRemote(hosts: rows.map(\.address).filter(chosen.contains)) }
             }.disabled(!model.connected || !listening && chosen.isEmpty)
         }
-        Text("Pair each iPhone, iPad or Mac separately; each keeps its own connection and selected chat. Keep Provider Hub running on this Mac, and allow TCP port 8765 in your tailnet policy.")
-            .font(.caption).foregroundStyle(.secondary)
+        DisclosureGroup("Connection help") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Keep Provider Hub running on this Mac. For Tailscale, allow TCP port 8765 in your tailnet policy.")
+                Text("If your LAN address changes, select the new address. You can reserve an address in your router’s DHCP settings.")
+                Text("Pair each device separately. Each keeps its own chat selection and tries the addresses in the pairing code until one connects.")
+                Text("Removed devices need a new matching code. Compatible app versions can pair across releases.")
+            }.font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+        }
     }
 
     @ViewBuilder
@@ -210,11 +222,10 @@ struct ChatDevicesSettings: View {
                     .accessibilityLabel("Pairing QR code")
             }
             VStack(alignment: .leading, spacing: 10) {
-                Text("Choose Scan QR code in the iOS companion, then compare the code shown on both devices.")
+                Text("Scan the QR code on iPhone or iPad, or paste the pairing text into the companion app or Provider Hub Remote on Mac.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("Copy pairing text") { copyBootstrap() }
-                Text("The code carries every address switched on above, and each device uses whichever it can reach. You can also copy the pairing text to your phone. On another Mac, paste it into Provider Hub Remote.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("Pair only if the codes on both devices match.").font(.caption).fontWeight(.medium)
             }
         }
         ForEach(Array(pendingPairings.enumerated()), id: \.offset) { _, pairing in
@@ -226,8 +237,6 @@ struct ChatDevicesSettings: View {
                 }
             }
         }
-        Text("Removed devices can pair again after you confirm a fresh matching code. Compatible app versions can pair without matching release numbers.")
-            .font(.caption).foregroundStyle(.secondary)
     }
 
     @ViewBuilder
@@ -255,7 +264,7 @@ struct ChatDevicesSettings: View {
     private var notices: some View {
         if !model.remoteNotice.isEmpty { Text(model.remoteNotice).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
         if let error = model.remoteStatus["error"] as? String, !error.isEmpty {
-            Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            Text(error).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
         }
     }
     /// A switch adds its address to the saved choice or takes it out, in the
