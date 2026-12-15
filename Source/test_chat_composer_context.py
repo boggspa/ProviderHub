@@ -25,6 +25,15 @@ class ComposerContextTests(unittest.TestCase):
         precondition(pending.used == nil && pending.limit == 650_000)
         let unknown = ChatContextUsage.total([full, .init(used: 0, limit: nil)])
         precondition(unknown.used == 300_000 && unknown.limit == nil)
+        let warning = ChatContextUsage(used: 80, limit: 100)
+        let critical = ChatContextUsage(used: 95, limit: 100)
+        let missing = ChatContextUsage(used: 500, limit: nil)
+        precondition(ChatContextUsage.pressuredSeat([idle, full, missing, .init(used: 90, limit: 0)]) == nil)
+        precondition(ChatContextUsage.pressuredSeat([.init(used: 79, limit: 100)]) == nil)
+        precondition(ChatContextUsage.pressuredSeat([idle, warning, missing]) == 1)
+        precondition(ChatContextUsage.pressuredSeat([warning, full, critical, small]) == 2)
+        precondition(warning.pressureDescription.contains("High"))
+        precondition(critical.pressureDescription.contains("Critical"))
         """
         result = subprocess.run(["xcrun", "swift", "-"], input="import Foundation\n" + usage + "\n" + cases,
                                 text=True, capture_output=True, timeout=60)

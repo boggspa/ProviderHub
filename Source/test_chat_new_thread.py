@@ -249,6 +249,12 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         let claude = ChatUsageSeries.make(.heatmapYear, snapshot: snapshot, filter: .provider("claude"), now: now)
         check(claude.values.reduce(0, +) == claudeOnce, "the Claude filter did not hold Claude's request alone")
         check(claude.periodReadout == "9.0K 365D", "the full-period total ignored the provider filter")
+        for element in ChatUsageElement.allCases {
+            let filter = ChatUsageFilter.provider("codex")
+            let detail = ChatUsageSeries.make(element, snapshot: snapshot, filter: filter, now: now)
+            check(ChatUsageSeries.periodTokens(element, snapshot: snapshot, filter: filter) == detail.total,
+                  "collapsed and expanded totals differ for \(element)")
+        }
         // Even when the active filter has no usage in the current element,
         // it stays in availableProviders so the user can clear it.
         let absent = ChatUsageSeries.make(.heatmapQuarter, snapshot: snapshot, filter: .provider("kimi"), now: now)
@@ -355,7 +361,15 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
                     .frame(width: width)
             }
         }
+        let usageKey = "chatUsageExpanded"
+        let priorUsage = UserDefaults.standard.object(forKey: usageKey)
+        defer { UserDefaults.standard.set(priorUsage, forKey: usageKey) }
+        UserDefaults.standard.removeObject(forKey: usageKey)
+        let collapsed = NSHostingView(rootView: StripWidthHost(store: manyStore, width: 240, presentations: Array(bundled.values), filter: .provider("codex"))).fittingSize.height
+        check(collapsed > 0 && collapsed < 40, "fresh usage should occupy one line, got \(collapsed)")
+        UserDefaults.standard.set(true, forKey: usageKey)
         let wideStripHeight = NSHostingView(rootView: StripWidthHost(store: manyStore, width: 760, presentations: Array(bundled.values), filter: .all)).fittingSize.height
+        check(wideStripHeight > collapsed + 70, "newly opened panes must remember the expanded usage preference")
         for width: CGFloat in [240, 760, 980] {
             let heights = ChatUsageElement.allCases.map { kind in
                 NSHostingView(rootView: StripWidthHost(store: manyStore, width: width,

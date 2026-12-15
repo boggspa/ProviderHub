@@ -11,8 +11,7 @@ import SwiftUI
 private typealias Semantic = HubTheme.Semantic
 
 /// The composer's clock, beside send. With a draft it opens Send later; while
-/// messages are banked it takes the chat's accent and their count, and opens
-/// the list.
+/// messages are banked it opens the list. The line above owns the count.
 struct ChatScheduleButton: View {
     @ObservedObject var model: ChatModel
     @State private var showing = false
@@ -23,9 +22,8 @@ struct ChatScheduleButton: View {
         Button { showing = true } label: {
             chatToolbarPill {
                 Image(systemName: "clock").font(.system(size: 12.5, weight: .medium))
-                if count > 0 { Text("\(count)").font(.system(size: 10, weight: .semibold)).monospacedDigit() }
             }
-            .foregroundStyle(count > 0 ? model.activeAccent : Semantic.secondaryInk)
+            .foregroundStyle(Semantic.secondaryInk)
         }
         .buttonStyle(.plain).modifier(ChatHoverFill())
         .disabled(!model.connected || !draft && count == 0)

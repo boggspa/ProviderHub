@@ -309,10 +309,8 @@ struct HubGatewayControl: View {
     }
 }
 
-/// "Launch" plus the app marks, each with its own light: green while the app
-/// runs on the hub profile, amber when it runs on another one, grey when
-/// closed. One click launches (or shows) the app with the current catalogue,
-/// as the app tab's button does.
+/// The app marks launch or show each app with the current catalogue. Outside
+/// Settings an amber light calls out a different profile that needs attention.
 private enum HubLaunchApp {
     case claude, codex, vibe, antigravity
 
@@ -369,11 +367,11 @@ private enum HubLaunchApp {
     }
 
     func detail(live: Bool, running: Bool) -> String {
-        if live { return " · running on the hub profile" }
+        if live { return "Running on the hub profile" }
         guard running else { return "" }
         switch self {
-        case .codex: return " · open with another profile; asks before restarting it"
-        case .claude, .vibe, .antigravity: return " · open with another profile; quit it first"
+        case .codex: return "Open with another profile. Asks before restarting it."
+        case .claude, .vibe, .antigravity: return "Open with another profile. Quit it first."
         }
     }
 }
@@ -381,6 +379,7 @@ private enum HubLaunchApp {
 struct HubLaunchCluster: View {
     @ObservedObject var model: BridgeModel
     var attention: (@MainActor () -> Void)?
+    var showsAllStates = false
 
     var body: some View {
         HStack(spacing: 4) {
@@ -416,16 +415,18 @@ struct HubLaunchCluster: View {
                     if let presentation { ProviderMark(presentation: presentation, size: 16) }
                     else { Image(systemName: "app.dashed").font(.system(size: 12)) }
                 }.frame(width: 22, height: 22)
-                Circle().fill(led).frame(width: 6, height: 6).overlay(Circle().stroke(Semantic.surface, lineWidth: 1))
-                    .shadow(color: live ? Chroma.ok.opacity(0.6) : .clear, radius: 2).offset(x: 1, y: 1)
+                if showsAllStates || (running && !live) {
+                    Circle().fill(led).frame(width: 6, height: 6).overlay(Circle().stroke(Semantic.surface, lineWidth: 1))
+                        .shadow(color: live ? Chroma.ok.opacity(0.6) : .clear, radius: 2).offset(x: 1, y: 1)
+                }
             }
             .background(RoundedRectangle(cornerRadius: 6).fill(Semantic.raisedSurface))
             .contentShape(RoundedRectangle(cornerRadius: 6))
             .opacity(model.busy || missing != nil ? 0.45 : 1)
         }
         .buttonStyle(.plain).disabled(model.busy || missing != nil)
-        .help(missing ?? action + detail)
-        .accessibilityLabel(action)
+        .help(missing ?? (detail.isEmpty ? action : action + " · " + detail))
+        .accessibilityLabel(action).accessibilityValue(missing ?? detail)
     }
 }
 
@@ -480,7 +481,7 @@ struct HubSettingsPart: View {
         VStack(spacing: 0) {
             HubTitleRow {
                 HubGatewayControl(model: hub, showsAddress: true, attention: hubWindow?.attention)
-                HubLaunchCluster(model: hub, attention: hubWindow?.attention).padding(.leading, 10)
+                HubLaunchCluster(model: hub, attention: hubWindow?.attention, showsAllStates: true).padding(.leading, 10)
                 HubSaveButton(model: hub)
                 if UserDefaults.standard.bool(forKey: "hubShowAudit") {
                     Button { showAudit = true } label: { Image(systemName: "list.bullet.rectangle") }

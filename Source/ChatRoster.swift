@@ -94,7 +94,10 @@ struct ChatRosterChip: View {
         let details = [displayRoute.flatMap { model.hasSeveralAccounts($0.provider) && !$0.accountLabel.isEmpty ? $0.accountLabel : nil },
                        effort.isEmpty ? nil : ChatSharedEffort.title(effort),
                        pending != nil ? "Switching…" : nil].compactMap { $0 }
-        let identity = displayRoute.map { ($0.presentation?.displayProvider ?? $0.provider) + " · " + $0.accountLabel } ?? "Choose a model"
+        let identity = displayRoute.map { route in
+            [labels ? "" : route.label, route.presentation?.displayProvider ?? route.provider, route.accountLabel]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+        } ?? "Choose a model"
         let locked = members.isEmpty && (model.interrupting || model.branchBusy)
         let names = members.map(\.name).joined(separator: ", ")
         let activeIDs = Set(model.team?.activeMemberIDs ?? [])
@@ -106,7 +109,7 @@ struct ChatRosterChip: View {
         let face = chatToolbarPill {
             if members.isEmpty {
                 let status = ChatRosterMark(status: model.status, active: model.busy)
-                if status == .idle { mark(displayRoute?.presentation) }
+                if status != .waiting { mark(displayRoute?.presentation) }
                 else {
                     ChatRosterStatusIcon(status: status, accent: displayRoute?.accent ?? Semantic.secondaryInk, size: markSize) {
                         mark(displayRoute?.presentation)
@@ -126,7 +129,7 @@ struct ChatRosterChip: View {
                 ChatComposerRosterMarks(count: members.count, limit: ChatRosterMark.macLimit, size: markSize) { index in
                     let member = members[index]
                     let route = model.models.first { $0.id == member.choice }
-                    ChatRosterStatusIcon(status: .init(status: member.status, active: activeIDs.contains(member.id) || member.id == model.team?.activeMemberID),
+                    ChatRosterStatusIcon(status: member.status == "needs_input" ? .waiting : .idle,
                                          accent: route?.accent ?? model.accent(for: member.route), size: markSize) {
                         mark(route?.presentation)
                     }

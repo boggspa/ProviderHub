@@ -38,26 +38,22 @@ enum ChatYoloAcknowledgement {
 
 /// Context used, as a 12pt ring with a 2pt stroke beside the token readout.
 /// It wears the provider accent until pressure builds, then amber from 80%
-/// and red from 95%, the thresholds TaskWraith's context wheel uses. Callers
-/// can keep a neutral track for missing readings or a fixed tint for totals.
+/// and red from 95%. Missing readings leave only the track.
 struct ChatContextRing: View {
     var used: Int
     var limit: Int
     var accent: Color
     var size: CGFloat = 12
-    var showsPressure = true
 
-    static func fraction(used: Int, limit: Int) -> Double {
-        guard limit > 0 else { return 0 }
-        return min(1, max(0, Double(used) / Double(limit)))
-    }
     static func tint(fraction: Double, accent: Color) -> Color {
-        fraction >= 0.95 ? HubTheme.Semantic.contextCritical : fraction >= 0.8 ? HubTheme.Semantic.contextWarn : accent
+        if fraction >= ChatContextUsage.critical { return HubTheme.Semantic.contextCritical }
+        if fraction >= ChatContextUsage.warning { return HubTheme.Semantic.contextWarn }
+        return accent
     }
 
     var body: some View {
-        let fraction = Self.fraction(used: used, limit: limit)
-        let tint = showsPressure ? Self.tint(fraction: fraction, accent: accent) : accent
+        let fraction = ChatContextUsage(used: used, limit: limit).fraction
+        let tint = Self.tint(fraction: fraction, accent: accent)
         ZStack {
             Circle().stroke(tint.opacity(0.22), lineWidth: 2)
             Circle().trim(from: 0, to: fraction)
@@ -74,9 +70,29 @@ struct ChatContextUsage {
     var used: Int?
     var limit: Int?
 
+    static let warning = 0.8
+    static let critical = 0.95
+
+    var fraction: Double {
+        guard let used, let limit, limit > 0 else { return 0 }
+        return min(1, max(0, Double(used) / Double(limit)))
+    }
+
+    // A large unused window cannot extend a different member's window.
+    static func pressuredSeat(_ seats: [Self]) -> Int? {
+        guard let index = seats.indices.max(by: { seats[$0].fraction < seats[$1].fraction }),
+              seats[index].fraction >= warning else { return nil }
+        return index
+    }
+
+    var pressureDescription: String {
+        guard fraction >= Self.warning else { return readout }
+        return (fraction >= Self.critical ? "Critical context usage" : "High context usage") + " · " + readout
+    }
+
     static func total(_ seats: [Self]) -> Self {
         let reported = seats.compactMap(\.used)
-        let limits = seats.compactMap(\.limit)
+        let limits = seats.compactMap(\.limit).filter { $0 > 0 }
         return Self(used: reported.isEmpty ? nil : reported.reduce(0, +),
                     limit: limits.count == seats.count && !limits.isEmpty ? limits.reduce(0, +) : nil)
     }
@@ -104,7 +120,6 @@ private struct ChatContextSeat: Identifiable {
 struct ChatComposerContext: View {
     @ObservedObject var model: ChatModel
     @State private var showing = false
-    @Environment(\.colorScheme) private var scheme
 
     private var seats: [ChatContextSeat] {
         if let team = model.team, team.enabled {
@@ -124,15 +139,20 @@ struct ChatComposerContext: View {
                                 working: model.busy, usage: usage)]
     }
 
-    private var summary: (title: String, total: ChatContextUsage)? {
+    private var summary: (title: String, total: ChatContextUsage, ring: ChatContextUsage, description: String)? {
         if let team = model.team, team.enabled {
             guard !team.members.isEmpty else { return nil }
-            let total = ChatContextUsage.total(team.members.map { ChatContextUsage(used: $0.usage, limit: $0.context) })
-            return ("Team context", total)
+            let readings = team.members.map { ChatContextUsage(used: $0.usage, limit: $0.context) }
+            let total = ChatContextUsage.total(readings)
+            if let index = ChatContextUsage.pressuredSeat(readings) {
+                let detail = team.members[index].name + " · " + readings[index].pressureDescription
+                return ("Team context", total, readings[index], detail)
+            }
+            return ("Team context", total, total, total.readout)
         }
         guard model.selected != nil else { return nil }
         let usage = ChatContextUsage(used: model.tokenUsage, limit: model.contextLimit ?? model.selectedRoute?.context)
-        return ("Model context", usage)
+        return ("Model context", usage, usage, usage.pressureDescription)
     }
 
     var body: some View {
@@ -140,13 +160,13 @@ struct ChatComposerContext: View {
             let total = summary.total
             let title = summary.title
             Button { showing.toggle() } label: {
-                ComposerContextButtonFace(used: total.used ?? 0, limit: total.limit ?? 0, light: scheme == .light)
+                ComposerContextButtonFace(used: summary.ring.used ?? 0, limit: summary.ring.limit ?? 0)
                     .equatable()
             }
             .buttonStyle(.plain).modifier(ChatHoverFill())
-            .accessibilityLabel(title).accessibilityValue(total.readout)
+            .accessibilityLabel(title).accessibilityValue(summary.description)
             .accessibilityHint("Show context usage by model")
-            .help(title + " · " + total.readout)
+            .help(title + " · " + summary.description)
             .popover(isPresented: $showing, arrowEdge: .top) {
                 let seats = self.seats
                 let panel = VStack(alignment: .leading, spacing: 9) {
@@ -199,7 +219,7 @@ struct ChatComposerContext: View {
                 }
                 .padding(.vertical, 5)
                 .accessibilityElement(children: .combine)
-                .accessibilityValue(seat.working ? "Working" : "")
+                .accessibilityValue((seat.working ? "Working · " : "") + seat.usage.pressureDescription)
                 .help(seat.name + (seat.modelName == seat.name || seat.modelName.isEmpty ? "" : " · " + seat.modelName)
                       + " · " + seat.usage.readout)
             }
@@ -210,10 +230,8 @@ struct ChatComposerContext: View {
 private struct ComposerContextButtonFace: View, Equatable {
     var used: Int
     var limit: Int
-    var light: Bool
     var body: some View {
-        ChatContextRing(used: used, limit: limit, accent: .white, size: 14, showsPressure: false)
-            .shadow(color: light ? .black.opacity(0.65) : .clear, radius: 0.8)
+        ChatContextRing(used: used, limit: limit, accent: .secondary, size: 14)
             .frame(width: 26, height: 26).contentShape(Rectangle())
     }
 }

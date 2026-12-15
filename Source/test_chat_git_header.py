@@ -1,4 +1,4 @@
-"""Exercise the production Git indicator's SwiftUI task lifecycle offscreen."""
+"""Exercise the desktop Git indicator and turn timer in native hosting views."""
 from pathlib import Path
 import platform
 import shutil
@@ -12,6 +12,7 @@ import AppKit
 import SwiftUI
 enum HubTheme {
     enum Semantic {
+        static let secondaryInk = Color.secondary
         static func dynamic(light: NSColor, dark: NSColor) -> Color { Color(light) }
     }
 }
@@ -25,6 +26,9 @@ struct HeaderSummary { var workspace: String }
     @Published var selected: HeaderSummary? = HeaderSummary(workspace: "/workspace")
     @Published var connected = false
     @Published var gitStatus: ChatGitStatus?
+    var turnStartedAt: TimeInterval? = 0
+    var turnElapsed: TimeInterval = 0
+    var turnTimecode = "00:10"
     var lookups = 0
     func refreshGitStatus() {
         guard connected, selectedID != nil else { return }
@@ -61,6 +65,21 @@ CASES = r'''
         try await Task.sleep(nanoseconds: 400_000_000)
         precondition(model.lookups == 4, "Changing workspace kept the old Git task")
         window.contentView = nil
+        func gitWidth(_ git: ChatGitStatus) -> CGFloat {
+            model.gitStatus = git
+            return NSHostingView(rootView: ChatGitIndicator(model: model)).fittingSize.width
+        }
+        let clean = gitWidth(ChatGitStatus(files: 0, added: 0, deleted: 0, ahead: 0))
+        let ahead = gitWidth(ChatGitStatus(files: 0, added: 0, deleted: 0, ahead: 2))
+        precondition(clean > 0 && clean < ahead && ahead < gitWidth(ChatGitStatus()),
+                     "Clean state must keep Changes and hide zero totals without losing outgoing commits")
+        func clockWidth(_ elapsed: TimeInterval) -> CGFloat {
+            model.turnElapsed = elapsed
+            return NSHostingView(rootView: ChatTurnTime(model: model)).fittingSize.width
+        }
+        precondition(clockWidth(9.9) == 0 && clockWidth(10) > 0, "Clock must appear after ten seconds")
+        model.turnStartedAt = nil
+        precondition(clockWidth(30) == 0, "Idle turns must not show a clock")
         print("Git indicator connection, chat and workspace lifecycle passed")
     }
 }
@@ -73,6 +92,7 @@ class GitHeaderTests(unittest.TestCase):
         # Compile the production view verbatim with a tiny observable model;
         # neither the worker nor unrelated settings controls belong in this test.
         view = "struct ChatGitIndicator: View {" + Path(__file__).with_name("ChatSettings.swift").read_text().split("struct ChatGitIndicator: View {", 1)[1]
+        view += "\n" + Path(__file__).with_name("ChatTurnTime.swift").read_text()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "Cases.swift").write_text(STUBS + view + CASES)

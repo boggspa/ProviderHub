@@ -43,6 +43,11 @@ struct ChatSummary { var id:String }
    check(controller.layout.focusedPaneID == pane,"restore focused "+label)
    check(controller.layout.panes.first(where:{$0.id == pane})?.assignment == assignment,"restore assignment "+label)
    check(model.requested.last == "b","restore selects saved "+label+" owner")
+   let visible = controller.paneOpener(model:model).openChats
+   check(visible == (label == "chat" ? ["a", "b"] : ["a"]),"visible chat activity for "+label)
+   controller.focusedOnly = true
+   check(controller.paneOpener(model:model).openChats == (label == "chat" ? ["b"] : []),"maximized "+label+" keeps hidden chats in sidebar")
+   controller.focusedOnly = false
    controller.selected("a",model:model)
    check(controller.layout.focusedPaneID == pane,"ignore mismatched startup selection "+label)
    model.selectedID = "b"; controller.selected("b",model:model)

@@ -42,8 +42,8 @@ extension ChatModel {
 }
 
 /// The welcome above a fresh composer: the working repository's name, which
-/// is a menu over the saved folders and the folder picker, then what the
-/// prompt will use.
+/// is a menu over the saved folders and the folder picker. A Team lists its
+/// members. The composer's model picker already names a solo model.
 struct ChatNewThreadWelcome: View {
     @ObservedObject var model: ChatModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -67,17 +67,10 @@ struct ChatNewThreadWelcome: View {
                 }
                 .foregroundStyle(Semantic.ink)
             }
-            Group {
-                if let team = model.team, team.enabled, !team.members.isEmpty {
-                    ChatNewThreadProviderRow(members: team.members, routes: model.models)
-                } else if let route = model.selectedRoute ?? model.models.first {
-                    HStack(spacing: 7) {
-                        ChatProviderIcon(presentation: route.presentation, size: 13)
-                        Text(route.label).lineLimit(1)
-                    }
-                }
+            if let team = model.team, team.enabled, !team.members.isEmpty {
+                ChatNewThreadProviderRow(members: team.members, routes: model.models)
+                    .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
             }
-            .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
         }
         .padding(.horizontal, 20).padding(.bottom, 18)
         .frame(maxWidth: 560)
@@ -485,16 +478,24 @@ struct ChatUsageSeries: Equatable {
 
     static let day: TimeInterval = 86_400
 
+    private static func buckets(_ element: ChatUsageElement, snapshot: HubModelUsageSnapshot) -> [HubModelUsageBucket] {
+        switch element {
+        case .heatmapYear: snapshot.days
+        case .heatmapQuarter: snapshot.twoHours
+        case .chartYear: snapshot.weeks
+        case .chartQuarter: snapshot.last90Days
+        }
+    }
+
+    /// The collapsed line can skip sorting and stacking every provider.
+    static func periodTokens(_ element: ChatUsageElement, snapshot: HubModelUsageSnapshot, filter: ChatUsageFilter) -> Double {
+        buckets(element, snapshot: snapshot).reduce(0) { $0 + filter.tokens(in: $1) }
+    }
+
     /// The series for `element` from a snapshot's buckets, which run oldest
     /// first with today last.
     static func make(_ element: ChatUsageElement, snapshot: HubModelUsageSnapshot, filter: ChatUsageFilter, now: Date) -> ChatUsageSeries {
-        let buckets: [HubModelUsageBucket]
-        switch element {
-        case .heatmapYear: buckets = snapshot.days
-        case .heatmapQuarter: buckets = snapshot.twoHours
-        case .chartYear: buckets = snapshot.weeks
-        case .chartQuarter: buckets = snapshot.last90Days
-        }
+        let buckets = buckets(element, snapshot: snapshot)
         // Every figure keeps each bucket's providers, largest first, so a
         // tile takes its dominant provider's colour and a bar stacks them.
         let stacks = buckets.map { chatUsageSlices($0).filter { filter.providerID == nil || $0.provider == filter.providerID } }
@@ -545,6 +546,7 @@ struct ChatUsageStrip: View {
     /// a new thread reopens where the last one left off.
     @Binding var element: ChatUsageElement
     @Binding var filter: ChatUsageFilter
+    @AppStorage("chatUsageExpanded") private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// While the pointer rests on the strip, cycling waits.
     @State private var hovering = false
@@ -564,8 +566,35 @@ struct ChatUsageStrip: View {
     @State private var now = Date()
 
     var body: some View {
-        let series = ChatUsageSeries.make(element, snapshot: store.snapshot, filter: filter, now: now)
         let accents = ChatUsageAccents(routes: routes, presentations: presentations)
+        if expanded {
+            let series = ChatUsageSeries.make(element, snapshot: store.snapshot, filter: filter, now: now)
+            figures(series, accents: accents)
+                .onDisappear { hovering = false }
+        } else {
+            let title = filter.providerID.map { accents.displayName(for: $0) + " usage" } ?? "Model usage"
+            let total = ChatUsageSeries.periodTokens(element, snapshot: store.snapshot, filter: filter)
+            Button {
+                now = Date()
+                expanded = true
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                    Text(title).font(HubTheme.Typography.detail).lineLimit(1)
+                    Text("\(chatUsageCount(total)) tokens · \(element.periodDays)D")
+                        .font(HubTheme.Typography.detail).lineLimit(1).fixedSize()
+                }
+                .foregroundStyle(Semantic.secondaryInk)
+                .frame(minHeight: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(title), \(chatUsageCount(total)) tokens over \(element.periodDays) days")
+            .accessibilityHint("Show usage charts and filters")
+            .help("Show usage charts and filters")
+        }
+    }
+
+    private func figures(_ series: ChatUsageSeries, accents: ChatUsageAccents) -> some View {
         // No container or capsule chips: the figure and its controls sit
         // standalone on the reading column beneath the composer.
         ViewThatFits(in: .vertical) {
@@ -652,7 +681,15 @@ struct ChatUsageStrip: View {
     }
 
     private func usageTitle(_ text: String) -> some View {
-        Text(text).font(HubTheme.Typography.rowTitle).foregroundStyle(Semantic.ink).lineLimit(1)
+        Button { expanded = false } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                Text(text).font(HubTheme.Typography.rowTitle).lineLimit(1)
+            }
+            .foregroundStyle(Semantic.ink).frame(minHeight: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help("Hide usage charts and filters")
+        .accessibilityHint("Hide usage charts and filters")
     }
 
     private func usageHeader(_ title: String, series: ChatUsageSeries) -> some View {
@@ -684,7 +721,8 @@ struct ChatUsageStrip: View {
     }
 
     private func activeCount(_ series: ChatUsageSeries) -> some View {
-        Text("\(series.activeDays) active \(element.unit)")
+        let count = series.activeDays
+        return Text("\(count) active \(element.unit(count))")
             .font(HubTheme.Typography.detail)
             .foregroundStyle(Semantic.secondaryInk)
             .lineLimit(1)
@@ -877,12 +915,11 @@ extension ChatUsageElement {
 
 extension ChatUsageElement {
     /// What one tile or bar counts, for the header's active count.
-    var unit: String {
+    func unit(_ count: Int) -> String {
         switch self {
-        case .heatmapYear: "days"
-        case .heatmapQuarter: "slots"
-        case .chartYear: "weeks"
-        case .chartQuarter: "days"
+        case .heatmapYear, .chartQuarter: count == 1 ? "day" : "days"
+        case .heatmapQuarter: count == 1 ? "slot" : "slots"
+        case .chartYear: count == 1 ? "week" : "weeks"
         }
     }
 }

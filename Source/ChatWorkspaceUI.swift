@@ -186,7 +186,6 @@ struct ChatWorkspaceContent: View {
     private struct PaneHeader: Hashable {
         let title: String
         let presentation: ProviderPresentation?
-        let active: Bool
         let focused: Bool
         let maximized: Bool
         let canSplitRight: Bool
@@ -264,7 +263,7 @@ struct ChatWorkspaceContent: View {
         let chat: ChatSummary? = { if case .chat(let chat) = assignment { return model.chats.first { $0.id == chat } }; return nil }()
         let route = chat.flatMap { chat in model.models.first { $0.route == chat.route && $0.account == chat.account } }
         return PaneHeader(title: paneTitle(assignment, chat: chat), presentation: route?.presentation,
-            active: chat.map { model.isActive($0.id) } ?? false, focused: id == workspace.layout.focusedPaneID,
+            focused: id == workspace.layout.focusedPaneID,
             maximized: workspace.focusedOnly, canSplitRight: workspace.canSplit(.right, pane: id),
             canSplitBelow: workspace.canSplit(.bottom, pane: id))
     }
@@ -299,9 +298,6 @@ struct ChatWorkspaceContent: View {
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize(horizontal: false, vertical: true)
             .accessibilityLabel("Pane: " + header.title)
             .help("Pane actions")
-            if header.active {
-                ProgressView().controlSize(.mini).tint(header.presentation?.color ?? Semantic.secondaryInk).accessibilityLabel("Working")
-            }
             Spacer(minLength: 4)
             Button { workspace.focus(id, model: model); workspace.focusedOnly.toggle() } label: {
                 Image(systemName: header.maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")

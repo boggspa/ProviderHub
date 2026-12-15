@@ -500,7 +500,9 @@ private struct ChatRailRow: View {
         return Button { showingSchedule = true } label: {
             HStack(spacing: 2) {
                 Image(systemName: "clock").font(.system(size: 12, weight: .medium))
-                if count > 1 { Text("\(count)").font(.system(size: 10, weight: .semibold)).monospacedDigit() }
+                if count > 1 && !paneOpener.openChats.contains(chat.id) {
+                    Text("\(count)").font(.system(size: 10, weight: .semibold)).monospacedDigit()
+                }
             }
             .foregroundStyle(route?.accent ?? Semantic.secondaryInk)
             .fixedSize().padding(.horizontal, 3).frame(minWidth: 20, minHeight: 18).contentShape(Rectangle())
@@ -526,7 +528,7 @@ private struct ChatRailRow: View {
         if model.needsApproval(chat.id) {
             Image(systemName: "hand.raised.fill").font(.system(size: 11))
                 .foregroundStyle(Semantic.approvalManual).accessibilityLabel("Needs approval")
-        } else if model.isActive(chat.id) {
+        } else if !paneOpener.openChats.contains(chat.id) && model.isActive(chat.id) {
             ChatSharedSpinner(accent: route?.accent ?? Semantic.secondaryInk)
         } else if unread {
             Circle().fill(route?.accent ?? Semantic.secondaryInk).frame(width: 7, height: 7).accessibilityLabel("Finished, not yet seen")

@@ -280,10 +280,16 @@ struct ChatGitIndicator: View {
     }
     private func values(_ git: ChatGitStatus) -> some View {
         HStack(spacing: 4) {
-            Text("\(git.files) \(git.files == 1 ? "file" : "files")").foregroundStyle(.secondary)
-            separator
-            Text("+\(git.added)").foregroundStyle(Color(nsColor: .systemGreen))
-            Text("−\(git.deleted)").foregroundStyle(Color(nsColor: .systemRed))
+            if git.files > 0 {
+                Text("\(git.files) \(git.files == 1 ? "file" : "files")").foregroundStyle(.secondary)
+            } else {
+                Text("Changes").foregroundStyle(.secondary)
+            }
+            if git.added > 0 || git.deleted > 0 {
+                separator
+                Text("+\(git.added)").foregroundStyle(Color(nsColor: .systemGreen))
+                Text("−\(git.deleted)").foregroundStyle(Color(nsColor: .systemRed))
+            }
             if git.ahead > 0 || (git.behind ?? 0) > 0 { separator }
             if git.ahead > 0 { Text("↑\(git.ahead)").foregroundStyle(aheadGold) }
             if let behind = git.behind, behind > 0 { Text("↓\(behind)").foregroundStyle(Color(nsColor: .systemBlue)) }

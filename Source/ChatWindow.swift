@@ -36,7 +36,12 @@ extension EnvironmentValues {
 extension ChatWorkspaceController {
     func paneOpener(model: ChatModel) -> ChatPaneOpener {
         let workspace = self
-        return ChatPaneOpener(openChats: chatIDs, split: layout.panes.count > 1) { chat, below in
+        // The sidebar still needs activity for panes hidden by Maximize.
+        let visible = layout.panes.compactMap { pane -> String? in
+            guard !focusedOnly || pane.id == layout.focusedPaneID, case .chat(let id) = pane.assignment else { return nil }
+            return id
+        }
+        return ChatPaneOpener(openChats: Set(visible), split: layout.panes.count > 1) { chat, below in
             workspace.open(chat: chat, edge: below ? .bottom : .right, model: model)
         }
     }
@@ -583,15 +588,11 @@ private struct ChatHeader: View {
     }
 
     @ViewBuilder private var connection: some View {
-        if !model.connected {
+        // The window's error banner owns Retry, including in split view.
+        if !model.connected && model.connectionError.isEmpty && model.hasPaneFocus {
             HStack(spacing: 5) {
-                if model.connectionError.isEmpty {
-                    ProgressView().controlSize(.mini)
-                    Text("Connecting").font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
-                } else {
-                    Button("Retry connection") { Task { await model.start() } }
-                        .help(model.connectionError)
-                }
+                ProgressView().controlSize(.mini)
+                Text("Connecting").font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
             }
         }
     }
@@ -952,8 +953,8 @@ private struct ChatComposer: View {
         guard model.connected else { return model.connectionError.isEmpty ? "Connecting…" : "Chat disconnected" }
         guard model.selectedID != nil else { return "Start a new chat to begin" }
         if model.team?.enabled == true { return "Message the Team, or @ a member…" }
-        guard let route = model.selectedRoute else { return "Choose a model below" }
-        return "Message " + route.label + "…"
+        guard model.selectedRoute != nil else { return "Choose a model below" }
+        return "Message…"
     }
 
     // MARK: Toolbar
