@@ -99,6 +99,9 @@ struct ChatEntry: Decodable, Identifiable {
     var memberID: String?
     var memberName: String?
     var contributionID: String?
+    /// The host labels completed model rounds. Missing in older chats and partial replies.
+    var presentationRole: String?
+    var hasReactions: Bool { reactions?.isEmpty == false }
     var clientRequest: String?
     var textOffset: Int?
     var question: ChatQuestionRecord?

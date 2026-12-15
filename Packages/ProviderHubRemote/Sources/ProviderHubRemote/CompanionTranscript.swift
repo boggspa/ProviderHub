@@ -11,6 +11,8 @@ struct RemoteTranscriptItem: ChatTranscriptItem {
     var kind: String { entry.role }
     var text: String { entry.text }
     var hasAttachments: Bool { !entry.attachments.isEmpty }
+    var presentationRole: String? { entry.presentationRole }
+    var contributionID: String? { entry.contributionID.isEmpty ? nil : entry.contributionID }
     var route: String { entry.route }
     var tool: String? { entry.tool.isEmpty ? nil : entry.tool }
     var summary: String? { entry.summary.isEmpty ? nil : entry.summary }
@@ -195,11 +197,17 @@ struct CompanionTranscript: View {
                 }) else { return }
                 let target = segments[index].id
                 if case .fold = segments[index].content { foldChoice[target] = true }
+                expanded.insert(jumpEntryID)
                 // The rows around it, which grow as the reader moves either way.
                 window = window.around(index, in: segments)
                 followsLatest = false
                 // After the window and fold have laid out.
-                DispatchQueue.main.async { proxy.scrollTo(target, anchor: .center) }
+                DispatchQueue.main.async {
+                    proxy.scrollTo(target, anchor: .center)
+                    if target != jumpEntryID {
+                        DispatchQueue.main.async { proxy.scrollTo(jumpEntryID, anchor: .center) }
+                    }
+                }
             }
             .overlay(alignment: .bottom) {
                 if !followsLatest {
@@ -438,7 +446,7 @@ struct CompanionTranscript: View {
     private func toggle(_ id: String) { if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) } }
     private func fold(_ items: [RemoteTranscriptItem], live liveIDs: Set<String>) -> some View {
         let id = ChatTranscriptSegment<RemoteTranscriptItem>.foldID(items)
-        let open = foldChoice[id] ?? items.contains { expanded.contains($0.id) }
+        let open = foldChoice[id] ?? items.contains { expanded.contains($0.id) || foldChoice["fold-" + $0.id] == true }
         let live = items.contains { liveIDs.contains($0.id) }
         let summary = ChatToolFoldSummary.collect(items)
         return VStack(alignment: .leading, spacing: 4 * scale) {
@@ -451,7 +459,7 @@ struct CompanionTranscript: View {
                     .padding(.horizontal, 6).padding(.vertical, 4 * scale)
                     .contentShape(Rectangle()).padding(.horizontal, -6)
             }.buttonStyle(.plain).companionHover()
-                .accessibilityLabel((live ? "Working, " : "Worked, ") + summary.activity)
+                .accessibilityLabel((live ? "Working, " : "Worked, ") + summary.activity + (summary.failed ? ", contains a failure" : ""))
                 .accessibilityValue(open ? "Expanded" : "Collapsed")
             if open {
                 VStack(alignment: .leading, spacing: 0) {

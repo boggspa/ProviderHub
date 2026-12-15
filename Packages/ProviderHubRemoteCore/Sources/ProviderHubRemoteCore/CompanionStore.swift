@@ -52,6 +52,7 @@ public struct RemoteEntry: Equatable, Identifiable {
     public var time: Double? = nil
     public var changedFiles: [String] = []
     public var contributionID: String = ""
+    public var presentationRole: String? = nil
     public var attachments: [RemoteAttachment] = []
     public var mentions: [CompanionMentionChip] = []
     /// When a message the Mac delivered at a set time was due; `time` is when it went.
@@ -72,6 +73,7 @@ public struct RemoteEntry: Equatable, Identifiable {
         decoded.route = row["route"] as? String ?? ""
         decoded.memberID = row["memberID"] as? String ?? ""
         decoded.contributionID = row["contributionID"] as? String ?? ""
+        decoded.presentationRole = row["presentationRole"] as? String
         decoded.agentID = row["agentID"] as? String ?? ""
         decoded.time = row["time"] as? Double
         decoded.scheduledFor = row["scheduledFor"] as? Double

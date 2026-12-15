@@ -16,6 +16,9 @@ public protocol ChatTranscriptItem {
     var reasoningSeconds: Double? { get }
     var providerActivityLine: String? { get }
     var recorded: Bool? { get }
+    var presentationRole: String? { get }
+    var contributionID: String? { get }
+    var hasReactions: Bool { get }
     var hasAttachments: Bool { get }
     var route: String { get }
     var tool: String? { get }
@@ -38,6 +41,9 @@ extension ChatTranscriptItem {
     public var reasoningSeconds: Double? { nil }
     public var providerActivityLine: String? { nil }
     public var recorded: Bool? { nil }
+    public var presentationRole: String? { nil }
+    public var contributionID: String? { nil }
+    public var hasReactions: Bool { false }
     public var thoughtLabel: String {
         guard let seconds = reasoningSeconds, seconds.isFinite, seconds >= 0 else { return "Thought" }
         if seconds < 1 { return "Thought for <1s" }
