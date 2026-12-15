@@ -26,7 +26,7 @@
     "codex": "#705AFF",
     "deep-reinforce": "#BE5809",
     "essential": "#8462CA",
-    "ibm": "#3079BC",
+    "ibm": "#7056FE",
     "liquid": "#D72D82",
     "openbmb": "#E22B17",
     "zai": "#177DAA",
@@ -89,6 +89,16 @@
         "trailingMarkAspectRatio": 0.9694656488549618
       }
     },
+    "xiaomi": {
+      "displayProvider": "Xiaomi",
+      "hueKey": "xiaomi",
+      "shortCode": "MIM",
+      "logo": {
+        "light": "provider-logos/provider-logo-xiaomi.png",
+        "template": true,
+        "tint": "accent"
+      }
+    },
     "ollama": {
       "displayProvider": "Ollama",
       "hueKey": "ollama",
@@ -138,7 +148,11 @@
     "alibaba": {
       "displayProvider": "Alibaba",
       "hueKey": "alibaba",
-      "shortCode": "QWN"
+      "shortCode": "QWN",
+      "logo": {
+        "light": "provider-logos/provider-logo-qwen.png",
+        "leadingMarkAspectRatio": 1.0170212765957447
+      }
     },
     "deep-reinforce": {
       "displayProvider": "Deep Reinforce",
@@ -158,7 +172,12 @@
     "ibm": {
       "displayProvider": "IBM",
       "hueKey": "ibm",
-      "shortCode": "IBM"
+      "shortCode": "IBM",
+      "logo": {
+        "light": "provider-logos/provider-logo-ibm.png",
+        "template": true,
+        "tint": "accent"
+      }
     },
     "liquid": {
       "displayProvider": "Liquid",
@@ -205,7 +224,12 @@
     "nvidia": {
       "displayProvider": "NVIDIA",
       "hueKey": "nvidia",
-      "shortCode": "NV"
+      "shortCode": "NV",
+      "logo": {
+        "light": "provider-logos/provider-logo-nvidia.png",
+        "template": true,
+        "tint": "accent"
+      }
     },
     "cohere": {
       "displayProvider": "Cohere",
@@ -223,7 +247,12 @@
     "thinkingmachines": {
       "displayProvider": "Thinking Machines",
       "hueKey": "thinkingmachines",
-      "shortCode": "TM"
+      "shortCode": "TM",
+      "logo": {
+        "light": "provider-logos/provider-logo-thinkingmachines.png",
+        "template": true,
+        "tint": "accent"
+      }
     },
     "tencent": {
       "displayProvider": "Tencent",
@@ -243,7 +272,12 @@
     "sakana": {
       "displayProvider": "Sakana",
       "hueKey": "sakana",
-      "shortCode": "SAK"
+      "shortCode": "SAK",
+      "logo": {
+        "light": "provider-logos/provider-logo-sakana.png",
+        "template": true,
+        "tint": "accent"
+      }
     },
     "stealth": {
       "displayProvider": "Stealth",
@@ -451,9 +485,25 @@
         "llama3.1",
         "llama 3.1",
         "llama3.2",
-        "llama 3.2"
+        "llama 3.2",
+        "llama3.3",
+        "llama 3.3",
+        "llama4",
+        "llama 4",
+        "llama"
       ],
       "fallbackModelLabel": "Llama model"
+    },
+    {
+      "runtimeProvider": "ollama",
+      "id": "xiaomi",
+      "providerLabel": "Xiaomi MiMo",
+      "providerClass": "xiaomi",
+      "needles": [
+        "mimo",
+        "xiaomi"
+      ],
+      "fallbackModelLabel": "MiMo model"
     },
     {
       "runtimeProvider": "ollama",
@@ -529,6 +579,18 @@
     },
     {
       "runtimeProvider": "ollama",
+      "id": "thinkingmachines",
+      "providerLabel": "Thinking Machines",
+      "providerClass": "thinkingmachines",
+      "needles": [
+        "inkling",
+        "thinkingmachines",
+        "thinking machines"
+      ],
+      "fallbackModelLabel": "Inkling model"
+    },
+    {
+      "runtimeProvider": "ollama",
       "id": "zai",
       "providerLabel": "Z.ai",
       "providerClass": "zai",
@@ -537,6 +599,71 @@
         "glm "
       ],
       "fallbackModelLabel": "GLM model"
+    },
+    {
+      "runtimeProvider": "openrouter",
+      "id": "alibaba",
+      "providerLabel": "Alibaba",
+      "providerClass": "alibaba",
+      "needles": [
+        "qwen/",
+        "alibaba/"
+      ],
+      "fallbackModelLabel": "Qwen model"
+    },
+    {
+      "runtimeProvider": "openrouter",
+      "id": "meta",
+      "providerLabel": "Meta",
+      "providerClass": "meta",
+      "needles": [
+        "meta/",
+        "llama"
+      ],
+      "fallbackModelLabel": "Llama model"
+    },
+    {
+      "runtimeProvider": "openrouter",
+      "id": "mistral",
+      "providerLabel": "Mistral",
+      "providerClass": "mistral",
+      "needles": [
+        "mistralai/",
+        "mistral/"
+      ],
+      "fallbackModelLabel": "Mistral model"
+    },
+    {
+      "runtimeProvider": "openrouter",
+      "id": "xiaomi",
+      "providerLabel": "Xiaomi MiMo",
+      "providerClass": "xiaomi",
+      "needles": [
+        "xiaomi/",
+        "mimo/"
+      ],
+      "fallbackModelLabel": "MiMo model"
+    },
+    {
+      "runtimeProvider": "openrouter",
+      "id": "ibm",
+      "providerLabel": "IBM",
+      "providerClass": "ibm",
+      "needles": [
+        "ibm-granite/",
+        "ibm/"
+      ],
+      "fallbackModelLabel": "Granite model"
+    },
+    {
+      "runtimeProvider": "openrouter",
+      "id": "deepseek",
+      "providerLabel": "DeepSeek",
+      "providerClass": "deepseek",
+      "needles": [
+        "deepseek/"
+      ],
+      "fallbackModelLabel": "DeepSeek model"
     },
     {
       "runtimeProvider": "openrouter",

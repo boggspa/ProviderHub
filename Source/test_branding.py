@@ -59,6 +59,7 @@ class BrandingTests(unittest.TestCase):
             "mistral": ("Mistral", "#D44404"),
             "kimi": ("Kimi", "#0073E6"),
             "mimo": ("MiMo", "#008844"),
+            "ibm": ("IBM", "#7056FE"),
             "ollama": ("Ollama", "#976C52"),
             "deepseek": ("DeepSeek", "#4E6AEE"),
             "cerebras": ("Cerebras", "#BB584A"),
@@ -138,7 +139,13 @@ class BrandingTests(unittest.TestCase):
         self.assertEqual(presentation["shortCode"], "QWN")
         self.assertEqual(presentation["model"], "qwen3:8b")
         self.assertEqual(presentation["modelLabel"], "Qwen")
-        self.assertNotIn("logo", presentation)
+        # The sub-brand's own mark rides along: the Qwen wordmark, leading
+        # glyph crop, exactly as the Qwen Token Plan provider wears it.
+        self.assertEqual(presentation["logo"], {
+            "light": "provider-logos/provider-logo-qwen.png",
+            "dark": "provider-logos/provider-logo-qwen.png",
+            "leadingMarkAspectRatio": 239 / 235,
+        })
 
         branded_logo = resolve_presentation(
             "ollama", "deepseek-r1:8b", catalogue=self.catalogue)
@@ -168,10 +175,13 @@ class BrandingTests(unittest.TestCase):
             "rnj-1:8b": ("Essential AI", "essential", "#8462CA"),
             # The Gemma spoof class wears Google's Antigravity green.
             "gemma4:12b": ("Google", "google", "#308713"),
-            "granite4.1:3b": ("IBM", "ibm", "#3079BC"),
+            "granite4.1:3b": ("IBM", "ibm", "#7056FE"),
             "kimi-k2:1t-cloud": ("Kimi", "kimi", "#0073E6"),
             "lfm2.5:8b": ("Liquid", "liquid", "#D72D82"),
             "llama3.2:3b": ("Meta", "meta", "#1671EA"),
+            "llama3.3:8b": ("Meta", "meta", "#1671EA"),
+            "mimo-v2-flash:latest": ("Xiaomi MiMo", "xiaomi", "#008844"),
+            "inkling-1.5:8b": ("Thinking Machines", "thinkingmachines", "#C24E68"),
             "minimax-m2:cloud": ("MiniMax", "minimax", "#C044A4"),
             "devstral:24b": ("Mistral", "mistral", "#D44404"),
             # 'mistral' is not a substring of 'ministral'; it needs its own needle.
@@ -204,6 +214,57 @@ class BrandingTests(unittest.TestCase):
         # An unrecognised tag keeps Ollama's own walnut rather than guessing.
         unknown = resolve_presentation("ollama", "mystery-model:7b", catalogue=self.catalogue)
         self.assertEqual((unknown["displayProvider"], unknown["accent"]), ("Ollama", "#976C52"))
+
+    def test_sub_provider_models_wear_their_makers_accent_tinted_mark(self):
+        """Ollama and OpenRouter models from a notable maker wear that maker's
+        accent and an alpha-masked mark tinted to it, never the runtime's own
+        walnut/red. NVIDIA's eye and wordmark both take the green accent, IBM
+        takes the darker navy clear of Meta/Kimi, Inkling takes Thinking
+        Machines' pink, and MiMo rows take Xiaomi's green text mark instead of
+        the dedicated provider's cropped wordmark.
+        """
+        tinted = {
+            "provider-logo-nvidia.png", "provider-logo-ibm.png",
+            "provider-logo-thinkingmachines.png", "provider-logo-sakana.png",
+            "provider-logo-xiaomi.png",
+        }
+        expected = {
+            ("ollama", "nemotron3:33b"): ("NVIDIA", "#538200", "provider-logo-nvidia.png"),
+            ("ollama", "granite4.1:3b"): ("IBM", "#7056FE", "provider-logo-ibm.png"),
+            ("ollama", "inkling-1.5:8b"): ("Thinking Machines", "#C24E68", "provider-logo-thinkingmachines.png"),
+            ("ollama", "mimo-v2-flash:latest"): ("Xiaomi MiMo", "#008844", "provider-logo-xiaomi.png"),
+            ("openrouter", "nvidia/nemotron-3-120b"): ("NVIDIA", "#538200", "provider-logo-nvidia.png"),
+            ("openrouter", "ibm-granite/granite-4.0-h-small"): ("IBM", "#7056FE", "provider-logo-ibm.png"),
+            ("openrouter", "thinkingmachines/inkling:free"): ("Thinking Machines", "#C24E68", "provider-logo-thinkingmachines.png"),
+            ("openrouter", "sakana/fugu-max"): ("Sakana", "#EA0C2D", "provider-logo-sakana.png"),
+            ("openrouter", "xiaomi/mimo-v2-flash"): ("Xiaomi MiMo", "#008844", "provider-logo-xiaomi.png"),
+            ("openrouter", "qwen/qwen3-coder"): ("Alibaba", "#8C52EF", "provider-logo-qwen.png"),
+            ("openrouter", "mistralai/mistral-large-2411"): ("Mistral", "#D44404", "provider-logo-mistral.png"),
+            ("openrouter", "meta-llama/llama-4-maverick"): ("Meta", "#1671EA", "provider-logo-meta.png"),
+            ("openrouter", "deepseek/deepseek-chat"): ("DeepSeek", "#4E6AEE", "provider-logo-deepseek.png"),
+        }
+        for (runtime, model), (label, accent, logo_file) in expected.items():
+            with self.subTest(model=model):
+                presentation = resolve_presentation(runtime, model, catalogue=self.catalogue)
+                self.assertEqual(presentation["runtimeProvider"], runtime)
+                self.assertEqual(presentation["displayProvider"], label)
+                self.assertEqual(presentation["accent"], accent)
+                logo = presentation["logo"]
+                self.assertEqual(logo["light"], "provider-logos/" + logo_file)
+                if logo_file in tinted:
+                    self.assertTrue(logo["template"])
+                    self.assertEqual(logo["tint"], "accent")
+                # Every referenced mark exists and carries a real alpha channel
+                # (PNG IHDR colour type 4 or 6), so the accent tint masks it.
+                data = (Path(__file__).parent / "provider-logos" / logo_file).read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertIn(data[25], (4, 6))
+        # The dedicated MiMo provider keeps its cropped on-light/on-dark pair;
+        # only sub-brand rows use the tinted text mark.
+        mimo = resolve_presentation("mimo", catalogue=self.catalogue)
+        self.assertEqual(mimo["accent"], "#008844")
+        self.assertEqual(mimo["logo"]["light"], "provider-logos/provider-logo-mimo-on-light.png")
+        self.assertNotIn("template", mimo["logo"])
 
     def test_model_id_brand_match_wins_over_a_stale_label(self):
         presentation = resolve_presentation(

@@ -241,7 +241,9 @@ Ollama's brown rather than guessing a maker.
 
 Six accents came with them, at TaskWraith's exact values: `codex` `#705AFF`,
 `deep-reinforce` `#BE5809`, `essential` `#8462CA`, `ibm` `#3079BC`, `liquid`
-`#D72D82` and `openbmb` `#E22B17`. Two are aliases rather than new hues,
+`#D72D82` and `openbmb` `#E22B17`. (`ibm` was later re-hued to `#7056FE`, a
+darker navy in the same luminance band, so it no longer sits next to Meta's
+`#1671EA` and Kimi's `#0073E6`.) Two are aliases rather than new hues,
 mirroring the `var()` indirection upstream: `openai` resolves to `codex`, so
 an Ollama-hosted GPT-OSS wears the same violet the Codex seat does, and
 `google` resolves to `antigravity`, so Gemma uses Google's green (`#308713`).
