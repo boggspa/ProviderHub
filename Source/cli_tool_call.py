@@ -33,8 +33,18 @@ CLOSE_SENTINEL = "<<</tool_call>>>"
 # A match ending at a chunk boundary waits for the remaining brackets.
 _CLOSE_PATTERN = re.compile(r"<{1,3}/tool_call>{1,3}")
 
-#: Maximum UTF-8 body size, including when the entire envelope is one chunk.
-MAX_ENVELOPE_BYTES = 65536
+#: Maximum UTF-8 size of one call's arguments (or envelope body), including
+#: when the entire envelope is one chunk. 64 KiB rejected ordinary multi-file
+#: patches: on 14 Dec 2026 Gemini 4 Neon spent 15 minutes writing a 127 KB
+#: apply_patch through AntiGravity, the hub threw it away, and the retry ran
+#: out of turn time. Whole replies stay bounded by their own 1 MiB limits.
+MAX_ENVELOPE_BYTES = 256 * 1024
+
+#: Told to every model that requests host tools, so it splits a large change
+#: before writing it rather than after the host rejects it.
+ARGUMENT_LIMIT_RULE = (
+    f"Keep each tool call's arguments under {MAX_ENVELOPE_BYTES // 1024} KB of JSON. "
+    "Split a larger change into several calls (for example one patch per file or per section).")
 
 #: Parallel calls accepted from one turn. Overflow is a protocol error.
 MAX_CALLS_PER_TURN = 8
@@ -44,6 +54,12 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 
 class ToolCallError(ValueError):
     """A tool definition or envelope body is not usable."""
+
+
+#: Rejection text for an oversized call. It reaches the model in the
+#: correction turn, so it names the limit and the way out.
+_OVERSIZE = (f"tool arguments exceed the {MAX_ENVELOPE_BYTES // 1024} KB size limit; "
+             "split the change into several smaller calls")
 
 
 #: Longest string argument a history envelope repeats in full.
@@ -208,6 +224,7 @@ def render_tool_manifest(tools, tool_choice=None) -> str:
         "  another envelope.",
         "- Never write these sentinels anywhere else, never invent tool",
         "  results, and never describe a call you did not envelope.",
+        "- " + ARGUMENT_LIMIT_RULE,
     ]
     lines += _choice_rules(tool_choice)
     lines.append("")
@@ -234,6 +251,7 @@ def render_use_tool_manifest(tools, tool_choice=None, *, names=None, lean=False)
             "respect actual host restrictions and results. Never substitute a local action or invent a result.",
             "Call use_tool with the exact tool_name below and an inline tool_input object matching its JSON "
             f"schema. Wait for the result. Call up to {MAX_CALLS_PER_TURN} host tools per reply.",
+            ARGUMENT_LIMIT_RULE,
             *_choice_rules(tool_choice, names),
             "Host tools:",
         ]
@@ -253,6 +271,7 @@ def render_use_tool_manifest(tools, tool_choice=None, *, names=None, lean=False)
         f"- Call at most {MAX_CALLS_PER_TURN} host tools in one reply.",
         "- Never invent tool results, and never describe a call instead of",
         "  making it.",
+        "- " + ARGUMENT_LIMIT_RULE,
     ]
     lines += _choice_rules(tool_choice, names)
     lines.append("")
@@ -405,7 +424,7 @@ class ToolCallParser:
                 if match is not None and match.end() == len(haystack) \
                         and not haystack.endswith(">>>") and not final:
                     if len(haystack[:match.start()].encode("utf-8")) > MAX_ENVELOPE_BYTES:
-                        raise ToolCallError("tool envelope exceeds the size limit")
+                        raise ToolCallError(_OVERSIZE)
                     self._buf = haystack
                     text = ""
                     continue
@@ -416,12 +435,12 @@ class ToolCallParser:
                     pending_close = _longest_sentinel_prefix_tail(self._buf, CLOSE_SENTINEL)
                     body = self._buf[:-pending_close] if pending_close else self._buf
                     if len(body.encode("utf-8")) > MAX_ENVELOPE_BYTES:
-                        raise ToolCallError("tool envelope exceeds the size limit")
+                        raise ToolCallError(_OVERSIZE)
                     text = ""
                 else:
                     body = haystack[:match.start()]
                     if len(body.encode("utf-8")) > MAX_ENVELOPE_BYTES:
-                        raise ToolCallError("tool envelope exceeds the size limit")
+                        raise ToolCallError(_OVERSIZE)
                     self._buf = ""
                     self._in_envelope = False
                     text = haystack[match.end():]

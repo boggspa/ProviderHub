@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import uuid
 
-from cli_tool_call import (HOST_EXECUTION_NOTE, MAX_CALLS_PER_TURN,
+from cli_tool_call import (ARGUMENT_LIMIT_RULE, HOST_EXECUTION_NOTE, MAX_CALLS_PER_TURN,
                            MAX_ENVELOPE_BYTES, ToolCallError, validate_host_call)
 
 MAX_REPLY_BYTES = 1024 * 1024
@@ -78,7 +78,8 @@ def render_manifest(tools, tool_choice=None, *, inline_arguments=False):
              "The text field is a brief explanation accompanying calls, or the final answer when no more work is needed.",
              "For actions, put the actual requests in tool_calls now. An intention or promise in text does not execute anything.",
              "Do not invoke the nested CLI's native tools, searches, or agents. Return the host requests as structured output and stop.",
-             "Host results arrive in the next turn. Continue from those actual results; do not repeat completed actions."]
+             "Host results arrive in the next turn. Continue from those actual results; do not repeat completed actions.",
+             ARGUMENT_LIMIT_RULE]
     choice = tool_choice if isinstance(tool_choice, dict) else {}
     if choice.get("type") in {"any", "required", "tool"}:
         lines.append("You must request at least one host tool in this reply.")
@@ -140,6 +141,12 @@ def _decode_reply(text):
     return reply
 
 
+def _oversize():
+    # Read at call time so the limit stays patchable in tests.
+    return (f"structured tool arguments exceed the {MAX_ENVELOPE_BYTES // 1024} KB size limit; "
+            "split the change into several smaller calls")
+
+
 def parse_reply(text, tools, tool_choice=None):
     reply = _decode_reply(text)
     if not isinstance(reply, dict) or set(reply) != {"text", "tool_calls"} \
@@ -160,11 +167,11 @@ def parse_reply(text, tools, tool_choice=None):
             except (TypeError, ValueError, RecursionError) as exc:
                 raise ToolCallError("structured reply contains invalid JSON") from exc
             if len(encoded.encode("utf-8")) > MAX_ENVELOPE_BYTES:
-                raise ToolCallError("structured tool arguments exceed the size limit")
+                raise ToolCallError(_oversize())
             parsed_arguments = raw_arguments
         elif isinstance(raw_arguments, str):
             if len(raw_arguments.encode("utf-8")) > MAX_ENVELOPE_BYTES:
-                raise ToolCallError("structured tool arguments exceed the size limit")
+                raise ToolCallError(_oversize())
             parsed_arguments = _decode(raw_arguments)
         else:
             raise ToolCallError("structured tool call must contain name and JSON-encoded arguments")

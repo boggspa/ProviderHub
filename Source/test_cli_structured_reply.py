@@ -26,6 +26,32 @@ class StructuredManifestTests(unittest.TestCase):
         self.assertEqual(json.loads(listed[0]), tool)
 
 
+class ArgumentLimitTests(unittest.TestCase):
+    """14 Dec 2026: a 127 KB multi-file patch was rejected after 15 minutes of generation."""
+
+    def call(self, size, inline):
+        patch_text = "x" * size
+        arguments = {"path": patch_text} if inline else json.dumps({"path": patch_text})
+        return json.dumps({"text": "", "tool_calls": [{"name": "read_file", "arguments": arguments}]})
+
+    def test_a_large_patch_is_accepted_and_an_oversized_one_names_the_limit(self):
+        for inline in (True, False):
+            text, calls = structured.parse_reply(self.call(127 * 1024, inline), TOOLS)
+            self.assertEqual(len(calls[0]["input"]["path"]), 127 * 1024)
+            with self.assertRaisesRegex(ToolCallError, "256 KB size limit; split the change"):
+                structured.parse_reply(self.call(257 * 1024, inline), TOOLS)
+
+    def test_every_host_tool_manifest_states_the_limit_up_front(self):
+        from cli_tool_call import ARGUMENT_LIMIT_RULE, render_tool_manifest, render_use_tool_manifest
+        self.assertIn("256 KB", ARGUMENT_LIMIT_RULE)
+        for manifest in (structured.render_manifest(TOOLS),
+                         structured.render_manifest(TOOLS, inline_arguments=True),
+                         render_tool_manifest(TOOLS),
+                         render_use_tool_manifest(TOOLS),
+                         render_use_tool_manifest(TOOLS, lean=True)):
+            self.assertIn(ARGUMENT_LIMIT_RULE, manifest)
+
+
 class StructuredReplyTests(unittest.TestCase):
     def parse(self, chunks, terminal="completed", **kwargs):
         events = [{"type": "text_delta", "text": chunk} for chunk in chunks]

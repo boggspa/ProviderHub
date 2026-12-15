@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from cli_tool_call import (CLOSE_SENTINEL, HOST_EXECUTION_NOTE, MAX_CALLS_PER_TURN, OPEN_SENTINEL,
+from cli_tool_call import (CLOSE_SENTINEL, HOST_EXECUTION_NOTE, MAX_CALLS_PER_TURN, MAX_ENVELOPE_BYTES, OPEN_SENTINEL,
                            ToolCallError, ToolCallParser, normalize_tools, render_tool_anchor,
                            render_tool_manifest)
 
@@ -178,7 +178,8 @@ class ParserTest(unittest.TestCase):
         self.assertEqual("".join(payload for kind, payload in events), "almost <<<tool_ca")
 
     def test_size_limit_applies_to_closed_unclosed_and_unicode_envelopes(self):
-        for value in ("x" * 70000, "😀" * 17000):
+        # Just past the limit: ASCII bytes, and four-byte emoji counted in bytes.
+        for value in ("x" * (MAX_ENVELOPE_BYTES + 1), "😀" * (MAX_ENVELOPE_BYTES // 4 + 1)):
             wire = envelope("shell", {"cmd": value})
             for chunks in ([wire], [wire[:-len(CLOSE_SENTINEL)]],
                            [wire[i:i + 100] for i in range(0, len(wire), 100)]):
