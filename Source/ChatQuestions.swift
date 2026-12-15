@@ -39,11 +39,58 @@ struct ChatCappedHeight: Layout {
     let accent: Color
     let enabled: Bool
     var answer: ([String: [String]], Bool) -> Void
+    /// A settled question reads as one line in history; the card opens on click.
+    @State private var expanded = false
     @Environment(\.chatTextStyle) private var textStyle
     private var pending: Bool { question.status == "pending" }
+
+    /// "Answered: Yes; Later" or the closing status when nothing was sent.
+    static func outcome(_ question: ChatQuestionRecord) -> String {
+        let status = ChatQuestionAsker.status(question)
+        guard question.status == "answered" else { return status }
+        let values = question.questions.compactMap { question.answers[$0.id] }.flatMap { $0 }.filter { !$0.isEmpty }
+        return values.isEmpty ? status : status + ": " + values.joined(separator: "; ")
+    }
+
     var body: some View {
+        if pending || expanded { card } else { compact }
+    }
+
+    private var compact: some View {
+        let outcome = Self.outcome(question)
+        return Button { expanded = true } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: "questionmark.bubble.fill").font(textStyle.system(11)).foregroundStyle(accent)
+                Text(question.asker + " asked").font(textStyle.system(11.5, weight: .semibold)).foregroundStyle(HubTheme.Semantic.ink)
+                Text("·").font(textStyle.system(11.5)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                Text(outcome).font(textStyle.system(11.5)).foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    .lineLimit(1).truncationMode(.tail)
+                Image(systemName: "chevron.right").font(textStyle.system(8.5, weight: .semibold))
+                    .foregroundStyle(HubTheme.Semantic.secondaryInk).accessibilityHidden(true)
+            }
+            .frame(maxWidth: 640, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(question.questions.map(\.question).joined(separator: "\n"))
+        .accessibilityLabel(question.asker + " asked, " + outcome)
+        .accessibilityValue("Collapsed")
+        .accessibilityHint("Shows the question")
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: textStyle.scaled(12)) {
-            ChatQuestionAsker(question: question, accent: accent)
+            if pending {
+                ChatQuestionAsker(question: question, accent: accent)
+            } else {
+                Button { expanded = false } label: {
+                    HStack(spacing: 6) {
+                        ChatQuestionAsker(question: question, accent: accent)
+                        Image(systemName: "chevron.down").font(textStyle.system(8.5, weight: .semibold))
+                            .foregroundStyle(HubTheme.Semantic.secondaryInk).accessibilityHidden(true)
+                    }.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("Collapse question").accessibilityValue("Expanded")
+            }
             ChatQuestionItems(question: question, accent: accent)
             if pending { ChatQuestionActions(question: question, enabled: enabled, answer: answer) }
         }

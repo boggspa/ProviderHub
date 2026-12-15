@@ -775,16 +775,40 @@ private struct ErrorRow: View {
     var entry: ChatEntry
     var canRetry: Bool
     var retry: () -> Void
+    @State private var expanded = false
     @Environment(\.chatTextStyle) private var textStyle
 
+    /// A provider error can be a JSON body or a stack trace. The row leads
+    /// with its first line; the rest is one click away, selectable in full.
+    static func summary(_ text: String) -> (line: String, more: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = trimmed.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let first = lines.first ?? trimmed
+        let limit = 200
+        if first.count > limit { return (String(first.prefix(limit)) + "…", true) }
+        return (first, lines.count > 1)
+    }
+
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(11)).foregroundStyle(Semantic.approvalYolo).padding(.top, 2)
-            Text(entry.text).font(textStyle.system(13)).foregroundStyle(Semantic.ink).textSelection(.enabled)
-            Spacer(minLength: 0)
-            if canRetry {
-                Button("Retry", action: retry).controlSize(.small)
-                    .help("Resume from the last recorded result")
+        let summary = Self.summary(entry.text)
+        VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(11)).foregroundStyle(Semantic.approvalYolo).padding(.top, 2)
+                VStack(alignment: .leading, spacing: textStyle.scaled(3)) {
+                    Text(expanded ? entry.text : summary.line).font(textStyle.system(13)).foregroundStyle(Semantic.ink)
+                        .lineLimit(expanded ? nil : 2).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if summary.more {
+                        Button(expanded ? "Hide details" : "Show details") { expanded.toggle() }
+                            .buttonStyle(.plain).font(textStyle.system(11, weight: .medium)).foregroundStyle(Semantic.secondaryInk)
+                            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                    }
+                }
+                Spacer(minLength: 0)
+                if canRetry {
+                    Button("Retry", action: retry).controlSize(.small)
+                        .help("Resume from the last recorded result")
+                }
             }
         }
         .padding(.vertical, 6)

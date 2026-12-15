@@ -438,11 +438,45 @@ private struct InspectorBottomKey: PreferenceKey {
 struct ChatParallelLanes: View {
     @ObservedObject var model: ChatModel
     var agentIDs: [String]
+    /// Once every helper has finished cleanly the lanes fold to one line;
+    /// a failure or a helper still working keeps them open.
+    @State private var expanded = false
     @Environment(\.chatTextStyle) private var textStyle
     private var agents: [ChatAgent] {
         agentIDs.compactMap { id in model.agents.first { $0.id == id } }
     }
+    private var settled: Bool {
+        let agents = agents
+        return !agents.isEmpty && agents.allSatisfy { $0.status == "ready" }
+    }
     var body: some View {
+        if settled && !expanded {
+            summary
+        } else {
+            VStack(alignment: .leading, spacing: textStyle.scaled(4)) {
+                if settled { summary }
+                lanes
+            }
+        }
+    }
+    private var summary: some View {
+        let count = agents.count
+        let label = count == 1 ? "1 helper finished" : "\(count) helpers finished"
+        return Button { expanded.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark").font(textStyle.system(10, weight: .semibold))
+                Text(label).font(textStyle.system(11.5))
+                Image(systemName: expanded ? "chevron.down" : "chevron.right").font(textStyle.system(8.5, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(agents.map(\.label).joined(separator: ", "))
+        .accessibilityLabel(label)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+    }
+    private var lanes: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: textStyle.scaled(180)), alignment: .topLeading)], alignment: .leading,
                   spacing: textStyle.scaled(9)) {
             ForEach(agents) { agent in lane(agent) }

@@ -339,7 +339,9 @@ struct AssistantRow: View {
         let blank = ChatReplySources.isBlank(reply.body)
         VStack(alignment: .leading, spacing: textStyle.scaled(8)) {
             let active = streaming && blank && !entry.hasAttachments && entry.recorded != true
-            if entry.usesProviderActivity {
+            // The provider's "what I'm doing" line is live status: once the
+            // reply has text and has finished, it is stale and steps aside.
+            if entry.usesProviderActivity && (streaming || blank) {
                 if let line = entry.providerActivityLine {
                     let activity = ChatMarkdownBlocks.inline(line)
                     let plain = String(activity.characters)
