@@ -2062,9 +2062,36 @@ def _followup(request, live, messages, *, timeout):
     raise AgyCliAgentError("AntiGravity continuation ended without a result")
 
 
+def _rejected_delta(lease, history):
+    """The correction turn owed to a live process whose last reply the host rejected.
+
+    The process has already seen its own rejected reply, so the follow-up is
+    only the host's correction text appended after the history it answered.
+    Re-reading every context part in a fresh process cost about a minute per
+    retry and, at the end of a long turn, the whole remaining budget
+    (14 Dec 2026).
+    """
+    pending = lease.pending
+    if not isinstance(pending, dict) or not pending.get("rejected") or not isinstance(history, list):
+        return None
+    blocks = history_blocks(history)
+    count = pending["prefix_count"]
+    if len(blocks) <= count or digest(blocks[:count]) != pending["prefix"]: return None
+    suffix = blocks[count:]
+    if any(role != "user" or not isinstance(block, dict) or block.get("type") != "text"
+           or not isinstance(block.get("text"), str) for role, block in suffix):
+        return None
+    return [{"role": "user", "content": [dict(block)]} for _, block in suffix]
+
+
+def _pending_delta(lease, history):
+    messages = completed_delta(lease, history)
+    return messages if messages is not None else _rejected_delta(lease, history)
+
+
 def _matching_delta(entry, history):
     from cli_routes import _messages_for_cli
-    messages = completed_delta(entry, history)
+    messages = _pending_delta(entry, history)
     if messages is None: return None
     flattened, _ = _messages_for_cli(messages, None)
     # Oversized follow-ups must use the existing lossless context-file path
@@ -2120,7 +2147,7 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None):
     live = lease.session
     try:
         if reuse == "resumed":
-            messages = completed_delta(lease, history)
+            messages = _pending_delta(lease, history)
             lease.pending = None
             events = _followup(request, live, messages, timeout=timeout)
         else:
@@ -2145,11 +2172,19 @@ def run_turn(request, *, spawner=None, timeout=300, pool=None):
         finally: events.close()
     except ToolCallError as exc:
         lease.pending = None
+        if getattr(live, "completed", False) and getattr(live.state, "conversation_id", None):
+            # The reply finished cleanly and only failed host validation, so
+            # this process can take the host's correction as its next turn.
+            prefix = history_blocks(history)
+            lease.pending = {"rejected": True, "prefix": digest(prefix), "prefix_count": len(prefix)}
         yield {"type": "error", "code": "invalid_cli_tool_call",
                "message": f"Invalid CLI host tool call: {exc}."}
     except Exception as exc:
         lease.pending = None
         yield {"type": "error", "message": _describe(exc, None, timeout)}
     finally:
-        healthy = bool(lease.pending) and (timing is None or timing.delivered)
-        owner.release(lease, healthy=healthy)
+        # A rejected reply delivers nothing, yet its process is still wanted
+        # for the correction; the request itself stays unanswered.
+        rejected = isinstance(lease.pending, dict) and bool(lease.pending.get("rejected"))
+        healthy = bool(lease.pending) and (rejected or timing is None or timing.delivered)
+        owner.release(lease, healthy=healthy, consumed=healthy and not rejected)

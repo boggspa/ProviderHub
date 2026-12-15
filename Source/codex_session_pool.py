@@ -137,14 +137,19 @@ class SessionPool:
                 self.condition.notify_all()
                 self.condition.wait(min(remaining, 0.25))
 
-    def release(self, lease, *, healthy):
+    def release(self, lease, *, healthy, consumed=None):
+        """Return ``lease``; ``consumed`` (default: ``healthy``) retires its request key.
+
+        A process kept only to take a correction is healthy, but its request
+        was never answered, so the same request may still be sent again.
+        """
         with self.condition:
             if lease not in self.leases:
                 return
             lease.used = self.clock()
             if lease.request_key:
                 self.requests.pop(lease.request_key, None)
-                if healthy:
+                if healthy if consumed is None else consumed:
                     self.completed[lease.request_key] = self.clock()
                     while len(self.completed) > 1024:
                         self.completed.popitem(last=False)
