@@ -520,9 +520,47 @@ extension HubTheme.Semantic {
     static let codeFill = Color(nsColor: dynamicNS(light: NSColor.black.withAlphaComponent(0.03), dark: NSColor.black.withAlphaComponent(0.22)))
 }
 
+/// Collapses tall fenced code blocks to a bounded prefix while keeping the
+/// complete source intact for copy and on-demand expansion.
+struct ChatCodePreview: Equatable {
+    static let defaultVisibleLines = 20
+    static let defaultMinimumHiddenLines = 3
+
+    let text: String
+    let totalLines: Int
+    let hiddenLines: Int
+
+    var expandLabel: String {
+        hiddenLines == 1 ? "Show 1 more line" : "Show \(hiddenLines) more lines"
+    }
+
+    /// Returns a preview only when enough lines are hidden to save real height;
+    /// blocks up to the cap (or only 1–2 lines past it) render in full.
+    static func fold(_ body: String, visibleLines: Int = defaultVisibleLines,
+                     minimumHidden: Int = defaultMinimumHiddenLines) -> ChatCodePreview? {
+        guard visibleLines > 0, !body.isEmpty else { return nil }
+        let minHidden = max(1, minimumHidden)
+        var lineCount = 1
+        var cutIndex: String.Index?
+        var index = body.startIndex
+        while index < body.endIndex {
+            let character = body[index]
+            if character == "\n" || character == "\r\n" {
+                if lineCount == visibleLines { cutIndex = index }
+                lineCount += 1
+            }
+            body.formIndex(after: &index)
+        }
+        let hidden = lineCount - visibleLines
+        guard let cutIndex, hidden >= minHidden else { return nil }
+        return ChatCodePreview(text: String(body[..<cutIndex]), totalLines: lineCount, hiddenLines: hidden)
+    }
+}
+
 /// A fenced code block: a contained, selectable monospaced box in syntax
 /// colour, whose long lines scroll sideways instead of wrapping. A bar across
-/// the top names the language and copies the code without its fences.
+/// the top names the language and copies the code without its fences. Long
+/// blocks fold past ~20 lines and reveal the rest on demand.
 struct ChatTranscriptCode: View {
     let code: ChatMarkdownCode
     var message: String?
@@ -530,15 +568,25 @@ struct ChatTranscriptCode: View {
     @Environment(\.chatHues) private var hues
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
+    @State private var expanded = false
     /// When the code was last copied; the checkmark shows for a moment after.
     @State private var copied: Date?
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: textStyle.scaled(10), style: .continuous)
+        let preview = ChatCodePreview.fold(code.body)
+        let collapsed = preview != nil && !expanded
+        let displayed = collapsed ? (preview?.text ?? code.body) : code.body
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: textStyle.scaled(6)) {
                 Text(code.language.isEmpty ? "text" : code.language).font(textStyle.system(11))
                     .foregroundStyle(HubTheme.Semantic.secondaryInk).lineLimit(1)
+                if let preview {
+                    Text("· \(preview.totalLines) lines")
+                        .font(textStyle.system(10.5))
+                        .foregroundStyle(HubTheme.Semantic.secondaryInk.opacity(0.8))
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 0)
                 copyButton
             }
@@ -546,10 +594,32 @@ struct ChatTranscriptCode: View {
             .frame(height: textStyle.scaled(28))
             Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
             ViewThatFits(in: .horizontal) {
-                lines
-                ScrollView(.horizontal) { lines }.fixedSize(horizontal: false, vertical: true)
+                lines(displayed)
+                ScrollView(.horizontal) { lines(displayed) }.fixedSize(horizontal: false, vertical: true)
             }
             .padding(.vertical, textStyle.scaled(8))
+            if let preview {
+                Rectangle().fill(HubTheme.Semantic.hairline).frame(height: 1)
+                Button {
+                    if reduceMotion { expanded.toggle() }
+                    else { withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() } }
+                } label: {
+                    HStack(spacing: textStyle.scaled(5)) {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(textStyle.system(9.5, weight: .semibold))
+                        Text(expanded ? "Show less" : preview.expandLabel)
+                            .font(textStyle.system(11, weight: .medium))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(HubTheme.Semantic.secondaryInk)
+                    .padding(.horizontal, textStyle.scaled(12))
+                    .frame(height: textStyle.scaled(28))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "Show less code" : preview.expandLabel)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(HubTheme.Semantic.codeFill))
@@ -561,8 +631,8 @@ struct ChatTranscriptCode: View {
         .accessibilityLabel(code.language.isEmpty ? "Code block" : "Code block, \(code.language)")
     }
 
-    private var lines: some View {
-        ChatSelectableText(text: AttributedString(code.body), font: .monospacedSystemFont(ofSize: textStyle.nsFont.pointSize * 0.92, weight: .regular),
+    private func lines(_ body: String) -> some View {
+        ChatSelectableText(text: AttributedString(body), font: .monospacedSystemFont(ofSize: textStyle.nsFont.pointSize * 0.92, weight: .regular),
                            color: hues.textColor ?? HubTheme.Semantic.nsInk, code: code.language, gutter: textStyle.scaled(12),
                            message: message, swatches: false)
     }

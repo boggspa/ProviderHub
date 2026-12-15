@@ -641,7 +641,8 @@ private struct CompanionTableLayout: Layout {
 
 /// A fenced block: its language and a copy button over a hairline, then the
 /// code in the shared syntax colours. Lines never wrap; a block wider than the
-/// column scrolls sideways and fades at the edge it runs under.
+/// column scrolls sideways and fades at the edge it runs under. Long blocks
+/// fold past ~20 lines and reveal the rest on demand while Copy keeps it all.
 private struct CompanionCodeBlock: View {
     let language: String
     let code: String
@@ -649,12 +650,24 @@ private struct CompanionCodeBlock: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copied = false
+    @State private var expanded = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous)
+        let preview = CompanionCode.preview(code)
+        let collapsed = preview != nil && !expanded
+        let displayed = collapsed ? (preview?.text ?? code) : code
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(language).font(.system(size: size * 0.85, weight: .medium)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(language).font(.system(size: size * 0.85, weight: .medium)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                    if let preview {
+                        Text(language.isEmpty ? "\(preview.totalLines) lines" : "· \(preview.totalLines) lines")
+                            .font(.system(size: size * 0.8))
+                            .foregroundStyle(CompanionTheme.secondary.opacity(0.8))
+                            .lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 0)
                 Button {
                     CompanionClipboard.copy(code)
@@ -670,22 +683,42 @@ private struct CompanionCodeBlock: View {
             }.padding(.leading, 12)
             CompanionTheme.hairline.frame(height: 1)
             ViewThatFits(in: .horizontal) {
-                lines
-                ScrollView(.horizontal, showsIndicators: false) { lines.padding(.trailing, 14) }
+                lines(displayed)
+                ScrollView(.horizontal, showsIndicators: false) { lines(displayed).padding(.trailing, 14) }
                     .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.93), .init(color: .clear, location: 1)],
                                          startPoint: .leading, endPoint: .trailing))
+            }
+            if let preview {
+                CompanionTheme.hairline.frame(height: 1)
+                Button {
+                    CompanionHaptic.light.play()
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: size * 0.72, weight: .semibold))
+                        Text(expanded ? "Show less" : preview.expandLabel)
+                            .font(.system(size: size * 0.85, weight: .medium))
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(CompanionTheme.secondary)
+                    .padding(.horizontal, 12).frame(minHeight: 36).frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).companionHover()
+                .accessibilityLabel(expanded ? "Show less code" : preview.expandLabel)
             }
         }
         .background(CompanionTheme.cardFill).clipShape(shape).overlay(shape.strokeBorder(CompanionTheme.hairline, lineWidth: 1))
         .accessibilityElement(children: .contain).accessibilityLabel(language.isEmpty ? "Code block" : "Code block, \(language)")
     }
 
-    private var lines: some View {
+    private func lines(_ text: String) -> some View {
         let spacing = size * 0.14
-        return Text(CompanionCode.painted(code, language: language, dark: scheme == .dark))
+        return Text(CompanionCode.painted(text, language: language, dark: scheme == .dark))
             .font(.system(size: size * 0.92, design: .monospaced)).lineSpacing(spacing).textSelection(.enabled).fixedSize()
             .padding(.horizontal, 12).frame(maxWidth: .infinity, alignment: .leading)
-            .background { if CompanionCode.isDiff(language) { CompanionDiffBands(text: code, lineSpacing: spacing) } }
+            .background { if CompanionCode.isDiff(language) { CompanionDiffBands(text: text, lineSpacing: spacing) } }
             .padding(.vertical, 10)
     }
 }
@@ -694,6 +727,19 @@ private struct CompanionCodeBlock: View {
 /// appearance. A reply lays out again on every streamed token, and the blocks
 /// it has finished should not be coloured again for it.
 enum CompanionCode {
+    struct Preview: Equatable {
+        static let defaultVisibleLines = 20
+        static let defaultMinimumHiddenLines = 3
+
+        let text: String
+        let totalLines: Int
+        let hiddenLines: Int
+
+        var expandLabel: String {
+            hiddenLines == 1 ? "Show 1 more line" : "Show \(hiddenLines) more lines"
+        }
+    }
+
     private final class Painted: NSObject {
         let text: AttributedString
         init(_ text: AttributedString) { self.text = text }
@@ -705,6 +751,28 @@ enum CompanionCode {
     }()
 
     static func isDiff(_ language: String) -> Bool { ["diff", "patch"].contains(language.lowercased()) }
+
+    /// Matches the Mac transcript's fold rule: cap tall blocks at ~20 lines
+    /// only when hiding lines saves real vertical room.
+    static func preview(_ code: String, visibleLines: Int = Preview.defaultVisibleLines,
+                        minimumHidden: Int = Preview.defaultMinimumHiddenLines) -> Preview? {
+        guard visibleLines > 0, !code.isEmpty else { return nil }
+        let minHidden = max(1, minimumHidden)
+        var lineCount = 1
+        var cutIndex: String.Index?
+        var index = code.startIndex
+        while index < code.endIndex {
+            let character = code[index]
+            if character == "\n" || character == "\r\n" {
+                if lineCount == visibleLines { cutIndex = index }
+                lineCount += 1
+            }
+            code.formIndex(after: &index)
+        }
+        let hidden = lineCount - visibleLines
+        guard let cutIndex, hidden >= minHidden else { return nil }
+        return Preview(text: String(code[..<cutIndex]), totalLines: lineCount, hiddenLines: hidden)
+    }
 
     static func painted(_ code: String, language: String, dark: Bool) -> AttributedString {
         let key = "\(dark ? 1 : 0)\u{1F}\(language)\u{1F}\(code)" as NSString

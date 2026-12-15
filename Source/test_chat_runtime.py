@@ -602,6 +602,88 @@ class ChatRuntimeTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("inspect_git did not answer " + request)
 
+    def test_system_prompt_guides_concise_outcome_first_communication(self):
+        service, _ = self.service([])
+        system = service.payload(service.choice())["system"]
+        self.assertIn("lead with the result", system)
+        self.assertIn("instead of narrating routine tool calls", system)
+        self.assertIn("skip recapping steps already visible in the UI", system)
+        self.assertIn("give full depth when asked", system)
+
+    def test_presentation_role_marks_progress_and_answer_before_final_emit(self):
+        (self.root / "note.txt").write_text("hello")
+        read_call = {"role": "assistant", "stop_reason": "tool_use", "usage": {"input_tokens": 10}, "content": [
+            {"type": "text", "text": "Checking note.txt."},
+            {"type": "tool_use", "id": "read-1", "name": "read_file", "input": {"path": "note.txt"}},
+        ]}
+        service, _ = self.service([read_call, response("Found hello in note.txt.")])
+        self.send(service, "Check note.txt")
+        self.finish(service)
+
+        assistants = [row for row in service.chat["entries"] if row["kind"] == "assistant"]
+        self.assertEqual([(row["text"], row.get("presentationRole")) for row in assistants], [
+            ("Checking note.txt.", "progress"),
+            ("Found hello in note.txt.", "answer"),
+        ])
+        # Final recorded entry emits must already carry presentationRole.
+        emitted = {ev["entry"]["id"]: ev["entry"] for ev in self.events
+                   if ev.get("event") == "entry" and ev["entry"].get("kind") == "assistant" and ev["entry"].get("recorded") is True}
+        self.assertEqual([emitted[row["id"]].get("presentationRole") for row in assistants], ["progress", "answer"])
+        # Non-assistant entries stay unmarked, and reload preserves the field.
+        for row in service.chat["entries"]:
+            if row["kind"] != "assistant":
+                self.assertNotIn("presentationRole", row)
+        reloaded = [row for row in self.store.load(service.chat["id"])["entries"] if row["kind"] == "assistant"]
+        self.assertEqual([row.get("presentationRole") for row in reloaded], ["progress", "answer"])
+
+    def test_presentation_role_leaves_truncated_invalid_and_interrupted_replies_unmarked(self):
+        # 1. Truncated non-tool reply (max_tokens).
+        truncated = {"role": "assistant", "content": [{"type": "text", "text": "Half an answer"}],
+                     "stop_reason": "max_tokens", "usage": {"input_tokens": 5}}
+        service, _ = self.service([truncated])
+        self.send(service, "Explain")
+        self.finish(service)
+        assistants = [row for row in service.chat["entries"] if row["kind"] == "assistant"]
+        self.assertEqual(len(assistants), 1)
+        self.assertNotIn("presentationRole", assistants[0])
+
+        # 2. Invalid tool stop_reason (tool_use block with end_turn).
+        bad_stop = {"role": "assistant", "stop_reason": "end_turn", "usage": {"input_tokens": 5}, "content": [
+            {"type": "text", "text": "Trying tool"},
+            {"type": "tool_use", "id": "call-1", "name": "read_file", "input": {"path": "note.txt"}},
+        ]}
+        service, _ = self.service([bad_stop])
+        self.send(service, "Bad stop")
+        self.finish(service)
+        assistants = [row for row in service.chat["entries"] if row["kind"] == "assistant"]
+        self.assertEqual(len(assistants), 1)
+        self.assertNotIn("presentationRole", assistants[0])
+
+        # 3. Invalid tool IDs (duplicate call IDs).
+        dup_ids = {"role": "assistant", "stop_reason": "tool_use", "usage": {"input_tokens": 5}, "content": [
+            {"type": "text", "text": "Duplicate calls"},
+            {"type": "tool_use", "id": "dup", "name": "read_file", "input": {"path": "a"}},
+            {"type": "tool_use", "id": "dup", "name": "read_file", "input": {"path": "b"}},
+        ]}
+        service, _ = self.service([dup_ids])
+        self.send(service, "Dup ids")
+        self.finish(service)
+        assistants = [row for row in service.chat["entries"] if row["kind"] == "assistant"]
+        self.assertEqual(len(assistants), 1)
+        self.assertNotIn("presentationRole", assistants[0])
+
+        # 4. Interrupted reply mid-stream.
+        def interrupt(payload, cancel, delta):
+            delta("Partial")
+            cancel.set()
+            raise InterruptedError("Stopped")
+        service, _ = self.service([interrupt])
+        self.send(service, "Stop me")
+        self.finish(service)
+        assistants = [row for row in service.chat["entries"] if row["kind"] == "assistant"]
+        self.assertEqual(len(assistants), 1)
+        self.assertNotIn("presentationRole", assistants[0])
+
 
 class MessagesStreamTests(unittest.TestCase):
     def wire(self, events):
@@ -873,7 +955,6 @@ class WorkspaceInstructionsTests(unittest.TestCase):
             safe = workspace_instructions(str(root))
             self.assertNotIn("SECRET_OUTSIDE", safe)
             self.assertIn("Follow repo rules.", safe)
-
 
 class TailFirstPagingTests(unittest.TestCase):
     @mock.patch.dict(os.environ, PROVIDER_HUB_PAGE_LIMIT="")

@@ -89,6 +89,42 @@ class PresentationProjectionTests(unittest.TestCase):
         self.assertEqual(len(bridge.view["selected"]["entries"]),1)
         self.assertEqual(bridge.view["selected"]["entries"][0]["detail"],"Tests passed")
 
+    def test_presentation_role_forwards_only_valid_assistant_roles(self):
+        progress = project_event({"event": "entry", "chat": "ab" * 16, "entry": {
+            "id": "a1", "kind": "assistant", "text": "Checking.", "presentationRole": "progress"}})["entry"]
+        answer = project_event({"event": "entry", "chat": "ab" * 16, "entry": {
+            "id": "a2", "kind": "assistant", "text": "Done.", "presentationRole": "answer"}})["entry"]
+        invalid = project_event({"event": "entry", "chat": "ab" * 16, "entry": {
+            "id": "a3", "kind": "assistant", "text": "Odd.", "presentationRole": "other"}})["entry"]
+        user = project_event({"event": "entry", "chat": "ab" * 16, "entry": {
+            "id": "u1", "kind": "user", "text": "Hi", "presentationRole": "answer"}})["entry"]
+        reacted_progress = project_event({"event": "entry", "chat": "ab" * 16, "entry": {
+            "id": "a4", "kind": "assistant", "text": "Found a root cause.", "presentationRole": "progress",
+            "reactions": [{"emoji": "👍", "author": "user", "authorName": "You"}]}})["entry"]
+        reacted_answer = project_event({"event": "entry", "chat": "ab" * 16, "entry": {
+            "id": "a5", "kind": "assistant", "text": "Fixed.", "presentationRole": "answer",
+            "reactions": [{"emoji": "👍", "author": "user", "authorName": "You"}]}})["entry"]
+        empty_reactions_progress = project_event({"event": "entry", "chat": "ab" * 16, "entry": {
+            "id": "a6", "kind": "assistant", "text": "Still checking.", "presentationRole": "progress",
+            "reactions": []}})["entry"]
+        self.assertEqual(progress.get("presentationRole"), "progress")
+        self.assertEqual(answer.get("presentationRole"), "answer")
+        self.assertNotIn("presentationRole", invalid)
+        self.assertNotIn("presentationRole", user)
+        self.assertNotIn("presentationRole", reacted_progress)
+        self.assertEqual(reacted_answer.get("presentationRole"), "answer")
+        self.assertEqual(empty_reactions_progress.get("presentationRole"), "progress")
+        bridge = MacBridge(lambda _: None, "projection")
+        bridge.publish({"event": "snapshot", "chat": "ab" * 16, "entries": [
+            {"id": "a1", "kind": "assistant", "text": "Checking.", "presentationRole": "progress"},
+            {"id": "a2", "kind": "assistant", "text": "Done.", "presentationRole": "answer"},
+            {"id": "a3", "kind": "assistant", "text": "Partial"},
+            {"id": "a4", "kind": "assistant", "text": "Reacted update.", "presentationRole": "progress",
+             "reactions": [{"emoji": "❤️", "author": "m1", "authorName": "Sol"}]},
+        ]})
+        self.assertEqual([row.get("presentationRole") for row in bridge.view["selected"]["entries"]],
+                         ["progress", "answer", None, None])
+
 
 class NetworkTests(unittest.TestCase):
     def test_tailscale_addresses_bind_the_exact_interface(self):

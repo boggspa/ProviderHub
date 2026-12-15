@@ -89,7 +89,9 @@ approval mode below. Respect denials (never bypass via another tool) and wait
 for actual tool results before claiming changes. Older context may be trimmed
 with a notice; do not claim to recall unseen text. Use request_user_input (or
 request_user_input_async) for user questions; answers never grant tool
-approvals. Keep replies clear and concise.
+approvals. Keep replies clear and concise: lead with the result, report
+meaningful findings or plan changes instead of narrating routine tool calls,
+skip recapping steps already visible in the UI, and give full depth when asked.
 """
 
 
@@ -2930,6 +2932,7 @@ class ChatService:
                     current.update(text="", recorded=False)
                     current.pop("reasoningSummary", None)
                     current.pop("reasoningSeconds", None)
+                    current.pop("presentationRole", None)
                     self.emit({"event": "entry", "chat": self.chat["id"], "entry": current})
                 self.emit({"event": "state", "busy": True, "status": "Retrying with a correction…" if attempts[-1].get("correction")
                            else f"Retrying ({index - corrections + 2}/{limit})…"})
@@ -3043,6 +3046,7 @@ class ChatService:
                                 current.update(text="", recorded=False)
                                 current.pop("reasoningSummary", None)
                                 current.pop("reasoningSeconds", None)
+                                current.pop("presentationRole", None)
                                 self.emit({"event": "entry", "chat": chat["id"], "entry": current})
                                 reused_entry = current
                                 current = None
@@ -3063,6 +3067,17 @@ class ChatService:
                 sources = [link for url, link in search_sources(content, annotations).items() if url not in current["text"]]
                 if sources:
                     current["text"] += "\n\nSources: " + ", ".join(sources)
+                calls = [block for block in content if block.get("type") == "tool_use"]
+                stop_reason = message.get("stop_reason")
+                ids = [call.get("id") for call in calls]
+                valid_tool_ids = (len(calls) <= 32 and len(set(ids)) == len(ids)
+                                  and all(isinstance(i, str) and i for i in ids))
+                if not self.cancel.is_set():
+                    if calls:
+                        if stop_reason == "tool_use" and valid_tool_ids:
+                            current["presentationRole"] = "progress"
+                    elif stop_reason in {None, "end_turn", "stop_sequence", "completed", "stop"}:
+                        current["presentationRole"] = "answer"
                 self.emit({"event": "entry", "chat": chat["id"], "entry": current})
                 for block in content:
                     if block.get("type") != "server_tool_use" or block.get("name") != "web_search":
@@ -3077,11 +3092,9 @@ class ChatService:
                         detail = "Search failed: " + str(data.get("error_code") or "unknown error")
                     self.add(entry("tool", route=chat["route"], tool="web_search", summary="Web search" + (": " + str(query)[:300] if query else ""),
                                    detail=detail or "The provider completed this search without returning source links.", isError=bool(failed)))
-                calls = [block for block in content if block.get("type") == "tool_use"]
-                if calls and message.get("stop_reason") != "tool_use":
+                if calls and stop_reason != "tool_use":
                     raise ValueError("The model did not finish its tool response. No action was executed.")
-                ids = [call.get("id") for call in calls]
-                if len(calls) > 32 or len(set(ids)) != len(ids) or any(not isinstance(i, str) or not i for i in ids):
+                if calls and not valid_tool_ids:
                     raise ValueError("The model returned invalid or too many tool calls. No action was executed.")
                 history = copy.deepcopy(content)
                 for block in history:

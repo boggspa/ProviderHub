@@ -928,5 +928,43 @@ class TeamTests(unittest.TestCase):
         self.finish(parent)
         self.assertEqual([len(t.requests) for t in self.transports], [2, 2, 1])
 
+    def test_team_members_preserve_presentation_role_across_live_emit_and_checkpoint(self):
+        (self.root / "info.txt").write_text("ok")
+        tool_round = {"role": "assistant", "stop_reason": "tool_use", "usage": {"input_tokens": 5}, "content": [
+            {"type": "text", "text": "Inspecting info.txt."},
+            {"type": "tool_use", "id": "r1", "name": "read_file", "input": {"path": "info.txt"}},
+        ]}
+        truncated = {"role": "assistant", "stop_reason": "max_tokens", "usage": {"input_tokens": 5}, "content": [
+            {"type": "text", "text": "Cut off reply"},
+        ]}
+        parent = self.service([[tool_round, response("Verified info.txt.")], [truncated]])
+        first, second = self.configure(parent)
+        self.send(parent, "Inspect info.txt")
+        self.finish(parent)
+
+        def roles(entries, member_id):
+            return [(row["text"], row.get("presentationRole")) for row in entries
+                    if row["kind"] == "assistant" and row.get("memberID") == member_id]
+
+        self.assertEqual(roles(parent.chat["entries"], first["id"]), [
+            ("Inspecting info.txt.", "progress"),
+            ("Verified info.txt.", "answer"),
+        ])
+        self.assertEqual(roles(parent.chat["entries"], second["id"]), [("Cut off reply", None)])
+        # Live emitted Team entry events carry presentationRole as soon as each round completes.
+        emitted = {}
+        for ev in self.events:
+            if ev.get("event") == "entry" and ev["entry"].get("kind") == "assistant":
+                emitted[ev["entry"]["id"]] = ev["entry"]
+        first_ids = [row["id"] for row in parent.chat["entries"] if row["kind"] == "assistant" and row.get("memberID") == first["id"]]
+        self.assertEqual([emitted[eid].get("presentationRole") for eid in first_ids], ["progress", "answer"])
+        # Reloading from disk / Team journal keeps the same metadata.
+        reloaded = self.store.load(parent.chat["id"])
+        self.assertEqual(roles(reloaded["entries"], first["id"]), [
+            ("Inspecting info.txt.", "progress"),
+            ("Verified info.txt.", "answer"),
+        ])
+        self.assertEqual(roles(reloaded["entries"], second["id"]), [("Cut off reply", None)])
+
 
 if __name__ == "__main__": unittest.main()

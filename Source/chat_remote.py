@@ -516,6 +516,14 @@ def project_entry(entry, fallback="legacy"):
                contributionID=str(entry.get("contributionID") or "")[:128],
                agentID=str(entry.get("agentID") or "")[:128],
                changedFiles=[str(path)[:300] for path in (entry.get("changedFiles") or [])[:32] if isinstance(path, str)])
+    presentation_role = entry.get("presentationRole")
+    reactions = entry.get("reactions")
+    has_reactions = isinstance(reactions, list) and any(isinstance(item, dict) for item in reactions)
+    if row["role"] == "assistant" and presentation_role in {"progress", "answer"}:
+        # Reactions do not cross the remote wire; omit 'progress' on reacted
+        # entries so remote clients keep them visible like desktop does.
+        if not (presentation_role == "progress" and has_reactions):
+            row["presentationRole"] = presentation_role
     attachments = [{"id": str(attachment["id"])[:128], "name": str(attachment["name"])[:240],
                     "kind": str(attachment.get("kind") or "file")[:20], "size": max(0, attachment.get("size", 0)) if type(attachment.get("size", 0)) is int else 0}
                    for attachment in (entry.get("attachments") or [])[:8] if isinstance(attachment, dict) and attachment.get("id") and attachment.get("name")]

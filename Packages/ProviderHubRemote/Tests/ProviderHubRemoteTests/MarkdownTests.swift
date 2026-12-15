@@ -113,4 +113,36 @@ final class MarkdownTests: XCTestCase {
         XCTAssertFalse(CompanionCode.painted(code, language: "", dark: true).runs.contains { $0.foregroundColor != nil },
                        "a block with no language it knows stays plain")
     }
+
+    func testLongCodeBlocksFoldAtTwentyLinesWithMatchingCounts() {
+        let twenty = (1...20).map { "line \($0)" }.joined(separator: "\n")
+        let twentyTwo = (1...22).map { "line \($0)" }.joined(separator: "\n")
+        let twentyThree = (1...23).map { "line \($0)" }.joined(separator: "\n")
+        let forty = (1...40).map { "line \($0)" }.joined(separator: "\n")
+
+        XCTAssertNil(CompanionCode.preview(""))
+        XCTAssertNil(CompanionCode.preview(twenty))
+        XCTAssertNil(CompanionCode.preview(twentyTwo))
+
+        let threshold = CompanionCode.preview(twentyThree)
+        XCTAssertEqual(threshold?.text, twenty)
+        XCTAssertEqual(threshold?.totalLines, 23)
+        XCTAssertEqual(threshold?.hiddenLines, 3)
+        XCTAssertEqual(threshold?.expandLabel, "Show 3 more lines")
+
+        let long = CompanionCode.preview(forty)
+        XCTAssertEqual(long?.text, twenty)
+        XCTAssertEqual(long?.totalLines, 40)
+        XCTAssertEqual(long?.hiddenLines, 20)
+        XCTAssertEqual(long?.expandLabel, "Show 20 more lines")
+
+        let crlf = (1...24).map { "row \($0)" }.joined(separator: "\r\n")
+        let crlfFold = CompanionCode.preview(crlf)
+        XCTAssertEqual(crlfFold?.text, (1...20).map { "row \($0)" }.joined(separator: "\r\n"))
+        XCTAssertEqual(crlfFold?.hiddenLines, 4)
+
+        let singular = CompanionCode.preview("a\nb\nc", visibleLines: 2, minimumHidden: 1)
+        XCTAssertEqual(singular?.text, "a\nb")
+        XCTAssertEqual(singular?.expandLabel, "Show 1 more line")
+    }
 }
