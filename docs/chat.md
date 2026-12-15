@@ -79,7 +79,8 @@ aliases share one group; different folders with the same name show their
 paths. Disconnected folders stay in the list and their saved chats can still
 be read. The selected row carries a thin bar in its model's provider accent.
 Each row shows one mark at most: a hand for a chat waiting for approval
-(including chats in another folder), a small spinner while it runs, or a dot
+(including chats in another folder), a small spinner for a running chat that
+is out of view, or a dot
 in its provider accent for a chat that finished while you were looking
 elsewhere, until you open it; a split glyph marks a chat already open in
 another pane. **New chat** (⌘N) and **Search** (⇧⌘F) sit at
@@ -91,6 +92,17 @@ outside the currently visible page. The arrows move between matching entries.
 **⌘⇧F** opens sidebar search across saved and live chat titles and transcript
 entries; choose a result to open its chat and jump to the entry. Sidebar search
 shows at most 200 matches.
+
+Open **Worked** to inspect a finished turn. Short progress updates and tool
+calls appear in order under their speaker, with the answer still in view.
+Each Team member keeps their own replies. Older chats without progress labels
+keep their original messages visible. A search result inside a work summary
+opens it and jumps to the matching entry. The Mac remembers which summaries
+you opened when you switch chats during the session.
+
+Open **files changed** for the patches recorded during that turn, then choose
+a file to see its diff. **Changes** in the inspector shows the current Git
+workspace, which can also include shell edits and changes from other people.
 
 You can switch chats or start a new one while other chats run. Each chat keeps
 its own model or Team, workspace, draft, attachments, elapsed time, and pending
@@ -171,13 +183,14 @@ as soon as it runs again, and quitting with messages waiting says so first. A
 delivered message carries **Scheduled 18:00** under it, with when it went if
 that was later. The iPhone and iPad companion has the same clock, line and list.
 
-**Turn time** in the composer's toolbar counts the active turn, including tool and
-approval waits. Steering and provider-request restarts keep the same clock;
-completion, failure or an acknowledged Stop resets it to `00:00`. Solo and Team
+**Turn time** appears after ten seconds on the Mac and includes tool and
+approval waits. Steering and provider-request restarts keep the same clock.
+The clock disappears when the turn ends. Solo and Team
 chats show what is running in the live activity strip above the composer,
 so the composer does not shift as commands wrap. Pending question cards sit
 above that strip in one pinned stack, with controls to move between askers;
-answered cards remain in the transcript. While a turn runs,
+answered cards collapse to one line in the Mac transcript. Select the line to
+review the questions and answers. While a turn runs,
 the activity strip and the **Thinking…** label in the
 transcript sweep the model's provider accent; with Reduce Motion on they take
 the accent without movement.
@@ -409,14 +422,15 @@ arriving stays visible as text until its newline or the end of the turn.
 Fenced/indented code and malformed table syntax keep the existing text layout.
 The parser does not interpret HTML or change saved transcripts or model input.
 
-The renderer adds no dependencies or WebView. The transcripts already use
-SwiftUI `LazyVStack`: rows are created lazily, while saved entries still stay
-in memory. Formatting state belongs to each reply and reuses unchanged
+Long code blocks on the Mac and iPhone show a preview. Choose **Show more**
+to read the rest. **Copy code** copies the full block even while it is folded.
+
+The Mac and companion lay out a window of transcript rows and load older
+history as you scroll. Formatting state belongs to each reply and reuses unchanged
 blocks/cells. Native tables are bounded to 12 columns, 128 body rows and 64 KiB;
 one reply can render up to 16 tables and 2,048 cells. Larger content falls back
 to complete text, and messages above 256 KiB skip structured parsing. These
-limits cap view/parse work without truncating history. Full transcript
-windowing is a separate optimization to consider after measuring long chats.
+limits cap view and parsing work without truncating history.
 
 ## Files and commands
 

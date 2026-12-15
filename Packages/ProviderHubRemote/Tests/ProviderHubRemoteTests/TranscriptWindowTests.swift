@@ -134,14 +134,14 @@ final class TranscriptWindowTests: XCTestCase {
         XCTAssertTrue(shown.hasEarlier)
     }
 
-    /// Tool rows fold once three run together, so a window held at one of
+    /// Tool rows fold once two run together, so a window held at one of
     /// them finds it in the fold.
     func testAWindowHeldAtARowThatJoinsAFoldFindsTheFold() {
-        let start = turns(5) + [reply("lead"), tool("x1"), tool("x2")] + turns(5, from: 50)
+        let start = turns(5) + [reply("lead"), tool("x1")] + turns(5, from: 50)
         var window = Window()
         window.start = .segment("x1")
         XCTAssertTrue(outline(start).contains { $0.id == "x1" })
-        let folded = outline(Array(start.prefix(13)) + [tool("x3")] + Array(start.dropFirst(13)))
+        let folded = outline(Array(start.prefix(12)) + [tool("x2")] + Array(start.dropFirst(12)))
         let index = window.range(in: folded).lowerBound
         guard case .fold(let items) = folded[index].content else { return XCTFail("the window did not start at the fold") }
         XCTAssertTrue(items.contains { $0.id == "x1" })

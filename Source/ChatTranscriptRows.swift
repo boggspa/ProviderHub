@@ -49,13 +49,14 @@ struct ChatSpeakerHeader: View {
     var presentation: ProviderPresentation?
     var accent: Color
     var live = false
+    var repeatsModel = false
     @State private var hovering = false
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: textStyle.scaled(8)) {
-            ChatSharedSpeakerHeader(member: member, label: label, timestamp: nil,
+            ChatSharedSpeakerHeader(member: member, label: repeatsModel && member != nil && !hovering ? "" : label, timestamp: nil,
                 accent: accent, ink: Semantic.ink, secondary: Semantic.secondaryInk, live: live, scale: textStyle.scaled(1)) {
                     ChatProviderIcon(presentation: presentation, size: textStyle.scaled(15))
             }
@@ -68,7 +69,8 @@ struct ChatSpeakerHeader: View {
         }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .help(ChatSectionTime.help(time) ?? label)
+        .help([label, ChatSectionTime.help(time)].compactMap { $0 }.joined(separator: " · "))
+        .accessibilityValue(repeatsModel ? label : "")
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
     }
@@ -230,7 +232,8 @@ struct UserRow: View {
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.chatHues) private var hues
     @Environment(\.chatLabelsUser) private var labelsUser
-    @State private var expanded = false
+    var disclosure: Binding<Bool>? = nil
+    @State private var localDisclosure = false
 
     /// The bubble's text: the message with its mention tags, after the
     /// speaker label in bold where the transcript asks for one. A labelled
@@ -257,11 +260,12 @@ struct UserRow: View {
                         if let attachments = entry.attachments, !attachments.isEmpty { ChatAttachmentStrip(attachments: attachments) }
                         if labelsUser || !entry.text.isEmpty {
                             let preview = chatPromptPreview(entry.text)
-                            let text = expanded ? entry.text : preview ?? entry.text
+                            let expanded = disclosure ?? $localDisclosure
+                            let text = expanded.wrappedValue ? entry.text : preview ?? entry.text
                             ChatSelectableText(text: Self.labelled(text, mentions: entry.mentions ?? [], title: title, accent: accent, labels: labelsUser),
                                                font: textStyle.nsFont, color: hues.textColor ?? Semantic.nsInk, message: entry.text.isEmpty ? nil : entry.text)
                             if preview != nil {
-                                Button(expanded ? "Show less" : "Show full message") { expanded.toggle() }
+                                Button(expanded.wrappedValue ? "Show less" : "Show full message") { expanded.wrappedValue.toggle() }
                                     .buttonStyle(.link).font(textStyle.system(11.5))
                             }
                         }
@@ -461,6 +465,7 @@ private struct ChatReasoningSummaryText: View {
 struct ChatSourcesRow: View {
     var links: [ChatReplySources.Link]
     @State private var open = false
+    @Environment(\.chatRevealToken) private var reveal
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -485,6 +490,7 @@ struct ChatSourcesRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(links.count == 1 ? "1 source" : "\(links.count) sources")
+            .onChange(of: reveal, initial: true) { _, token in if token != nil { open = true } }
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             if open {
                 VStack(alignment: .leading, spacing: textStyle.scaled(4)) {
@@ -551,49 +557,52 @@ struct ToolRow: View {
 
     private var header: some View {
         let display = display
+        let hint = [entry.tool ?? "", display.context].filter { !$0.isEmpty }.joined(separator: ", ")
         return Button {
             if reduceMotion { expanded.toggle() } else { withAnimation(.easeOut(duration: 0.16)) { expanded.toggle() } }
         } label: {
-            HStack(spacing: textStyle.scaled(7)) {
-                ChatToolGlyph(name: ChatToolDisplay.glyph(entry.tool), size: textStyle.scaled(15)).foregroundStyle(accent)
-                ChatShimmerText(text: display.verb, active: live, accent: accent, base: Semantic.ink)
-                    .font(textStyle.system(12, weight: .medium)).fixedSize()
-                if !display.subject.isEmpty {
-                    Text(display.subject)
-                        .font(display.code ? textStyle.system(11.5, design: .monospaced) : textStyle.system(12))
-                        .foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle)
-                }
-                if !display.context.isEmpty {
-                    Text(display.context).font(textStyle.system(11)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
-                }
-                if let stats = ChatPatchStats.count(chatPatchText(entry)) { ChatPatchStatsLabel(stats: stats, size: textStyle.scaled(11)) }
-                if !entry.changedFiles.isEmpty {
-                    Text(entry.changedFiles.count == 1 ? "1 file" : "\(entry.changedFiles.count) files")
-                        .font(textStyle.system(11)).foregroundStyle(Semantic.secondaryInk).fixedSize()
-                }
-                if running { ProgressView().controlSize(.mini).tint(accent).accessibilityHidden(true) }
-                if entry.isError {
-                    Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(10)).foregroundStyle(Color(nsColor: .systemRed))
-                }
-                // The row reads as one line from its glyph, like a fold's
-                // header, and its disclosure closes that line: beside the
-                // text it opens, once the pointer is on the row or it is open.
-                Image(systemName: "chevron.right").font(textStyle.system(8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
-                    .rotationEffect(.degrees(expanded ? 90 : 0)).opacity(hovering || expanded ? 1 : 0)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 6).padding(.vertical, textStyle.scaled(4))
-            .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(hovering ? Semantic.raisedSurface : .clear))
-            .padding(.horizontal, -6)
-            .contentShape(Rectangle())
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+            toolLabel(display)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(String(((entry.tool ?? "tool") + (entry.summary.map { " · " + $0 } ?? "")).prefix(400)))
         .accessibilityLabel(display.verb + (display.subject.isEmpty ? "" : " " + display.subject))
-        .accessibilityHint("Tool " + (entry.tool ?? ""))
+        .accessibilityHint(hint)
         .accessibilityValue((expanded ? "Expanded" : "Collapsed") + (running || live ? ", Working" : "") + (entry.isError ? ", Failed" : ""))
+    }
+
+    private func toolLabel(_ display: ChatToolDisplay) -> some View {
+        let showCount = entry.changedFiles.count > 1 || (entry.changedFiles.count == 1 && display.subject.isEmpty)
+        return HStack(spacing: textStyle.scaled(7)) {
+            ChatToolGlyph(name: ChatToolDisplay.glyph(entry.tool), size: textStyle.scaled(15)).foregroundStyle(accent)
+            ChatShimmerText(text: display.verb, active: live, accent: accent, base: Semantic.ink)
+                .font(textStyle.system(12, weight: .medium)).fixedSize()
+            if !display.subject.isEmpty {
+                Text(display.subject)
+                    .font(display.code ? textStyle.system(11.5, design: .monospaced) : textStyle.system(12))
+                    .foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle)
+            }
+            if expanded && !display.context.isEmpty {
+                Text(display.context).font(textStyle.system(11)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
+            }
+            if let stats = ChatPatchStats.count(chatPatchText(entry)) { ChatPatchStatsLabel(stats: stats, size: textStyle.scaled(11)) }
+            if showCount {
+                Text(entry.changedFiles.count == 1 ? "1 file" : "\(entry.changedFiles.count) files")
+                    .font(textStyle.system(11)).foregroundStyle(Semantic.secondaryInk).fixedSize()
+            }
+            if running { ProgressView().controlSize(.mini).tint(accent).accessibilityHidden(true) }
+            if entry.isError {
+                Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(10)).foregroundStyle(Color(nsColor: .systemRed))
+            }
+            Image(systemName: "chevron.right").font(textStyle.system(8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+                .rotationEffect(.degrees(expanded ? 90 : 0)).opacity(hovering || expanded ? 1 : 0.6)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6).padding(.vertical, textStyle.scaled(4))
+        .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(hovering ? Semantic.raisedSurface : .clear))
+        .padding(.horizontal, -6)
+        .contentShape(Rectangle())
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
     }
 
     @ViewBuilder private var details: some View {
@@ -660,8 +669,7 @@ struct ToolRow: View {
 }
 
 /// The header of a folded run of tool calls: the kinds of work as glyphs in
-/// the speaker's accent, then "Worked · 4 commands, 2 edits". While the run
-/// is live and closed, the latest step rides along so nothing goes dark.
+/// the speaker's accent, then "Worked · 4 commands, 2 edits".
 struct ChatFoldHeader: View {
     var entries: [ChatEntry]
     var live: Bool
@@ -671,11 +679,8 @@ struct ChatFoldHeader: View {
     @Environment(\.chatTextStyle) private var textStyle
 
     var body: some View {
-        let latestActivity = live && !open ? entries.last?.providerActivityLine : nil
-        let latestLabel = latestActivity.map { Text(ChatMarkdownBlocks.inline($0)) }
         ChatSharedFoldHeader(summary: .collect(entries), live: live, open: open, accent: accent,
-            ink: Semantic.ink, secondary: Semantic.secondaryInk, scale: textStyle.scaled(1), hovering: hovering,
-            latestLabel: latestLabel)
+            ink: Semantic.ink, secondary: Semantic.secondaryInk, scale: textStyle.scaled(1), hovering: hovering)
         .padding(.horizontal, 6).padding(.vertical, textStyle.scaled(4))
         .padding(.horizontal, -6)
         .contentShape(Rectangle())
@@ -810,16 +815,14 @@ struct NoticeRow: View {
 struct ChatTurnChangesRow: View {
     var entries: [ChatEntry]
     var workspace: String?
-    var expanded: (String) -> Binding<Bool>
-    @State private var showAll = false
+    @Binding var disclosure: Bool
     @Environment(\.chatTextStyle) private var textStyle
-    private static let preview = 6
 
     var body: some View {
         let _ = chatEnsureMeshLinkOpener()
         ChatSharedTurnChanges(changes: ChatTurnChanges.collect(entries), scale: textStyle.scaled(1),
             ink: Semantic.ink, secondary: Semantic.secondaryInk, hairline: Semantic.hairline,
-            fill: Semantic.cardFill, rim: Semantic.composerRim) { path in
+            fill: Semantic.cardFill, rim: Semantic.composerRim, disclosure: $disclosure) { path in
                 HStack(spacing: 12) {
                     if ChatMeshLoader.isSupported(path: path) {
                         Button("Preview 3D") { ChatMeshViewer.shared.show(path: path, workspace: workspace) }

@@ -55,6 +55,20 @@ extension ChatTranscriptItem {
     fileprivate var hasReplyContent: Bool { hasAttachments || !ChatReplySources.isBlank(text) }
     public var isHiddenReaction: Bool { kind == "tool" && tool == "react_to_message" && !isError }
     fileprivate var hasReasoningSummary: Bool { reasoningSummary?.isEmpty == false }
+    fileprivate var speakerKey: String {
+        (memberID ?? "") + "\u{1F}" + route + "\u{1F}" + (contributionID ?? "")
+    }
+
+    /// A tool round can still contain a deliverable or a request. Only short
+    /// plain updates with a later confirmed answer may recede into the work.
+    fileprivate var isRoutineUpdate: Bool {
+        guard presentationRole == "progress", !hasAttachments, !hasReactions,
+              !isError, recorded != false, text.utf8.count <= 600 else { return false }
+        let update = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !update.contains(where: { $0.isNewline || "?？؟⚠`".contains($0) }) else { return false }
+        return !["warning", "caution", "important", "blocked", "failed", "error", "approval", "permission",
+                 "risk", "cannot", "can't", "can’t", "need your", "]("].contains(where: update.contains)
+    }
 }
 
 /// The visible attribution for one emoji, in the message's recorded arrival
@@ -110,21 +124,16 @@ public enum ChatSectionTime {
     }
 }
 
-/// Who is speaking, then what they did, the way Claude and Codex Desktop read.
-/// Team tools join their member's current section; each text reply opens a
-/// new section. Solo replies and tool calls share one header; an
-/// assistant record with no text or summary draws nothing unless it is the
-/// live reply; a run of local tool rows folds into one
-/// "Worked" disclosure; and routine notices that only described housekeeping
-/// stay out of the way.
+/// The conversation grouped by speaker. A completed contribution can collect
+/// its progress updates, reasoning and tools in one inspectable work history.
+/// Unmarked replies keep their own place in the conversation.
 public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
     public enum Content {
         /// The header for a speaker block; the item is the block's first record.
         case speaker(Item)
         case entry(Item)
         case fold([Item])
-        /// The close of a Team's collective turn: the records that changed
-        /// files, summarised as one table (see ChatTurnChanges).
+        /// The recorded edits for a finished turn (see ChatTurnChanges).
         case changes([Item])
     }
     /// The space above a row: wide between speakers, tight inside a block.
@@ -146,8 +155,18 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
     }
     public var isSpeaker: Bool { if case .speaker = content { return true }; return false }
 
-    public static var minimumFold: Int { 3 }
+    public static var minimumFold: Int { 2 }
     public static func foldID(_ items: [Item]) -> String { "fold-" + (items.first?.id ?? "") }
+
+    /// Repeat a member's model at the start of a visible page and when it changes.
+    public static func repeatedModels(in page: [Self]) -> Set<String> {
+        var routes: [String: String] = [:]
+        return Set(page.compactMap { segment -> String? in
+            guard case .speaker(let entry) = segment.content, let member = entry.memberID,
+                  entry.memberName?.isEmpty == false else { return nil }
+            return routes.updateValue(entry.route, forKey: member) == entry.route ? segment.id : nil
+        })
+    }
 
     /// Paging may cut into a member section. Keep its header with the visible
     /// tail so the first message still has an author and its recorded time.
@@ -200,10 +219,35 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
         return [header] + slice
     }
 
+    /// Match work to a later answer in the same contribution. An interruption,
+    /// a new instruction, or a different member's answer never completes it.
+    private static func completedWork(_ items: [Item], open: Bool, isLive: (Item) -> Bool) -> Set<String> {
+        var closed = !open
+        var answers = Set<String>()
+        var work = Set<String>()
+        for item in items.reversed() {
+            if item.kind == "user" { closed = true; answers.removeAll(); continue }
+            guard closed else { continue }
+            guard item.kind == "assistant" || item.kind == "tool" else {
+                answers.removeAll(); continue
+            }
+            let key = item.speakerKey
+            if item.isError || isLive(item) || item.recorded == false {
+                answers.remove(key); continue
+            }
+            if item.kind == "assistant", item.hasReplyContent {
+                if item.presentationRole == "answer" { answers.insert(key) }
+                else if answers.contains(key), item.isRoutineUpdate { work.insert(item.id) }
+                else { answers.remove(key) }
+            } else if answers.contains(key) { work.insert(item.id) }
+        }
+        return work
+    }
+
     /// Preserve first-arrival section order while routing later tools back to
     /// their member. Boundaries include hidden notices, so no work crosses a
     /// steer/checkpoint. Empty model rounds never open another section.
-    private static func sections(_ items: [Item], isLive: (Item) -> Bool) -> (items: [Item], starts: Set<String>) {
+    private static func sections(_ items: [Item], work: Set<String>, isLive: (Item) -> Bool) -> (items: [Item], starts: Set<String>) {
         var output: [Item] = []
         var groups: [[Item]] = []
         var current: [String: Int] = [:]
@@ -213,12 +257,12 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
             groups.removeAll(); current.removeAll()
         }
         for item in items {
-            guard let member = item.memberID, item.kind == "assistant" || item.kind == "tool" else {
+            guard item.memberID != nil, item.kind == "assistant" || item.kind == "tool" else {
                 flush(); output.append(item); continue
             }
             if item.kind == "assistant", !item.hasReplyContent, !item.hasReasoningSummary, !isLive(item) { continue }
-            let key = member + "\u{1F}" + item.route
-            let reply = item.kind == "assistant" && item.hasReplyContent
+            let key = item.speakerKey
+            let reply = item.kind == "assistant" && item.hasReplyContent && !work.contains(item.id)
             if reply || current[key] == nil {
                 current[key] = groups.count
                 groups.append([])
@@ -237,7 +281,8 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
         // Their records remain available to the runtime and saved history;
         // failed calls still explain why no reaction appeared on the message.
         let visible = items.filter { !$0.isHiddenReaction }
-        let grouped = sections(visible, isLive: isLive)
+        let work = completedWork(visible, open: open, isLive: isLive)
+        let grouped = sections(visible, work: work, isLive: isLive)
         let arrival = Dictionary(items.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
         var result: [ChatTranscriptSegment] = []
         var speaker: String?
@@ -255,20 +300,23 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
             opened = false
         }
         func flush() {
-            guard !run.isEmpty else { return }
-            let includesThought = run.count > 1 && run.contains { $0.kind == "assistant" }
-            if run.count >= minimumFold || includesThought {
+            guard let first = run.first else { return }
+            // Keep a narrated call folded between completing it and the next
+            // model round, even when the strip has moved to a different step.
+            let narrated = run.count == 1 && first.kind == "tool" && result.last.map { segment in
+                if case .entry(let previous) = segment.content { return previous.presentationRole == "progress" }
+                return false
+            } == true
+            if run.count >= minimumFold || work.contains(first.id) || narrated || (first.kind == "tool" && isLive(first)) {
                 pushInBlock(.fold(run))
             } else {
                 run.forEach { pushInBlock(.entry($0)) }
             }
             run.removeAll()
         }
-        /// A Team turn that changed files ends with one table of them, so the
-        /// handoffs along the way can stay silent.
+        /// The disclosure describes recorded edits only, independent of Git.
         func closeTurn() {
             defer { turn.removeAll() }
-            guard turn.contains(where: { $0.memberID != nil }) else { return }
             let changed = turn.filter { !$0.changedFiles.isEmpty }.sorted { arrival[$0.id, default: 0] < arrival[$1.id, default: 0] }
             guard !changed.isEmpty else { return }
             flush()
@@ -282,8 +330,9 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
             switch item.kind {
             case "assistant", "tool":
                 if item.kind == "assistant", !item.hasReplyContent, !item.hasReasoningSummary, !isLive(item) { continue }
-                let key = (item.memberID ?? "") + "\u{1F}" + item.route
-                if key != speaker || grouped.starts.contains(item.id) {
+                let key = item.speakerKey
+                let followsWork = item.presentationRole == "answer" && run.last.map { work.contains($0.id) } == true
+                if key != speaker || (grouped.starts.contains(item.id) && !followsWork) {
                     flush()
                     speaker = key
                     push(.speaker(item), .speaker)
@@ -291,7 +340,8 @@ public struct ChatTranscriptSegment<Item: ChatTranscriptItem>: Identifiable {
                 }
                 let completedThought = item.kind == "assistant" && item.hasReasoningSummary && !item.hasReplyContent
                     && (!isLive(item) || item.recorded == true || item.reasoningSeconds != nil)
-                if completedThought || (item.kind == "tool" && item.agentID == nil && item.agentIDs?.isEmpty != false) {
+                let localTool = item.kind == "tool" && item.agentID == nil && item.agentIDs?.isEmpty != false
+                if !item.isError && !item.hasAttachments && (completedThought || localTool || (item.kind == "assistant" && work.contains(item.id))) {
                     run.append(item)
                 } else {
                     flush(); pushInBlock(.entry(item))
@@ -498,6 +548,7 @@ public struct ChatPatchStats: Equatable {
 public struct ChatToolFoldSummary: Equatable {
     public var glyphs: [String]
     public var activity: String
+    public var steps: Int
     public var files: Int
     public var stats: ChatPatchStats?
     public var failed: Bool
@@ -509,7 +560,7 @@ public struct ChatToolFoldSummary: Equatable {
         var thoughtLabel = ""
         for item in items {
             if item.kind != "assistant" { tools.append(item.tool) }
-            else if item.providerActivityLine != nil { updates += 1 }
+            else if item.hasReplyContent || item.providerActivityLine != nil { updates += 1 }
             else { thoughts += 1; thoughtLabel = item.thoughtLabel }
         }
         var parts: [String] = []
@@ -524,7 +575,7 @@ public struct ChatToolFoldSummary: Equatable {
         for item in items {
             let glyph: String
             if item.kind == "assistant" {
-                glyph = item.providerActivityLine == nil ? "reasoning" : "team_status"
+                glyph = item.hasReplyContent || item.providerActivityLine != nil ? "team_status" : "reasoning"
             } else {
                 glyph = ChatToolDisplay.glyph(item.tool)
             }
@@ -543,14 +594,14 @@ public struct ChatToolFoldSummary: Equatable {
             let step = ChatToolDisplay.describe(tool: item.tool, summary: item.summary ?? item.text, live: item.detail == "Running…")
             return step.verb + (step.subject.isEmpty ? "" : " " + step.subject)
         }
-        return Self(glyphs: Array(glyphs.prefix(3)), activity: activity(items),
+        return Self(glyphs: Array(glyphs.prefix(3)), activity: activity(items), steps: items.count,
             files: Set(items.flatMap(\.changedFiles)).count,
             stats: patches.isEmpty ? nil : patches.reduce(ChatPatchStats(), +),
             failed: items.contains(where: \.isError), latest: latest ?? "")
     }
 }
 
-/// What a Team's collective turn did to files, read from its recorded patches:
+/// What a turn did to files, read from its recorded patches:
 /// one row per file, in first-touched order, with the members who changed it,
 /// its line counts and its diff sections. Edits made through shell commands
 /// are not seen here; the Changes tab reads the workspace itself.

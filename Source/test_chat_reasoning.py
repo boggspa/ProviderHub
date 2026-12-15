@@ -436,6 +436,14 @@ extension ChatEntry: ChatTranscriptItem {}
         choices.setExpanded("next", open: false, inFold: "fold-a")
         precondition(choices.isOpen("fold-a", children: ["a", "tool", "next"]))
         precondition(!choices.expanded.contains("next"))
+        var regrouped = ChatTranscriptDisclosures.Choices()
+        regrouped.setFold("fold-tool", open: true, children: ["tool", "next"])
+        precondition(regrouped.isOpen("fold-update", children: ["update", "tool", "next"]))
+        regrouped.setFold("fold-update", open: false, children: ["update", "tool", "next"])
+        precondition(!regrouped.isOpen("fold-update", children: ["update", "tool", "next"]))
+        event["presentationRole"] = "progress"
+        let progress = try JSONDecoder().decode(ChatEntry.self, from: JSONSerialization.data(withJSONObject: event))
+        precondition(progress.presentationRole == "progress" && !ChatTranscriptRowKey.same(entry, progress))
         var solo = entry
         solo.memberID = nil; solo.memberName = nil
         precondition(ChatTranscriptSegment.outline([solo]) { _ in false }.map(\.id) == ["speaker-a", "a"])

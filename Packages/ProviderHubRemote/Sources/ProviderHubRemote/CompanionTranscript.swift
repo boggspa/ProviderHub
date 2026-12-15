@@ -114,6 +114,7 @@ struct CompanionTranscript: View {
         let live = liveEntryIDs
         let segments = outline(live: live)
         let shown = window.visible(segments, liveEntryIDs: live)
+        let repeatedModels = ChatTranscriptSegment.repeatedModels(in: shown.segments)
         let liveSpeakers = Self.liveSpeakerIDs(segments, live: live)
         let labelled = interleaved
         return ScrollViewReader { proxy in
@@ -131,7 +132,7 @@ struct CompanionTranscript: View {
                     ForEach(shown.segments) { segment in
                         Group {
                             switch segment.content {
-                            case .speaker(let item): speaker(item, live: liveSpeakers.contains(segment.id))
+                            case .speaker(let item): speaker(item, live: liveSpeakers.contains(segment.id), repeatsModel: repeatedModels.contains(segment.id))
                             case .entry(let item): row(item, live: live, labelled: labelled)
                             case .fold(let items): fold(items, live: live)
                             case .changes(let items): changes(items)
@@ -304,12 +305,12 @@ struct CompanionTranscript: View {
         let route = item.route.isEmpty ? fallback : item.route
         return CompanionBranding.presentation(route: route, label: member?["label"].text ?? chat.displayModel, models: models)
     }
-    private func speaker(_ item: RemoteTranscriptItem, live: Bool) -> some View {
+    private func speaker(_ item: RemoteTranscriptItem, live: Bool, repeatsModel: Bool) -> some View {
         let brand = presentation(item)
-        return ChatSharedSpeakerHeader(member: item.memberName, label: brand.label, timestamp: ChatSectionTime.label(item.time),
+        return ChatSharedSpeakerHeader(member: item.memberName, label: repeatsModel ? "" : brand.label, timestamp: ChatSectionTime.label(item.time),
             accent: brand.accent, ink: CompanionTheme.ink, secondary: CompanionTheme.secondary, live: live, scale: scale) {
                 CompanionProviderMark(presentation: brand, size: 15 * scale)
-            }
+            }.accessibilityValue(repeatsModel ? brand.label : "")
     }
     @ViewBuilder private func row(_ item: RemoteTranscriptItem, live: Set<String>, labelled: Bool = false) -> some View {
         let entry = item.entry

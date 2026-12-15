@@ -469,6 +469,16 @@ enum ChatMarkdownBlocks {
     }
 }
 
+/// A jump can target a reply whose match is inside a code block or source list.
+/// Each jump opens those details once, so they can still be closed by hand.
+private struct ChatRevealTokenKey: EnvironmentKey { static let defaultValue: UUID? = nil }
+extension EnvironmentValues {
+    var chatRevealToken: UUID? {
+        get { self[ChatRevealTokenKey.self] }
+        set { self[ChatRevealTokenKey.self] = newValue }
+    }
+}
+
 struct ChatTranscriptText: View {
     let text: String
     let streaming: Bool
@@ -564,6 +574,7 @@ struct ChatCodePreview: Equatable {
 struct ChatTranscriptCode: View {
     let code: ChatMarkdownCode
     var message: String?
+    @Environment(\.chatRevealToken) private var reveal
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.chatHues) private var hues
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -629,6 +640,7 @@ struct ChatTranscriptCode: View {
         .onHover { hovering = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(code.language.isEmpty ? "Code block" : "Code block, \(code.language)")
+        .onChange(of: reveal, initial: true) { _, token in if token != nil { expanded = true } }
     }
 
     private func lines(_ body: String) -> some View {

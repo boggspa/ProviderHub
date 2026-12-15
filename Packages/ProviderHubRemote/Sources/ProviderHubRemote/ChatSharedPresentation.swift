@@ -24,7 +24,6 @@ struct ChatSharedFoldHeader: View {
     var secondary: Color
     var scale: CGFloat = 1
     var hovering = false
-    var latestLabel: Text? = nil
     var body: some View {
         HStack(spacing: 7 * scale) {
             HStack(spacing: 1 * scale) {
@@ -32,19 +31,15 @@ struct ChatSharedFoldHeader: View {
             }
             ChatSharedShimmerText(text: live ? "Working" : "Worked", active: live, accent: accent, base: ink)
                 .font(.system(size: 12 * scale, weight: .medium)).fixedSize()
-            Text("· " + summary.activity + (summary.files > 0 ? " · \(summary.files) \(summary.files == 1 ? "file" : "files")" : ""))
-                .font(.system(size: 11.5 * scale)).foregroundStyle(secondary).lineLimit(1)
-            if let stats = summary.stats { ChatSharedPatchStatsLabel(stats: stats, size: 11 * scale) }
+            ViewThatFits(in: .horizontal) {
+                Text("· " + summary.activity).fixedSize()
+                Text(summary.steps == 1 ? "· 1 step" : "· \(summary.steps) steps")
+            }.font(.system(size: 11.5 * scale)).foregroundStyle(secondary).lineLimit(1)
+            if live, let stats = summary.stats { ChatSharedPatchStatsLabel(stats: stats, size: 11 * scale) }
             if summary.failed { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10 * scale)).foregroundStyle(.red) }
-            if !open, live, !summary.latest.isEmpty {
-                (latestLabel ?? Text(summary.latest)).font(.system(size: 11.5 * scale))
-                    .foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
-            }
-            // With a pointer the disclosure sits beside the text it opens and
-            // shows once the row is hovered or open. Touch has no hover, so
-            // there it stays in view at the row's trailing edge.
+            // The activity strip already names the current command.
             #if os(macOS)
-            chevron.opacity(hovering || open ? 1 : 0)
+            chevron.opacity(hovering || open ? 1 : 0.6)
             Spacer(minLength: 0)
             #else
             Spacer(minLength: 0)
@@ -75,7 +70,7 @@ struct ChatSharedSpeakerHeader<Mark: View>: View {
         HStack(spacing: 7 * scale) {
             mark()
             Text(member ?? label).font(.system(size: 12 * scale, weight: .semibold)).foregroundStyle(ink)
-            if member != nil { Text(label).font(.system(size: 11.5 * scale)).foregroundStyle(secondary) }
+            if let member, !label.isEmpty, member != label { Text(label).font(.system(size: 11.5 * scale)).foregroundStyle(secondary) }
             if let timestamp { Text(timestamp).font(.system(size: 10.5 * scale)).foregroundStyle(secondary) }
             if live { ProgressView().controlSize(.mini).tint(accent).accessibilityLabel("Working") }
         }.lineLimit(1).accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)

@@ -84,8 +84,14 @@ private struct ChatTranscriptFindBar: View {
     }
 
     private func search(_ query: String) async {
-        let snapshot = model.entries.map { entry in
-            (entry.id, [entry.text, entry.summary ?? "", entry.detail ?? "", entry.memberName ?? ""])
+        let snapshot = model.entries.compactMap { entry -> (String, [String])? in
+            guard !entry.isHiddenReaction, entry.question?.status != "pending" else { return nil }
+            var fields = [entry.text, entry.summary ?? "", entry.detail ?? "", entry.reasoningSummary ?? "", entry.memberName ?? ""]
+            if let question = entry.question {
+                fields += question.questions.map(\.question)
+                fields += question.answers.values.flatMap { $0 }
+            }
+            return (entry.id, fields)
         }
         let scan = Task.detached(priority: .userInitiated) { () -> [String]? in
             var found: [String] = []
@@ -117,7 +123,6 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
         var busy: Bool
         var live: Set<String>
         var segments: [ChatTranscriptSegment<ChatEntry>]
-        var liveSpeakers: Set<String>
         var hasMemberNames: Bool
     }
     private var entries: [String: Entry] = [:]
@@ -129,28 +134,13 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
         return cached.hasMemberNames
     }
 
-    private static func computeLiveSpeakers(in segments: [ChatTranscriptSegment<ChatEntry>], live: Set<String>) -> Set<String> {
-        guard !live.isEmpty else { return [] }
-        var speakers: Set<String> = []
-        var currentSpeaker: String?
-        for segment in segments {
-            switch segment.content {
-            case .speaker: currentSpeaker = segment.id
-            case .entry(let entry):
-                if live.contains(entry.id), let currentSpeaker { speakers.insert(currentSpeaker) }
-            case .fold(let rows):
-                if rows.contains(where: { live.contains($0.id) }), let currentSpeaker { speakers.insert(currentSpeaker) }
-            case .changes: currentSpeaker = nil
-            }
-        }
-        return speakers
-    }
-
     private static func structurallyEquivalentForTextDelta(_ old: ChatEntry, _ updated: ChatEntry) -> Bool {
         old.id == updated.id
             && old.kind == updated.kind
             && old.route == updated.route
             && old.memberID == updated.memberID
+            && old.contributionID == updated.contributionID
+            && old.presentationRole == updated.presentationRole
             && old.memberName == updated.memberName
             && old.tool == updated.tool
             && old.recorded == updated.recorded
@@ -166,14 +156,14 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
 
     func resolve(chatID: String?, entries items: [ChatEntry], version: UInt64, busy: Bool,
                  live: Set<String>, deltaEntryID: String? = nil, deltaVersion: UInt64 = 0)
-        -> (segments: [ChatTranscriptSegment<ChatEntry>], liveSpeakers: Set<String>, hasMemberNames: Bool) {
+        -> (segments: [ChatTranscriptSegment<ChatEntry>], hasMemberNames: Bool) {
         let key = chatID ?? ""
         if var cached = entries[key], cached.busy == busy, cached.live == live {
             if cached.version == version {
                 if let index = order.firstIndex(of: key), index != order.count - 1 {
                     order.remove(at: index); order.append(key)
                 }
-                return (cached.segments, cached.liveSpeakers, cached.hasMemberNames)
+                return (cached.segments, cached.hasMemberNames)
             }
             // Only the last delta is identified. If a render skipped versions,
             // other speakers or a snapshot may also have changed.
@@ -194,15 +184,14 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
                                                                   previousSpeaker: seg.previousSpeaker)
                 cached.version = version
                 entries[key] = cached
-                return (cached.segments, cached.liveSpeakers, cached.hasMemberNames)
+                return (cached.segments, cached.hasMemberNames)
             }
         }
         let segments = ChatTranscriptSegment<ChatEntry>.outline(items, open: busy) { live.contains($0.id) }
-        let liveSpeakers = Self.computeLiveSpeakers(in: segments, live: live)
         let hasMemberNames = items.contains { $0.memberName?.isEmpty == false }
         if !key.isEmpty {
             entries[key] = Entry(version: version, entryCount: items.count, busy: busy, live: live,
-                                 segments: segments, liveSpeakers: liveSpeakers, hasMemberNames: hasMemberNames)
+                                 segments: segments, hasMemberNames: hasMemberNames)
             order.removeAll { $0 == key }
             order.append(key)
             while order.count > Self.limit {
@@ -210,7 +199,7 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
                 entries.removeValue(forKey: oldest)
             }
         }
-        return (segments, liveSpeakers, hasMemberNames)
+        return (segments, hasMemberNames)
     }
 }
 
@@ -231,7 +220,7 @@ final class ChatTranscriptDisclosures: ObservableObject {
 
         func isOpen(_ fold: String, children: [String]) -> Bool {
             openFolds.contains(fold) || children.contains {
-                expanded.contains($0) && hiddenChildren[fold]?.contains($0) != true
+                (expanded.contains($0) || openFolds.contains("fold-" + $0)) && hiddenChildren[fold]?.contains($0) != true
             }
         }
 
@@ -241,7 +230,7 @@ final class ChatTranscriptDisclosures: ObservableObject {
                 hiddenChildren.removeValue(forKey: fold)
             } else {
                 openFolds.remove(fold)
-                hiddenChildren[fold] = expanded.intersection(children)
+                hiddenChildren[fold] = Set(children.filter { expanded.contains($0) || openFolds.contains("fold-" + $0) })
             }
         }
     }
@@ -255,6 +244,7 @@ struct ChatTranscript: View {
     @State private var searching = false
     /// Bumped by Cmd-F so an open find bar takes focus again.
     @State private var searchFocusRequest = 0
+    @State private var reveal: (id: String, token: UUID)?
     @ObservedObject private var disclosures: ChatTranscriptDisclosures
     private var chatKey: String { model.stateChatID ?? "" }
     private var choices: ChatTranscriptDisclosures.Choices { disclosures.chats[chatKey] ?? .init() }
@@ -384,13 +374,8 @@ struct ChatTranscript: View {
                                             version: model.transcriptVersion, busy: model.busy, live: liveEntryIDs,
                                             deltaEntryID: model.lastDeltaEntryID, deltaVersion: model.lastDeltaVersion)
         let segments = resolved.segments
-        // Streaming belongs to a member's current section, which can sit
-        // above sections opened by peers. Do not assume the bottom row is live.
-        var liveSpeakers = resolved.liveSpeakers
-        if model.team?.enabled != true, model.busy, let speaker = segments.last(where: \.isSpeaker) {
-            liveSpeakers.insert(speaker.id)
-        }
         let shown = window.visible(segments, liveEntryIDs: liveEntryIDs)
+        let repeatedModels = ChatTranscriptSegment.repeatedModels(in: shown.segments)
         // Grown only once held; the probe asks while the reader is away from
         // the latest and nears either end. Also prefetch older server pages
         // ahead of the top of the currently loaded slice.
@@ -435,7 +420,7 @@ struct ChatTranscript: View {
                         // Values only, so SwiftUI passes over it while they hold.
                         ChatSpeakerHeader(member: entry.memberName, time: entry.time, label: model.label(for: entry.route),
                                           presentation: model.route(named: entry.route)?.presentation,
-                                          accent: model.accent(for: entry.route), live: liveSpeakers.contains(segment.id))
+                                          accent: model.accent(for: entry.route), repeatsModel: repeatedModels.contains(segment.id))
                     case .entry(let entry):
                         ChatTranscriptRowBox(key: rowKey([entry], common, disclosureChoices, after: segment.previousSpeaker, liveEntryIDs: liveEntryIDs, last: lastEntryID)) {
                             row(entry, after: segment.previousSpeaker, liveEntryIDs: liveEntryIDs)
@@ -449,7 +434,7 @@ struct ChatTranscript: View {
                         }.equatable()
                     case .changes(let entries):
                         ChatTranscriptRowBox(key: rowKey(entries, common, disclosureChoices, liveEntryIDs: liveEntryIDs, last: lastEntryID)) {
-                            ChatTurnChangesRow(entries: entries, workspace: common.workspace) { expandedBinding($0) }
+                            ChatTurnChangesRow(entries: entries, workspace: common.workspace, disclosure: expandedBinding(segment.id))
                         }.equatable()
                     }
                 }
@@ -486,12 +471,14 @@ struct ChatTranscript: View {
             }
             if liveEntryIDs.contains(entry.id) { shown.streaming.insert(entry.id) }
             if choices.expanded.contains(entry.id) { shown.expanded.insert(entry.id) }
+            if reveal?.id == entry.id { shown.reveal = reveal?.token }
             if let ids = entry.agentIDs, !ids.isEmpty {
                 shown.running.append(model.agents.contains { ids.contains($0.id) && $0.busy })
             } else if let agentID = entry.agentID {
                 shown.running.append(model.agents.first { $0.id == agentID }?.busy == true)
             }
         }
+        if let id = entries.first?.id, choices.expanded.contains("changes-" + id) { shown.expanded.insert("changes-" + id) }
         shown.last = entries.contains { $0.id == last }
         shown.foldChoice = fold.map { choices.isOpen($0, children: entries.map(\.id)) }
         shown.live = live
@@ -544,6 +531,7 @@ struct ChatTranscript: View {
         let target = segments[index].id
         var inFold = false
         follow.pause()
+        reveal = (entryID, UUID())
         disclosures.chats[chatKey, default: .init()].expanded.insert(entryID)
         if case .fold(let entries) = segments[index].content {
             disclosures.chats[chatKey, default: .init()].setFold(target, open: true, children: entries.map(\.id))
@@ -574,7 +562,7 @@ struct ChatTranscript: View {
         Group {
         switch entry.kind {
         case "user":
-            UserRow(entry: entry, accent: { model.accent(for: $0) }, onReact: react)
+            UserRow(entry: entry, accent: { model.accent(for: $0) }, onReact: react, disclosure: expandedBinding(entry.id))
         case "assistant":
             AssistantRow(entry: entry, accent: model.accent(for: entry.route), streaming: liveEntryIDs.contains(entry.id),
                          reasoningExpansion: expandedBinding(entry.id, inFold: fold), onReact: react, mentionAccent: { model.accent(for: $0) })
@@ -583,7 +571,8 @@ struct ChatTranscript: View {
             // composer, so it is not drawn twice. The answered ones stay in
             // the transcript: they are the record of what was asked.
             if let question = entry.question, question.status != "pending" {
-                ChatQuestionCard(question: question, accent: model.accent(for: entry.route), enabled: model.connected) { answers, dismiss in
+                ChatQuestionCard(question: question, accent: model.accent(for: entry.route), enabled: model.connected,
+                                 expanded: expandedBinding(entry.id)) { answers, dismiss in
                     model.answerQuestion(question, answers: answers, dismiss: dismiss)
                 }
             }
@@ -605,11 +594,12 @@ struct ChatTranscript: View {
                         workspace: entry.workspace ?? model.selected?.workspace, live: live)
             }
         case "error":
-            ErrorRow(entry: entry, canRetry: last && !model.busy && model.connected) { model.retry() }
+            ErrorRow(entry: entry, expanded: expandedBinding(entry.id), canRetry: last && !model.busy && model.connected) { model.retry() }
         default:
             NoticeRow(entry: entry, member: speaker?.memberName)
         }
         }
+        .environment(\.chatRevealToken, reveal?.id == entry.id ? reveal?.token : nil)
         .environment(\.chatBlackboardPin, canPin ? { pinEntry(entry) } : nil)
         .environment(\.chatReact, canReact ? { emoji in model.react(entry, emoji: emoji) } : nil)
         .environment(\.chatWorkspace, entry.workspace ?? model.selected?.workspace)
@@ -648,9 +638,8 @@ struct ChatTranscript: View {
     /// A run of local tool rows behind one disclosure. It opens only by hand
     /// (or a jump to a row inside it): opening a live run on each call and
     /// closing it between rounds made busy Team transcripts jump. Collapsed
-    /// and live, the header carries the counts and latest step, so progress
-    /// updates in place. A row the user expanded before the run folded keeps
-    /// it open. Open, the steps hang from a hairline under the header's glyphs.
+    /// and live, the header updates its counts in place. A row the user
+    /// expanded before the run folded keeps it open.
     @ViewBuilder private func fold(_ entries: [ChatEntry], live: Bool, liveEntryIDs: Set<String>) -> some View {
         let id = ChatTranscriptSegment<ChatEntry>.foldID(entries)
         let children = entries.map(\.id)
@@ -721,6 +710,7 @@ private struct ChatTranscriptRowKey: Equatable {
         var running: [Bool] = []
         var last = false
         var foldChoice: Bool?
+        var reveal: UUID?
         var live = false
         var busy = false, connected = false, team = false
         var workspace: String?
@@ -743,7 +733,7 @@ private struct ChatTranscriptRowKey: Equatable {
         guard a.changedFiles == b.changedFiles, a.agentID == b.agentID, a.agentIDs == b.agentIDs, a.workspace == b.workspace else { return false }
         guard a.memberID == b.memberID, a.memberName == b.memberName, a.contributionID == b.contributionID else { return false }
         guard a.clientRequest == b.clientRequest, a.textOffset == b.textOffset, a.reasoningSummary == b.reasoningSummary,
-              a.reasoningSeconds == b.reasoningSeconds,
+              a.reasoningSeconds == b.reasoningSeconds, a.presentationRole == b.presentationRole,
               a.mentions == b.mentions, a.scheduledFor == b.scheduledFor,
               a.tasks == b.tasks else { return false }
         return same(a.attachments, b.attachments) && same(a.question, b.question) && same(a.reactions, b.reactions)
@@ -773,9 +763,9 @@ private struct ChatTranscriptRowKey: Equatable {
 
 private struct ErrorRow: View {
     var entry: ChatEntry
+    @Binding var expanded: Bool
     var canRetry: Bool
     var retry: () -> Void
-    @State private var expanded = false
     @Environment(\.chatTextStyle) private var textStyle
 
     /// A provider error can be a JSON body or a stack trace. The row leads
@@ -796,7 +786,7 @@ private struct ErrorRow: View {
                 Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(11)).foregroundStyle(Semantic.approvalYolo).padding(.top, 2)
                 VStack(alignment: .leading, spacing: textStyle.scaled(3)) {
                     Text(expanded ? entry.text : summary.line).font(textStyle.system(13)).foregroundStyle(Semantic.ink)
-                        .lineLimit(expanded ? nil : 2).textSelection(.enabled)
+                        .lineLimit(expanded || !summary.more ? nil : 2).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     if summary.more {
                         Button(expanded ? "Hide details" : "Show details") { expanded.toggle() }

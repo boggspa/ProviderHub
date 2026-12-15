@@ -624,7 +624,10 @@ struct Item: ChatTranscriptItem {
         check(Segment.outline([reaction, tool("work-sol"), tool("work-opus", member: opus)]) { _ in false }.map(\.id) ==
               ["speaker-work-sol", "work-sol", "speaker-work-opus", "work-opus"], "Hidden reactor reordered peer sections")
         check(Segment.outline([tool("before-reaction"), reaction, tool("after-reaction")]) { _ in false }.map(\.id) ==
-              ["speaker-before-reaction", "before-reaction", "after-reaction"], "Reaction padded the Worked fold count")
+              ["speaker-before-reaction", "fold-before-reaction"], "A pair of calls across a hidden reaction did not fold")
+        if case .fold(let pair) = Segment.outline([tool("one"), reaction, tool("two")], isLive: { _ in false })[1].content {
+            check(pair.map(\.id) == ["one", "two"], "Reaction padded the Worked fold count")
+        } else { fatalError("Expected a two-call fold") }
         check(Segment.outline([reply("peer-reply", "Done", member: opus), reaction, reply("next-reply", "Thanks")]) { _ in false }.map(\.id) ==
               ["speaker-peer-reply", "peer-reply", "speaker-next-reply", "next-reply"], "Peer reaction left duplicate presentation")
         var failedReaction = reaction; failedReaction.id = "failed-reaction"; failedReaction.isError = true
@@ -722,7 +725,7 @@ struct Item: ChatTranscriptItem {
         check(hiddenBoundary.map(\.id) == ["speaker-hTool", "hTool", "speaker-hNext", "hNext"], "Hidden notice did not close sections")
         let four = [tool("f1"), tool("f2", member: opus), tool("f3", member: ("m3", "Grok")),
                     tool("f4", member: ("m4", "Gemini")), tool("f5"), tool("f6", member: opus)]
-        check(Segment.outline(four) { _ in false }.map(\.id) == ["speaker-f1", "f1", "f5", "speaker-f2", "f2", "f6", "speaker-f3", "f3", "speaker-f4", "f4"], "Four members repeated headers")
+        check(Segment.outline(four) { _ in false }.map(\.id) == ["speaker-f1", "fold-f1", "speaker-f2", "fold-f2", "speaker-f3", "f3", "speaker-f4", "f4"], "Four members repeated headers")
 
         // A Team turn that changed files closes with one table of them, after
         // the turn ends: at the next request, or once the Team stops working.
@@ -747,7 +750,7 @@ struct Item: ChatTranscriptItem {
             check(recorded.map(\.id) == ["p1", "p2", "p3"], "Section grouping reordered turn changes")
         } else { fatalError("Grouped turn lost changes") }
         var solo = p1; solo.memberID = nil; solo.memberName = nil
-        check(!Segment.outline([teamTurn[0], solo]) { _ in false }.contains { $0.id.hasPrefix("changes-") }, "Solo turn grew a Team close-out")
+        check(Segment.outline([teamTurn[0], solo]) { _ in false }.last?.id == "changes-p1", "Solo turn lost its recorded patch totals")
         let changes = ChatTurnChanges.collect([p1, p2])
         check(changes.files.map(\.path) == ["A.swift", "B.swift"], "Changed files: \(changes.files.map(\.path))")
         check(changes.files[0].members == ["Sol", "Opus"], "Members per file")

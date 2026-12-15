@@ -38,9 +38,8 @@ struct ChatCappedHeight: Layout {
     let question: ChatQuestionRecord
     let accent: Color
     let enabled: Bool
+    @Binding var expanded: Bool
     var answer: ([String: [String]], Bool) -> Void
-    /// A settled question reads as one line in history; the card opens on click.
-    @State private var expanded = false
     @Environment(\.chatTextStyle) private var textStyle
     private var pending: Bool { question.status == "pending" }
 

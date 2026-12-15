@@ -5,8 +5,7 @@ import UIKit
 import AppKit
 #endif
 
-/// The same collective-turn table in both transcripts, including per-file
-/// expanders and the six-row preview. The caller owns optional platform actions.
+/// Recorded patch totals first, then a preview and per-file diffs on demand.
 struct ChatSharedTurnChanges<Action: View>: View {
     var changes: ChatTurnChanges
     var scale: CGFloat = 1
@@ -15,19 +14,28 @@ struct ChatSharedTurnChanges<Action: View>: View {
     var hairline: Color
     var fill: Color
     var rim: Color
+    var disclosure: Binding<Bool>? = nil
     @ViewBuilder var action: (String) -> Action
+    @State private var localDisclosure = false
     @State private var showAll = false
     @State private var expanded = Set<String>()
     var body: some View {
-        let files = showAll ? changes.files : Array(changes.files.prefix(6))
+        let open = disclosure ?? $localDisclosure
+        let files = open.wrappedValue ? (showAll ? changes.files : Array(changes.files.prefix(6))) : []
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 7 * scale) {
-                ChatToolGlyph(name: "apply_patch", size: 14 * scale).foregroundStyle(secondary)
-                Text(changes.files.count == 1 ? "1 file changed" : "\(changes.files.count) files changed").font(.system(size: 12 * scale, weight: .medium))
-                Text("this turn").font(.system(size: 11.5 * scale)).foregroundStyle(secondary)
-                Spacer(minLength: 0)
-                stats(changes.added, changes.removed)
-            }.padding(.horizontal, 10).padding(.vertical, 7 * scale)
+            Button { open.wrappedValue.toggle() } label: {
+                HStack(spacing: 7 * scale) {
+                    Image(systemName: open.wrappedValue ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9 * scale, weight: .semibold)).foregroundStyle(secondary)
+                    Text(changes.files.count == 1 ? "1 file changed" : "\(changes.files.count) files changed")
+                        .font(.system(size: 12 * scale, weight: .medium))
+                    Spacer(minLength: 0)
+                    stats(changes.added, changes.removed)
+                }.padding(.horizontal, 10).padding(.vertical, 7 * scale).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .accessibilityValue(open.wrappedValue ? "Expanded" : "Collapsed")
+                .accessibilityHint("Show or hide recorded patches from this turn")
+                .help("Recorded patches from this turn. The Changes inspector shows the current workspace.")
             ForEach(files) { file in
                 Rectangle().fill(hairline).frame(height: 1)
                 Button { if expanded.contains(file.path) { expanded.remove(file.path) } else { expanded.insert(file.path) } } label: {
@@ -50,7 +58,7 @@ struct ChatSharedTurnChanges<Action: View>: View {
                     }.padding(.vertical, 8 * scale)
                 }
             }
-            if changes.files.count > files.count {
+            if open.wrappedValue && changes.files.count > files.count {
                 Rectangle().fill(hairline).frame(height: 1)
                 Button("Show \(changes.files.count - files.count) more") { showAll = true }.buttonStyle(.plain).font(.system(size: 11.5 * scale)).foregroundStyle(secondary).padding(.horizontal, 10).padding(.vertical, 6 * scale)
             }

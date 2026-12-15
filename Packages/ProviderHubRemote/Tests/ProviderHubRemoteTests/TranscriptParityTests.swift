@@ -44,6 +44,75 @@ final class TranscriptParityTests: XCTestCase {
         XCTAssertEqual(download.bytes, Data([1, 2, 3]))
     }
 
+    private func message(_ id: String, _ text: String, _ role: String, member: String = "") -> RemoteEntry {
+        RemoteEntry.decode(["id": id, "role": "assistant", "text": text, "presentationRole": role,
+            "memberID": member, "memberName": member, "route": "codex/" + member, "contributionID": "current"], fallback: id)
+    }
+
+    func testFinishedWorkKeepsOriginalSequenceBehindOneDisclosure() {
+        let start = message("start", "Checking the importer.", "progress")
+        let verify = message("verify", "Running the tests.", "progress")
+        let answer = message("answer", "Fixed the importer.", "answer")
+        let read = entry("read", member: "", tool: "read_file")
+        let run = entry("run", member: "")
+        let records = [start, read, verify, run, answer]
+        let active = outline(records)
+        XCTAssertTrue(active.contains { $0.id == "verify" })
+        XCTAssertEqual(folds(active), [["read"], ["run"]])
+        let finished = outline(records, open: false)
+        XCTAssertEqual(finished.map(\.id), ["speaker-start", "fold-start", "answer"])
+        XCTAssertEqual(folds(finished), [["start", "read", "verify", "run"]])
+        guard case .fold(let items) = finished[1].content else { return XCTFail("Missing work") }
+        XCTAssertEqual(items.map(\.entry), Array(records.dropLast()))
+        XCTAssertEqual(ChatToolFoldSummary.collect(items).activity, "2 updates, 1 read, 1 command")
+        XCTAssertEqual(folds(outline([read, answer], open: false)), [["read"]])
+        XCTAssertEqual(folds(outline(records + [entry("next", "user", member: "")])), folds(finished))
+        var held = ChatTranscriptWindow()
+        held.start = .segment("verify")
+        XCTAssertEqual(held.range(in: finished).lowerBound, 1)
+    }
+
+    func testUnresolvedUpdatesAndAttentionStayVisible() {
+        let progress = message("p", "Checking.", "progress")
+        let answer = message("a", "Done.", "answer")
+        var image = progress
+        image.attachments = [.init(id: "image", name: "Result", kind: "image", size: 12)]
+        var failure = entry("failed", member: "")
+        failure.isError = true
+        for history in [[progress], [progress, entry("old", "assistant", member: "", text: "Legacy reply")],
+                        [progress, entry("steer", "user", member: ""), answer], [image, answer],
+                        [progress, entry("question", "question", member: ""), answer], [progress, failure, answer],
+                        [message("p", "Continue?", "progress"), answer], [message("p", "Warning! Files changed.", "progress"), answer],
+                        [message("p", "An older answer", "unknown"), answer]] {
+            XCTAssertTrue(outline(history, open: false).contains { $0.id == "p" }, "Lost update in \(history)")
+        }
+        let failed = outline([entry("before", member: ""), failure, entry("after", member: ""), answer], open: false)
+        XCTAssertTrue(failed.contains { $0.id == "failed" })
+    }
+
+    func testEachTeamContributionRequiresItsOwnAnswer() {
+        let update = message("p", "Inspecting.", "progress", member: "sol")
+        let peer = message("peer", "Independent review.", "answer", member: "luna")
+        var answer = message("a", "Done.", "answer", member: "sol")
+        let records = [update, entry("read"), peer, answer]
+        let done = outline(records, open: false)
+        XCTAssertEqual(folds(done), [["p", "read"]])
+        XCTAssertEqual(done.compactMap { if case .entry(let row) = $0.content { return row.id }; return nil }, ["peer", "a"])
+        answer.contributionID = "other"
+        XCTAssertTrue(outline([update, peer, answer], open: false).contains { $0.id == "p" })
+    }
+
+    func testRepeatedModelLabelsResetAtPageAndRouteChanges() {
+        let first = entry("first", "assistant", text: "One")
+        let peer = entry("peer", "assistant", member: "luna", text: "Two")
+        let repeated = entry("repeat", "assistant", text: "Three")
+        var switched = entry("switch", "assistant", text: "Four")
+        switched.route = "claude/other"
+        let rows = outline([first, peer, repeated, switched], open: false)
+        XCTAssertEqual(Segment.repeatedModels(in: rows), ["speaker-repeat"])
+        XCTAssertTrue(Segment.repeatedModels(in: Array(rows.suffix(4))).isEmpty)
+    }
+
     func testCompletedImageOnlyReplyKeepsItsMemberSection() {
         let image = RemoteEntry.decode(["id": "photo", "role": "assistant", "text": "",
             "memberID": "sol", "memberName": "Sol", "route": "codex/sol",
@@ -164,6 +233,7 @@ final class TranscriptParityTests: XCTestCase {
         failed.isError = true
         let rows = [edit, second, entry("read", tool: "read_file"), entry("search", tool: "web_search"), failed]
         let summary = ChatToolFoldSummary.collect(rows.map(RemoteTranscriptItem.init))
+        XCTAssertEqual(summary.steps, rows.count, "A narrow header counts the same records it expands")
         XCTAssertEqual(summary.glyphs, ["apply_patch", "read_file", "web_search"].map { ChatToolDisplay.glyph($0) })
         XCTAssertEqual(summary.files, 2)
         XCTAssertEqual(summary.stats, ChatPatchStats(added: 4, removed: 2))
