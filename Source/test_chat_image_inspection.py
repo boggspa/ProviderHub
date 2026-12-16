@@ -129,12 +129,48 @@ class InspectionToolsTests(unittest.TestCase):
             self.assertTrue(self.inspect("wide.png")["is_error"])
 
 
+    def test_inspection_record_lists_the_live_file_without_pixels(self):
+        picture = self.extra / "shot.png"
+        picture.write_bytes(self.raw)
+        with patch("chat_tools.subprocess.run") as helper:
+            helper.return_value.stdout = b"240 160\n" + sheet(3, 2)
+            first = self.inspect(picture, x=12, y=5, width=3, height=2)
+            second = self.inspect()
+        record = first["inspected"]
+        self.assertEqual(record["path"], str(picture))
+        self.assertEqual(record["sha256"], hashlib.sha256(self.raw).hexdigest())
+        self.assertEqual((record["width"], record["height"], record["crop"], record["size"]), (240, 160, [12, 5, 3, 2], len(self.raw)))
+        self.assertEqual(second["inspected"]["path"], str(self.workspace / "sheet.png"))
+        self.assertNotIn(base64.b64encode(sheet(3, 2)).decode(), json.dumps(record))
+
+        def row(identifier, record, **extra):
+            return {"id": identifier, "kind": "tool", "tool": "view_image", "recorded": True, "isError": False,
+                    "route": "ollama/test", "time": 1.0, "inspected": record, **extra}
+        chat = {"entries": [row("a", second["inspected"]), row("b", record), row("c", second["inspected"], memberName="Ada"),
+                            row("d", {**record, "path": "relative.png"}), row("e", record, isError=True),
+                            {"id": "f", "kind": "tool", "tool": "read_file", "inspected": record}]}
+        listed = chat_blackboard.inspected(chat)
+        self.assertEqual([(item["id"], item["views"], item["status"]) for item in listed],
+                         [("c", 2, "unchanged"), ("b", 1, "unchanged")])
+        self.assertEqual(listed[0]["memberName"], "Ada")
+        self.assertNotIn("sha256", json.dumps(listed))
+        picture.write_bytes(self.raw[:-12] + b"x" * 12)  # same size, different bytes
+        (self.workspace / "sheet.png").unlink()
+        self.assertEqual([item["status"] for item in chat_blackboard.inspected(chat)], ["missing", "changed"])
+        (self.workspace / "sheet.png").symlink_to(picture)
+        self.assertEqual(chat_blackboard.inspected(chat)[0]["status"], "missing")
+        chat["entries"] = [row(str(n), {**record, "path": f"/tmp/never-{n}.png"}) for n in range(40)]
+        self.assertEqual(len(chat_blackboard.inspected(chat)), chat_blackboard.MAX_INSPECTED)
+
+
 class InspectionDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.pixels = base64.b64encode(sheet(10, 6)).decode("ascii")
         def render(args):
-            return [{"type": "text", "text": "Source 10×6 px; preview 10×6 px."},
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": self.pixels}}]
+            return ([{"type": "text", "text": "Source 10×6 px; preview 10×6 px."},
+                     {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": self.pixels}}],
+                    {"path": "/nonexistent/" + args["path"], "name": args["path"], "size": 10, "sha256": "0" * 64,
+                     "width": 10, "height": 6, "preview": [10, 6], "crop": None})
         decoder = patch.object(ChatToolRunner, "_view_image", side_effect=render)
         self.render = decoder.start()
         self.addCleanup(decoder.stop)
@@ -226,4 +262,21 @@ class InspectionDeliveryTests(unittest.TestCase):
         fixture.finish(service)
         self.assertIn(self.pixels, json.dumps(fixture.transports[0].requests[1]))
         self.assertNotIn(self.pixels, json.dumps(fixture.transports[1].requests))
+        self.assert_no_persisted_pixels(fixture)
+
+    def test_recorded_row_feeds_the_blackboard_inspected_list(self):
+        fixture = fixtures.ChatRuntimeTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        service, _ = fixture.service([call("view_image", {"path": "sheet.png"}), fixtures.response()])
+        fixture.send(service)
+        fixture.finish(service)
+        rows = [item for item in service.chat["entries"] if item.get("tool") == "view_image"]
+        self.assertEqual(rows[-1]["inspected"]["path"], "/nonexistent/sheet.png")
+        snapshot = chat_blackboard.snapshot(service.chat, service.store.root)
+        self.assertEqual([(item["name"], item["status"]) for item in snapshot["inspected"]], [("sheet.png", "missing")])
+        chat_blackboard.publish(service)
+        published = [event for event in fixture.events if event.get("event") == "blackboard"][-1]["blackboard"]["inspected"]
+        self.assertEqual([(item["name"], item["status"]) for item in published], [("sheet.png", "missing")])
+        self.assertFalse({"_size", "_sha256"} & set(published[0]))
         self.assert_no_persisted_pixels(fixture)

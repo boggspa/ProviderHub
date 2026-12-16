@@ -84,21 +84,26 @@ struct ChatBlackboardFilesSection: View {
             }
             if expanded {
                 if let snapshot = state.snapshot {
-                    if snapshot.attachments.isEmpty {
+                    if snapshot.attachments.isEmpty && snapshot.inspected.isEmpty {
                         Text("Drop images or files here. Message attachments appear here too.")
                             .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                    } else {
+                    } else if !snapshot.attachments.isEmpty {
                         ChatBlackboardAttachments(model: model, chat: chat, snapshot: snapshot, compact: true)
                         if snapshot.attachments.count > ChatSharedBlackboardTileLayout.limit {
                             Button("Show all \(snapshot.attachments.count) attachments") { ChatBlackboardWindows.shared.show(model: model, chat: chat) }
                                 .buttonStyle(.link).font(.system(size: 11.5))
                         }
                     }
+                    if !snapshot.inspected.isEmpty {
+                        ChatInspectedImages(model: model, images: snapshot.inspected, compact: true)
+                    }
                 } else { ChatInspectorLoading(text: "Loading…") }
             }
         }
         .padding(14)
         .dropDestination(for: URL.self) { urls, _ in model.attachToBlackboard(chat, urls: urls); return !urls.isEmpty }
+        // A new view_image row adds or updates an Inspected tile.
+        .onChange(of: ChatInspectedImages.viewCount(model.entries)) { _, _ in model.refreshBlackboard(chat) }
     }
 }
 
@@ -158,6 +163,9 @@ struct ChatBlackboardBoard: View {
                                 Text("\(snapshot.omittedAttachments) older message attachments are not listed.").font(.system(size: 10.5)).foregroundStyle(.secondary)
                             }
                         }
+                        if !snapshot.inspected.isEmpty {
+                            ChatInspectedImages(model: model, images: snapshot.inspected, compact: false)
+                        }
                     } else if state.notice.isEmpty {
                         ProgressView().controlSize(.small)
                     }
@@ -172,6 +180,7 @@ struct ChatBlackboardBoard: View {
         .frame(minWidth: 420, minHeight: 360)
         .dropDestination(for: URL.self) { urls, _ in model.attachToBlackboard(chat, urls: urls); return !urls.isEmpty }
         .task(id: chat + (model.connected ? "|on" : "|off")) { model.refreshBlackboard(chat) }
+        .onChange(of: ChatInspectedImages.viewCount(model.entries)) { _, _ in model.refreshBlackboard(chat) }
     }
 }
 
@@ -382,5 +391,115 @@ private struct ChatBlackboardTile: View {
         } else if let path = file.path {
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
         }
+    }
+}
+
+/// Images agents looked at with view_image, listed under the attachments.
+/// Each tile shows the live workspace file (a memory-only thumbnail; nothing
+/// is copied into the chat) and says when the file changed or vanished after
+/// the agent looked.
+struct ChatInspectedImages: View {
+    @ObservedObject var model: ChatModel
+    var images: [ChatInspectedImage]
+    var compact: Bool
+    /// Recorded, successful view_image rows; a change asks for a fresh snapshot.
+    static func viewCount(_ entries: [ChatEntry]) -> Int {
+        entries.reduce(0) { $0 + ($1.kind == "tool" && $1.tool == "view_image" && $1.recorded == true && !$1.isError ? 1 : 0) }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+            Text("Inspected by agents · \(images.count)")
+                .font(.system(size: compact ? 11 : 12, weight: .semibold))
+                .foregroundStyle(compact ? HubTheme.Semantic.secondaryInk : HubTheme.Semantic.ink)
+                .help("Images agents looked at with view_image. Tiles show the current file; no copy is kept in the chat.")
+            if compact {
+                ChatSharedBlackboardTiles(items: images, id: \.id) { image in
+                    ChatInspectedImageTile(model: model, image: image, compact: true)
+                }
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12, alignment: .top)], alignment: .leading, spacing: 12) {
+                    ForEach(images) { image in ChatInspectedImageTile(model: model, image: image, compact: false) }
+                }
+            }
+        }
+    }
+}
+
+private struct ChatInspectedImageTile: View {
+    @ObservedObject var model: ChatModel
+    var image: ChatInspectedImage
+    var compact: Bool
+    @State private var thumbnail: NSImage?
+    private typealias Semantic = HubTheme.Semantic
+    private var width: CGFloat { compact ? 92 : 150 }
+    private var height: CGFloat { compact ? 54 : 92 }
+    private var tint: Color {
+        image.missing ? Semantic.contextCritical : image.changed ? Semantic.contextWarn : Semantic.secondaryInk
+    }
+    private var thumbnailKey: String { [image.path, image.status, image.stamp ?? ""].joined(separator: "|") }
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Button(action: open) { preview }.buttonStyle(.plain).disabled(!image.openable)
+            Text(image.name).font(.system(size: 10.5)).foregroundStyle(Semantic.ink).lineLimit(1).truncationMode(.middle)
+            caption
+        }
+    }
+    private var caption: some View {
+        HStack(spacing: 3) {
+            if let route = image.route, !route.isEmpty {
+                ChatProviderIcon(presentation: model.models.first { $0.route == route }?.presentation, size: 10)
+            }
+            if image.changed || image.missing {
+                Image(systemName: image.missing ? "questionmark.square.dashed" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(tint)
+            }
+            Text(image.detail).foregroundStyle(tint)
+            if let views = image.views, views > 1 { Text("· \(views)×").foregroundStyle(Semantic.secondaryInk) }
+        }.font(.system(size: 9.5)).lineLimit(1)
+    }
+    var body: some View {
+        content
+        .frame(width: width, alignment: .leading)
+        .help(image.help)
+        .contextMenu {
+            Button("Open") { open() }.disabled(!image.openable)
+            Button("Show in Finder") { showInFinder() }.disabled(image.missing)
+            Button("Copy Path") { copyPath() }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Inspected image: \(image.name), \(image.detail)")
+        .accessibilityHint(image.openable ? "Opens the current file" : "")
+        .accessibilityAction(named: "Show in Finder") { showInFinder() }
+        .accessibilityAction(named: "Copy Path") { copyPath() }
+        .task(id: thumbnailKey) {
+            guard !image.missing, !image.offline, let stamp = image.stamp, !stamp.isEmpty else { thumbnail = nil; return }
+            thumbnail = await ChatBlackboardThumbnails.live(path: image.path, stamp: stamp)
+        }
+    }
+    private var preview: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: HubTheme.Radius.row).fill(Semantic.cardFill)
+            if let thumbnail {
+                Image(nsImage: thumbnail).resizable().aspectRatio(contentMode: .fill)
+            } else {
+                Image(systemName: image.missing ? "questionmark.square.dashed" : image.offline ? "icloud" : "eye")
+                    .font(.system(size: compact ? 16 : 22)).foregroundStyle(Semantic.secondaryInk)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: HubTheme.Radius.row))
+        .overlay(RoundedRectangle(cornerRadius: HubTheme.Radius.row)
+            .strokeBorder(image.changed || image.missing ? tint : Semantic.cardRim, style: StrokeStyle(lineWidth: image.changed || image.missing ? 1 : 0.5, dash: [3, 2])))
+    }
+    private func open() {
+        guard image.openable else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: image.path))
+    }
+    private func showInFinder() {
+        guard !image.missing else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: image.path)])
+    }
+    private func copyPath() {
+        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(image.path, forType: .string)
     }
 }

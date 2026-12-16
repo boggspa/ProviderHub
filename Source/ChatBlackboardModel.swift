@@ -72,12 +72,16 @@ struct ChatBlackboardSnapshot: Decodable, Equatable {
     static let inspectorPosts = 8
     var posts: [ChatBlackboardPost]; var attachments: [ChatBlackboardFile]
     var omittedAttachments: Int; var thumbnails: String; var limits: Limits
-    private enum CodingKeys: String, CodingKey { case posts, attachments, omittedAttachments, thumbnails, limits }
+    /// Images agents looked at with view_image (chat_blackboard.inspected):
+    /// live workspace paths, never saved copies.
+    var inspected: [ChatInspectedImage]
+    private enum CodingKeys: String, CodingKey { case posts, attachments, omittedAttachments, thumbnails, limits, inspected }
     init(from decoder: Decoder) throws {
         let row = try decoder.container(keyedBy: CodingKeys.self)
         // Row by row: one malformed post or file must not hide the rest.
         posts = (try row.decode([Lossy<ChatBlackboardPost>].self, forKey: .posts)).compactMap(\.value)
         attachments = ((try? row.decodeIfPresent([Lossy<ChatBlackboardFile>].self, forKey: .attachments)) ?? []).compactMap(\.value)
+        inspected = ((try? row.decodeIfPresent([Lossy<ChatInspectedImage>].self, forKey: .inspected)) ?? []).compactMap(\.value)
         omittedAttachments = (try? row.decodeIfPresent(Int.self, forKey: .omittedAttachments)) ?? 0
         thumbnails = (try? row.decodeIfPresent(String.self, forKey: .thumbnails)) ?? ""
         limits = try row.decode(Limits.self, forKey: .limits)
@@ -126,6 +130,56 @@ struct ChatBlackboardSnapshot: Decodable, Equatable {
 private struct Lossy<T: Decodable>: Decodable {
     var value: T?
     init(from decoder: Decoder) throws { value = try? T(from: decoder) }
+}
+
+/// One source an agent inspected with view_image, as chat_blackboard.inspected
+/// lists it: the live file path, what was seen, and whether the file there now
+/// still matches (`unchanged`, `changed` or `missing`).
+struct ChatInspectedImage: Decodable, Equatable, Identifiable {
+    var id: String
+    var entryID: String?
+    var path: String
+    var name: String
+    var width: Int?
+    var height: Int?
+    var crop: [Int]?
+    var views: Int?
+    var route: String?
+    var memberName: String?
+    var status: String
+    /// Size and modification time of the live file; keys its thumbnail.
+    var stamp: String?
+    var changed: Bool { status == "changed" }
+    var missing: Bool { status == "missing" }
+    /// Cloud-only: not downloaded, so neither hashed nor drawn.
+    var offline: Bool { status == "offline" }
+    /// view_image reads only PNG and JPEG. Opening anything else from a tile
+    /// could launch a file that was swapped in after the agent looked.
+    var openable: Bool {
+        !missing && ["png", "jpg", "jpeg"].contains(URL(fileURLWithPath: path).pathExtension.lowercased())
+    }
+    var detail: String {
+        if missing { return "Missing" }
+        if changed { return "Changed since viewed" }
+        if offline { return "Not downloaded" }
+        var text = width.flatMap { w in height.map { "\(w)×\($0)" } } ?? "Viewed"
+        if let crop, crop.count == 4 { text += " · crop" }
+        return text
+    }
+    var help: String {
+        var lines = [path]
+        if let width, let height { lines.append("Source \(width)×\(height) px") }
+        if let crop, crop.count == 4 { lines.append("Crop x \(crop[0]), y \(crop[1]), \(crop[2])×\(crop[3]) px") }
+        let count = views ?? 1
+        lines.append("Viewed \(count == 1 ? "once" : "\(count) times")" + (memberName.map { " by " + $0 } ?? ""))
+        switch status {
+        case "changed": lines.append("The file has changed since the agent last looked; this shows the current file.")
+        case "missing": lines.append("The file is gone, unreadable or no longer a regular file.")
+        case "offline": lines.append("The file is in the cloud only, so it was not checked or previewed.")
+        default: lines.append("Shows the live file; no copy is saved in the chat.")
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 struct ChatBlackboardState: Equatable {

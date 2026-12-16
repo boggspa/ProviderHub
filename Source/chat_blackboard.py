@@ -24,6 +24,7 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
 from urllib.parse import urlsplit
 import uuid
 
@@ -373,6 +374,96 @@ def attachments(chat, saved=None):
     return list(iter_attachments(chat, saved))
 
 
+MAX_INSPECTED = 24
+MAX_INSPECTED_HASHES = 256
+_INSPECTED_HASHES = {}  # (path, dev, inode, size, mtime_ns) -> SHA-256 of the live file, oldest first
+_INSPECTED_LOCK = threading.Lock()  # publish() hashes unlocked, from any chat's thread
+_SF_DATALESS = 0x40000000  # macOS: contents are in the cloud, not on disk
+
+
+def _live_status(path, size, digest):
+    """Compare a viewed source with the file there now. Never follows a final
+    symlink, reads at most 8 MiB and never downloads a cloud-only file. The
+    hash is cached under the identity of the file actually read, so a snapshot
+    rehashes only a file that changed on disk. Returns (status, stamp)."""
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except (OSError, ValueError):
+        return "missing", ""
+    if not stat.S_ISREG(info.st_mode):
+        return "missing", ""
+    stamp = f"{info.st_size}-{info.st_mtime_ns}"
+    if info.st_size != size:
+        return "changed", stamp
+    if getattr(info, "st_flags", 0) & _SF_DATALESS:
+        return "offline", ""
+    key = (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    with _INSPECTED_LOCK:
+        current = _INSPECTED_HASHES.get(key)
+    if current is None:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode): return "missing", ""
+                raw = stream.read(MAX_READ_BYTES + 1)
+        except OSError:
+            return "missing", ""
+        import hashlib
+        current = hashlib.sha256(raw).hexdigest()
+        # Cache only what was read under the identity it was read with.
+        key = (path, opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
+        stamp = f"{opened.st_size}-{opened.st_mtime_ns}"
+        if len(raw) != size:
+            return "changed", stamp
+        with _INSPECTED_LOCK:
+            while len(_INSPECTED_HASHES) >= MAX_INSPECTED_HASHES:
+                _INSPECTED_HASHES.pop(next(iter(_INSPECTED_HASHES)), None)
+            _INSPECTED_HASHES[key] = current
+    return ("unchanged" if current == digest else "changed"), stamp
+
+
+def inspected(chat, *, live=True):
+    """Images agents looked at with view_image, newest first, one row per source
+    path. Built from the pixel-free records on recorded tool rows: the row
+    points at the live workspace file and says whether it has changed since
+    the newest view. No pixels are copied or saved. With live=False the file
+    checks are left to resolve_inspected, so a caller can run them unlocked."""
+    rows, seen = [], {}
+    for item in reversed(chat.get("entries") or []):
+        if not isinstance(item, dict) or item.get("kind") != "tool" or item.get("tool") != "view_image": continue
+        record, identifier = item.get("inspected"), item.get("id")
+        if not isinstance(record, dict) or not isinstance(identifier, str) or item.get("isError"): continue
+        path, digest, size = record.get("path"), record.get("sha256"), record.get("size")
+        if not (isinstance(path, str) and os.path.isabs(path) and "\x00" not in path
+                and isinstance(digest, str) and type(size) is int):
+            continue
+        if path in seen:
+            seen[path]["views"] += 1
+            continue
+        if len(rows) >= MAX_INSPECTED: continue
+        crop, name = record.get("crop"), record.get("name")
+        dimensions = [record.get(key) if type(record.get(key)) is int else None for key in ("width", "height")]
+        row = {"id": identifier, "entryID": identifier, "path": path,
+               "name": name if isinstance(name, str) and name else Path(path).name,
+               "width": dimensions[0], "height": dimensions[1],
+               "crop": crop if isinstance(crop, list) and len(crop) == 4 and all(type(v) is int for v in crop) else None,
+               "views": 1, "route": item.get("route") if isinstance(item.get("route"), str) else "",
+               "memberName": item.get("memberName") if isinstance(item.get("memberName"), str) else None,
+               "_size": size, "_sha256": digest}
+        seen[path] = row
+        rows.append(row)
+    return resolve_inspected(rows) if live else rows
+
+
+def resolve_inspected(rows):
+    """Fill each row's live status in place; file I/O, so call it unlocked."""
+    for row in rows:
+        if "_sha256" in row:
+            row["status"], row["stamp"] = _live_status(row["path"], row.pop("_size"), row.pop("_sha256"))
+    return rows
+
+
 def _owned_attachment(chat, identifier):
     """Capture one owned row while the caller holds its chat lock."""
     if not isinstance(identifier, str) or not identifier:
@@ -443,10 +534,11 @@ def _inspect_owned_attachment(chat_id, store_root, item, *, vision=True):
     return [{"type": "text", "text": prefix + "\n" + text}]
 
 
-def snapshot(chat, store_root):
+def snapshot(chat, store_root, *, live=True):
     saved = board(chat)
     rows = attachments(chat, saved)
     return {"posts": saved["posts"], "attachments": rows[:MAX_LISTED], "omittedAttachments": max(0, len(rows) - MAX_LISTED),
+            "inspected": inspected(chat, live=live),
             "thumbnails": str(directory(store_root, chat["id"]) / "thumbnails"),
             "limits": {"posts": MAX_POSTS, "bodyBytes": MAX_BODY_BYTES, "boardBytes": MAX_BOARD_BYTES,
                        "usedBytes": _size(saved["posts"]), "attachments": MAX_ATTACHMENTS,
@@ -570,7 +662,8 @@ def execute(service, name, args):
             row = remove(chat, key=_key(args.get("key")), author=author, allow_user=False)
             output = {"status": "removed", "key": row["key"], "author": row["authorName"]}
             summary = "Removed " + row["key"]
-        if name != "blackboard_read": publish(parent)
+    # After the lock: publish checks inspected files, which may read from disk.
+    if name != "blackboard_read": publish(parent)
     return {"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=False)}],
             "is_error": False, "summary": summary, "changed_files": []}
 
@@ -581,12 +674,28 @@ def publish(service, *, request=None, notice=None):
         if not chat: return
         event = {"event": "blackboard", "chat": chat["id"]}
         try:
-            event["blackboard"] = snapshot(chat, service.store.root)
+            event["blackboard"] = snapshot(chat, service.store.root, live=False)
         except (ValueError, TypeError, KeyError) as exc:
             event["blackboard"] = None
             notice = notice or str(exc) + " The transcript is unaffected."
         if request is not None: event["request"] = request
         if notice is not None: event["notice"] = notice
+        generation = getattr(service, "_blackboard_generation", 0) + 1
+        service._blackboard_generation = generation
+    # Checking inspected files can read up to 8 MiB each; never hold the chat
+    # lock for that. The rows are this event's own copies.
+    if event["blackboard"] is not None:
+        resolve_inspected(event["blackboard"]["inspected"])
+    with service._mutex:
+        if generation < getattr(service, "_blackboard_emitted", 0) and event["blackboard"] is not None \
+                and service.chat and service.chat["id"] == event["chat"]:
+            # A newer snapshot went out while this one was checking files:
+            # never step the board back. Rebuild it; the newer check warmed the cache.
+            try:
+                event["blackboard"] = snapshot(service.chat, service.store.root)
+            except (ValueError, TypeError, KeyError):
+                pass
+        service._blackboard_emitted = max(generation, getattr(service, "_blackboard_emitted", 0))
         service.emit(event)
 
 

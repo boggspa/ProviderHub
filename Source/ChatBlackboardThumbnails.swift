@@ -49,6 +49,25 @@ enum ChatBlackboardThumbnails {
         return image
     }
 
+    /// A thumbnail of a live workspace image an agent inspected. Unlike `load`
+    /// it is kept in memory only, so the chat never stores a copy of pixels
+    /// view_image promised not to save. `stamp` (size and mtime) re-renders an
+    /// edited file.
+    static func live(path: String, stamp: String) async -> NSImage? {
+        let key = ("live|" + stamp + "|" + path) as NSString
+        if let image = memory.object(forKey: key) { return image }
+        let image = await Task.detached(priority: .utility) { () -> NSImage? in
+            // Like the worker's check: draw only a regular file, never through a final symlink.
+            guard (try? FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType) == .typeRegular else { return nil }
+            stats.record(onMain: pthread_main_np() != 0)
+            let rendered = still(URL(fileURLWithPath: path))
+            stats.record(onMain: pthread_main_np() != 0, finished: true)
+            return rendered.map(points)
+        }.value
+        if let image { memory.setObject(image, forKey: key) }
+        return image
+    }
+
     static func render(_ kind: String, _ url: URL) async -> CGImage? {
         switch kind {
         case "image": return still(url)

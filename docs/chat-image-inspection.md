@@ -2,6 +2,18 @@
 
 Ask an agent on a vision-capable route to inspect a sheet, screenshot or detail with `view_image`. The tool sends a bounded preview to that agent's model. The transcript records a short tool row with the path, dimensions, source hash prefix and crop. No picture is added to the reply or Team Blackboard. Use `attach_image` when you want to publish the picture in the conversation.
 
+## See what the agent looked at
+
+The inspector's **Images & attachments** section and the Blackboard window list the images this chat's agents and Team members inspected under **Inspected by agents**. You get one tile per source file, newest first, up to 24. Each tile shows the file as it is now, not a saved copy. Its thumbnail is drawn in memory and never written to the chat folder. Click a PNG or JPEG tile to open the file. Right-click it to show the file in Finder or copy its path. Hover to see the dimensions, crop and view count, plus the member's name for a Team member. Helpers started with `delegate` keep their own chats, so their views are not listed here. Chats from before this feature have no records.
+
+The status is checked whenever the Blackboard refreshes. That happens on a new inspection, when the inspector or window opens, and on reconnect. It is not instant.
+
+- **Changed since viewed:** the size or full SHA-256 recorded with the tool row no longer matches.
+- **Missing:** the file is gone, unreadable, a symlink or not a regular file.
+- **Not downloaded:** the file is cloud-only. It is neither checked nor previewed.
+
+Only text is saved, so a tile shows the file as it is now, not what the agent saw. To share the current pixels, ask the agent to inspect it again or to `attach_image` it.
+
 ## Reviewing a visual-verify sheet
 
 Start with the report and check which sheets were actually generated. To see the layout of one sheet, the agent can call `view_image` with these arguments.

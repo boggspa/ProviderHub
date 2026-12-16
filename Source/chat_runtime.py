@@ -3277,6 +3277,8 @@ class ChatService:
                     except (ValueError, OSError, TypeError, KeyError) as exc:
                         result = {"content": [{"type": "text", "text": str(exc)}], "is_error": True,
                                   "summary": str(name or "Invalid tool"), "changed_files": []}
+                    # Pixel-free record of a view_image source (chat_blackboard.inspected).
+                    inspected = result.pop("inspected", None) if isinstance(result, dict) else None
                     tool_attachments = []
                     if self.capabilities and self.capabilities.handles(name):
                         try:
@@ -3289,6 +3291,8 @@ class ChatService:
                     chat_execution.evidence(self, name, arguments, result)
                     visible = entry("tool", route=chat["route"], tool=name, id=display_id, summary=result["summary"], detail=detail,
                                     isError=result["is_error"], changedFiles=result.get("changed_files") or [], workspace=chat["workspace"], recorded=True)
+                    if inspected and not result["is_error"]:
+                        visible["inspected"] = inspected
                     provider_content = result["content"]
                     if name == "view_image" and not result["is_error"]:
                         label, preview = provider_content

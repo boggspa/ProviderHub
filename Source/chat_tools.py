@@ -307,9 +307,9 @@ class ChatToolRunner:
             self._cancel()
             summary = self.describe(name, args)["summary"]
             if name == "view_image":
-                content = self._view_image(args)
-                return {"content": content, "is_error": False, "summary": summary, "changed_files": [],
-                        "duration_ms": int((time.monotonic() - start) * 1000)}
+                content, inspected = self._view_image(args)
+                return {"content": content, "inspected": inspected, "is_error": False, "summary": summary,
+                        "changed_files": [], "duration_ms": int((time.monotonic() - start) * 1000)}
             if name == "attach_image":
                 from chat_attachments import MAX_FILE_BYTES, save_output_image
                 if attachment_root is None:
@@ -350,11 +350,16 @@ class ChatToolRunner:
                 "duration_ms": int((time.monotonic() - start) * 1000)}
 
     def _view_image(self, args):
+        """Return the model's (label, preview) and a pixel-free record of what was
+        seen: the resolved source path, its size and full SHA-256, dimensions and
+        crop. The record lets the inspector list the live file and flag later
+        edits without the chat keeping any copy of its pixels."""
         from chat_attachments import MAX_FILE_BYTES, image_media
         from chat_blackboard import PDF_HELPER
         from cli_images import image_dimensions
 
-        raw, _ = self._read_bytes(*self._resolve(args["path"], strict=True), MAX_FILE_BYTES)
+        anchor, relative = self._resolve(args["path"], strict=True)
+        raw, _ = self._read_bytes(anchor, relative, MAX_FILE_BYTES)
         media = image_media(raw)
         if not ((media == "image/png" and raw.endswith(b"IEND\xaeB`\x82")) or
                 (media == "image/jpeg" and raw.endswith(b"\xff\xd9"))):
@@ -381,9 +386,13 @@ class ChatToolRunner:
         if not size or min(size) < 1 or max(size) > edge:
             raise ValueError("Invalid image preview dimensions.")
         region = f" · crop x,y,w,h={','.join(crop)}" if crop else ""
-        label = (f"Source {width}×{height} px (SHA-256 {hashlib.sha256(raw).hexdigest()[:16]}…){region} · "
+        digest = hashlib.sha256(raw).hexdigest()
+        label = (f"Source {width}×{height} px (SHA-256 {digest[:16]}…){region} · "
                  f"preview {size[0]}×{size[1]} px. Only text is saved in chat. Reopen if pixels are absent.")
-        return [{"type": "text", "text": label}, image]
+        inspected = {"path": str(anchor / relative), "name": relative.name, "size": len(raw), "sha256": digest,
+                     "width": width, "height": height, "preview": [size[0], size[1]],
+                     "crop": [int(value) for value in crop] if crop else None}
+        return [{"type": "text", "text": label}, image], inspected
 
     def _background(self, name, args):
         owner = getattr(self.cancel_event, "owner", None)
