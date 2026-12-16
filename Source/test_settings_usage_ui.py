@@ -56,7 +56,7 @@ class SettingsSidebarStructureTests(unittest.TestCase):
             "ChatCapabilitiesSettings(model: chatModel, embedded: true)",
             "ChatDevicesSettings(model: chatModel, embedded: true)",
             "HubModelUsageView(",
-            "HubProvidersSettingsView(model: bridgeModel, focus: providerFocus)",
+            "HubProvidersSettingsView(model: bridgeModel, focus: providerFocus, chatModel: chatModel)",
             "HubDesktopAppsSettingsView(model: bridgeModel, jump: revealRoute)",
             "HubGatewaySettingsView(model: bridgeModel)",
         ):
@@ -156,7 +156,7 @@ struct ChatHueSettings: View { var embedded: Bool = false; var body: some View {
 struct ChatCapabilitiesSettings: View { var model: ChatModel; var embedded: Bool = false; var body: some View { EmptyView() } }
 struct ChatDevicesSettings: View { var model: ChatModel; var embedded: Bool = false; var body: some View { EmptyView() } }
 struct HubDesktopAppsSettingsView: View { var model: BridgeModel; var jump: (String) -> Void; var body: some View { EmptyView() } }
-struct HubProvidersSettingsView: View { var model: BridgeModel; var focus: HubProviderFocus; var body: some View { EmptyView() } }
+struct HubProvidersSettingsView: View { var model: BridgeModel; var focus: HubProviderFocus; var chatModel: ChatModel? = nil; var body: some View { EmptyView() } }
 struct HubGatewaySettingsView: View { var model: BridgeModel; var body: some View { EmptyView() } }
 actor HubModelUsageReader {
     static let shared = HubModelUsageReader()

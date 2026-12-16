@@ -5,6 +5,7 @@ import threading
 import time
 import uuid
 
+import chat_subagents
 from chat_history import portable_history
 
 # Shelved helpers are kept in a root-owned registry, apart from the foreground
@@ -12,7 +13,10 @@ from chat_history import portable_history
 BACKGROUND_LIMIT = 8
 BACKGROUND_WAIT_LIMIT = 120
 SHELF_POLL = 0.05
-DELEGATE_FIELDS = {"task", "choice", "effort", "background", "agent_id"}
+DELEGATE_FIELDS = {"task", "choice", "effort", "background", "agent_id", "role"}
+# Transcript rows that mean a helper acted: a tool ran (or was asked to) or
+# the user was asked something. A helper with none can move to another model.
+ACTED = frozenset({"tool", "question"})
 # Codex models reach for helpers unprompted; other families (Claude, Gemini,
 # Mistral) treat an undescribed tool as opt-in and almost never call it. So the
 # offer is spelled out wherever delegate is in the tool list.
@@ -45,10 +49,12 @@ def delegate_definition(models=None):
     # just-in-time on error.
     task = {"type": "object", "additionalProperties": False, "properties": {
         "task": {"type": "string", "description": "Self-contained helper task."},
-        "choice": {"type": "string", "description": "Optional enabled route ID; omit to inherit."},
+        "choice": {"type": "string", "description": "Optional enabled route ID; omit for the user's helper model, or this model when none is set."},
+        "role": {"type": "string", "enum": list(chat_subagents.ROLES),
+                 "description": "Optional job; picks the user's helper model for it."},
         "effort": {"type": "string"},
         "background": {"type": "boolean", "description": "Run in background; collect via delegate_status."}}, "required": ["task"]}
-    return {"name": "delegate", "description": "Run one serial helper via task (inherits tools/approvals) OR 2–3 parallel read-only helpers via tasks (read_file/search_files only); never mix forms. agent_id with task continues a finished helper (its ID from an earlier result) with its own history and model, for incomplete or wrong work or a follow-up; not with choice, effort or tasks. Set background:true to continue immediately and read results with delegate_status. Optional choice selects another enabled route. Max 4 helper runs/turn, new or continued.",
+    return {"name": "delegate", "description": "Run one serial helper via task (inherits tools/approvals) OR 2–3 parallel read-only helpers via tasks (read_file/search_files only); never mix forms. agent_id with task continues a finished helper (its ID from an earlier result) with its own history and model, for incomplete or wrong work or a follow-up; not with choice, role, effort or tasks. Set background:true to continue immediately and read results with delegate_status. Optional choice selects another enabled route. Max 4 helper runs/turn, new or continued.",
             "input_schema": {"type": "object", "additionalProperties": False,
                 "properties": {**task["properties"],
                                "agent_id": {"type": "string", "description": "A finished helper to continue with task."},
@@ -121,8 +127,26 @@ def background_requested(args):
 
 
 def validate_delegate(parent, args):
+    """The model and effort each helper of a delegate call starts on, or a refusal.
+
+    One (choice, effort) pair for a single helper; a list of them for lanes.
+    """
+    plans = plan_delegate(parent, args)
+    return [plan[0] for plan in plans] if isinstance(args, dict) and "tasks" in args else plans[0][0]
+
+
+def plan_delegate(parent, args):
+    """Every helper's (choice, effort) candidates, in the order they are tried.
+
+    The first is where the helper starts; the rest are only used when a
+    model fails before the helper acted (see _fail_over). Without the
+    user's helper model list a helper has one candidate, as before.
+    """
     if parent.role not in {"parent", "team"}:
         raise ValueError("Helpers cannot delegate.")
+    owner = root_owner(parent) or parent
+    settings = chat_subagents.config(owner)
+    offset = getattr(owner, "subagent_spread", 0)
     if isinstance(args, dict) and "tasks" in args:
         tasks = args["tasks"]
         if set(args) - {"tasks", "background"} or not isinstance(tasks, list) or not 2 <= len(tasks) <= 3:
@@ -133,21 +157,27 @@ def validate_delegate(parent, args):
             raise ValueError("Each lane must be a single task; nested fan-out is not supported.")
         if any("agent_id" in task for task in tasks):
             raise ValueError("Lanes are always new helpers; continue a finished helper in a call of its own.")
-        lanes = [validate_delegate(parent, task) for task in tasks]
+        lanes = [_plan_one(parent, task, settings, parallel=True, offset=offset + index)
+                 for index, task in enumerate(tasks)]
         if "background" in args:
             if {background_flag(task) for task in tasks if "background" in task} - {background_flag(args)}:
                 raise ValueError("background is set once for the whole call; do not set it on a lane.")
         elif len({background_flag(task) for task in tasks}) > 1:
             raise ValueError("Background and foreground helpers cannot be mixed in one call.")
         return lanes
+    return [_plan_one(parent, args, settings, parallel=False, offset=offset)]
+
+
+def _plan_one(parent, args, settings, *, parallel, offset):
+    """One helper's candidates; see plan_delegate."""
     if not isinstance(args, dict) or set(args) - DELEGATE_FIELDS:
         raise ValueError("Invalid delegate arguments.")
-    background_flag(args)
+    background = background_flag(args)
     if not isinstance(args.get("task"), str) or not args["task"].strip() or len(args["task"]) > 100_000:
         raise ValueError("Provide a self-contained task of at most 100,000 characters.")
     if "agent_id" in args:
-        if "choice" in args or "effort" in args:
-            raise ValueError("A continued helper keeps its own model and effort; omit choice and effort.")
+        if "choice" in args or "effort" in args or "role" in args:
+            raise ValueError("A continued helper keeps its own model and effort; omit choice, role and effort.")
         record = continuable(parent, args["agent_id"])
         try:
             choice = parent.choice(record["route"] + "|" + record["account"])
@@ -158,7 +188,11 @@ def validate_delegate(parent, args):
         if parent._delegations >= 4:
             raise ValueError("This turn has reached its four-helper limit.")
         effort = record.get("effort") or ""
-        return choice, effort if effort in choice["efforts"] else ""
+        return [(choice, effort if effort in choice["efforts"] else "")]
+    role = args.get("role")
+    if role is not None and not isinstance(role, str):
+        raise ValueError("Choose a helper role from: " + ", ".join(chat_subagents.ROLES) + ".")
+    role = chat_subagents.check_role(role, lane=parallel)
     if "choice" in args and (not isinstance(args["choice"], str) or not args["choice"]):
         raise ValueError("Use an exact enabled model/account choice ID.")
     try:
@@ -172,12 +206,34 @@ def validate_delegate(parent, args):
         raise
     if not choice["supportsTools"]:
         raise ValueError("Choose an enabled tool-capable model.")
-    effort = args.get("effort", parent.chat["effort"] if choice["id"] == parent.choice()["id"] else "")
-    if not isinstance(effort, str) or effort and effort not in choice["efforts"]:
+    parent_choice = parent.choice()
+    explicit = "choice" in args
+    effort = args.get("effort", parent.chat["effort"] if choice["id"] == parent_choice["id"] else "")
+    if not isinstance(effort, str):
         raise ValueError("Choose a supported reasoning level.")
     if parent._delegations >= 4:
         raise ValueError("This turn has reached its four-helper limit.")
-    return choice, effort
+    slots = chat_subagents.available(parent.models, settings) if settings is not None else []
+    if not slots:
+        # No helper model list, or none of its models offered now: the
+        # helper runs on the named model or its parent's, as it always has.
+        if effort and effort not in choice["efforts"]:
+            raise ValueError("Choose a supported reasoning level.")
+        return [(choice, effort)]
+    if explicit and settings.get("strict") and not chat_subagents.in_list(parent.models, settings, choice["id"]):
+        allowed = [row["id"] for _, row in slots]
+        raise ValueError("The user limits helpers to their chosen models. Use one of: " + ", ".join(allowed))
+    if explicit and effort and effort not in choice["efforts"]:
+        raise ValueError("Choose a supported reasoning level.")
+    requested = args.get("effort") if "effort" in args else None
+    pairs = chat_subagents.candidates(
+        parent.models, settings, role or chat_subagents.implied_role(parallel=parallel, background=background),
+        parent_choice, parent.chat["effort"], offset=offset, effort=requested, first=choice if explicit else None)
+    if requested and not any(requested in row["efforts"] for row, _ in pairs):
+        raise ValueError("Choose a supported reasoning level.")
+    if explicit and ("effort" in args or choice["id"] == parent_choice["id"]):
+        pairs[0] = (choice, effort)
+    return pairs
 
 
 def continuable(parent, agent_id):
@@ -277,7 +333,7 @@ def _helper_approval(owner, parent, choice, child):
     members' approvals.
     """
     def approved(summary, detail=None):
-        label = "Helper · " + choice["label"] + ": " + summary
+        label = "Helper · " + child.chat["label"] + ": " + summary
         child.approval_pending.set()
         try:
             if parent.role == "team":
@@ -557,13 +613,48 @@ def _finalize_record(owner, child, failure=""):
         record["done"].set()
 
 
+def _fail_over(owner, child):
+    """Move a helper whose model failed before it acted to its next model.
+
+    Only a run that ended in a model error and recorded no tool or question
+    moves: nothing it did can run twice. A stopped, interrupted or limited
+    helper, or one that acted, stays where it is for the parent to judge.
+    The new model starts from the task alone, as a fresh helper would.
+    """
+    from chat_runtime import entry
+    fallbacks = getattr(child, "fallbacks", None)
+    if not fallbacks or child.chat.get("status") != "error" or child.cancel.is_set():
+        return False
+    run = _run_entries(child)
+    if any(item.get("kind") in ACTED for item in run):
+        return False
+    reason = next((item.get("text") or "" for item in reversed(run) if item.get("kind") == "error"), "")
+    failed = child.chat["label"]
+    choice, effort = fallbacks.pop(0)
+    child.failed_models.append(failed)
+    with owner._mutex:
+        child.chat.update(route=choice["route"], account=choice["account"], scope=choice["scope"],
+                          label=choice["label"], effort=effort, status="working")
+        child.chat["messages"] = copy.deepcopy(child.first_messages)
+        record = background_registry(owner).get(child.chat["id"])
+        if record is not None:
+            record.update(label=choice["label"], route=choice["route"], account=choice["account"])
+    reason = " ".join(reason.split())[:160]
+    child.add(entry("notice", f"{failed} failed before acting" + (f" ({reason})" if reason else "")
+                    + f". Continuing on {choice['label']}.", choice["route"]))
+    child.store.on_save(); publish_agents(owner)
+    return True
+
+
 def _run_helper(owner, owner_chat_id, child, errors):
     """Run one helper, then persist and publish what it recorded."""
     from chat_runtime import entry
     failure = ""
     try:
-        child._working = True
-        child.run()
+        while True:
+            child._working = True
+            child.run()
+            if not _fail_over(owner, child): break
     except Exception as exc:
         failure = str(exc)
         child.chat["status"] = "error"
@@ -613,17 +704,22 @@ def _background_result(ids, parallel, summary="Background helper started"):
 
 def delegate(parent, args, call_id):
     from chat_runtime import entry
-    selections = validate_delegate(parent, args)
+    plans = plan_delegate(parent, args)
     parallel = "tasks" in args
     background = background_requested(args)
     tasks = args["tasks"] if parallel else [args]
-    selections = selections if parallel else [selections]
     owner = root_owner(parent) or parent
     owner_chat_id = owner.chat["id"] if owner.chat else None
     member_id = parent.team_member["id"] if parent.role == "team" and parent.team_member else None
     resume = None if parallel or "agent_id" not in args else continuable(parent, args["agent_id"])
-    children = [_helper(parent, task, choice, effort, call_id, parallel=parallel, owner=owner, resume=resume)
-                for task, (choice, effort) in zip(tasks, selections)]
+    children = [_helper(parent, task, plan[0][0], plan[0][1], call_id, parallel=parallel, owner=owner, resume=resume)
+                for task, plan in zip(tasks, plans)]
+    for child, plan in zip(children, plans):
+        # Where it goes if its model fails before it acts, and the history
+        # it restarts from there: the task alone.
+        child.fallbacks = list(plan[1:])
+        child.failed_models = []
+        child.first_messages = copy.deepcopy(child.chat["messages"])
     ids = [child.chat["id"] for child in children]
     with owner._mutex:
         if owner.cancel.is_set(): raise InterruptedError("Stopped")
@@ -631,6 +727,8 @@ def delegate(parent, args, call_id):
         if resume is not None: continuable(parent, resume["id"])
         if background: _check_background_capacity(owner, len(children))
         _reserve_slots(parent, len(children))
+        # "spread" starts the next helpers further along the user's list.
+        owner.subagent_spread = getattr(owner, "subagent_spread", 0) + len(children)
         if not background:
             parent.lanes = children if parallel else []
             parent.child = None if parallel else children[0]
@@ -690,6 +788,8 @@ def delegate(parent, args, call_id):
         text = _final_text(child) or "Helper produced no final answer."
         cap = 8000 if parallel else 32000
         state = ("continued, " if resume is not None else "") + child.chat["status"]
+        if child.failed_models:
+            state += "; " + ", ".join(child.failed_models) + " failed before acting"
         output.append(f"Helper {child.chat['id']} · {child.chat['label']} ({state}):\n" + text[-cap:])
     result = {"content": [{"type": "text", "text": "\n\n".join(output)}],
               "is_error": any(child.chat["status"] != "ready" for child in children), "summary": delegate_summary(args),

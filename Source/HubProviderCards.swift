@@ -407,6 +407,8 @@ private struct ModelRow: View {
 struct HubProvidersSettingsView: View {
     @ObservedObject var model: BridgeModel
     @ObservedObject var focus: HubProviderFocus
+    /// The Code tab, whose model rows the helper list picks from.
+    var chatModel: ChatModel? = nil
     @State private var query = ""
     @Environment(\.hubSettingsScroll) private var scroll
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -434,6 +436,9 @@ struct HubProvidersSettingsView: View {
             if shown.isEmpty {
                 Text("No provider or model matches “\(query)”.").font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk)
                     .frame(maxWidth: .infinity).padding(.vertical, 24)
+            }
+            if let chatModel, query.isEmpty {
+                CodeHelperModels(model: model, chat: chatModel)
             }
         }
         .font(.system(size: 11.5))
@@ -540,6 +545,217 @@ struct HubProvidersSettingsView: View {
         if (provider.presentation.displayProvider + " " + provider.name + " " + provider.id).localizedCaseInsensitiveContains(needle) { return true }
         let ids = provider.id == "devin" ? ["devin", "devin-cli"] : [provider.id]
         return ids.flatMap { model.providerModels($0) }.contains { (model.modelLabel($0.id) + " " + $0.id).localizedCaseInsensitiveContains(needle) }
+    }
+}
+
+// MARK: - Code tab helper models
+
+extension BridgeModel {
+    var codeHelperSlots: [ChatSubagents.Slot] { settings.chat_subagents?.slots ?? [] }
+    /// Edit the helper list; an emptied list is saved as none, which keeps
+    /// helpers on their parent's model.
+    func updateCodeHelpers(_ change: (inout ChatSubagents) -> Void) {
+        var value = settings.chat_subagents ?? ChatSubagents()
+        change(&value)
+        value.slots = Array(value.slots.prefix(ChatSubagents.limit))
+        settings.chat_subagents = value.slots.isEmpty ? nil : value
+    }
+}
+
+private let helperRoleTitles = ["explore": "Explore", "work": "Work", "background": "Background",
+                                "review": "Review", "design": "Design", "browser": "Browser"]
+private let helperRoleHelp = [
+    "explore": "Read-only investigation. Parallel lanes use this when they name no job.",
+    "work": "Edits and commands. A single helper uses this when it names no job.",
+    "background": "Helpers that run while the conversation carries on.",
+    "review": "Checking finished work. Prefers a model other than the one asking.",
+    "design": "Visual and stylistic consistency, and keeping a long piece of work coherent.",
+    "browser": "Web pages through the browser tools. Works best on a model that can see screenshots.",
+]
+
+/// Settings › Providers: the models the Code tab's delegated helpers run on,
+/// in priority order, each tagged with the jobs it suits.
+private struct CodeHelperModels: View {
+    @ObservedObject var model: BridgeModel
+    @ObservedObject var chat: ChatModel
+
+    private var routes: [ChatRoute] { chat.models.filter(\.supportsTools) }
+    private var slots: [ChatSubagents.Slot] { model.codeHelperSlots }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Code tab helpers").font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
+                Text("Up to \(ChatSubagents.limit) models for the helpers an agent delegates to, in priority order. Tag each with the jobs it suits. A helper whose model fails before it acts moves down the list, then to the agent’s own model. With no models here, helpers use the agent’s own model.")
+                    .font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(slots.enumerated()), id: \.element.model) { index, slot in
+                    if index > 0 { hairline }
+                    row(index, slot)
+                }
+                if slots.count < ChatSubagents.limit {
+                    if !slots.isEmpty { hairline }
+                    addRow
+                }
+                hairline
+                policy
+            }
+            .clipShape(RoundedRectangle(cornerRadius: HubTheme.Radius.panel, style: .continuous))
+            .hubCard(cornerRadius: HubTheme.Radius.panel)
+        }
+    }
+
+    private var hairline: some View { Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width) }
+
+    private func route(_ id: String) -> ChatRoute? { chat.models.first { $0.id == id } }
+
+    private func title(_ route: ChatRoute) -> String {
+        route.label + " · " + route.connectionLabel + (route.accountLabel == "Default" ? "" : " · " + route.accountLabel)
+    }
+
+    /// Models not already holding another slot, plus this slot's own.
+    private func choices(keeping current: String?) -> [ChatRoute] {
+        let taken = Set(slots.map(\.model)).subtracting(current.map { [$0] } ?? [])
+        return routes.filter { !taken.contains($0.id) }
+    }
+
+    private func row(_ index: Int, _ slot: ChatSubagents.Slot) -> some View {
+        let current = route(slot.model)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("\(index + 1)").font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.tertiary).frame(width: 14)
+                Picker("Helper model \(index + 1)", selection: Binding(get: { slot.model }, set: { id in
+                    model.updateCodeHelpers { $0.slots[index] = .init(model: id, roles: slot.roles) }
+                })) {
+                    if current == nil { Text(slot.model.hasSuffix("|") ? String(slot.model.dropLast()) : slot.model).tag(slot.model) }
+                    ForEach(choices(keeping: slot.model)) { route in Text(title(route)).tag(route.id) }
+                }.labelsHidden().controlSize(.small).frame(maxWidth: 340, alignment: .leading)
+                if let current, !current.efforts.isEmpty {
+                    Picker("Effort for helper model \(index + 1)", selection: Binding(get: { slot.effort }, set: { level in
+                        model.updateCodeHelpers { $0.slots[index].effort = level }
+                    })) {
+                        Text("Default effort").tag("")
+                        ForEach(current.efforts, id: \.self) { level in Text(level.capitalized).tag(level) }
+                        if !slot.effort.isEmpty && !current.efforts.contains(slot.effort) { Text(slot.effort).tag(slot.effort) }
+                    }.labelsHidden().controlSize(.small).frame(width: 130)
+                }
+                Spacer(minLength: 4)
+                iconButton("chevron.up", "Move helper model \(index + 1) up", disabled: index == 0) {
+                    model.updateCodeHelpers { $0.slots.swapAt(index, index - 1) }
+                }
+                iconButton("chevron.down", "Move helper model \(index + 1) down", disabled: index == slots.count - 1) {
+                    model.updateCodeHelpers { $0.slots.swapAt(index, index + 1) }
+                }
+                iconButton("minus.circle", "Remove helper model \(index + 1)") {
+                    model.updateCodeHelpers { $0.slots.remove(at: index) }
+                }
+            }
+            HStack(spacing: 5) {
+                ForEach(ChatSubagents.roles, id: \.self) { role in
+                    HelperRoleChip(title: helperRoleTitles[role] ?? role, help: helperRoleHelp[role] ?? "",
+                                   on: slot.roles.contains(role)) {
+                        model.updateCodeHelpers { value in
+                            var roles = Set(value.slots[index].roles)
+                            if roles.contains(role) { roles.remove(role) } else { roles.insert(role) }
+                            value.slots[index].roles = ChatSubagents.roles.filter(roles.contains)
+                        }
+                    }
+                }
+                if slot.roles.isEmpty {
+                    Text("Any job").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                }
+            }.padding(.leading, 22)
+            if let note = note(slot, current) {
+                Label(note, systemImage: "exclamationmark.triangle").font(.system(size: 10.5))
+                    .foregroundStyle(Chroma.warn).padding(.leading, 22)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 9)
+    }
+
+    private func note(_ slot: ChatSubagents.Slot, _ current: ChatRoute?) -> String? {
+        guard let current else { return "Not offered by a connected provider now, so helpers skip it." }
+        if !current.supportsTools { return "This model cannot use tools, so helpers skip it." }
+        if current.vision == false && (slot.roles.contains("browser") || slot.roles.contains("design")) {
+            return "This model cannot see images or screenshots."
+        }
+        return nil
+    }
+
+    private var addRow: some View {
+        HStack(spacing: 8) {
+            Text("\(slots.count + 1)").font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.tertiary).frame(width: 14)
+            Picker("Add a helper model", selection: Binding(get: { "" }, set: { id in
+                guard !id.isEmpty else { return }
+                model.updateCodeHelpers { $0.slots.append(.init(model: id)) }
+            })) {
+                Text(slots.isEmpty ? "Add the first helper model…" : "Add a helper model…").tag("")
+                ForEach(choices(keeping: nil)) { route in Text(title(route)).tag(route.id) }
+            }.labelsHidden().controlSize(.small).frame(maxWidth: 340, alignment: .leading)
+                .disabled(choices(keeping: nil).isEmpty)
+            if routes.isEmpty {
+                Text("Connect a provider with tool-capable models first.").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 9)
+    }
+
+    private var policy: some View {
+        let value = model.settings.chat_subagents ?? ChatSubagents()
+        let empty = slots.isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Helpers with no matching job").foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                ModeCard(title: "Slot order", selected: value.unassigned == "order", accent: HubTheme.Accent.brand) {
+                    model.updateCodeHelpers { $0.unassigned = "order" }
+                }
+                ModeCard(title: "Spread across slots", selected: value.unassigned == "spread", accent: HubTheme.Accent.brand) {
+                    model.updateCodeHelpers { $0.unassigned = "spread" }
+                }
+            }
+            Text(value.unassigned == "spread"
+                 ? "Each new helper starts one slot further along, so parallel lanes get different models."
+                 : "Every helper starts on slot 1 and moves down only if a model fails.")
+                .font(.caption).foregroundStyle(.secondary)
+            PreferenceToggle(title: "Only these models",
+                             detail: "Refuse a helper model the agent names outside this list. The agent’s own model stays the last fallback.",
+                             isOn: Binding(get: { value.strict }, set: { on in model.updateCodeHelpers { $0.strict = on } }),
+                             accent: HubTheme.Accent.brand, disabled: empty)
+        }
+        .disabled(empty)
+        .opacity(empty ? 0.55 : 1)
+        .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    private func iconButton(_ symbol: String, _ label: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 10.5, weight: .semibold)).frame(width: 18, height: 18)
+        }
+        .buttonStyle(.plain).foregroundStyle(disabled ? Color.secondary.opacity(0.4) : Semantic.secondaryInk)
+        .disabled(disabled).help(label).accessibilityLabel(label)
+    }
+}
+
+/// A job a helper model is tagged for; lit while tagged.
+private struct HelperRoleChip: View {
+    var title: String
+    var help: String
+    var on: Bool
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(.system(size: 10.5, weight: .medium))
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .foregroundStyle(on ? HubTheme.Accent.brand : Semantic.secondaryInk)
+                .background(Capsule().fill(on ? HubTheme.Accent.brand.opacity(0.16) : Semantic.selection))
+        }
+        .buttonStyle(.plain).help(help)
+        .accessibilityLabel(title + " job").accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 

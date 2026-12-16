@@ -193,6 +193,51 @@ struct RouteSettings: Codable, Equatable {
     // Codex's own default_subagent_model is inert on 26.908, so the gateway
     // writes this into the spawn call's `model` argument instead.
     var codex_subagent_route: String?
+    // The Code tab's helper models (chat_subagents.py); nil keeps every
+    // helper on its parent's model.
+    var chat_subagents: ChatSubagents?
+}
+
+/// The Code tab's helper models (hub_config.normalize_chat_subagents): up to
+/// eight Chat model choices in priority order, each tagged with the jobs it
+/// is preferred for. Read live by the Code tab, so saving it needs no
+/// gateway refresh or relaunch.
+struct ChatSubagents: Codable, Equatable {
+    static let limit = 8
+    /// Mirrors hub_config.CHAT_SUBAGENT_ROLES; the delegate tool offers the same set.
+    static let roles = ["explore", "work", "background", "review", "design", "browser"]
+
+    struct Slot: Codable, Equatable {
+        /// A Chat model row id: "route|account".
+        var model: String
+        var roles: [String] = []
+        var effort = ""
+
+        init(model: String, roles: [String] = [], effort: String = "") {
+            self.model = model; self.roles = roles; self.effort = effort
+        }
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            model = try values.decode(String.self, forKey: .model)
+            roles = try values.decodeIfPresent([String].self, forKey: .roles) ?? []
+            effort = try values.decodeIfPresent(String.self, forKey: .effort) ?? ""
+        }
+    }
+
+    var slots: [Slot] = []
+    /// "order": helpers without a matching role take slot 1 first.
+    /// "spread": they rotate through the list, so lanes differ.
+    var unassigned = "order"
+    /// Refuse a helper model the parent names outside the list.
+    var strict = false
+
+    init() {}
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        slots = try values.decodeIfPresent([Slot].self, forKey: .slots) ?? []
+        unassigned = try values.decodeIfPresent(String.self, forKey: .unassigned) ?? "order"
+        strict = try values.decodeIfPresent(Bool.self, forKey: .strict) ?? false
+    }
 }
 struct ModelEntry: Decodable, Identifiable {
     /// One speed beyond Standard a route offers, with its usage detail.

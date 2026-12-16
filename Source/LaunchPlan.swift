@@ -77,6 +77,8 @@ func classifyChange(_ settings: RouteSettings, from saved: RouteSettings) -> Cha
     prefsOnly.claude_features = saved.claude_features
     prefsOnly.claude_code_settings = saved.claude_code_settings
     prefsOnly.claude_workflows = saved.claude_workflows
+    // The Code tab reads its helper models from the file on each delegation.
+    prefsOnly.chat_subagents = saved.chat_subagents
     if prefsOnly == saved {
         let changed = [codexChanged, vibeChanged, antigravityChanged].filter { $0 }
         if changed.count > 1 { return .mixed }

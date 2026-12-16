@@ -45,13 +45,45 @@ that fails never returns the earlier answer.
   with `delegate_status` instead.
 - Each continuation uses one of the turn's four helper slots, and it can run in
   the background like any helper.
-- It keeps its model and effort, so `choice` and `effort` are refused with
-  `agent_id`, and so is a model that is no longer enabled or whose connection
+- It keeps its model and effort, so `choice`, `role` and `effort` are refused
+  with `agent_id`, and so is a model that is no longer enabled or whose connection
   changed. Its approval mode is the chat's current one, never the one it
   started with, and it must still be in the chat's folder.
 - A read-only lane continues as a read-only lane, on its own; lanes in a
   `tasks` call are always new helpers.
 - A Team member continues only helpers it started itself.
+
+## Helper models
+
+**Settings › Providers › Code tab helpers** holds up to eight Chat model
+choices (route and account) in priority order. Each slot can carry an effort
+and any of six jobs: **explore**, **work**, **background**, **review**,
+**design** and **browser**. Saving the list needs no gateway refresh: the Code
+tab re-reads `chat_subagents` from the settings file when it changes
+(`GatewayClient.subagent_settings`), and `chat_subagents.py` does the routing.
+
+- `delegate` takes an optional `role` from that fixed set, on a single helper
+  or on each lane, so the tool's schema never changes with the list. With no
+  role, the call's form implies one: lanes **explore**, a `background: true`
+  helper uses **background**, and a single helper uses **work**. Lanes are
+  read-only, so **work** and **browser** are refused there.
+- A helper starts on the first slot tagged with its role. When no slot carries
+  that role, **Slot order** starts it on slot 1. **Spread across slots** starts
+  each new helper one slot further along, so the lanes of one call get
+  different models. Spread also rotates among slots that share a role.
+- **review** prefers a model other than the parent's, for a second opinion.
+- `choice` still names one model and starts the list. **Only these models**
+  refuses a `choice` outside the list.
+- Every helper gets the rest of the list as fallbacks, then the parent's
+  own model. A helper moves to the next model only when its run ended in a model
+  error before it recorded any tool call or question, so nothing it did can
+  run twice. It restarts from the task alone, keeps its helper ID, records a
+  notice naming the failed model, and its result names both.
+- Slots whose model is not offered now, or cannot use tools, are skipped. With
+  no list, or none of its models offered, helpers run on the parent's model
+  as before.
+- The parent's system prompt lists the offered slots with their jobs and
+  efforts. That text changes only when the list or the offered models do.
 
 ## Presentation
 
@@ -68,7 +100,8 @@ Git counts already cover the workspace and need no separate child view.
 
 ## Execution contract
 
-- The default is the parent's exact route and account. An override must select an
+- Without a helper model list, the default is the parent's exact route and
+  account; with one, see [Helper models](#helper-models). An override must select an
   enabled, tool-capable catalogue row. Validate route, account and effort on the
   host; never infer an account from a label. Keep compatible effort or use the
   target model's default, rather than silently picking its lowest setting.
@@ -108,9 +141,12 @@ they are not a Chat supervisor.
 
 Use the `tasks` form of `delegate` for two or three self-contained tasks. Every
 lane is validated before any starts, including the shared four-helper-per-turn
-budget. Each defaults to the parent's model/account or selects an exact enabled
-catalogue choice. A provider that refuses concurrent requests reports a failure
-for that lane; the harness does not retry it silently.
+budget. Each defaults to the helper model list's **explore** model (or the
+parent's model/account without a list), or selects an exact enabled catalogue
+choice. A provider that refuses concurrent requests reports a failure for that
+lane. The harness never retries it on the same model. With a helper model list
+it moves to the next model only if the lane had not yet acted, and records that
+in the lane's transcript.
 
 ```json
 {"tasks": [{"task": "Review the cancellation path"}, {"task": "Check the persistence boundary", "choice": "provider/model|account"}]}

@@ -43,6 +43,15 @@ MODEL_VARIANT_FIELDS = (
 #: permission. Lives here because settings validation also needs it.
 SUBAGENT_POOL_SIZE = 5
 
+#: The Code tab's own helper models (chat_subagents): at most this many Chat
+#: model/account choices, in priority order, each tagged with the jobs it is
+#: preferred for. Separate from Codex's five above, which only reach Codex.
+CHAT_SUBAGENT_SLOTS = 8
+#: The jobs a slot can be tagged for, in display order. The delegate tool
+#: offers the same fixed set, so editing the list never changes the tool.
+CHAT_SUBAGENT_ROLES = ("explore", "work", "background", "review", "design", "browser")
+CHAT_SUBAGENT_UNASSIGNED = ("order", "spread")
+
 
 #: Providers that can run on an installed coding-agent CLI's own login instead
 #: of an API key.  Opt-in per provider and local-only: the default stays the
@@ -676,7 +685,54 @@ def defaults(slots, vibe_model: str, port: int = 11436) -> dict:
             "antigravity_catalogue": None, "antigravity_model": None, "antigravity_accent": True,
             "codex_accent_slider": False, "codex_hide_usage_banner": False,
             "codex_unlock_composer": False, "codex_quick_composer": False, "codex_quick_composer_window": True,
-            "codex_goal_budget": False, "codex_subagent_rank": None, "codex_subagent_route": None}
+            "codex_goal_budget": False, "codex_subagent_rank": None, "codex_subagent_route": None,
+            # Code tab helper models; nil keeps helpers on their parent's model.
+            "chat_subagents": None}
+
+
+def normalize_chat_subagents(value):
+    """Validate the Code tab's helper model list (see chat_subagents).
+
+    Each slot names one Chat model/account choice ("route|account", the
+    Chat row id), the roles it is preferred for, and an optional reasoning
+    level. Whether a slot's model is still offered, and whether it supports
+    that level, is checked when a helper starts, not here: a model that
+    disappears for a while must not invalidate the whole settings file.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"slots", "unassigned", "strict"}:
+        raise ValueError("The Code helper models must be an object with slots, unassigned and strict.")
+    slots = value.get("slots", [])
+    if not isinstance(slots, list) or len(slots) > CHAT_SUBAGENT_SLOTS:
+        raise ValueError(f"Choose at most {CHAT_SUBAGENT_SLOTS} Code helper models.")
+    result, seen = [], set()
+    for slot in slots:
+        if not isinstance(slot, dict) or set(slot) - {"model", "roles", "effort"}:
+            raise ValueError("Each Code helper model needs a model, its roles and an optional effort.")
+        model = slot.get("model")
+        if not isinstance(model, str) or len(model) > 512 or "|" not in model or not model.partition("|")[0].strip():
+            raise ValueError("Each Code helper model must be a Chat model choice.")
+        if model in seen:
+            raise ValueError("Each model can hold only one Code helper slot; give it several roles instead.")
+        seen.add(model)
+        roles = slot.get("roles", [])
+        if not isinstance(roles, list) or any(role not in CHAT_SUBAGENT_ROLES for role in roles):
+            raise ValueError("Code helper roles must be from: " + ", ".join(CHAT_SUBAGENT_ROLES) + ".")
+        effort = slot.get("effort", "")
+        if not isinstance(effort, str) or len(effort) > 40:
+            raise ValueError("A Code helper effort must be a reasoning level name.")
+        result.append({"model": model, "roles": [role for role in CHAT_SUBAGENT_ROLES if role in roles],
+                       "effort": effort})
+    unassigned = value.get("unassigned", "order")
+    if unassigned not in CHAT_SUBAGENT_UNASSIGNED:
+        raise ValueError("Helpers without a matching role go by slot order or spread across slots.")
+    strict = value.get("strict", False)
+    if type(strict) is not bool:
+        raise ValueError("strict must be true or false.")
+    if not result:
+        return None
+    return {"slots": result, "unassigned": unassigned, "strict": strict}
 
 
 def normalize(value: dict, slots, vibe_model: str, port: int = 11436) -> dict:
@@ -910,6 +966,7 @@ def normalize(value: dict, slots, vibe_model: str, port: int = 11436) -> dict:
         if type(requested) is not bool:
             raise ValueError(f"{key} must be true or false.")
         result[key] = requested
+    result["chat_subagents"] = normalize_chat_subagents(value.get("chat_subagents"))
     return result
 
 

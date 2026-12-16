@@ -381,7 +381,7 @@ struct HubSettingsWorkspace: View {
         switch activeSection {
         case .providers:
             if let bridgeModel {
-                HubProvidersSettingsView(model: bridgeModel, focus: providerFocus)
+                HubProvidersSettingsView(model: bridgeModel, focus: providerFocus, chatModel: chatModel)
             }
         case .general:
             if let chatModel {

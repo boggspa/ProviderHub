@@ -1338,6 +1338,30 @@ class GatewayClient:
         self._socket = None
         self._parked_codex = None
         self._mutex = threading.Lock()
+        self._subagents = (None, None)
+
+    def subagent_settings(self):
+        """The Code tab's helper model list from Settings, or None.
+
+        Re-read only when the settings file changes, so a Save in Settings
+        reaches the next helper and the next request's guidance.
+        """
+        path = self.root / "settings.json"
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        key = (stat.st_mtime_ns, stat.st_size)
+        with self._mutex:
+            cached_key, value = self._subagents
+        if cached_key != key:
+            try:
+                value = load_settings(self.root).get("chat_subagents")
+            except Exception:  # noqa: BLE001 - an unreadable file leaves helpers on the parent model
+                value = None
+            with self._mutex:
+                self._subagents = (key, value)
+        return copy.deepcopy(value)
 
     def connect(self):
         connection = http.client.HTTPConnection("127.0.0.1", load_settings(self.root)["port"], timeout=120)
@@ -2636,10 +2660,14 @@ class ChatService:
         elif self.role == "lane":
             payload["system"] += "\nThis is a read-only parallel helper lane. The local tools are limited to read_file and search_files. Do not edit files, run commands or delegate. Report findings to the parent."
         if self.role in {"parent", "team"} and tools:
-            from chat_agents import GUIDANCE as DELEGATE_GUIDANCE
+            from chat_agents import GUIDANCE as DELEGATE_GUIDANCE, root_owner
+            import chat_subagents
             payload["system"] += "\n" + chat_memory.GUIDANCE
             payload["system"] += "\n" + (chat_todos.TEAM_GUIDANCE if self.role == "team" else chat_todos.GUIDANCE)
             payload["system"] += "\n" + DELEGATE_GUIDANCE
+            helper_models = chat_subagents.config(root_owner(self) or self)
+            helper_text = chat_subagents.guidance(self.models, helper_models) if helper_models else ""
+            if helper_text: payload["system"] += "\n" + helper_text
         if self.role == "team":
             payload["system"] += "\n" + chat_team.GUIDANCE + "\nYour member name: " + self.team_member["name"]
             if tools: payload["system"] += "\n" + chat_blackboard.GUIDANCE + "\n" + chat_reactions.GUIDANCE

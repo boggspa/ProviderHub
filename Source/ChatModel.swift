@@ -51,6 +51,8 @@ struct ChatRoute: Decodable, Identifiable {
     var context: Int?
     var supportsTools: Bool
     var supportsWebSearch: Bool?
+    /// False when the model cannot read images; nil when unknown.
+    var vision: Bool?
     var presentation: ProviderPresentation?
     var connectionPresentation: ProviderPresentation?
     var accent: Color { presentation?.color ?? .secondary }
