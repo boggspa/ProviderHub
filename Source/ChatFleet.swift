@@ -47,13 +47,8 @@ enum ChatFleets {
 
     /// The top row's summary: running while any member runs, otherwise how it ended.
     static func summary(_ members: [ChatFleetMember]) -> String {
-        let running = members.filter(\.running).count
-        if running > 0 { return "Fleet running · \(running) of \(members.count)" }
-        let failed = members.filter(\.failed).count
-        let done = members.filter { $0.status == "Done" }.count
-        let other = members.count - failed - done
-        let parts = [(done, "done"), (failed, "failed"), (other, "stopped")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
-        return (["Fleet finished"] + parts).joined(separator: " · ")
+        ChatTranscriptFleets.summary(total: members.count, running: members.filter(\.running).count,
+                                     failed: members.filter(\.failed).count, done: members.filter { $0.status == "Done" }.count)
     }
 }
 

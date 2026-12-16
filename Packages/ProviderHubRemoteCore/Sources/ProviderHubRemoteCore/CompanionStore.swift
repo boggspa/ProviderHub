@@ -66,6 +66,8 @@ public struct RemoteEntry: Equatable, Identifiable {
     public var fromTasks = false
     /// A Panel lane's row: the dispatch its member works on (docs/chat-panel.md).
     public var dispatchID = ""
+    /// A Fleet stand-in's members (ChatTranscriptFleets.Member.encoded); never on the wire.
+    public var fleetMembers: [String] = []
 
     /// The stand-in a Panel lane's card carries in an outline (ChatTranscriptLanes.gather).
     public static func laneCard(_ dispatchID: String, first: RemoteEntry) -> RemoteEntry {
@@ -73,6 +75,16 @@ public struct RemoteEntry: Equatable, Identifiable {
                                detail: "", tool: "", memberName: first.memberName, isError: false)
         card.route = first.route; card.memberID = first.memberID; card.time = first.time; card.dispatchID = dispatchID
         return card
+    }
+
+    /// The stand-in a Fleet carries in an outline (ChatTranscriptFleets.gather):
+    /// its caller is the lanes' lead when known, otherwise the first row's member.
+    public static func fleet(_ id: String, first: RemoteEntry, members: [String], lead: String?) -> RemoteEntry {
+        var fleet = RemoteEntry(id: id, role: ChatTranscriptFleets.kind, text: "", summary: "", detail: "", tool: "",
+                                memberName: lead == nil ? first.memberName : "", isError: false)
+        fleet.route = first.route; fleet.memberID = lead ?? first.memberID; fleet.time = first.time
+        fleet.fleetMembers = members
+        return fleet
     }
 
     static func decode(_ row: [String: Any], fallback: String) -> RemoteEntry {

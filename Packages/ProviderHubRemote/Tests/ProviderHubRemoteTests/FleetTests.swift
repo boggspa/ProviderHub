@@ -127,6 +127,97 @@ final class FleetTests: XCTestCase {
         }
     }
 
+    // MARK: The companion's path (RemoteEntry from the wire)
+
+    private func wire(_ id: String, _ role: String = "assistant", member: String, lane: String? = nil, tool: String? = nil,
+                      agent: String? = nil) -> RemoteEntry {
+        var value: [String: Any] = ["id": id, "role": role, "text": role == "tool" ? "" : "Text " + id, "route": "codex/" + member,
+                                    "memberID": member, "memberName": member, "contributionID": "k" + member]
+        if let lane { value["dispatchID"] = lane }
+        if let tool { value["tool"] = tool; value["detail"] = "Done" }
+        if let agent { value["agentID"] = agent }
+        return RemoteEntry.decode(value, fallback: id)
+    }
+    private func ledger(_ lanes: [(String, String)], from lead: String = "boss") -> [RemoteValue] {
+        lanes.map { lane, member in
+            .object(["id": .string(lane), "from": .string(lead), "fromName": .string("Boss"), "to": .string(member),
+                     "toName": .string(member), "taskTitle": .string("Task " + lane), "status": .string("working")])
+        }
+    }
+
+    func testTheCompanionGathersFiveLanesFromOneLeadIntoAFleet() {
+        let user = RemoteEntry.decode(["id": "u", "role": "user", "text": "Split it up", "route": "claude/opus"], fallback: "u")
+        let lanes = [("d1", "sol"), ("d2", "luna"), ("d3", "terra"), ("d4", "medium"), ("d5", "ivy")]
+        var entries = [user, wire("s1", member: "boss")]
+        entries += lanes.map { wire("t-" + $0.0, "tool", member: "boss", tool: "panel_dispatch") }
+        entries += lanes.map { wire("a-" + $0.0, member: $0.1, lane: $0.0) }
+        entries += [wire("b-d3", "tool", member: "terra", lane: "d3", tool: "read_file"), wire("s2", member: "boss")]
+        let items = entries.map(RemoteTranscriptItem.init)
+        let leads = CompanionTranscript.leads(ledger(lanes))
+        XCTAssertEqual(leads["d4"], "boss")
+        let segments = CompanionTranscript.outline(items, open: true, live: ["b-d3"], leads: leads)
+        let ids = segments.map(\.id)
+        XCTAssertEqual(ids.filter { $0.hasPrefix("fleet-") }, ["fleet-panel-lane-d1"])
+        XCTAssertFalse(ids.contains { $0.hasPrefix("panel-lane-") }, "every lane card joined the Fleet")
+        XCTAssertTrue(ids.contains("u") && ids.contains("s2"))
+        // The stand-in exposes its members through agentIDs, and names the lead as its caller.
+        guard case .entry(let fleet) = segments[ids.firstIndex(of: "fleet-panel-lane-d1")!].content else { return XCTFail("no Fleet") }
+        XCTAssertEqual(fleet.kind, ChatTranscriptFleets.kind)
+        XCTAssertEqual(fleet.entry.memberID, "boss")
+        XCTAssertEqual(fleet.agentIDs, lanes.map { "lane:" + $0.0 })
+        XCTAssertEqual(ChatTranscriptFleets.members(of: fleet).map(\.ref), lanes.map(\.0))
+        XCTAssertNil(ChatTranscriptLanes.card(fleet))
+        // Every lane's rows are read for the shown Fleet.
+        let rows = ChatTranscriptLanes.rows(items, shown: segments)
+        XCTAssertEqual(rows["d3"]?.map(\.id), ["a-d3", "b-d3"])
+        XCTAssertEqual(rows.keys.sorted(), lanes.map(\.0))
+        // A live lane keeps its Fleet on the paged window; a jump to a lane row finds the Fleet.
+        let live = ChatTranscriptLanes.liveCards(items, live: ["b-d3"])
+        XCTAssertEqual(ChatTranscriptFleets.holding(live, in: segments), ["fleet-panel-lane-d1"])
+        XCTAssertEqual(ChatTranscriptFleets.fleet(holding: items.first { $0.id == "b-d3" }!, in: segments), "fleet-panel-lane-d1")
+        XCTAssertTrue(ChatTranscriptWindow().visible(segments, liveEntryIDs: live.union(["fleet-panel-lane-d1"])).segments
+            .contains { $0.id == "fleet-panel-lane-d1" })
+        // Ordinary rows carry no members.
+        XCTAssertNil(items[0].agentIDs)
+    }
+
+    func testTheCompanionKeepsCardsWithoutALeadAndBelowFour() {
+        let lanes = [("d1", "sol"), ("d2", "luna"), ("d3", "terra"), ("d4", "medium")]
+        let entries = [wire("s1", member: "boss")] + lanes.map { wire("a-" + $0.0, member: $0.1, lane: $0.0) }
+        let items = entries.map(RemoteTranscriptItem.init)
+        // An older Mac sends no ledger: no lead is known, so each lane stays a card.
+        let none = CompanionTranscript.outline(items, open: false, live: [], leads: CompanionTranscript.leads([]))
+        XCTAssertEqual(none.filter { $0.id.hasPrefix("panel-lane-") }.count, 4)
+        XCTAssertFalse(none.contains { $0.id.hasPrefix("fleet-") })
+        // Three lanes from one lead stay cards.
+        let three = CompanionTranscript.outline(Array(items.prefix(4)), open: false, live: [], leads: CompanionTranscript.leads(ledger(lanes)))
+        XCTAssertEqual(three.filter { $0.id.hasPrefix("panel-lane-") }.count, 3)
+        XCTAssertFalse(three.contains { $0.id.hasPrefix("fleet-") })
+    }
+
+    func testTheCompanionLeavesHelperDelegateRowsInline() {
+        // The wire carries a single delegate's agentID but not a parallel one's
+        // agentIDs, so the companion never gathers helpers.
+        let entries = [wire("s1", member: "boss"), wire("g1", "tool", member: "boss", tool: "delegate", agent: "h1"),
+                       wire("g2", "tool", member: "boss", tool: "delegate", agent: "h2"),
+                       wire("g3", "tool", member: "boss", tool: "delegate", agent: "h3"), wire("s2", member: "boss")]
+        let items = entries.map(RemoteTranscriptItem.init)
+        let segments = CompanionTranscript.outline(items, open: false, live: [], leads: [:])
+        XCTAssertFalse(segments.contains { $0.id.hasPrefix("fleet-") })
+        XCTAssertEqual(segments.map(\.id), ChatTranscriptSegment<RemoteTranscriptItem>.outline(items, open: false, isLive: { _ in false }).map(\.id))
+        // The Mac's rule, which shows helpers, still gathers them.
+        XCTAssertTrue(ChatTranscriptFleets.gather(ChatTranscriptSegment<RemoteTranscriptItem>.outline(items, open: false, isLive: { _ in false }),
+                                                  lead: { _ in nil }) { id, first, members in
+            RemoteTranscriptItem(entry: .fleet(id, first: first.entry, members: members.map(\.encoded), lead: nil))
+        }.contains { $0.id == "fleet-g1" })
+    }
+
+    func testFleetSummaryWords() {
+        XCTAssertEqual(ChatTranscriptFleets.summary(total: 5, running: 3, failed: 1, done: 1), "Fleet running · 3 of 5")
+        XCTAssertEqual(ChatTranscriptFleets.summary(total: 5, running: 0, failed: 1, done: 3), "Fleet finished · 3 done · 1 failed · 1 stopped")
+        XCTAssertEqual(ChatTranscriptFleets.summary(total: 4, running: 0, failed: 0, done: 4), "Fleet finished · 4 done")
+    }
+
     func testMemberEncodingRoundTrips() {
         let member = Member(kind: .helper, ref: "abc:def")
         XCTAssertEqual(Member(encoded: member.encoded), member)

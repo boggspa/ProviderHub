@@ -68,14 +68,39 @@ and the companion; Mac Remote falls back to the counts alone.
 
 ## Clients
 
-The Mac draws Fleets. The gathering rule is shared in Core, so the iPhone and
-iPad companion and Mac Remote can draw the same cards; until they do, they
-keep drawing lane cards (or lane rows) and delegate rows as before.
+The Mac draws Fleets of lanes and of helpers. The gathering rule is shared in
+Core (ChatTranscriptFleets), along with the top row's summary wording.
+
+The iPhone and iPad companion draws Fleets of lanes: four or more lanes one
+lead dispatched in a turn gather into one card, sized for a phone. The
+Fleet's row names its caller and how it is doing, with a provider mark per
+lane (a dot while it runs, a red dot when it failed, dimmed when stopped); on
+an iPhone the marks sit under the title, on an iPad beside it. The Fleet is
+closed by default. A tap on a mark shows that lane as its lane card would:
+the member's name, model and task, its status, and Stop (`team_member_stop`,
+that member only) where the companion can control the Team, over the same
+capped, self-following window; a tap on that header shows every row. The
+shown lane's mark, or the chevron, closes it again. A live lane keeps its
+Fleet on the paged window, and a jump to a lane's row opens the Fleet on that
+lane, at every row. The lead comes from the team control's `dispatches`
+ledger, so a companion paired with a Mac that sends no ledger (remote options
+before version 6) keeps every lane a card, as before.
+
+The companion leaves helpers' delegate rows inline: the wire does not let it
+show a helper's Fleet. A delegate row reaches it with a single call's
+`agentID` but not a parallel call's `agentIDs`, and the `agents` control
+carries only the newest 8 helpers with their last 12 rows, without their
+task. Helper Fleets on the companion would need `agentIDs` on delegate rows
+and the helper's task on `agents`, behind a new remote options version, as
+the Panel's ledger came with version 6. Mac Remote still draws lane rows and
+delegate rows inline.
 
 ## Verification
 
 `FleetTests` (Packages/ProviderHubRemote) covers the gathering thresholds, the
 per-lead, per-speaker and per-turn grouping, lane rows and live cards inside a
-Fleet, jumps, and the activity overview's icon groups; `ActivityTests`
+Fleet, jumps, the summary wording, the companion's path (wire rows, the
+ledger's leads, the stand-in's members, helpers left inline), and the
+activity overview's icon groups; `ActivityTests`
 (mac-remote) the restated overview. `test_chat_agents` stops one lane of a
 running parallel delegate and a shelved helper through `stop_helper`.

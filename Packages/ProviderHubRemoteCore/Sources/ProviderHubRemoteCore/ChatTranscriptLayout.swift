@@ -1151,6 +1151,15 @@ public enum ChatTranscriptFleets {
         return segments.first { segment in members(ofFleet: segment).contains { wanted.contains($0.encoded) } }?.id
     }
 
+    /// The top row's summary: running while any member runs, otherwise how
+    /// it ended ("Fleet running · 3 of 5", "Fleet finished · 4 done · 1 failed").
+    public static func summary(total: Int, running: Int, failed: Int, done: Int) -> String {
+        if running > 0 { return "Fleet running · \(running) of \(total)" }
+        let other = total - failed - done
+        let parts = [(done, "done"), (failed, "failed"), (other, "stopped")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
+        return (["Fleet finished"] + parts).joined(separator: " · ")
+    }
+
     /// One caller's lanes or helpers within a turn, while gathering.
     private struct FleetGroup {
         var indices: [Int] = []
@@ -1163,9 +1172,11 @@ public enum ChatTranscriptFleets {
     /// leaves the lane's card as it is). `make` builds the stand-in from its
     /// id, the first gathered row and the members: kind `kind`, id the given
     /// id, the first row's route, member and name, and the members' `encoded`
-    /// forms as its agentIDs.
+    /// forms as its agentIDs. `helpers` false gathers lanes only, for a
+    /// client that cannot show a helper's own rows (the companion).
     public static func gather<Item: ChatTranscriptItem>(_ segments: [ChatTranscriptSegment<Item>],
                                                         lead: (_ dispatchID: String) -> String?,
+                                                        helpers gathersHelpers: Bool = true,
                                                         make: (_ id: String, _ first: Item, _ members: [Member]) -> Item)
         -> [ChatTranscriptSegment<Item>] {
         var groups: [String: FleetGroup] = [:]
@@ -1180,7 +1191,7 @@ public enum ChatTranscriptFleets {
             if item.kind == ChatTranscriptLanes.kind, let lane = item.dispatchID, let from = lead(lane), !from.isEmpty {
                 key = "\(turn)\u{1F}lane\u{1F}" + from
                 found = [Member(kind: .lane, ref: lane)]
-            } else if let ids = helpers(of: item) {
+            } else if gathersHelpers, let ids = helpers(of: item) {
                 key = "\(turn)\u{1F}helper\u{1F}" + (item.memberID ?? "")
                 found = ids.map { Member(kind: .helper, ref: $0) }
             } else {

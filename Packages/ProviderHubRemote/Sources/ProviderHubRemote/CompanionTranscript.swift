@@ -21,7 +21,8 @@ struct RemoteTranscriptItem: ChatTranscriptItem {
     var memberID: String? { entry.memberID.isEmpty ? (entry.memberName.isEmpty ? nil : entry.memberName) : entry.memberID }
     var memberName: String? { entry.memberName.isEmpty ? nil : entry.memberName }
     var agentID: String? { entry.agentID.isEmpty ? nil : entry.agentID }
-    var agentIDs: [String]? { nil }
+    /// A Fleet stand-in's members; the wire's rows carry none (docs/chat-fleet.md).
+    var agentIDs: [String]? { entry.fleetMembers.isEmpty ? nil : entry.fleetMembers }
     var changedFiles: [String] { entry.changedFiles }
     var dispatchID: String? { entry.dispatchID.isEmpty ? nil : entry.dispatchID }
 }
@@ -68,6 +69,8 @@ struct CompanionTranscript: View {
     var answer: (RemoteQuestion, [String: [String]], Bool) -> Void = { _, _, _ in }
     @State private var followsLatest = true
     @State private var expanded = Set<String>()
+    /// Each Fleet's shown lane (ChatTranscriptFleets.Member.encoded), by Fleet id.
+    @State private var fleetSelections: [String: String] = [:]
     @State private var foldChoice: [String: Bool] = [:]
     /// The run of the outline the eager stack holds, as on the Mac
     /// (ChatTranscriptWindow): the latest page while following, held still
@@ -88,13 +91,29 @@ struct CompanionTranscript: View {
     private var scale: CGFloat { textSize / 13 }
     private var items: [RemoteTranscriptItem] { entries.map(RemoteTranscriptItem.init) }
     private func outline(live: Set<String>) -> [ChatTranscriptSegment<RemoteTranscriptItem>] {
-        Self.outline(items, open: runIsOpen, live: live)
+        Self.outline(items, open: runIsOpen, live: live, leads: Self.leads(dispatches))
+    }
+    /// Each Panel lane's lead, from the dispatch ledger: a Fleet of lanes is
+    /// one lead's (docs/chat-fleet.md).
+    static func leads(_ dispatches: [RemoteValue]) -> [String: String] {
+        Dictionary(dispatches.compactMap { row -> (String, String)? in
+            let lane = row["id"].text, lead = row["from"].text
+            return lane.isEmpty || lead.isEmpty ? nil : (lane, lead)
+        }, uniquingKeysWith: { first, _ in first })
     }
     /// The outline as drawn: each Panel lane's rows gathered into one card
-    /// where the lane began (ChatTranscriptLanes), as on the Mac.
-    private static func outline(_ items: [RemoteTranscriptItem], open: Bool, live: Set<String>) -> [ChatTranscriptSegment<RemoteTranscriptItem>] {
-        ChatTranscriptLanes.gather(ChatTranscriptSegment.outline(items, open: open, isLive: { live.contains($0.id) })) { lane, first in
+    /// where the lane began (ChatTranscriptLanes), and more than three lanes
+    /// one lead dispatched in a turn into one Fleet (ChatTranscriptFleets), as
+    /// on the Mac. Helpers stay delegate rows: the wire does not link a
+    /// parallel delegate row to its helpers.
+    static func outline(_ items: [RemoteTranscriptItem], open: Bool, live: Set<String>,
+                        leads: [String: String]) -> [ChatTranscriptSegment<RemoteTranscriptItem>] {
+        let lanes = ChatTranscriptLanes.gather(ChatTranscriptSegment.outline(items, open: open, isLive: { live.contains($0.id) })) { lane, first in
             RemoteTranscriptItem(entry: .laneCard(lane, first: first.entry))
+        }
+        return ChatTranscriptFleets.gather(lanes, lead: { leads[$0] }, helpers: false) { id, first, members in
+            RemoteTranscriptItem(entry: .fleet(id, first: first.entry, members: members.map(\.encoded),
+                                               lead: first.dispatchID.flatMap { leads[$0] }))
         }
     }
     private var liveEntryIDs: Set<String> {
@@ -124,8 +143,10 @@ struct CompanionTranscript: View {
         // One outline per update: every row reads these instead of rebuilding them.
         let live = liveEntryIDs
         let segments = outline(live: live)
-        // A Panel lane's card holds its live rows, so it pages as they would.
-        let shown = window.visible(segments, liveEntryIDs: live.union(ChatTranscriptLanes.liveCards(items, live: live)))
+        // A Panel lane's card holds its live rows, so it pages as they would,
+        // and so does a Fleet holding such a card.
+        let liveCards = ChatTranscriptLanes.liveCards(items, live: live)
+        let shown = window.visible(segments, liveEntryIDs: live.union(liveCards).union(ChatTranscriptFleets.holding(liveCards, in: segments)))
         let lanes = ChatTranscriptLanes.rows(items, shown: shown.segments)
         let repeatedModels = ChatTranscriptSegment.repeatedModels(in: shown.segments)
         let liveSpeakers = Self.liveSpeakerIDs(segments, live: live)
@@ -148,6 +169,8 @@ struct CompanionTranscript: View {
                             case .speaker(let item): speaker(item, live: liveSpeakers.contains(segment.id), repeatsModel: repeatedModels.contains(segment.id))
                             case .entry(let item) where item.kind == ChatTranscriptLanes.kind:
                                 laneCard(item, rows: lanes[item.dispatchID ?? ""] ?? [], live: live)
+                            case .entry(let item) where item.kind == ChatTranscriptFleets.kind:
+                                fleetCard(item, lanes: lanes, live: live)
                             case .entry(let item): row(item, live: live, labelled: labelled)
                             case .fold(let items): fold(items, live: live)
                             case .changes(let items): changes(items)
@@ -182,7 +205,7 @@ struct CompanionTranscript: View {
                 // place never shows empty for a frame.
                 guard old.first?.id != new.first?.id, window.start != .tail else { return }
                 let current = liveEntryIDs
-                let before = Self.outline(old.map(RemoteTranscriptItem.init), open: runIsOpen, live: current)
+                let before = Self.outline(old.map(RemoteTranscriptItem.init), open: runIsOpen, live: current, leads: Self.leads(dispatches))
                 guard window.range(in: before).lowerBound == 0, let grown = window.earlier(in: outline(live: current)) else { return }
                 window = grown
             }
@@ -204,9 +227,13 @@ struct CompanionTranscript: View {
             .onChange(of: jumpToken) { _, _ in
                 guard let jumpEntryID else { return }
                 let segments = outline(live: liveEntryIDs)
-                // A Panel lane's row lands on its card, opened to every row.
-                let card = entries.first { $0.id == jumpEntryID }.map(RemoteTranscriptItem.init).flatMap { ChatTranscriptLanes.card($0) }
+                // A Panel lane's row lands on its card, opened to every row,
+                // or on the Fleet holding that card, opened on its lane.
+                let jumped = entries.first { $0.id == jumpEntryID }.map(RemoteTranscriptItem.init)
+                let card = jumped.flatMap { ChatTranscriptLanes.card($0) }
+                let fleet = jumped.flatMap { ChatTranscriptFleets.fleet(holding: $0, in: segments) }
                 guard let index = segments.firstIndex(where: { segment in
+                    if let fleet { return segment.id == fleet }
                     if let card { return segment.id == card }
                     switch segment.content {
                     case .entry(let item): return item.id == jumpEntryID
@@ -216,7 +243,10 @@ struct CompanionTranscript: View {
                 }) else { return }
                 let target = segments[index].id
                 if case .fold = segments[index].content { foldChoice[target] = true }
-                if card != nil { expanded.insert(target) }
+                if let fleet, let lane = jumped?.dispatchID {
+                    fleetSelections[fleet] = ChatTranscriptFleets.Member(kind: .lane, ref: lane).encoded
+                    expanded.formUnion([fleet, fleet + "/all"])
+                } else if card != nil { expanded.insert(target) }
                 expanded.insert(jumpEntryID)
                 // The rows around it, which grow as the reader moves either way.
                 window = window.around(index, in: segments)
@@ -476,7 +506,6 @@ struct CompanionTranscript: View {
         let dispatchStatus = record.map { $0["status"].text }
         let streaming = rows.contains { live.contains($0.id) }
         let running = runIsOpen && (dispatchStatus.map(ChatTranscriptLanes.running) ?? (streaming || member?["status"].text == "working"))
-        let segments = ChatTranscriptSegment.outline(rows, open: true) { live.contains($0.id) }
         let title = [member?["name"].text ?? "", card.entry.memberName, record?["toName"].text ?? ""].first { !$0.isEmpty } ?? "Member"
         let canStop = running && connected && teamEnabled && !memberID.isEmpty
         return CompanionLaneCard(title: title, model: brand.label, accent: brand.accent, task: record?["taskTitle"].text ?? "",
@@ -489,20 +518,74 @@ struct CompanionTranscript: View {
                                  scale: scale) {
             CompanionProviderMark(presentation: brand, size: 16 * scale)
         } content: {
-            VStack(alignment: .leading, spacing: 6 * scale) {
-                ForEach(segments) { segment in
-                    switch segment.content {
-                    case .speaker:
-                        // A later contribution on the same task.
-                        if segment.spacing != .none { CompanionTheme.hairline.frame(height: 1).padding(.vertical, 2) }
-                    case .entry(let item): row(item, live: live).id(item.id)
-                    case .fold(let items): fold(items, live: live)
-                    case .changes: EmptyView()
-                    }
+            laneRows(rows, live: live)
+        }
+    }
+    /// A lane's rows inside its card or a Fleet.
+    private func laneRows(_ rows: [RemoteTranscriptItem], live: Set<String>) -> some View {
+        let segments = ChatTranscriptSegment.outline(rows, open: true) { live.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 6 * scale) {
+            ForEach(segments) { segment in
+                switch segment.content {
+                case .speaker:
+                    // A later contribution on the same task.
+                    if segment.spacing != .none { CompanionTheme.hairline.frame(height: 1).padding(.vertical, 2) }
+                case .entry(let item): row(item, live: live).id(item.id)
+                case .fold(let items): fold(items, live: live)
+                case .changes: EmptyView()
                 }
             }
         }
     }
+
+    /// A Fleet (docs/chat-fleet.md): more than three lanes one lead
+    /// dispatched in a turn, in one card where the first of them stood.
+    private func fleetCard(_ fleet: RemoteTranscriptItem, lanes: [String: [RemoteTranscriptItem]], live: Set<String>) -> some View {
+        let id = fleet.id
+        let shown = ChatTranscriptFleets.members(of: fleet).filter { $0.kind == .lane }.map { member in
+            fleetMember(member, fleet: fleet, rows: lanes[member.ref] ?? [], live: live)
+        }
+        let lead = fleet.entry.memberID
+        var caller = fleet.entry
+        caller.route = ""
+        let callerBrand = presentation(RemoteTranscriptItem(entry: caller))
+        let callerName = [members.first { $0["id"].text == lead }?["name"].text ?? "",
+                          dispatches.first { $0["from"].text == lead }?["fromName"].text ?? "", fleet.entry.memberName]
+            .first { !$0.isEmpty } ?? callerBrand.label
+        return CompanionFleetCard(caller: callerName, callerAccent: callerBrand.accent, members: shown,
+                                  selection: Binding(get: { fleetSelections[id] }, set: { fleetSelections[id] = $0 }),
+                                  open: disclosure(id), showsAll: disclosure(id + "/all"), scale: scale) { member in
+            laneRows(lanes[ChatTranscriptFleets.Member(encoded: member.id)?.ref ?? ""] ?? [], live: live)
+        }
+    }
+
+    private func disclosure(_ id: String) -> Binding<Bool> {
+        Binding(get: { expanded.contains(id) }, set: { if $0 { expanded.insert(id) } else { expanded.remove(id) } })
+    }
+
+    /// One lane as its Fleet draws it, from the Panel's ledger as its card would.
+    private func fleetMember(_ member: ChatTranscriptFleets.Member, fleet: RemoteTranscriptItem, rows: [RemoteTranscriptItem],
+                             live: Set<String>) -> CompanionFleetMember {
+        let record = dispatches.first { $0["id"].text == member.ref }
+        let to = record?["to"].text ?? ""
+        let memberID = to.isEmpty ? rows.first?.entry.memberID ?? "" : to
+        let teammate = members.first { $0["id"].text == memberID }
+        let title = [teammate?["name"].text ?? "", rows.first?.entry.memberName ?? "", record?["toName"].text ?? ""].first { !$0.isEmpty } ?? "Member"
+        var stand = fleet.entry
+        stand.memberID = memberID; stand.memberName = title; stand.route = rows.first?.route ?? ""
+        let brand = presentation(RemoteTranscriptItem(entry: stand))
+        let dispatchStatus = record.map { $0["status"].text }
+        let streaming = rows.contains { live.contains($0.id) }
+        let running = runIsOpen && (dispatchStatus.map(ChatTranscriptLanes.running) ?? (streaming || teammate?["status"].text == "working"))
+        let canStop = running && connected && teamEnabled && !memberID.isEmpty
+        return CompanionFleetMember(id: member.encoded, name: title, model: brand.label, brand: brand, task: record?["taskTitle"].text ?? "",
+                                    lead: record?["fromName"].text ?? "",
+                                    status: ChatTranscriptLanes.status(dispatch: dispatchStatus, member: teammate?["status"].text, running: running),
+                                    running: running, failed: !running && dispatchStatus == "error",
+                                    revision: rows.count &+ (rows.last?.text.count ?? 0) &+ (rows.last?.detail?.count ?? 0),
+                                    stop: canStop ? { model.control("team_member_stop", ["member": .string(memberID)]) } : nil)
+    }
+
     private func fold(_ items: [RemoteTranscriptItem], live liveIDs: Set<String>) -> some View {
         let id = ChatTranscriptSegment<RemoteTranscriptItem>.foldID(items)
         let open = foldChoice[id] ?? items.contains { expanded.contains($0.id) || foldChoice["fold-" + $0.id] == true }
@@ -551,10 +634,7 @@ private struct CompanionLaneCard<Mark: View, Content: View>: View {
     var scale: CGFloat
     @ViewBuilder var mark: () -> Mark
     @ViewBuilder var content: () -> Content
-    @State private var height: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var cap: CGFloat { 220 * scale }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius + 2, style: .continuous)
@@ -564,7 +644,7 @@ private struct CompanionLaneCard<Mark: View, Content: View>: View {
             if expanded {
                 content().padding(10 * scale)
             } else {
-                window
+                CompanionFollowingWindow(revision: revision, scale: scale, content: content)
             }
         }
         .background(shape.fill(accent.opacity(running ? 0.06 : 0.03)))
@@ -620,8 +700,23 @@ private struct CompanionLaneCard<Mark: View, Content: View>: View {
         .accessibilityActions { if let stop { Button("Stop " + title, action: stop) } }
     }
 
-    /// The rows up to the cap, then a window onto the newest of them.
-    private var window: some View {
+    private func toggle() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
+    }
+}
+
+/// A lane's rows up to a cap, then a window onto the newest of them that
+/// follows each new row, so a settled lane shows how it ended. Shared by the
+/// lane card and the Fleet.
+private struct CompanionFollowingWindow<Content: View>: View {
+    var revision: Int
+    var scale: CGFloat
+    @ViewBuilder var content: () -> Content
+    @State private var height: CGFloat = 0
+
+    private var cap: CGFloat { 220 * scale }
+
+    var body: some View {
         let tall = height > cap + 1
         return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: tall) {
@@ -648,9 +743,258 @@ private struct CompanionLaneCard<Mark: View, Content: View>: View {
             .onChange(of: tall) { _, _ in proxy.scrollTo("lane-end", anchor: .bottom) }
         }
     }
+}
+
+/// One Panel lane as its Fleet draws it.
+struct CompanionFleetMember: Identifiable {
+    /// ChatTranscriptFleets.Member.encoded.
+    var id: String
+    var name: String
+    var model: String
+    var brand: CompanionPresentation
+    var task: String
+    /// Who dispatched it.
+    var lead: String
+    var status: String
+    var running: Bool
+    var failed: Bool
+    /// Changes as the lane's rows do, so its window follows them.
+    var revision: Int
+    var stop: (() -> Void)?
+    /// Settled without finishing: stopped, interrupted, set aside.
+    var dimmed: Bool { !running && !failed && status != "Done" && !status.isEmpty }
+}
+
+/// A Fleet on the phone, as on the Mac: the Fleet's own row (its caller, how
+/// it is doing, a provider mark per lane), closed by default. A tap on a mark
+/// shows that lane below, as its lane card would: the member's mark, name,
+/// model and task, its status and Stop, over the same capped, self-following
+/// window, or every row after a tap on that header. The shown lane's mark, or
+/// the chevron, closes the Fleet again. The rim takes the shown lane's
+/// accent, or the caller's while closed, and is stronger while the Fleet runs.
+private struct CompanionFleetCard<Content: View>: View {
+    var caller: String
+    var callerAccent: Color
+    var members: [CompanionFleetMember]
+    @Binding var selection: String?
+    @Binding var open: Bool
+    @Binding var showsAll: Bool
+    var scale: CGFloat
+    @ViewBuilder var content: (CompanionFleetMember) -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var running: Bool { members.contains(where: \.running) }
+    private var shown: CompanionFleetMember? {
+        guard open else { return nil }
+        return members.first { $0.id == selection } ?? members.first(where: \.running) ?? members.first
+    }
+    private var summary: String {
+        ChatTranscriptFleets.summary(total: members.count, running: members.filter(\.running).count,
+                                     failed: members.filter(\.failed).count, done: members.filter { $0.status == "Done" }.count)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius + 2, style: .continuous)
+        let member = shown
+        let accent = member?.brand.accent ?? callerAccent
+        VStack(alignment: .leading, spacing: 0) {
+            top
+            if let member {
+                Rectangle().fill(accent.opacity(running ? 0.30 : 0.16)).frame(height: 0.5)
+                header(member)
+                Rectangle().fill(accent.opacity(member.running ? 0.30 : 0.16)).frame(height: 0.5)
+                if showsAll {
+                    content(member).padding(10 * scale)
+                } else {
+                    CompanionFollowingWindow(revision: member.revision, scale: scale) { content(member) }.id(member.id)
+                }
+            }
+        }
+        .background(shape.fill(accent.opacity(running ? 0.06 : 0.03)))
+        .background(shape.fill(CompanionTheme.raised))
+        .overlay(shape.strokeBorder(accent.opacity(running ? 0.55 : 0.22), lineWidth: running ? 1.1 : 0.75))
+        .clipShape(shape)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Fleet, " + caller + ", \(members.count) lanes, " + summary)
+    }
+
+    // MARK: The Fleet's row
+
+    /// One line where it fits (iPad), otherwise the marks under the title,
+    /// and on a narrow phone the Fleet's state on a line of its own.
+    private var top: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8 * scale) {
+                title
+                marks.fixedSize()
+                Spacer(minLength: 4 * scale)
+                state
+                chevron
+            }
+            VStack(alignment: .leading, spacing: 2 * scale) {
+                HStack(spacing: 6 * scale) {
+                    title
+                    Spacer(minLength: 4 * scale)
+                    state
+                    chevron
+                }
+                scrollingMarks
+            }
+            VStack(alignment: .leading, spacing: 2 * scale) {
+                HStack(spacing: 6 * scale) {
+                    title
+                    Spacer(minLength: 4 * scale)
+                    chevron
+                }
+                state
+                scrollingMarks
+            }
+        }
+        .padding(.leading, 10 * scale).padding(.trailing, 6 * scale).padding(.vertical, 5 * scale)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: toggle)
+    }
+
+    private var title: some View {
+        HStack(spacing: 5 * scale) {
+            Image(systemName: "square.stack.3d.up.fill").font(.system(size: 11 * scale, weight: .semibold))
+                .foregroundStyle(callerAccent).accessibilityHidden(true)
+            Text("Fleet").font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(CompanionTheme.ink).lineLimit(1).fixedSize()
+            Text(caller).font(.system(size: 11.5 * scale)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+        }
+    }
+
+    private var state: some View {
+        HStack(spacing: 5 * scale) {
+            if running { ChatSharedSpinner(accent: callerAccent, size: 10 * scale).accessibilityHidden(true) }
+            Text(summary).font(.system(size: 11 * scale, weight: .medium))
+                .foregroundStyle(running ? callerAccent : CompanionTheme.secondary).lineLimit(1).truncationMode(.middle)
+        }
+        // The caller's name gives way first on a narrow phone.
+        .layoutPriority(1)
+    }
+
+    private var chevron: some View {
+        Button(action: toggle) {
+            Image(systemName: "chevron.down").font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(CompanionTheme.secondary)
+                .rotationEffect(.degrees(open ? 180 : 0))
+                .frame(width: 32, height: 32).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(open ? "Collapse the Fleet" : "Expand the Fleet")
+    }
+
+    private var scrollingMarks: some View {
+        ScrollView(.horizontal, showsIndicators: false) { marks }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+    }
+
+    private var marks: some View {
+        HStack(spacing: 4 * scale) {
+            ForEach(members) { member in mark(member) }
+        }
+    }
+
+    private func mark(_ member: CompanionFleetMember) -> some View {
+        let chosen = shown?.id == member.id
+        let corner = RoundedRectangle(cornerRadius: 7 * scale, style: .continuous)
+        return Button { choose(member) } label: {
+            CompanionProviderMark(presentation: member.brand, size: 16 * scale)
+                .opacity(member.dimmed ? 0.45 : 1)
+                .frame(width: 30 * scale, height: 30 * scale)
+                .background(corner.fill(chosen ? member.brand.accent.opacity(0.18) : Color.clear))
+                .overlay(corner.strokeBorder(chosen ? member.brand.accent.opacity(0.75) : member.running ? member.brand.accent.opacity(0.35) : .clear,
+                                             lineWidth: chosen ? 1.1 : 0.75))
+                .overlay(alignment: .bottomTrailing) {
+                    if member.running || member.failed {
+                        Circle().fill(member.failed ? CompanionTheme.yolo : member.brand.accent)
+                            .frame(width: 7 * scale, height: 7 * scale)
+                            .overlay(Circle().strokeBorder(CompanionTheme.raised, lineWidth: 1))
+                            .offset(x: 1, y: 1)
+                    }
+                }
+                .frame(minWidth: 34, minHeight: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(member.name + ", " + member.model + (member.status.isEmpty ? "" : ", " + member.status)
+                            + (member.task.isEmpty ? "" : ", " + member.task))
+        .accessibilityHint(chosen ? "Closes the Fleet." : "Shows this lane.")
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+
+    // MARK: The shown lane
+
+    private func header(_ member: CompanionFleetMember) -> some View {
+        HStack(spacing: 8 * scale) {
+            CompanionProviderMark(presentation: member.brand, size: 16 * scale)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5 * scale) {
+                    Text(member.name).font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(CompanionTheme.ink).lineLimit(1)
+                        .layoutPriority(1)
+                    Text(member.model).font(.system(size: 11.5 * scale)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                }
+                if !member.task.isEmpty {
+                    Text(member.task).font(.system(size: 11.5 * scale, weight: .medium)).foregroundStyle(CompanionTheme.ink.opacity(0.85))
+                        .lineLimit(1).truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 4 * scale)
+            HStack(spacing: 5 * scale) {
+                if member.running { ChatSharedSpinner(accent: member.brand.accent, size: 10 * scale).accessibilityHidden(true) }
+                Text(member.status).font(.system(size: 11 * scale, weight: .medium))
+                    .foregroundStyle(member.running ? member.brand.accent : member.failed ? CompanionTheme.yolo : CompanionTheme.secondary)
+                    .lineLimit(1).fixedSize()
+            }
+            if let stop = member.stop {
+                Button(action: stop) {
+                    Image(systemName: "stop.fill").font(.system(size: 10 * scale, weight: .semibold))
+                        .frame(width: 32, height: 32).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(CompanionTheme.secondary)
+                .accessibilityLabel("Stop " + member.name)
+                .accessibilityHint("The rest of the Fleet carries on.")
+            }
+            Image(systemName: showsAll ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(CompanionTheme.secondary)
+                .frame(width: 24, height: 32)
+                .accessibilityHidden(true)
+        }
+        .padding(.leading, 10 * scale).padding(.trailing, 6 * scale).padding(.vertical, 6 * scale)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: toggleAll)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(member.name + ", " + member.model + (member.task.isEmpty ? "" : ", " + member.task) + ", " + member.status
+                            + (member.lead.isEmpty ? "" : ", dispatched by " + member.lead))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(showsAll ? "Every row" : "Latest rows")
+        .accessibilityAction(named: showsAll ? "Show the latest rows" : "Show every row", toggleAll)
+        .accessibilityActions { if let stop = member.stop { Button("Stop " + member.name, action: stop) } }
+    }
+
+    // MARK: Choosing
+
+    /// A mark shows its lane; the shown lane's mark closes the Fleet again.
+    private func choose(_ member: CompanionFleetMember) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+            if open && shown?.id == member.id {
+                open = false
+            } else {
+                selection = member.id
+                open = true
+            }
+        }
+    }
 
     private func toggle() {
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+            if !open, selection == nil { selection = (members.first(where: \.running) ?? members.first)?.id }
+            open.toggle()
+        }
+    }
+
+    private func toggleAll() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { showsAll.toggle() }
     }
 }
 

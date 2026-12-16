@@ -33,8 +33,9 @@ on the header) shows every row; Stop stops that member only. A lead's own
 rows, and the turn's changed-files table, which still lists a lane's edits,
 stay in the main column. A jump to a lane's row lands on its card. Team chats
 draw exactly as before. When one lead dispatches more than three lanes in a
-turn, the Mac gathers their cards into one Fleet card, with a provider icon
-per lane to pick which lane it shows ([Fleets in Chat](chat-fleet.md)).
+turn, the Mac and the companion gather their cards into one Fleet card, with
+a provider icon per lane to pick which lane it shows
+([Fleets in Chat](chat-fleet.md)).
 
 The iPhone and iPad companion shows the Team/Panel control and ranks for a
 Mac whose remote options are version 6 or later, where Team members carry
