@@ -31,6 +31,8 @@ public protocol ChatTranscriptItem {
     var agentIDs: [String]? { get }
     /// Files a recorded patch changed; empty for every other record.
     var changedFiles: [String] { get }
+    /// A Panel lane's row: the dispatch its member works on (ChatTranscriptLanes).
+    var dispatchID: String? { get }
 }
 
 extension ChatTranscriptItem {
@@ -44,6 +46,7 @@ extension ChatTranscriptItem {
     public var presentationRole: String? { nil }
     public var contributionID: String? { nil }
     public var hasReactions: Bool { false }
+    public var dispatchID: String? { nil }
     public var thoughtLabel: String {
         guard let seconds = reasoningSeconds, seconds.isFinite, seconds >= 0 else { return "Thought" }
         if seconds < 1 { return "Thought for <1s" }
@@ -769,6 +772,11 @@ public struct ChatToolDisplay: Equatable {
             return ChatToolDisplay(verb: "Team outcome", subject: after("Team:") ?? summary)
         case "team_call":
             return ChatToolDisplay(verb: verb("Called", "Calling"), subject: after("Team call:") ?? summary)
+        // A Panel lead's tools (docs/chat-panel.md).
+        case "panel_dispatch":
+            return ChatToolDisplay(verb: verb("Dispatched", "Dispatching"), subject: after("Panel dispatch:") ?? "")
+        case "panel_assign": return ChatToolDisplay(verb: verb("Assigned a task", "Assigning a task"))
+        case "panel_await": return ChatToolDisplay(verb: verb("Checked the lanes", "Watching the lanes"))
         default:
             return fallback(name, name, summary)
         }
@@ -793,7 +801,9 @@ public struct ChatToolDisplay: Equatable {
         case "todo_write", "todo_read": return "todo"
         case "delegate": return "delegate"
         case "team_status": return "team_status"
-        case "team_call": return "handoff"
+        case "team_call", "panel_dispatch": return "handoff"
+        case "panel_assign": return "todo"
+        case "panel_await": return "team_status"
         default: return "read_file"
         }
     }
@@ -808,7 +818,9 @@ public struct ChatToolDisplay: Equatable {
             "record_decision": ("note", "notes"), "forget_decision": ("note", "notes"), "team_status": ("outcome", "outcomes"), "team_call": ("call", "calls"),
             "blackboard_post": ("pin", "pins"), "blackboard_remove": ("pin", "pins"), "blackboard_read": ("board read", "board reads"),
             "blackboard_attach": ("board file", "board files"),
-            "todo_write": ("to-do update", "to-do updates"), "todo_read": ("to-do read", "to-do reads")]
+            "todo_write": ("to-do update", "to-do updates"), "todo_read": ("to-do read", "to-do reads"),
+            "panel_dispatch": ("dispatch", "dispatches"), "panel_assign": ("assignment", "assignments"),
+            "panel_await": ("lane check", "lane checks")]
         var order: [String] = [], counts: [String: Int] = [:], plural: [String: String] = [:]
         for tool in tools {
             let noun = nouns[tool ?? ""] ?? ("step", "steps")
@@ -938,3 +950,118 @@ public enum ChatNotice {
         return ([head] + parts).joined(separator: " · ")
     }
 }
+
+// MARK: - Panel lanes
+
+/// A Panel's dispatched lanes (docs/chat-panel.md). A client that draws lane
+/// cards gathers each lane's segments into one card segment where the lane's
+/// first row would stand. The outline itself is built as for any Team, so a
+/// turn's changed files still list a lane's edits, and a client without
+/// cards keeps the rows inline.
+public enum ChatTranscriptLanes {
+    /// The kind of the stand-in item a card segment carries.
+    public static let kind = "panelLane"
+    /// A card segment's id, which is also its stand-in item's.
+    public static func segmentID(_ dispatchID: String) -> String { "panel-lane-" + dispatchID }
+
+    /// The card a row is drawn in; nil outside a lane and for a card itself.
+    public static func card<Item: ChatTranscriptItem>(_ item: Item) -> String? {
+        guard item.kind != kind, let lane = item.dispatchID, !lane.isEmpty else { return nil }
+        return segmentID(lane)
+    }
+
+    /// The cards holding a live row, which a paged window keeps in view as it would the rows.
+    public static func liveCards<Item: ChatTranscriptItem>(_ items: [Item], live: Set<String>) -> Set<String> {
+        guard !live.isEmpty else { return [] }
+        return Set(items.lazy.filter { live.contains($0.id) }.compactMap { card($0) })
+    }
+
+    private static func lane<Item: ChatTranscriptItem>(of segment: ChatTranscriptSegment<Item>) -> String? {
+        switch segment.content {
+        case .speaker(let item), .entry(let item):
+            return card(item) == nil ? nil : item.dispatchID
+        case .fold(let items):
+            guard let first = items.first, card(first) != nil, items.allSatisfy({ $0.dispatchID == first.dispatchID }) else { return nil }
+            return first.dispatchID
+        case .changes:
+            return nil
+        }
+    }
+
+    /// The outline with each lane's segments replaced by one card segment.
+    /// `make` builds the card's stand-in from the lane's id and first row:
+    /// kind `kind`, id `segmentID(lane)` and the lane as its dispatchID.
+    public static func gather<Item: ChatTranscriptItem>(_ segments: [ChatTranscriptSegment<Item>],
+                                                        make: (_ dispatchID: String, _ first: Item) -> Item) -> [ChatTranscriptSegment<Item>] {
+        guard segments.contains(where: { lane(of: $0) != nil }) else { return segments }
+        var gathered: [ChatTranscriptSegment<Item>] = []
+        var placed = Set<String>()
+        for segment in segments {
+            guard let id = lane(of: segment) else { gathered.append(segment); continue }
+            guard placed.insert(id).inserted else { continue }
+            let first: Item? = {
+                switch segment.content {
+                case .speaker(let item), .entry(let item): return item
+                case .fold(let items): return items.first
+                case .changes: return nil
+                }
+            }()
+            guard let first else { continue }
+            gathered.append(ChatTranscriptSegment(content: .entry(make(id, first)), spacing: gathered.isEmpty ? .none : .speaker,
+                                                  previousSpeaker: nil))
+        }
+        return gathered
+    }
+
+    /// The lane a card segment stands for; nil for every other segment.
+    public static func lane<Item: ChatTranscriptItem>(ofCard segment: ChatTranscriptSegment<Item>) -> String? {
+        guard case .entry(let item) = segment.content, item.kind == kind else { return nil }
+        return item.dispatchID
+    }
+
+    /// Each shown card's rows, oldest first; nothing when the page holds no card.
+    public static func rows<Item: ChatTranscriptItem>(_ items: [Item], shown: [ChatTranscriptSegment<Item>]) -> [String: [Item]] {
+        let cards = Set(shown.compactMap { lane(ofCard: $0) })
+        guard !cards.isEmpty else { return [:] }
+        var rows: [String: [Item]] = [:]
+        for item in items where card(item) != nil {
+            if let lane = item.dispatchID, cards.contains(lane) { rows[lane, default: []].append(item) }
+        }
+        return rows
+    }
+
+    /// A ledger status as a card says it.
+    public static func statusLabel(_ status: String) -> String {
+        switch status {
+        case "queued": return "Starting"
+        case "working": return "Working"
+        case "done": return "Done"
+        case "error": return "Failed"
+        case "stopped": return "Stopped"
+        case "limit_reached": return "Limit reached"
+        case "superseded": return "Set aside"
+        case "removed": return "Removed"
+        case "interrupted": return "Interrupted"
+        default: return status.isEmpty ? "Dispatched" : status.prefix(1).uppercased() + status.dropFirst()
+        }
+    }
+
+    /// Still running: queued for its member or in its member's hands.
+    public static func running(_ status: String) -> Bool { status == "queued" || status == "working" }
+
+    /// The card's status word: the member's own state while its lane runs,
+    /// otherwise how the lane ended.
+    public static func status(dispatch: String?, member: String?, running: Bool) -> String {
+        if running {
+            switch member {
+            case "waiting": return "Waiting"
+            case "queued": return "Starting"
+            case "continuing": return "Continuing"
+            default: return "Working"
+            }
+        }
+        if let dispatch { return self.running(dispatch) ? "Paused" : statusLabel(dispatch) }
+        return ""
+    }
+}
+

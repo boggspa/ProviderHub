@@ -31,6 +31,26 @@ class ControlTests(unittest.TestCase):
         processes = project_event({"event": "processes", "chat": CHAT, "processes": [{"id": "p", "command": "pytest", "output": "pass", "environment": {"TOKEN": "secret"}}]})
         self.assertNotIn("secret", json.dumps(processes))
 
+    def test_panel_lanes_reach_the_companion_without_briefs(self):
+        """docs/chat-panel.md: a lane's rows carry their dispatch and the team
+        control a slim ledger, so the companion draws each lane as one card."""
+        from chat_remote import project_entry
+        row = project_entry({"id": "r1", "kind": "assistant", "text": "Reading", "memberID": "m2", "dispatchID": "d1"})
+        self.assertEqual(row["dispatchID"], "d1")
+        self.assertNotIn("dispatchID", project_entry({"id": "r2", "kind": "assistant", "text": "Lead", "memberID": "m1"}))
+        ledger = [{"id": f"d{i}", "from": "m1", "fromName": "Opus", "to": "m2", "toName": "Sol", "task": "t", "taskTitle": "T" * 400,
+                   "brief": "secret brief", "status": "done", "time": 1.0, "ended": 2.0, "evidence": True, "reported": ["m1"]} for i in range(40)]
+        ledger[0]["status"] = "working"
+        value = project_event({"event": "team", "chat": CHAT, "team": {"enabled": True, "members": [], "dispatches": ledger}})["value"]
+        lanes = value["dispatches"]
+        self.assertNotIn("secret brief", json.dumps(value))
+        self.assertEqual(lanes[0]["id"], "d0", "a running lane stays however old")
+        self.assertEqual([lane["id"] for lane in lanes[1:]], [f"d{i}" for i in range(16, 40)])
+        self.assertEqual(set(lanes[1]), {"id", "from", "fromName", "to", "toName", "task", "taskTitle", "status", "time", "ended", "evidence"})
+        self.assertEqual(len(lanes[1]["taskTitle"]), 160)
+        self.assertNotIn("dispatches", project_event({"event": "team", "chat": CHAT, "team": {"enabled": True, "members": []}})["value"],
+                         "a Team publishes no ledger")
+
     def test_all_twelve_members_survive_verbose_roster_projection(self):
         event = {"event": "team", "team": {"enabled": True, "members": [
             {"id": str(i), "name": "Member " + str(i), "choice": "codex/sol|", "responsibility": "😀" * 2000,

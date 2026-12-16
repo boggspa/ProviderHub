@@ -64,6 +64,16 @@ public struct RemoteEntry: Equatable, Identifiable {
     public var scheduledFor: Double? = nil
     /// A message the Mac's Tasks board posted; the transcript labels it "From Tasks".
     public var fromTasks = false
+    /// A Panel lane's row: the dispatch its member works on (docs/chat-panel.md).
+    public var dispatchID = ""
+
+    /// The stand-in a Panel lane's card carries in an outline (ChatTranscriptLanes.gather).
+    public static func laneCard(_ dispatchID: String, first: RemoteEntry) -> RemoteEntry {
+        var card = RemoteEntry(id: ChatTranscriptLanes.segmentID(dispatchID), role: ChatTranscriptLanes.kind, text: "", summary: "",
+                               detail: "", tool: "", memberName: first.memberName, isError: false)
+        card.route = first.route; card.memberID = first.memberID; card.time = first.time; card.dispatchID = dispatchID
+        return card
+    }
 
     static func decode(_ row: [String: Any], fallback: String) -> RemoteEntry {
         let identifier = row["id"] as? String
@@ -78,6 +88,7 @@ public struct RemoteEntry: Equatable, Identifiable {
         decoded.route = row["route"] as? String ?? ""
         decoded.memberID = row["memberID"] as? String ?? ""
         decoded.contributionID = row["contributionID"] as? String ?? ""
+        decoded.dispatchID = row["dispatchID"] as? String ?? ""
         decoded.presentationRole = row["presentationRole"] as? String
         decoded.agentID = row["agentID"] as? String ?? ""
         decoded.time = row["time"] as? Double

@@ -23,6 +23,8 @@ TEAM_TASKS_BYTES = 16000
 ARCHIVE_BYTES = 48000
 COMPANION_DETAIL = 1000
 TASK_STATUSES = ("pending", "in_progress", "blocked", "paused", "completed")
+# A Panel's lanes a companion's cards can name: the newest, and every running one.
+MAX_DISPATCHES = 24
 FIELDS = {
     "team": ("enabled", "status", "activeMemberID", "activeMemberIDs", "execution", "runUsage", "limitReason", "members"),
     "member": ("id", "name", "label", "choice", "route", "effort", "speed", "responsibility", "status", "nextStep", "contributions", "contributionID", "usage", "context", "failureReason", "waitReason", "pendingChange", "memberStoppedByUser", "rank"),
@@ -36,6 +38,23 @@ FIELDS = {
 
 def pick(value, fields):
     return {key: value[key] for key in fields if key in value} if isinstance(value, dict) else {}
+
+
+def project_dispatches(ledger):
+    """A Panel's dispatch ledger for the companion's lane cards: who each lane
+    is, its task and how it stands. The lead's brief stays on the Mac."""
+    rows = [row for row in ledger if isinstance(row, dict)] if isinstance(ledger, list) else []
+    newest = {id(row) for row in rows[-MAX_DISPATCHES:]}
+    kept = [row for row in rows if id(row) in newest or row.get("status") in ("queued", "working")]
+    projected = []
+    for row in kept[-MAX_DISPATCHES * 2:]:
+        lane = {key: row[key][:limit] for key, limit in (("id", 128), ("from", 128), ("fromName", 120), ("to", 128), ("toName", 120),
+                                                         ("task", 128), ("taskTitle", 160), ("status", 40))
+                if isinstance(row.get(key), str)}
+        lane.update({key: row[key] for key in ("time", "ended") if type(row.get(key)) in (int, float) and 0 <= row[key] < 10_000_000_000})
+        if isinstance(row.get("evidence"), bool): lane["evidence"] = row["evidence"]
+        if lane.get("id"): projected.append(lane)
+    return projected
 
 
 def project_run_state(event):
@@ -463,6 +482,8 @@ def project(event, entry_projector):
         if isinstance(team, dict):
             value = pick(team, FIELDS["team"])
             value["members"] = [pick(row, FIELDS["member"]) for row in team.get("members", [])[:MAX_MEMBERS]]
+            # Only a Panel publishes a ledger (chat_team.public).
+            if "dispatches" in team: value["dispatches"] = project_dispatches(team["dispatches"])
             # Pending edits contain configuration, never provider context.
             for member in value["members"]:
                 if isinstance(member.get("pendingChange"), dict):

@@ -371,7 +371,7 @@ public struct CompanionView: View {
                                     loadOlder: { Task { @MainActor in await model.loadOlder() } }, turnSummaries: model.store.turnSummaries,
                                     runIsOpen: model.runIsOpen, activities: model.liveActivities, jumpEntryID: model.activityJumpID,
                                     jumpToken: model.activityJumpToken, workspace: model.configuration["workspace"].text,
-                                    teamEnabled: model.team["enabled"].flag) { question, answers, dismiss in
+                                    teamEnabled: model.team["enabled"].flag, dispatches: model.team["dispatches"].rows) { question, answers, dismiss in
                                     model.answerQuestion(question, chat: chat.id, answers: answers, dismiss: dismiss)
                                 }
                                 .id(chat.id)

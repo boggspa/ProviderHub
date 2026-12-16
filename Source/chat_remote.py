@@ -516,6 +516,9 @@ def project_entry(entry, fallback="legacy"):
                contributionID=str(entry.get("contributionID") or "")[:128],
                agentID=str(entry.get("agentID") or "")[:128],
                changedFiles=[str(path)[:300] for path in (entry.get("changedFiles") or [])[:32] if isinstance(path, str)])
+    # A Panel lane's rows name their dispatch, so a companion can draw the lane as one card.
+    dispatch = entry.get("dispatchID")
+    if isinstance(dispatch, str) and dispatch: row["dispatchID"] = dispatch[:128]
     presentation_role = entry.get("presentationRole")
     reactions = entry.get("reactions")
     has_reactions = isinstance(reactions, list) and any(isinstance(item, dict) for item in reactions)

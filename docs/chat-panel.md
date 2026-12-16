@@ -37,7 +37,19 @@ draw exactly as before.
 The iPhone and iPad companion shows the Team/Panel control and ranks for a
 Mac whose remote options are version 6 or later, where Team members carry
 `rank`; for an older Host it sends neither, so a Panel's saved ranks and
-structure are kept. Companions draw lane rows inline, as a Team's.
+structure are kept.
+
+The companion draws the same lane cards, sized for a phone: the member's
+name and model over its task, the same capped, self-following window, a tap
+on the header to show every row, and Stop where the companion can control
+the Team. Each lane row reaches it with its `dispatchID`, and the team
+control carries a slim ledger, `dispatches`: per lane its id, lead and
+member (ids and names), task id and title, status, times and whether it left
+evidence, for the newest 24 lanes and every running one, never the lead's
+brief. A companion paired with an older Mac gets neither, and draws the rows
+inline as a Team's. Mac Remote also draws them inline. The gathering rule
+itself (ChatTranscriptLanes, in ChatTranscriptLayout.swift) is shared by the
+Mac and the companion.
 
 ## Ranks
 
@@ -142,7 +154,8 @@ results. Everything else is left to the leads and to the Team's own guards
 ## Verification
 
 `RosterTests` (Packages/ProviderHubRemote) covers the picker's rank rules,
-presets and the companion's version gate; `test_chat_transcript_scroll.py`
+presets and the companion's version gate, and `PanelLaneTests` the shared
+gathering rule and card status words; `test_chat_transcript_scroll.py`
 keeps lane cards inside the transcript's redraw rules.
 `test_chat_panel.py` runs real ChatService scheduling against scripted
 providers: routing to the leads, dispatch and task completion, waits on

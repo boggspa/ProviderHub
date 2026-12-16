@@ -888,66 +888,30 @@ private struct ErrorRow: View {
 
 // MARK: - Panel lanes
 
-/// A Panel's dispatched lanes (docs/chat-panel.md). Each lane, a member's rows
-/// for one dispatched task, is drawn as one card where its first row would
-/// stand. The outline is built as for any Team, so the turn's changed files
-/// still list a lane's edits; only the Mac transcript gathers the rows, and
-/// clients without cards keep them inline.
+/// A Panel's dispatched lanes (docs/chat-panel.md) on the Mac: the shared
+/// rules (ChatTranscriptLanes) with ChatEntry's stand-in for each card.
 enum ChatPanelLanes {
-    static let kind = "panelLane"
-    static func segmentID(_ dispatchID: String) -> String { "panel-lane-" + dispatchID }
+    static let kind = ChatTranscriptLanes.kind
+    static func segmentID(_ dispatchID: String) -> String { ChatTranscriptLanes.segmentID(dispatchID) }
     /// The card a lane's row is drawn in.
-    static func card(_ entry: ChatEntry) -> String? { entry.dispatchID.map(segmentID) }
+    static func card(_ entry: ChatEntry) -> String? { ChatTranscriptLanes.card(entry) }
 
     /// The cards holding a live row, which the paged window keeps in view.
     static func liveCards(_ entries: [ChatEntry], live: Set<String>) -> Set<String> {
-        guard !live.isEmpty else { return [] }
-        return Set(entries.lazy.filter { live.contains($0.id) }.compactMap(card))
-    }
-
-    private static func lane(of segment: ChatTranscriptSegment<ChatEntry>) -> String? {
-        switch segment.content {
-        case .speaker(let item), .entry(let item):
-            return item.kind == kind ? nil : item.dispatchID
-        case .fold(let items):
-            guard let first = items.first?.dispatchID, items.allSatisfy({ $0.dispatchID == first }) else { return nil }
-            return first
-        case .changes:
-            return nil
-        }
+        ChatTranscriptLanes.liveCards(entries, live: live)
     }
 
     /// The outline with every lane's segments replaced by one card segment.
     static func gather(_ segments: [ChatTranscriptSegment<ChatEntry>]) -> [ChatTranscriptSegment<ChatEntry>] {
-        guard segments.contains(where: { lane(of: $0) != nil }) else { return segments }
-        var gathered: [ChatTranscriptSegment<ChatEntry>] = []
-        var placed = Set<String>()
-        for segment in segments {
-            guard let id = lane(of: segment) else { gathered.append(segment); continue }
-            guard placed.insert(id).inserted else { continue }
-            let first: ChatEntry? = {
-                switch segment.content {
-                case .speaker(let item), .entry(let item): return item
-                case .fold(let items): return items.first
-                case .changes: return nil
-                }
-            }()
-            let card = ChatEntry(id: segmentID(id), time: first?.time, kind: kind, text: "", route: first?.route ?? "",
-                                 isError: false, changedFiles: [], memberID: first?.memberID, memberName: first?.memberName,
-                                 dispatchID: id)
-            gathered.append(ChatTranscriptSegment(content: .entry(card), spacing: gathered.isEmpty ? .none : .speaker, previousSpeaker: nil))
+        ChatTranscriptLanes.gather(segments) { id, first in
+            ChatEntry(id: segmentID(id), time: first.time, kind: kind, text: "", route: first.route,
+                      isError: false, changedFiles: [], memberID: first.memberID, memberName: first.memberName, dispatchID: id)
         }
-        return gathered
     }
 
     /// Each shown lane's rows, oldest first; nothing when the page holds no card.
     static func rows(_ entries: [ChatEntry], shown: [ChatTranscriptSegment<ChatEntry>]) -> [String: [ChatEntry]] {
-        let cards = Set(shown.compactMap { segment -> String? in
-            if case .entry(let entry) = segment.content, entry.kind == kind { return entry.dispatchID }
-            return nil
-        })
-        guard !cards.isEmpty else { return [:] }
-        return Dictionary(grouping: entries.filter { $0.dispatchID.map(cards.contains) == true }, by: { $0.dispatchID ?? "" })
+        ChatTranscriptLanes.rows(entries, shown: shown)
     }
 
     /// The card's status word: the member's own state while its lane runs,

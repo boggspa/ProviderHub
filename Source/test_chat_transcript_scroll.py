@@ -399,7 +399,8 @@ class TranscriptStackTests(unittest.TestCase):
                                   "struct CompanionTranscript: View", "/// A chat with no turns yet")
         self.assertFalse("LazyVStack" in transcript, "the companion transcript went lazy again")
         self.assertIn("VStack(alignment: .leading, spacing: 0)", transcript)
-        self.assertIn("let shown = window.visible(segments, liveEntryIDs: live)", transcript)
+        # A Panel lane's card holds its live rows, so it pages as they would.
+        self.assertIn("let shown = window.visible(segments, liveEntryIDs: live.union(ChatTranscriptLanes.liveCards(items, live: live)))", transcript)
         # One outline per update; rows never rebuild it.
         self.assertEqual(transcript.count("outline(live: live)"), 1)
         # In an eager stack the end spacer appears once and never disappears,

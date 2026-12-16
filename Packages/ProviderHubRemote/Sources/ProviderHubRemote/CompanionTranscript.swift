@@ -23,6 +23,7 @@ struct RemoteTranscriptItem: ChatTranscriptItem {
     var agentID: String? { entry.agentID.isEmpty ? nil : entry.agentID }
     var agentIDs: [String]? { nil }
     var changedFiles: [String] { entry.changedFiles }
+    var dispatchID: String? { entry.dispatchID.isEmpty ? nil : entry.dispatchID }
 }
 
 /// A recorded streaming flag describes the row's transport state, not whether
@@ -61,6 +62,9 @@ struct CompanionTranscript: View {
     /// The chat's folder and whether a Team runs it, for the empty-chat invitation.
     var workspace = ""
     var teamEnabled = false
+    /// A Panel's dispatch ledger (the team control's `dispatches`), which
+    /// names each lane card's member, task and state.
+    var dispatches: [RemoteValue] = []
     var answer: (RemoteQuestion, [String: [String]], Bool) -> Void = { _, _, _ in }
     @State private var followsLatest = true
     @State private var expanded = Set<String>()
@@ -84,7 +88,14 @@ struct CompanionTranscript: View {
     private var scale: CGFloat { textSize / 13 }
     private var items: [RemoteTranscriptItem] { entries.map(RemoteTranscriptItem.init) }
     private func outline(live: Set<String>) -> [ChatTranscriptSegment<RemoteTranscriptItem>] {
-        ChatTranscriptSegment.outline(items, open: runIsOpen, isLive: { live.contains($0.id) })
+        Self.outline(items, open: runIsOpen, live: live)
+    }
+    /// The outline as drawn: each Panel lane's rows gathered into one card
+    /// where the lane began (ChatTranscriptLanes), as on the Mac.
+    private static func outline(_ items: [RemoteTranscriptItem], open: Bool, live: Set<String>) -> [ChatTranscriptSegment<RemoteTranscriptItem>] {
+        ChatTranscriptLanes.gather(ChatTranscriptSegment.outline(items, open: open, isLive: { live.contains($0.id) })) { lane, first in
+            RemoteTranscriptItem(entry: .laneCard(lane, first: first.entry))
+        }
     }
     private var liveEntryIDs: Set<String> {
         CompanionTranscriptState.liveEntryIDs(entries: entries, runIsOpen: runIsOpen, activities: activities)
@@ -113,7 +124,9 @@ struct CompanionTranscript: View {
         // One outline per update: every row reads these instead of rebuilding them.
         let live = liveEntryIDs
         let segments = outline(live: live)
-        let shown = window.visible(segments, liveEntryIDs: live)
+        // A Panel lane's card holds its live rows, so it pages as they would.
+        let shown = window.visible(segments, liveEntryIDs: live.union(ChatTranscriptLanes.liveCards(items, live: live)))
+        let lanes = ChatTranscriptLanes.rows(items, shown: shown.segments)
         let repeatedModels = ChatTranscriptSegment.repeatedModels(in: shown.segments)
         let liveSpeakers = Self.liveSpeakerIDs(segments, live: live)
         let labelled = interleaved
@@ -133,6 +146,8 @@ struct CompanionTranscript: View {
                         Group {
                             switch segment.content {
                             case .speaker(let item): speaker(item, live: liveSpeakers.contains(segment.id), repeatsModel: repeatedModels.contains(segment.id))
+                            case .entry(let item) where item.kind == ChatTranscriptLanes.kind:
+                                laneCard(item, rows: lanes[item.dispatchID ?? ""] ?? [], live: live)
                             case .entry(let item): row(item, live: live, labelled: labelled)
                             case .fold(let items): fold(items, live: live)
                             case .changes(let items): changes(items)
@@ -167,7 +182,7 @@ struct CompanionTranscript: View {
                 // place never shows empty for a frame.
                 guard old.first?.id != new.first?.id, window.start != .tail else { return }
                 let current = liveEntryIDs
-                let before = ChatTranscriptSegment.outline(old.map(RemoteTranscriptItem.init), open: runIsOpen, isLive: { current.contains($0.id) })
+                let before = Self.outline(old.map(RemoteTranscriptItem.init), open: runIsOpen, live: current)
                 guard window.range(in: before).lowerBound == 0, let grown = window.earlier(in: outline(live: current)) else { return }
                 window = grown
             }
@@ -189,7 +204,10 @@ struct CompanionTranscript: View {
             .onChange(of: jumpToken) { _, _ in
                 guard let jumpEntryID else { return }
                 let segments = outline(live: liveEntryIDs)
+                // A Panel lane's row lands on its card, opened to every row.
+                let card = entries.first { $0.id == jumpEntryID }.map(RemoteTranscriptItem.init).flatMap { ChatTranscriptLanes.card($0) }
                 guard let index = segments.firstIndex(where: { segment in
+                    if let card { return segment.id == card }
                     switch segment.content {
                     case .entry(let item): return item.id == jumpEntryID
                     case .fold(let items), .changes(let items): return items.contains { $0.id == jumpEntryID }
@@ -198,6 +216,7 @@ struct CompanionTranscript: View {
                 }) else { return }
                 let target = segments[index].id
                 if case .fold = segments[index].content { foldChoice[target] = true }
+                if card != nil { expanded.insert(target) }
                 expanded.insert(jumpEntryID)
                 // The rows around it, which grow as the reader moves either way.
                 window = window.around(index, in: segments)
@@ -445,6 +464,45 @@ struct CompanionTranscript: View {
         switch spacing { case .none: return 0; case .speaker: return 26 * scale; case .header, .item: return 6 * scale }
     }
     private func toggle(_ id: String) { if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) } }
+
+    /// A Panel lane (docs/chat-panel.md): the member's rows for one dispatched
+    /// task, in a card in its provider's accent where the lane began.
+    private func laneCard(_ card: RemoteTranscriptItem, rows: [RemoteTranscriptItem], live: Set<String>) -> some View {
+        let lane = card.dispatchID ?? ""
+        let record = dispatches.first { $0["id"].text == lane }
+        let memberID = record.map { $0["to"].text }.flatMap { $0.isEmpty ? nil : $0 } ?? card.entry.memberID
+        let member = members.first { $0["id"].text == memberID }
+        let brand = presentation(card)
+        let dispatchStatus = record.map { $0["status"].text }
+        let streaming = rows.contains { live.contains($0.id) }
+        let running = runIsOpen && (dispatchStatus.map(ChatTranscriptLanes.running) ?? (streaming || member?["status"].text == "working"))
+        let segments = ChatTranscriptSegment.outline(rows, open: true) { live.contains($0.id) }
+        let title = [member?["name"].text ?? "", card.entry.memberName, record?["toName"].text ?? ""].first { !$0.isEmpty } ?? "Member"
+        let canStop = running && connected && teamEnabled && !memberID.isEmpty
+        return CompanionLaneCard(title: title, model: brand.label, accent: brand.accent, task: record?["taskTitle"].text ?? "",
+                                 lead: record?["fromName"].text ?? "",
+                                 status: ChatTranscriptLanes.status(dispatch: dispatchStatus, member: member?["status"].text, running: running),
+                                 running: running, revision: rows.count &+ (rows.last?.text.count ?? 0) &+ (rows.last?.detail?.count ?? 0),
+                                 expanded: Binding(get: { expanded.contains(card.id) },
+                                                   set: { if $0 { expanded.insert(card.id) } else { expanded.remove(card.id) } }),
+                                 stop: canStop ? { model.control("team_member_stop", ["member": .string(memberID)]) } : nil,
+                                 scale: scale) {
+            CompanionProviderMark(presentation: brand, size: 16 * scale)
+        } content: {
+            VStack(alignment: .leading, spacing: 6 * scale) {
+                ForEach(segments) { segment in
+                    switch segment.content {
+                    case .speaker:
+                        // A later contribution on the same task.
+                        if segment.spacing != .none { CompanionTheme.hairline.frame(height: 1).padding(.vertical, 2) }
+                    case .entry(let item): row(item, live: live).id(item.id)
+                    case .fold(let items): fold(items, live: live)
+                    case .changes: EmptyView()
+                    }
+                }
+            }
+        }
+    }
     private func fold(_ items: [RemoteTranscriptItem], live liveIDs: Set<String>) -> some View {
         let id = ChatTranscriptSegment<RemoteTranscriptItem>.foldID(items)
         let open = foldChoice[id] ?? items.contains { expanded.contains($0.id) || foldChoice["fold-" + $0.id] == true }
@@ -471,6 +529,128 @@ struct CompanionTranscript: View {
                     }
             }
         }
+    }
+}
+
+/// One Panel lane as a card, as on the Mac: the member's mark, name and model
+/// over its task, then a window of its rows, rimmed in its provider's accent
+/// (stronger while it runs). The window grows with the rows up to a cap,
+/// then scrolls and follows the newest row, so a settled lane shows how it
+/// ended. A tap on the header shows every row; Stop stops this member only.
+private struct CompanionLaneCard<Mark: View, Content: View>: View {
+    var title: String
+    var model: String
+    var accent: Color
+    var task: String
+    var lead: String
+    var status: String
+    var running: Bool
+    var revision: Int
+    @Binding var expanded: Bool
+    var stop: (() -> Void)?
+    var scale: CGFloat
+    @ViewBuilder var mark: () -> Mark
+    @ViewBuilder var content: () -> Content
+    @State private var height: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var cap: CGFloat { 220 * scale }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius + 2, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Rectangle().fill(accent.opacity(running ? 0.30 : 0.16)).frame(height: 0.5)
+            if expanded {
+                content().padding(10 * scale)
+            } else {
+                window
+            }
+        }
+        .background(shape.fill(accent.opacity(running ? 0.06 : 0.03)))
+        .background(shape.fill(CompanionTheme.raised))
+        .overlay(shape.strokeBorder(accent.opacity(running ? 0.55 : 0.22), lineWidth: running ? 1.1 : 0.75))
+        .clipShape(shape)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var header: some View {
+        HStack(spacing: 8 * scale) {
+            mark()
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5 * scale) {
+                    Text(title).font(.system(size: 13 * scale, weight: .semibold)).foregroundStyle(CompanionTheme.ink).lineLimit(1)
+                        .layoutPriority(1)
+                    Text(model).font(.system(size: 11.5 * scale)).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                }
+                if !task.isEmpty {
+                    Text(task).font(.system(size: 11.5 * scale, weight: .medium)).foregroundStyle(CompanionTheme.ink.opacity(0.85))
+                        .lineLimit(1).truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 4 * scale)
+            HStack(spacing: 5 * scale) {
+                if running { ChatSharedSpinner(accent: accent, size: 10 * scale).accessibilityHidden(true) }
+                Text(status).font(.system(size: 11 * scale, weight: .medium)).foregroundStyle(running ? accent : CompanionTheme.secondary)
+                    .lineLimit(1).fixedSize()
+            }
+            if let stop {
+                Button(action: stop) {
+                    Image(systemName: "stop.fill").font(.system(size: 10 * scale, weight: .semibold))
+                        .frame(width: 32, height: 32).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(CompanionTheme.secondary)
+                .accessibilityLabel("Stop " + title)
+                .accessibilityHint("The rest of the Panel carries on.")
+            }
+            Image(systemName: "chevron.down").font(.system(size: 10 * scale, weight: .semibold)).foregroundStyle(CompanionTheme.secondary)
+                .rotationEffect(.degrees(expanded ? 180 : 0))
+                .frame(width: 24, height: 32)
+                .accessibilityHidden(true)
+        }
+        .padding(.leading, 10 * scale).padding(.trailing, 6 * scale).padding(.vertical, 6 * scale)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: toggle)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title + ", " + model + (task.isEmpty ? "" : ", " + task) + ", " + status
+                            + (lead.isEmpty ? "" : ", dispatched by " + lead))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(expanded ? "Every row" : "Latest rows")
+        .accessibilityAction(named: expanded ? "Show the latest rows" : "Show every row", toggle)
+        .accessibilityActions { if let stop { Button("Stop " + title, action: stop) } }
+    }
+
+    /// The rows up to the cap, then a window onto the newest of them.
+    private var window: some View {
+        let tall = height > cap + 1
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: tall) {
+                VStack(alignment: .leading, spacing: 0) {
+                    content()
+                        .padding(10 * scale)
+                        .background(GeometryReader { geometry in
+                            Color.clear.onChange(of: geometry.size.height, initial: true) { _, value in height = value }
+                        })
+                    Color.clear.frame(height: 0).id("lane-end")
+                }
+            }
+            .scrollDisabled(!tall)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: max(min(height, cap), 36 * scale))
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.black.opacity(tall ? 0 : 1), .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 22 * scale)
+                    Color.black
+                }
+            }
+            .onChange(of: revision, initial: true) { _, _ in proxy.scrollTo("lane-end", anchor: .bottom) }
+            .onChange(of: tall) { _, _ in proxy.scrollTo("lane-end", anchor: .bottom) }
+        }
+    }
+
+    private func toggle() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
     }
 }
 
