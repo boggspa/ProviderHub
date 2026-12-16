@@ -1034,6 +1034,24 @@ class ConcurrentChatTests(unittest.TestCase):
         t_write.join(2); t_write2.join(2)
         self.assertTrue(second_writer_entered.is_set())
 
+    def test_session_runner_passes_tool_options_through(self):
+        # attach_image's attachment budget and an approved outside view_image
+        # reach the tool runner; dropping them failed every hub attach_image.
+        import chat_tools
+        workspace = self.root / "attach-pass"
+        workspace.mkdir()
+        self.host.runner_type = chat_tools.ChatToolRunner
+        runner = self.host.runner(str(workspace), cancel_event=threading.Event())
+        seen = []
+        def execute(name, args, **options):
+            seen.append(options)
+            return {"content": [], "is_error": False, "summary": name, "changed_files": []}
+        runner.runner.execute = execute
+        runner.execute("attach_image", {"path": "a.png"}, attachment_root=self.root, remaining_bytes=5)
+        runner.execute("view_image", {"path": "/tmp/a.png"}, outside_image="/private/tmp/a.png")
+        self.assertEqual(seen, [{"attachment_root": self.root, "remaining_bytes": 5},
+                                {"outside_image": "/private/tmp/a.png"}])
+
     def test_readonly_shell_bypass_sets_git_optional_locks_zero(self):
         import os
         from unittest import mock

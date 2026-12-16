@@ -463,10 +463,12 @@ results. See [Subagents](chat-subagents.md). File
 tools stay inside the chosen workspace and reject symlink paths. A small menu
 below the composer selects one of three modes, saved per chat:
 
-- **Manual** asks for patches and shell commands with **Allow once / Deny**.
+- **Manual** asks for patches, shell commands and `view_image` on a file outside
+  the chat's folders with **Allow once / Deny**.
 - **Accept Edits** allows validated patches inside the selected Git repository
   automatically. Shell commands, non-repository patches and Git metadata changes
-  still ask. Shell commands are never guessed to be safe file edits.
+  still ask. Shell commands are never guessed to be safe file edits. `view_image`
+  may read an image outside the chat's folders without asking.
 - **YOLO** runs the available tools without approval prompts.
 
 New chats default to Manual. Modes can be changed between turns. Expand a

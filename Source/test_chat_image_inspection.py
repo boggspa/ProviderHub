@@ -74,6 +74,41 @@ class InspectionToolsTests(unittest.TestCase):
                 self.assertTrue(self.inspect()["is_error"])
             helper.assert_not_called()
 
+    def test_outside_image_needs_the_exact_approved_path(self):
+        outside = self.root / "renders"
+        outside.mkdir()
+        (outside / "shot.png").write_bytes(self.raw)
+        (outside / "alias.png").symlink_to(outside / "shot.png")
+        (self.workspace / "inside-link").symlink_to(outside, target_is_directory=True)
+        described = self.runner.describe("view_image", {"path": str(outside / "alias.png")})
+        # The approval names the file read, after symlinks.
+        self.assertTrue(described["requires_approval"])
+        self.assertEqual(described["outside_image"], str(outside / "shot.png"))
+        self.assertIn(str(outside / "shot.png"), described["summary"])
+        self.assertFalse(self.runner.describe("view_image", {"path": "sheet.png"})["requires_approval"])
+        self.assertNotIn("outside_image", self.runner.describe("view_image", {"path": str(self.workspace / "sheet.png")}))
+        with patch("chat_tools.subprocess.run") as helper:
+            helper.return_value.stdout = b"240 160\n" + sheet(3, 2)
+            # Without the runtime's approval the fence still holds.
+            self.assertIn("outside workspace", self.inspect(outside / "shot.png")["content"][0]["text"])
+            approved = self.runner.execute("view_image", {"path": str(outside / "alias.png")},
+                                           outside_image=str(outside / "shot.png"))
+            self.assertFalse(approved["is_error"], approved["content"])
+            self.assertEqual(approved["inspected"]["path"], str(outside / "shot.png"))
+            self.assertEqual(helper.call_args.kwargs["input"], self.raw)
+            # A different file than the one approved, relative escapes and
+            # links inside the workspace stay refused.
+            for path, grant in ((outside / "shot.png", str(outside / "other.png")),
+                                ("../renders/shot.png", str(outside / "shot.png")),
+                                ("inside-link/shot.png", str(outside / "shot.png")),
+                                (outside / "missing.png", str(outside / "missing.png"))):
+                with self.subTest(path=path):
+                    result = self.runner.execute("view_image", {"path": str(path)}, outside_image=grant)
+                    self.assertTrue(result["is_error"])
+            helper.reset_mock()
+            self.assertTrue(self.inspect(outside / "missing.png")["is_error"])
+            helper.assert_not_called()
+
     def test_attached_root_is_read_once_and_never_passed_to_the_decoder(self):
         picture = self.extra / "private image.png"
         picture.write_bytes(self.raw)
@@ -166,7 +201,9 @@ class InspectionToolsTests(unittest.TestCase):
 class InspectionDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.pixels = base64.b64encode(sheet(10, 6)).decode("ascii")
-        def render(args):
+        self.outside_grants = []
+        def render(args, outside_image=None):
+            self.outside_grants.append(outside_image)
             return ([{"type": "text", "text": "Source 10×6 px; preview 10×6 px."},
                      {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": self.pixels}}],
                     {"path": "/nonexistent/" + args["path"], "name": args["path"], "size": 10, "sha256": "0" * 64,
@@ -193,6 +230,38 @@ class InspectionDeliveryTests(unittest.TestCase):
         self.assert_no_persisted_pixels(fixture)
         self.assertFalse((service.attachment_root() / "attachments").exists())
         return transport.requests
+
+    def outside_chat(self, mode, *, allow=True):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        picture = Path(folder.name).resolve() / "render.png"
+        picture.write_bytes(sheet(10, 6))
+        fixture = fixtures.ChatRuntimeTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        service, transport = fixture.service([call("view_image", {"path": str(picture)}), fixtures.response()])
+        service.models[0].update(vision=True)
+        service.chat["approvalMode"] = mode
+        fixture.send(service)
+        if mode == "manual":
+            approval = fixture.approval(service)
+            self.assertEqual(service.approval["summary"], f"Inspect image outside the workspace: {picture}")
+            service.handle({"command": "approve", "id": approval, "allow": allow})
+        fixture.finish(service)
+        self.assertIsNone(service.approval)
+        return picture, transport.requests[1]["messages"][-1]["content"][0]
+
+    def test_outside_image_asks_only_in_manual(self):
+        for mode in ("manual", "accept_edits", "yolo"):
+            with self.subTest(mode=mode):
+                self.outside_grants.clear()
+                picture, result = self.outside_chat(mode)
+                self.assertFalse(result["is_error"], result)
+                self.assertEqual(self.outside_grants, [str(picture)])
+        self.outside_grants.clear()
+        _, denied = self.outside_chat("manual", allow=False)
+        self.assertTrue(denied["is_error"])
+        self.assertEqual(self.outside_grants, [])
 
     def test_one_preview_per_batch_and_no_saved_or_replayed_pixels(self):
         first = call("view_image", {"path": "one.png"}, "first")
@@ -227,10 +296,10 @@ class InspectionDeliveryTests(unittest.TestCase):
         self.addCleanup(release.set)
         render = self.render.side_effect
 
-        def blocked(args):
+        def blocked(args, outside_image=None):
             entered.set()
             self.assertTrue(release.wait(4))
-            return render(args)
+            return render(args, outside_image)
 
         self.render.side_effect = blocked
         service, transport = fixture.send(identifier, [call("view_image", {"path": "sheet.png"}), fixtures.response()])

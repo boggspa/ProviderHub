@@ -528,9 +528,13 @@ def needs_approval(mode, name, arguments, workspace, project_folders=()):
 Accept Edits only preauthorizes validated patches within selected Git
 folders. Shell always asks in that mode, including shell commands that appear
 to edit files: trying to infer a command's effects would be a policy engine.
+Viewing an image outside the chat's folders (the only view_image call that
+reaches here) asks only in Manual.
 """
     if mode == "yolo":
         return False
+    if name == "view_image":
+        return mode == "manual"
     if mode != "accept_edits" or name != "apply_patch":
         return True
     folder = Path(workspace).resolve()
@@ -3297,6 +3301,8 @@ class ChatService:
                                                 current.setdefault("attachments", []).append(file)
                                                 chat["_transcriptToken"] = uuid.uuid4().hex
                                                 self.emit({"event": "entry", "chat": chat["id"], "entry": current})
+                                    elif name == "view_image" and description.get("outside_image"):
+                                        result = runner.execute(name, arguments, outside_image=description["outside_image"])
                                     else:
                                         result = runner.execute(name, arguments)
                                 finally:

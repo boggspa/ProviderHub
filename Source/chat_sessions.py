@@ -437,9 +437,11 @@ class WorkspaceRunner:
             self.runner.extra_roots = tuple(Path(root).resolve() for root in roots if Path(root).is_dir())
             self.runner.roots = (self.runner.workspace, *self.runner.extra_roots)
 
-    def execute(self, name, args):
+    def execute(self, name, args, **options):
+        # options: attach_image's attachment_root/remaining_bytes and an
+        # approved view_image's outside_image, passed through unchanged.
         self.refresh_roots()
-        if name not in {"apply_patch", "run_shell"}: return self.runner.execute(name, args)
+        if name not in {"apply_patch", "run_shell"}: return self.runner.execute(name, args, **options)
         if (name == "run_shell" and isinstance(args, dict)
                 and not args.get("background")
                 and _is_readonly_shell_command(args.get("command"))):

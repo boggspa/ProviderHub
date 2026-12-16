@@ -72,7 +72,7 @@ TOOL_DEFINITIONS = [
     _tool("read_file", "Read UTF-8 file in workspace or attached folder (1-based offset, bounded limit). Non-UTF-8 files are refused; inspect those with run_shell.", {
         "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 1},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000}}, ["path"]),
-    _tool("view_image", "Inspect one PNG or JPEG per round from the workspace or an attached folder (≤8 MiB, 24 MP). Sends a preview to the model without attaching it to the reply. To crop before resizing, supply x, y, width and height together in upright source pixels from the top left. max_edge defaults to 1024.", {
+    _tool("view_image", "Inspect one PNG or JPEG per round from the workspace or an attached folder (≤8 MiB, 24 MP); an absolute path elsewhere, such as a /tmp render, asks the user first in Manual approval mode. Sends a preview to the model without attaching it to the reply. To crop before resizing, supply x, y, width and height together in upright source pixels from the top left. max_edge defaults to 1024.", {
         "path": {"type": "string"}, "max_edge": {"type": "integer", "minimum": 64, "maximum": 1536},
         **{key: {"type": "integer", "minimum": 0 if key in ("x", "y") else 1, "maximum": 16384} for key in CROP_KEYS}}, ["path"]),
     _tool("attach_image", "Show a workspace or attached PNG/JPEG/GIF/WebP image beneath your reply (once per image).", {
@@ -261,7 +261,8 @@ class ChatToolRunner:
         if name in ("read_file", "search_files", "attach_image"):
             self._resolve(args.get("path", "."))
         if name == "view_image":
-            self._resolve(args["path"], strict=True)
+            if self.outside_image(args["path"]) is None:
+                self._resolve(args["path"], strict=True)
             if any(key in args for key in CROP_KEYS) and not all(key in args for key in CROP_KEYS):
                 raise ValueError("A crop requires x, y, width and height together in original pixels.")
         if name == "apply_patch":
@@ -290,6 +291,12 @@ class ChatToolRunner:
         elif name == "attach_image":
             summary = f"Attach image {args['path']}"
         elif name == "view_image":
+            outside = self.outside_image(args["path"])
+            if outside is not None:
+                # Outside the chat's folders: the approval names the file
+                # actually read, after symlinks, and execute pins to it.
+                return {"name": name, "summary": f"Inspect image outside the workspace: {outside}",
+                        "requires_approval": True, "outside_image": str(outside)}
             summary = f"Inspect image {args['path']}"
         elif name == "read_file":
             summary = f"Read {args['path']} (line {args.get('offset', 1)}, limit {args.get('limit', 500)})"
@@ -298,7 +305,7 @@ class ChatToolRunner:
             summary = f"Search {scope}{args.get('path', '.')} for {args['pattern']!r} (glob {args.get('glob', '*')})"
         return {"name": name, "summary": summary, "requires_approval": name in ("apply_patch", "run_shell")}
 
-    def execute(self, name, args, *, attachment_root=None, remaining_bytes=None):
+    def execute(self, name, args, *, attachment_root=None, remaining_bytes=None, outside_image=None):
         start = time.monotonic()
         changed = []
         summary = f"{name} failed" if isinstance(name, str) else "Tool failed"
@@ -307,7 +314,7 @@ class ChatToolRunner:
             self._cancel()
             summary = self.describe(name, args)["summary"]
             if name == "view_image":
-                content, inspected = self._view_image(args)
+                content, inspected = self._view_image(args, outside_image)
                 return {"content": content, "inspected": inspected, "is_error": False, "summary": summary,
                         "changed_files": [], "duration_ms": int((time.monotonic() - start) * 1000)}
             if name == "attach_image":
@@ -349,7 +356,32 @@ class ChatToolRunner:
                 "summary": summary, "changed_files": changed,
                 "duration_ms": int((time.monotonic() - start) * 1000)}
 
-    def _view_image(self, args):
+    def outside_image(self, value):
+        """The resolved file an absolute view_image path names outside every
+        allowed root, or None when it is relative, inside a root, or missing.
+
+        Only view_image may leave the roots, and only after the runtime's
+        approval policy (chat_runtime.needs_approval) lets it through."""
+        if not isinstance(value, str) or not value or "\x00" in value:
+            return None
+        path = Path(value).expanduser() if value.startswith("~/") else Path(value)
+        if not path.is_absolute() or any(_within(path, root) for root in self.roots):
+            return None
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        return None if any(_within(resolved, root) for root in self.roots) else resolved
+
+    def _image_source(self, value, outside_image):
+        if outside_image is None:
+            return self._resolve(value, strict=True)
+        resolved = self.outside_image(value)
+        if resolved is None or str(resolved) != outside_image:
+            raise ValueError("The image path changed after it was approved. Ask again.")
+        return resolved.parent, Path(resolved.name)
+
+    def _view_image(self, args, outside_image=None):
         """Return the model's (label, preview) and a pixel-free record of what was
         seen: the resolved source path, its size and full SHA-256, dimensions and
         crop. The record lets the inspector list the live file and flag later
@@ -358,7 +390,7 @@ class ChatToolRunner:
         from chat_blackboard import PDF_HELPER
         from cli_images import image_dimensions
 
-        anchor, relative = self._resolve(args["path"], strict=True)
+        anchor, relative = self._image_source(args["path"], outside_image)
         raw, _ = self._read_bytes(anchor, relative, MAX_FILE_BYTES)
         media = image_media(raw)
         if not ((media == "image/png" and raw.endswith(b"IEND\xaeB`\x82")) or
