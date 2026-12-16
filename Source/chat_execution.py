@@ -14,7 +14,10 @@ import time
 MAX_PROCESSES = 16
 
 DEFAULTS = {"mode": "task", "contextTokens": 200000, "processes": MAX_PROCESSES,
-            "minutes": None, "tokens": None}
+            "minutes": None, "tokens": None, "structure": "team"}
+# Team: every member takes an untagged message. Panel: the Boss and Captains
+# take it and dispatch tasks to the other members (chat_team, docs/chat-panel.md).
+STRUCTURES = ("team", "panel")
 
 
 class RunLimitReached(ValueError):
@@ -40,6 +43,8 @@ def settings(value=None, *, legacy=False):
     result.update(value)
     if result["mode"] not in {"task", "contribution"}:
         raise ValueError("Choose Task or One contribution for Team execution.")
+    if result["structure"] not in STRUCTURES:
+        raise ValueError("Choose Team or Panel.")
     for key, low, high in (("contextTokens", 16000, 2000000), ("processes", 1, MAX_PROCESSES),
                            ("minutes", 1, 10080), ("tokens", 1, 2000000000)):
         item = result[key]
@@ -106,8 +111,10 @@ def progress(member):
 
 
 def evidence(service, name, arguments, result):
-    # Bookkeeping (outcomes, reactions, to-do lists) is not progress.
-    if not task(service) or name in {"team_status", "react_to_message", "todo_write", "todo_read"} or result.get("is_error"):
+    # Bookkeeping (outcomes, reactions, to-do lists) is not progress, and
+    # neither is watching a Panel's lanes.
+    if (not task(service) or name in {"team_status", "react_to_message", "todo_write", "todo_read", "panel_await"}
+            or result.get("is_error")):
         return
     # New findings/read results count as progress, not only changed files.
     # Bounded exact evidence catches repeated searches and empty polling while

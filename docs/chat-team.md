@@ -21,6 +21,10 @@ The iPhone and iPad companion opens the same picker from the same chip. The firs
 place of the chat's current model. There is no separate coordinator model or
 extra inference request to manage the queue. Membership is saved with the chat.
 
+A Team can also run as a **Panel**, where a Boss and Captains take your
+messages and dispatch tasks to the other members. See
+[Panel in Chat](chat-panel.md).
+
 ## Contributions and continuation
 
 Each new user message starts one contribution from each member together.

@@ -2219,6 +2219,7 @@ class ChatService:
         visible = entry("user", text, self.chat["route"], attachments=attached, workspace=self.chat["workspace"])
         if request is not None: visible["clientRequest"] = request
         if tagged: visible["mentions"] = tagged
+        elif (leads := chat_team.panel_route(self.chat)): visible["panelTo"] = leads
         # Only the Host's scheduler sets this (ChatHost.handle refuses it from a client).
         if command.get("_scheduled") is not None: visible["scheduledFor"] = command["_scheduled"]
         # Likewise only the Tasks board's feeder: the board tasks this message carries.
@@ -2603,6 +2604,7 @@ class ChatService:
                 tools.append(chat_team.CALL_TOOL)
             from chat_agents import delegate_definition, delegate_status_definition
             tools.extend([delegate_definition(self.models), delegate_status_definition()])
+            tools = chat_team.panel_tools(self, tools)
         if choice["supportsTools"]:
             tools.extend(chat_questions.TOOL_DEFINITIONS)
         context = choice.get("context")
@@ -2677,6 +2679,7 @@ class ChatService:
                 [{"id": member["id"], "name": member["name"]} for member in self.team_parent.chat["team"]["members"]])
             if chat_execution.task(self): payload["system"] += "\n" + chat_team.TASK_GUIDANCE
             if self.team_member["responsibility"]: payload["system"] += "\nResponsibility: " + self.team_member["responsibility"]
+            payload["system"] += chat_team.panel_guidance(self)
             # A missing provider window is not permission to accumulate an
             # unbounded private context in an indefinitely continuing Team.
             context = chat_execution.context(self.team_parent.chat["team"], choice)
@@ -3194,6 +3197,8 @@ class ChatService:
                                 description = {"summary": "Team contribution outcome", "requires_approval": False}
                             elif name == "team_call" and self.role == "team":
                                 description = {"summary": chat_team.call_summary(self, arguments), "requires_approval": False}
+                            elif name in chat_team.PANEL_TOOLS and self.role == "team":
+                                description = chat_team.panel_describe(self, name, arguments)
                             elif name in chat_memory.MEMORY_TOOLS:
                                 if self.role not in {"parent", "team"}:
                                     raise ValueError("Chat memory tools are available only in the main conversation.")
@@ -3265,6 +3270,8 @@ class ChatService:
                                         result = chat_team.decide(self, arguments)
                                     elif name == "team_call" and self.role == "team":
                                         result = chat_team.call(self, arguments)
+                                    elif name in chat_team.PANEL_TOOLS and self.role == "team":
+                                        result = chat_team.panel_execute(self, name, arguments)
                                     elif name in chat_memory.MEMORY_TOOLS:
                                         result = chat_team.memory_tool(self, name, arguments)
                                     elif name in chat_blackboard.TOOLS:

@@ -23,6 +23,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+import chat_execution
 from chat_tools import _tool
 
 MAIN = "main"
@@ -113,6 +114,9 @@ def _valid_task(row):
                 or not all(isinstance(step[key], str) for key in ("owner", "name", "at"))
                 or not _actor(step["by"]) or not isinstance(step.get("entry", ""), str)):
             return False
+    # A Panel lead's assignment (chat_team.panel_dispatch, panel_assign).
+    if "assignedBy" in row and not _actor(row["assignedBy"]):
+        return False
     # Board fields: absent on rows saved before the Tasks board, and on rows a member made.
     if ("detail" in row and (not isinstance(row["detail"], str) or len(row["detail"]) > MAX_DETAIL)
             or "source" in row and row["source"] not in (*SOURCES, None)
@@ -281,6 +285,52 @@ def task_update(chat, *, member, task_id=None, title=None, status=None, pin=None
     row.clear(); row.update(working)
     if not annotating: chat["teamTasks"] = _retained_tasks(rows)
     return row
+
+
+def lead_assign(chat, *, actor, boss, owner, task_id=None, title=None, detail=None, start=False, now=None):
+    """A Panel lead assigns a task to `owner` ("" unassigns), as the user's reassign
+    does; start=True also marks it in progress for a dispatch.
+
+    The Boss may move any task. A Captain may move one that is unassigned, already
+    the new owner's or its own, or that it assigned itself; only the Boss moves a
+    task another lead or the user assigned."""
+    now = now or _now()
+    rows = tasks(chat)
+    if detail is not None and (not isinstance(detail, str) or len(detail) > MAX_DETAIL):
+        raise ValueError("Keep the description to 8,000 characters.")
+    if task_id is None:
+        title = _clean(title, "A task's title")
+        duplicate = next((row for row in rows if row["title"].casefold() == title.casefold() and row["status"] != "completed"), None)
+        if duplicate: raise ValueError(f"That task already exists ({duplicate['id']}); name it by task_id.")
+        rows = _retained_tasks(rows)
+        if len(rows) >= 100: raise ValueError("The Team task list is full.")
+        row = {"id": uuid.uuid4().hex, "title": title, "owner": owner, "status": "in_progress" if start and owner else "pending",
+               "setBy": dict(actor), "assignedBy": dict(actor), "updated": now, "source": "member"}
+        if detail and detail.strip(): row["detail"] = detail
+        chat["teamTasks"] = [*rows, row]
+        return row
+    row = next((row for row in rows if row["id"] == task_id), None)
+    if row is None: raise ValueError("That task no longer exists; read Team tasks for current IDs.")
+    if row["status"] == "completed": raise ValueError("That task is completed; create a new task for more work.")
+    held, assigner = row.get("owner", ""), (row.get("assignedBy") or {}).get("id")
+    if not boss and held not in ("", owner, actor["id"]) and assigner != actor["id"]:
+        raise ValueError("Only the Boss can reassign a task another lead or the user assigned.")
+    working = copy.deepcopy(row)
+    handover(chat, working, owner, actor=actor, now=now)
+    status = "in_progress" if start and owner else "pending" if not owner else working["status"]
+    if status != working["status"]:
+        working.update(status=status, setBy=dict(actor))
+    working.update(assignedBy=dict(actor), updated=now)
+    row.clear(); row.update(working)
+    chat["teamTasks"] = _retained_tasks(rows)
+    return row
+
+
+def _panel_member(service):
+    """A Panel seat that is not a lead: it updates its own tasks, never creates or claims one."""
+    team = service.team_parent.chat.get("team") or {}
+    return (chat_execution.policy(team)["structure"] == "panel"
+            and service.team_member.get("rank") not in {"boss", "captain"})
 
 
 def user_task(chat, command, *, now=None):
@@ -622,6 +672,11 @@ def execute(service, name, args):
                 text = "Team tasks (reference data):\n" + "\n".join(
                     line for row in rows for line in _task_lines(row, roster, detail=True, full=True)) if rows else "No Team tasks."
             else:
+                if _panel_member(service):
+                    annotating = args.get("status") is None and ("pin" in args or "unpin" in args)
+                    held = next((row for row in tasks(owner.chat) if row["id"] == args.get("task_id")), None)
+                    if args.get("task_id") is None or not annotating and (held or {}).get("owner") != service.team_member["id"]:
+                        raise ValueError("In a Panel, the Boss and Captains create and assign tasks; ask one with team_call.")
                 previous = copy.deepcopy(owner.chat.get("teamTasks"))
                 row = task_update(owner.chat, member=service.team_member, task_id=args.get("task_id"),
                                   title=args.get("title"), status=args.get("status"),
