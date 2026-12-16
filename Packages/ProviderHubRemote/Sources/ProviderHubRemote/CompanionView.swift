@@ -883,7 +883,9 @@ struct CompanionChatList: View {
     @AppStorage("companionSurface") private var surfaceStyle = "solid"
 
     var body: some View {
-        let chats = query.isEmpty ? model.store.chats : model.store.chats.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        // Newest message first: replies and helpers never move a row.
+        let chats = RemoteChat.newestFirst(query.isEmpty ? model.store.chats
+                                           : model.store.chats.filter { $0.title.localizedCaseInsensitiveContains(query) })
         ScrollView {
             LazyVStack(spacing: 2) {
                 let scheduled = RemoteChat.scheduled(in: chats)

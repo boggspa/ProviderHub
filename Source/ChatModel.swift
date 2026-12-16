@@ -7,6 +7,10 @@ struct ChatSummary: Decodable, Identifiable, Equatable {
     var id: String
     var title: String
     var updated: String
+    /// When the user last sent this chat a message (a send, a steer, an
+    /// answer): the rail's order. Replies, helpers and Team members move
+    /// `updated` but never this. A Host before the field sends none.
+    var lastUserMessage: String?
     var route: String
     var account: String
     var workspace: String
@@ -25,6 +29,15 @@ struct ChatSummary: Decodable, Identifiable, Equatable {
     var scheduledAfter: Int?
     /// A mid-turn solo model switch waiting for the running tool to finish.
     var pendingChange: ChatPendingSoloChange? = nil
+
+    /// The chat's place in lists: its user's last message, else `updated`.
+    var listOrder: String { lastUserMessage ?? updated }
+
+    /// Newest message first, ties by id, so a list never reorders while
+    /// only replies and helpers are working.
+    static func newestFirst(_ lhs: ChatSummary, _ rhs: ChatSummary) -> Bool {
+        lhs.listOrder == rhs.listOrder ? lhs.id < rhs.id : lhs.listOrder > rhs.listOrder
+    }
 }
 
 struct ChatPendingSoloChange: Decodable, Equatable {

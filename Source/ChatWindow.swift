@@ -663,7 +663,7 @@ struct ChatWelcome: View {
     var openBrowser: (() -> Void)? = nil
 
     private var recents: [ChatSummary] {
-        Array(model.chats.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }.prefix(5))
+        Array(model.chats.sorted(by: ChatSummary.newestFirst).prefix(5))
     }
 
     var body: some View {

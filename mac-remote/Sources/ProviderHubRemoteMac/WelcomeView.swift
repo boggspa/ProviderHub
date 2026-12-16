@@ -47,10 +47,7 @@ struct WelcomeState: Equatable {
         var state = WelcomeState()
         state.kind = .chooseChat
         state.canCreate = canCreate
-        let newest = chats.sorted { lhs, rhs in
-            let left = lhs.updated ?? 0, right = rhs.updated ?? 0
-            return left == right ? lhs.id < rhs.id : left > right
-        }.prefix(recentLimit)
+        let newest = RemoteChat.newestFirst(chats).prefix(recentLimit)
         state.recents = newest.map { chat in
             let when = chat.updated.map { ChatRailTime.short(Date(timeIntervalSince1970: $0), now: now) } ?? ""
             let folder = chat.workspace.map { RemoteWorkspaceChoice.name($0) } ?? ""

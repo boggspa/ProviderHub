@@ -42,6 +42,28 @@ final class ShellTests: RemoteTestCase {
         XCTAssertEqual(Rail.age(chats[0], now: Date(timeIntervalSince1970: now)), "1m")
     }
 
+    func testTheRailFollowsTheUsersLastMessageNotLaterReplies() {
+        let now = Date().timeIntervalSince1970
+        // A reply landed in "busy" after "asked" got its message: newer
+        // `updated`, older message. "old" comes from a Host before the field.
+        var busy = chat("busy", "Long run", folder: "/x/app", updated: now)
+        busy.lastUserMessage = now - 300
+        var asked = chat("asked", "Question", folder: "/x/app", updated: now - 60)
+        asked.lastUserMessage = now - 60
+        let old = chat("old", "Older Mac", folder: "/x/app", updated: now - 120)
+        func recents(_ chats: [RemoteChat]) -> [String] {
+            Rail.items(chats, collapsed: []).compactMap { item -> String? in
+                if case .chat(let id, let place, _) = item, place.hasPrefix("recent:") { return id }; return nil
+            }
+        }
+        XCTAssertEqual(recents([busy, asked, old]), ["asked", "old", "busy"])
+        XCTAssertEqual(RemoteChat.newestFirst([busy, asked, old]).map(\.id), ["asked", "old", "busy"])
+        // A new message or a steer moves it up, in the rail and the welcome pane.
+        busy.lastUserMessage = now + 5
+        XCTAssertEqual(recents([busy, asked, old]), ["busy", "asked", "old"])
+        XCTAssertEqual(WelcomeState.chooseChat(chats: [old, asked, busy], canCreate: true, models: []).recents.map(\.id), ["busy", "asked", "old"])
+    }
+
     func testScheduledRailOrdersNextDueBeforeFailedAndKeepsSearchUnique() {
         var soon = chat("soon", "Soon", folder: nil, updated: 1)
         var later = chat("later", "Later", folder: nil, updated: 3)

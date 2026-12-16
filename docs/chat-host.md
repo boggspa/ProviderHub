@@ -375,7 +375,10 @@ hex characters), and the `scheduled` panel: the item list without `path`,
 each item within its own share of a 16,000-byte panel, with `truncated: true`
 when its text was cut. A shortened text must not be saved back over the
 original. Chat rows also carry `updated` (last activity, whole epoch seconds)
-and the two scheduling fields; projected entries carry `scheduledFor`. Older
+and the two scheduling fields; projected entries carry `scheduledFor`. Rows
+also carry `lastUserMessage` (whole epoch seconds): the user's last send,
+steer or answer, which only a user message moves. Lists order by it, then by
+`updated` for a Host that sends none, and ties keep the Host's order. Older
 companions keep working: they store an unknown panel without showing it and
 ignore unknown row and entry fields.
 

@@ -57,15 +57,13 @@ enum Rail {
     static let scheduledKey = "~scheduled"
     static let otherKey = "~other"
 
-    /// The rail as the Mac lays it out: the ten chats that moved last, then
-    /// every folder with its chats, newest first. Hosts that do not send a
-    /// chat's folder get Recents with every chat. A search lists the chats
-    /// whose title, model or folder has the words.
+    /// The rail as the Mac lays it out: the ten chats the user messaged last,
+    /// then every folder with its chats, newest message first. Replies and
+    /// helpers never move a row. Hosts that do not send a chat's folder get
+    /// Recents with every chat. A search lists the chats whose title, model
+    /// or folder has the words.
     static func items(_ chats: [RemoteChat], collapsed: Set<String>, search: String = "", connected: Bool = true) -> [Item] {
-        let newest = chats.enumerated().sorted { a, b in
-            let left = a.element.updated ?? 0, right = b.element.updated ?? 0
-            return left == right ? a.offset < b.offset : left > right
-        }.map(\.element)
+        let newest = RemoteChat.newestFirst(chats)
         let words = search.lowercased().split(separator: " ").map(String.init)
         if !words.isEmpty {
             let found = newest.filter { chat in

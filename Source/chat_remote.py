@@ -588,6 +588,10 @@ def project_event(event):
             # Last activity, as the Mac rail shows it ("2 hr ago"), in whole seconds.
             try: projected["updated"] = int(datetime.fromisoformat(row["updated"]).timestamp())
             except (KeyError, TypeError, ValueError): pass
+            # The list's order: the user's last message, which replies and
+            # helpers never move (chat_sessions.last_user_message).
+            try: projected["lastUserMessage"] = int(datetime.fromisoformat(row["lastUserMessage"]).timestamp())
+            except (KeyError, TypeError, ValueError): pass
             # The list's clock: present only while the chat holds scheduled messages.
             for key in ("scheduledCount", "scheduledNext", "scheduledAfter"):
                 if type(row.get(key)) in (int, float): projected[key] = row[key]

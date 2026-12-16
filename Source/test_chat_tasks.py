@@ -809,7 +809,7 @@ class ProjectionTests(Fixture):
         self.host._last_summaries = None
         self.host.publish_summaries()
         rows = next(event for event in reversed(self.events) if event["event"] == "chats")["chats"]
-        self.assertEqual(set(rows[0]), {"id", "title", "updated", "route", "account", "workspace", "effort", "approvalMode",
+        self.assertEqual(set(rows[0]), {"id", "title", "updated", "lastUserMessage", "route", "account", "workspace", "effort", "approvalMode",
                                         "scope", "status", "busy", "active", "pendingApproval", "modelLabel",
                                         "providerLabel", "accent"})
 

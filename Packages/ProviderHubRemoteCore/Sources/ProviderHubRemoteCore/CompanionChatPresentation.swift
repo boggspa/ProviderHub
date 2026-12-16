@@ -115,10 +115,23 @@ public struct CompanionGitSummary: Equatable {
 }
 
 public extension RemoteChat {
+    /// The chat's place in lists: the user's last message, else `updated`
+    /// from a Host before the field.
+    var listOrder: Double { lastUserMessage ?? updated ?? 0 }
+
+    /// Newest message first, as the Mac lists them. Ties keep the Host's
+    /// order, which it breaks finer than whole seconds, so rows never swap
+    /// while only replies, helpers and Team members are working.
+    static func newestFirst(_ chats: [Self]) -> [Self] {
+        chats.enumerated().sorted { a, b in
+            a.element.listOrder == b.element.listOrder ? a.offset < b.offset : a.element.listOrder > b.element.listOrder
+        }.map(\.element)
+    }
+
     static func scheduled(in chats: [Self]) -> [Self] {
         chats.filter { ($0.scheduledCount ?? 0) > 0 }.sorted {
-            ($0.scheduledNext ?? .infinity, -($0.updated ?? 0), $0.id)
-                < ($1.scheduledNext ?? .infinity, -($1.updated ?? 0), $1.id)
+            ($0.scheduledNext ?? .infinity, -$0.listOrder, $0.id)
+                < ($1.scheduledNext ?? .infinity, -$1.listOrder, $1.id)
         }
     }
 

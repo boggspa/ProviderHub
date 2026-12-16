@@ -16,6 +16,11 @@ public struct RemoteChat: Codable, Equatable, Identifiable {
     /// When the chat last changed, in whole epoch seconds (the desktop wire's
     /// field of the same name is ISO text; the companion's is a number).
     public var updated: Double?
+    /// When the user last sent the chat a message (a send, a steer, an
+    /// answer), in whole epoch seconds: the list's order (`listOrder`).
+    /// Replies, helpers and Team members never move it; Hosts before the
+    /// field leave it nil.
+    public var lastUserMessage: Double?
     /// Messages banked to send later and when the next is due (nil when every
     /// banked one failed); both absent when nothing is banked.
     public var scheduledCount: Int?

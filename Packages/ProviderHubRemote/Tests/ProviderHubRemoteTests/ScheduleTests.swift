@@ -65,7 +65,7 @@ final class ScheduleTests: XCTestCase {
         func snapshot(extension version: Int) {
             model.receiveRemote(["method": "session.snapshot", "params": ["cursor": 1,
                 "chats": [["id": "a", "title": "Notes", "status": "Ready", "busy": false, "pendingApproval": false,
-                           "updated": 1_796_139_480, "scheduledCount": 2, "scheduledNext": 1_796_150_000]],
+                           "updated": 1_796_139_480, "lastUserMessage": 1_796_139_400, "scheduledCount": 2, "scheduledNext": 1_796_150_000]],
                 "selected": ["id": "a", "entries": [["id": "e1", "role": "user", "text": "Morning check", "time": 1_796_139_481.5, "scheduledFor": 1_796_139_480.0]]],
                 "controls": ["version": 1, "extensionVersion": version]]])
         }
@@ -86,6 +86,8 @@ final class ScheduleTests: XCTestCase {
         XCTAssertTrue(model.scheduleAvailable)
         let chat = try XCTUnwrap(model.store.chats.first)
         XCTAssertEqual(chat.updated, 1_796_139_480, "the companion's updated is a number")
+        XCTAssertEqual(chat.lastUserMessage, 1_796_139_400, "the list's order key is a number too")
+        XCTAssertEqual(chat.listOrder, 1_796_139_400)
         XCTAssertEqual(chat.scheduledCount, 2)
         XCTAssertEqual(model.store.visibleEntries.first?.scheduledFor, 1_796_139_480)
 

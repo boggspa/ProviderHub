@@ -58,11 +58,12 @@ struct ChatWorkspaceGroup: Identifiable {
         }
         let attached = Dictionary(uniqueKeysWithValues: projects.map { (resolved($0.key), $0.value.map(resolved)) })
         let all = order.map { path -> ChatWorkspaceGroup in
-            ChatWorkspaceGroup(id: path, chats: (grouped[path] ?? []).sorted {
-                $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated
-            }, secondaries: attached[path] ?? [], project: named[path])
+            // By the user's last message: a reply or helper landing never
+            // moves a row under the pointer.
+            ChatWorkspaceGroup(id: path, chats: (grouped[path] ?? []).sorted(by: ChatSummary.newestFirst),
+                               secondaries: attached[path] ?? [], project: named[path])
         }
-        let recentFirst = chats.sorted { $0.updated == $1.updated ? $0.id < $1.id : $0.updated > $1.updated }
+        let recentFirst = chats.sorted(by: ChatSummary.newestFirst)
         // Timed messages by their next time, then chats whose messages wait
         // on work (a turn, a member or a task), then those that only failed.
         func rank(_ chat: ChatSummary) -> (Int, Double) {

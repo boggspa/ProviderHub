@@ -7,6 +7,7 @@ watches the due times of scheduled messages (chat_schedule).
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shlex
@@ -32,8 +33,33 @@ MAX_REMOTE_EVENTS = 256
 HEADER_KEYS = ("id", "title", "updated", "route", "account", "workspace", "effort", "approvalMode", "scope", "status")
 
 
+def last_user_message(chat, previous=None):
+    """When the user last sent this chat a message, as ISO text: the list's order.
+
+    `updated` moves on every save, so listing chats by it made them jump about
+    while replies, helpers and Team members worked. Only a `user` entry moves
+    this: a send, a steer (an update sent mid-turn) or an answer to a question.
+    It never goes back. A chat saved before the field existed starts from the
+    `updated` it was listed by (`previous`, its header's value), so old chats
+    keep their places; a chat with no message yet is listed from its creation."""
+    marks = [mark for mark in (chat.get("lastUserMessage"), previous) if isinstance(mark, str) and mark]
+    for row in reversed(chat.get("entries") or ()):
+        if isinstance(row, dict) and row.get("kind") == "user":
+            if type(row.get("time")) in (int, float):
+                marks.append(datetime.fromtimestamp(row["time"], timezone.utc).isoformat())
+            break
+    return max(marks) if marks else chat.get("updated")
+
+
+def list_order(row):
+    """A header's place in the chat list, newest message first."""
+    return row.get("lastUserMessage") or row.get("updated") or ""
+
+
 def chat_header(chat):
     result = {**{key: chat.get(key) for key in HEADER_KEYS}, **chat_schedule.header(chat)}
+    # A header read from a chat saved before the field existed is listed by its `updated`.
+    result["lastUserMessage"] = chat.get("lastUserMessage") or chat.get("updated")
     if chat.get("projectID"):
         result["projectID"] = chat["projectID"]
     return result
@@ -95,11 +121,12 @@ class SessionStore:
         self.root = host.store.root
 
     def save(self, chat):
+        with self.host._metadata:
+            previous = self.host.headers.get(chat["id"], {})
         if chat.get("status") != "working" and (chat.get("teamTasks") or chat.get("todos")):
-            with self.host._metadata:
-                previous = self.host.headers.get(chat["id"], {})
             if previous.get("status") == "working":
                 chat["lastTaskRunEnded"] = chat["updated"]
+        chat["lastUserMessage"] = last_user_message(chat, previous.get("lastUserMessage"))
         self.host.store.save(chat)
         self.host.record(chat)
 
@@ -121,7 +148,9 @@ class SessionStore:
 
     def headers(self):
         with self.host._metadata:
-            return sorted((dict(row) for row in self.host.headers.values()), key=lambda row: row["updated"], reverse=True)
+            # Replies, helpers and Team members save often; only a message the
+            # user sends moves a chat up the list (last_user_message).
+            return sorted((dict(row) for row in self.host.headers.values()), key=list_order, reverse=True)
 
 
 class SessionTransport:

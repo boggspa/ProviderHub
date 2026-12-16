@@ -60,7 +60,11 @@ workspace opens a new chat, leaving the original transcript in the rail.
 
 The sidebar shows **Recents** first, then **Scheduled** when applicable, then
 **Projects**. Recents shows the ten newest chats across all projects. Opening
-one here is the same as opening it in its group. Projects includes both
+one here is the same as opening it in its group. Every list orders chats by
+your last message to them: a send, a steer (an update sent mid-turn) or an
+answer to a question moves a chat to the top. Replies, helpers and Team
+members never move it, so rows stay put while you select or right-click them.
+Chats from before this order start from their last activity. Projects includes both
 single-folder workspaces and multi-folder projects. Collapse a group or use
 its **+** to start a chat there.
 

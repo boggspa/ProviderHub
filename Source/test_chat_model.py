@@ -298,6 +298,18 @@ import Combine
               "project promotion or its secondaries lost")
         check(sections.groups.map(\.id) == [projID, plainID, ChatWorkspaceGroup.identity("/tmp/other")], "unified groups lost a workspace")
         check(sections.recents.map(\.id) == ["r3", "r2", "r1", "r4"], "recents not newest-first across workspaces")
+        // The rail follows the user's last message. A reply saving later moves
+        // `updated` but not the row; chats without the field use `updated`.
+        var replied = railChats
+        replied[1].updated = "2026-10-12T09:00:00Z"
+        replied[1].lastUserMessage = "2026-10-10T09:00:00Z"
+        replied[2].lastUserMessage = "2026-10-10T10:00:00Z"
+        let repliedRail = ChatWorkspaceGroup.rail(chats: replied, folders: ["/tmp", "/var/tmp/proj"], projects: model.workspaceProjects)
+        check(repliedRail.recents.map(\.id) == ["r3", "r2", "r1", "r4"], "a later reply moved its chat up the rail")
+        replied[0].lastUserMessage = "2026-10-12T10:00:00Z"
+        let messagedRail = ChatWorkspaceGroup.rail(chats: replied, folders: ["/tmp", "/var/tmp/proj"], projects: model.workspaceProjects)
+        check(messagedRail.recents.map(\.id) == ["r1", "r3", "r2", "r4"] && messagedRail.projects[0].chats.map(\.id) == ["r1", "r3"],
+              "a new message did not move its chat to the top")
         let demoted = ChatWorkspaceGroup.rail(chats: railChats, folders: ["/tmp", "/var/tmp/proj"], projects: [:])
         check(demoted.projects.isEmpty && demoted.workspaces.map(\.id).contains(projID),
               "disconnecting every folder must demote the project")
