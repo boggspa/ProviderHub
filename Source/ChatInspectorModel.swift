@@ -622,7 +622,13 @@ struct ChatTeamSnapshot: Decodable, Equatable {
                 guard request == teamRequest else { return }
                 teamRequest = nil
             }
-            let notice = event["notice"] as? String ?? ""
+            var notice = event["notice"] as? String ?? ""
+            // An older Host kept for its pending work refuses fields this build
+            // sends (a Panel's ranks): say why, not only what it refused.
+            if hostBuildMismatch, !notice.isEmpty {
+                let label = hostBuild.map { build in build.build.map { "\(build.version) build \($0)" } ?? build.version } ?? "an older build"
+                notice += "\nThe Chat Host is still \(label), kept for a chat's pending work or question. Finish or stop it, then quit and reopen Provider Hub."
+            }
             func rejectTeamUpdate(_ reason: String) {
                 let message = "Team could not refresh. Reopen the chat to reload it."
                 let visibleNotice = notice.isEmpty ? message : notice + "\n" + message
