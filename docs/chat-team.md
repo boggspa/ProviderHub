@@ -455,7 +455,10 @@ now, read from its newest row: "Sol Running `swift build`", "Luna Editing
 main.swift", "MiniMax Thinking…". It answers the question a long run of
 interleaved tool rows otherwise hides (is anyone still working, and on what)
 without a generic "Working…"; click a line to jump to that member's current
-row. See [Chat](chat.md#files-and-commands).
+row. With four or more members active the strip collapses to counts by state
+("3 working · 2 waiting"), each with the provider icon of every member it
+counts; the chevron lists them line by line again. See
+[Chat](chat.md#files-and-commands) and [Fleets](chat-fleet.md#the-activity-strip).
 
 ## Permissions and interruptions
 

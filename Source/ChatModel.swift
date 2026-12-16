@@ -1692,6 +1692,12 @@ final class ChatModel: ObservableObject {
         if let memberID = entry.memberID { command["memberID"] = memberID }
         write(command)
     }
+    /// Stops one helper only (a Fleet member, docs/chat-fleet.md): the turn
+    /// that delegated it, and its other helpers, carry on.
+    func stopHelper(_ agentID: String) {
+        guard let owner = stateChatID, connected else { return }
+        write(["command": "stop_helper", "id": owner, "chat": owner, "agent": agentID])
+    }
     func chooseAttachments() {
         let owner = selectedID
         let picker = NSOpenPanel(); picker.canChooseFiles = true; picker.canChooseDirectories = false

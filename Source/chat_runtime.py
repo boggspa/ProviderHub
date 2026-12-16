@@ -2360,6 +2360,11 @@ class ChatService:
                 raise ValueError("Choose the running delegate row.")
             from chat_agents import shelve_delegate
             return shelve_delegate(self, display_id, member=command.get("memberID"))
+        if action == "stop_helper":
+            if not self.chat or command.get("id") != self.chat["id"]:
+                raise ValueError("Select the owning chat before stopping its helper.")
+            from chat_agents import stop_helper
+            return stop_helper(self, command.get("agent"))
         if action == "answer_question":
             return chat_questions.registry(self).answer(command)
         if action in {"configure", "select", "create"} and self.chat and any(

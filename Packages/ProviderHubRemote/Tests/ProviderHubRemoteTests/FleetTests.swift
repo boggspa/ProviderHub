@@ -1,0 +1,152 @@
+import Foundation
+import XCTest
+@testable import ProviderHubRemote
+@testable import ProviderHubRemoteCore
+
+/// Fleets in the transcript (docs/chat-fleet.md): within a turn, more than
+/// three lanes one lead dispatched, or more than two helpers one speaker
+/// delegated, gather into one card where the first of them stood.
+final class FleetTests: XCTestCase {
+    private struct Item: ChatTranscriptItem {
+        var id: String
+        var kind = "assistant"
+        var text = "Text"
+        var route = "claude/opus"
+        var tool: String?
+        var summary: String?
+        var detail: String?
+        var memberID: String?
+        var memberName: String?
+        var agentID: String?
+        var agentIDs: [String]?
+        var contributionID: String?
+        var dispatchID: String?
+    }
+    private typealias Segment = ChatTranscriptSegment<Item>
+    private typealias Member = ChatTranscriptFleets.Member
+
+    private func user(_ id: String) -> Item { Item(id: id, kind: "user", text: "Go") }
+    private func say(_ id: String, member: String? = "boss", contribution: String = "k") -> Item {
+        Item(id: id, memberID: member, memberName: member, contributionID: contribution + (member ?? ""))
+    }
+    private func dispatch(_ id: String) -> Item {
+        Item(id: id, kind: "tool", text: "", tool: "panel_dispatch", summary: "Panel dispatch", detail: "Dispatched",
+             memberID: "boss", memberName: "boss", contributionID: "kboss")
+    }
+    private func lane(_ id: String, _ lane: String, member: String) -> Item {
+        Item(id: id, route: "codex/" + member, memberID: member, memberName: member, contributionID: "k" + member, dispatchID: lane)
+    }
+    private func delegate(_ id: String, _ agents: [String], member: String? = "boss") -> Item {
+        Item(id: id, kind: "tool", text: "", tool: "delegate", summary: "Delegate", detail: "Running…", memberID: member,
+             memberName: member, agentID: agents.count == 1 ? agents[0] : nil, agentIDs: agents.count > 1 ? agents : nil,
+             contributionID: "k" + (member ?? ""))
+    }
+
+    private func outline(_ items: [Item], leads: [String: String]) -> [Segment] {
+        let lanes = ChatTranscriptLanes.gather(Segment.outline(items, open: true, isLive: { _ in false })) { id, first in
+            Item(id: ChatTranscriptLanes.segmentID(id), kind: ChatTranscriptLanes.kind, text: "", route: first.route,
+                 memberID: first.memberID, memberName: first.memberName, dispatchID: id)
+        }
+        return ChatTranscriptFleets.gather(lanes, lead: { leads[$0] }) { id, first, members in
+            let lead = first.kind == ChatTranscriptLanes.kind ? first.dispatchID.flatMap { leads[$0] } : nil
+            return Item(id: id, kind: ChatTranscriptFleets.kind, text: "", route: first.route, memberID: lead ?? first.memberID,
+                        agentIDs: members.map(\.encoded))
+        }
+    }
+
+    func testFourLanesFromOneLeadGatherIntoOneFleet() {
+        let items = [user("u"), say("s1"), dispatch("t1"), dispatch("t2"), dispatch("t3"), dispatch("t4"),
+                     lane("a1", "d1", member: "sol"), lane("b1", "d2", member: "luna"), lane("c1", "d3", member: "terra"),
+                     lane("e1", "d4", member: "medium"), lane("a2", "d1", member: "sol")]
+        let leads = ["d1": "boss", "d2": "boss", "d3": "boss", "d4": "boss"]
+        let segments = outline(items, leads: leads)
+        let ids = segments.map(\.id)
+        XCTAssertEqual(ids.filter { $0.hasPrefix("fleet-") }, ["fleet-panel-lane-d1"])
+        XCTAssertFalse(ids.contains { $0.hasPrefix("panel-lane-") }, "every lane card joined the Fleet")
+        guard case .entry(let fleet) = segments[ids.firstIndex(of: "fleet-panel-lane-d1")!].content else { return XCTFail("no Fleet") }
+        XCTAssertEqual(fleet.kind, ChatTranscriptFleets.kind)
+        XCTAssertEqual(fleet.memberID, "boss", "a Fleet of lanes is its lead's")
+        XCTAssertEqual(ChatTranscriptFleets.members(of: fleet), ["d1", "d2", "d3", "d4"].map { Member(kind: .lane, ref: $0) })
+        // The lead's own rows stay in the main column.
+        XCTAssertTrue(ids.contains("u") && ids.contains("s1"))
+        // Lane rows are read for a shown Fleet as for a shown card.
+        let rows = ChatTranscriptLanes.rows(items, shown: segments)
+        XCTAssertEqual(rows["d1"]?.map(\.id), ["a1", "a2"])
+        XCTAssertEqual(rows["d4"]?.map(\.id), ["e1"])
+        // A live lane keeps its Fleet in view, and a jump to its row finds the Fleet.
+        XCTAssertEqual(ChatTranscriptFleets.holding(["panel-lane-d3"], in: segments), ["fleet-panel-lane-d1"])
+        XCTAssertEqual(ChatTranscriptFleets.fleet(holding: items[8], in: segments), "fleet-panel-lane-d1")
+        XCTAssertEqual(ChatTranscriptFleets.laneCards(ofFleet: segments[ids.firstIndex(of: "fleet-panel-lane-d1")!]).count, 4)
+    }
+
+    func testThreeLanesOrLanesSplitAcrossLeadsOrTurnsStayCards() {
+        let three = [user("u"), say("s1"), lane("a1", "d1", member: "sol"), lane("b1", "d2", member: "luna"), lane("c1", "d3", member: "terra")]
+        let leads = ["d1": "boss", "d2": "boss", "d3": "boss", "d4": "captain"]
+        XCTAssertFalse(outline(three, leads: leads).contains { $0.id.hasPrefix("fleet-") })
+        // Two leads with two lanes each: neither has more than three.
+        let split = three + [lane("e1", "d4", member: "medium")]
+        XCTAssertFalse(outline(split, leads: leads).contains { $0.id.hasPrefix("fleet-") })
+        // The same lead, but across two turns.
+        let turns = [user("u"), lane("a1", "d1", member: "sol"), lane("b1", "d2", member: "luna"),
+                     user("v"), lane("c1", "d3", member: "terra"), lane("e1", "d5", member: "medium")]
+        XCTAssertFalse(outline(turns, leads: leads.merging(["d5": "boss"]) { $1 }).contains { $0.id.hasPrefix("fleet-") })
+        // A lane whose lead is not known yet stays a card.
+        let unknown = three + [lane("e1", "d9", member: "medium")]
+        XCTAssertFalse(outline(unknown, leads: leads).contains { $0.id.hasPrefix("fleet-") })
+    }
+
+    func testThreeHelpersFromOneSpeakerGatherWhereTheFirstDelegateStood() {
+        let items = [user("u"), say("s1", member: nil), delegate("g1", ["h1", "h2"], member: nil), say("s2", member: nil),
+                     delegate("g2", ["h3"], member: nil), say("s3", member: nil)]
+        let segments = outline(items, leads: [:])
+        let ids = segments.map(\.id)
+        XCTAssertEqual(ids.filter { $0.hasPrefix("fleet-") }, ["fleet-g1"])
+        XCTAssertFalse(ids.contains("g1") || ids.contains("g2"))
+        XCTAssertLessThan(ids.firstIndex(of: "s1")!, ids.firstIndex(of: "fleet-g1")!)
+        guard case .entry(let fleet) = segments[ids.firstIndex(of: "fleet-g1")!].content else { return XCTFail("no Fleet") }
+        XCTAssertEqual(ChatTranscriptFleets.members(of: fleet).map(\.encoded), ["helper:h1", "helper:h2", "helper:h3"])
+        XCTAssertEqual(ChatTranscriptFleets.fleet(holding: items[4], in: segments), "fleet-g1")
+        // Two helpers are not a Fleet; a continued helper counts once.
+        let two = [user("u"), say("s1", member: nil), delegate("g1", ["h1"], member: nil), delegate("g2", ["h2"], member: nil),
+                   delegate("g3", ["h1"], member: nil)]
+        XCTAssertFalse(outline(two, leads: [:]).contains { $0.id.hasPrefix("fleet-") })
+    }
+
+    func testHelpersGroupByTheTeamMemberThatDelegatedThem() {
+        let items = [user("u"), say("s1", member: "sol"), delegate("g1", ["h1", "h2"], member: "sol"),
+                     say("t1", member: "luna"), delegate("g2", ["h3"], member: "luna"), delegate("g3", ["h4"], member: "sol")]
+        let segments = outline(items, leads: [:])
+        let fleets = segments.filter { $0.id.hasPrefix("fleet-") }
+        XCTAssertEqual(fleets.map(\.id), ["fleet-g1"])
+        XCTAssertEqual(ChatTranscriptFleets.members(ofFleet: fleets[0]).map(\.ref), ["h1", "h2", "h4"])
+        // Luna's single helper keeps its own row.
+        XCTAssertTrue(segments.contains { $0.id == "g2" })
+        // A speaker header left heading nothing is dropped; every header heads a row.
+        for (index, segment) in segments.enumerated() where segment.isSpeaker {
+            XCTAssertTrue(index + 1 < segments.count && !segments[index + 1].isSpeaker, segment.id)
+        }
+    }
+
+    func testMemberEncodingRoundTrips() {
+        let member = Member(kind: .helper, ref: "abc:def")
+        XCTAssertEqual(Member(encoded: member.encoded), member)
+        XCTAssertNil(Member(encoded: "nope"))
+        XCTAssertNil(Member(encoded: "lane:"))
+    }
+
+    /// Four or more members share the overview's states, each still drawn with
+    /// the icon of every member it counts.
+    func testOverviewGroupsKeepEveryMemberBesideItsCount() {
+        let rows = [("1", "Sol", "Running"), ("2", "Luna", "Editing"), ("3", "Opus", "Waiting"), ("4", "Ivy", "Thinking…"),
+                    ("5", "Nova", "Stopping…")]
+        let buckets = ChatActivityBuckets.group(rows.map {
+            ChatActivityBuckets.Row(id: $0.0, name: $0.1, route: "codex/" + $0.1, verb: $0.2, live: $0.2 != "Waiting")
+        })
+        let groups = ChatActivityBuckets.overviewGroups(buckets)
+        XCTAssertEqual(groups.map(\.title), ["working", "waiting", "stopping"])
+        XCTAssertEqual(groups[0].participants.map(\.name), ["Sol", "Luna", "Ivy"])
+        XCTAssertTrue(groups[0].live)
+        XCTAssertFalse(groups[1].live)
+        XCTAssertEqual(ChatActivityBuckets.overview(buckets), "3 working · 1 waiting · 1 stopping")
+    }
+}

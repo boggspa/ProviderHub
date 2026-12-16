@@ -886,6 +886,29 @@ def shelve_delegate(service, display_id=None, member=None):
     return True
 
 
+def stop_helper(service, agent_id):
+    """Stop one helper, whether its delegate call still waits on it or it
+    was shelved into the background (the Fleet card's Stop).
+
+    The conversation that delegated it carries on: a waiting delegate call
+    returns it as stopped beside its other lanes, and a shelved helper
+    settles as stopped for delegate_status. Nothing else is cancelled.
+    """
+    if not isinstance(agent_id, str) or not agent_id:
+        raise ValueError("Choose the helper to stop.")
+    owner = root_owner(service) or service
+    with owner._mutex:
+        child = next((child for run in active_runs(owner).values() if not run["done"].is_set()
+                      for child in run.get("children", ()) if child.chat.get("id") == agent_id), None)
+        shelved = background_registry(owner).get(agent_id)
+    if child is None and shelved is not None and shelved.get("status") == "working":
+        return cancel_background(owner, agent_id=agent_id) > 0
+    if child is None:
+        raise ValueError("That helper is not running.")
+    child.handle({"command": "stop"})
+    return True
+
+
 def cancel_background(service, agent_id=None, member=None):
     """Stop the shelved helpers this conversation owns.
 

@@ -1019,9 +1019,11 @@ public enum ChatTranscriptLanes {
         return item.dispatchID
     }
 
-    /// Each shown card's rows, oldest first; nothing when the page holds no card.
+    /// Each shown card's rows, oldest first, with those of the lanes a shown
+    /// Fleet holds; nothing when the page holds no card.
     public static func rows<Item: ChatTranscriptItem>(_ items: [Item], shown: [ChatTranscriptSegment<Item>]) -> [String: [Item]] {
-        let cards = Set(shown.compactMap { lane(ofCard: $0) })
+        let cards = Set(shown.compactMap { lane(ofCard: $0) }
+            + shown.flatMap { ChatTranscriptFleets.members(ofFleet: $0).filter { $0.kind == .lane }.map(\.ref) })
         guard !cards.isEmpty else { return [:] }
         var rows: [String: [Item]] = [:]
         for item in items where card(item) != nil {
@@ -1065,3 +1067,149 @@ public enum ChatTranscriptLanes {
     }
 }
 
+
+// MARK: - Fleets
+
+/// A Fleet (docs/chat-fleet.md): one caller's wide fan-out drawn as one card.
+/// Within a turn, more than three Panel lanes one lead dispatched, or more than
+/// two helpers one speaker delegated, gather into a card where the first of
+/// them stood. Lanes are gathered into their cards first (ChatTranscriptLanes),
+/// so a Fleet of lanes takes those cards' places; a Fleet of helpers takes the
+/// places of the delegate rows that started them. Fewer stay as they were.
+public enum ChatTranscriptFleets {
+    /// The kind of the stand-in item a Fleet segment carries.
+    public static let kind = "fleet"
+    /// More than three lanes from one lead make a Fleet.
+    public static let minimumLanes = 4
+    /// More than two helpers from one speaker make a Fleet.
+    public static let minimumHelpers = 3
+
+    /// A Fleet segment's id, which is also its stand-in item's.
+    public static func segmentID(_ first: String) -> String { "fleet-" + first }
+
+    /// One of a Fleet's members: a Panel lane, by its dispatch, or a helper,
+    /// by its agent id. A stand-in carries its members in `agentIDs`,
+    /// each `encoded`.
+    public struct Member: Hashable, Identifiable {
+        public enum Kind: String { case lane, helper }
+        public var kind: Kind
+        public var ref: String
+        public init(kind: Kind, ref: String) { self.kind = kind; self.ref = ref }
+        public var id: String { encoded }
+        public var encoded: String { kind.rawValue + ":" + ref }
+        public init?(encoded: String) {
+            guard let colon = encoded.firstIndex(of: ":"), let kind = Kind(rawValue: String(encoded[..<colon])) else { return nil }
+            let ref = String(encoded[encoded.index(after: colon)...])
+            guard !ref.isEmpty else { return nil }
+            self.init(kind: kind, ref: ref)
+        }
+    }
+
+    /// A delegate row that started helpers, with their ids; nil for every other row.
+    public static func helpers<Item: ChatTranscriptItem>(of item: Item) -> [String]? {
+        guard item.kind == "tool", item.tool == "delegate" else { return nil }
+        let ids = (item.agentIDs?.isEmpty == false ? item.agentIDs! : item.agentID.map { [$0] } ?? []).filter { !$0.isEmpty }
+        return ids.isEmpty ? nil : ids
+    }
+
+    /// The members a Fleet stand-in holds; nothing for every other item.
+    public static func members<Item: ChatTranscriptItem>(of item: Item) -> [Member] {
+        guard item.kind == kind else { return [] }
+        return (item.agentIDs ?? []).compactMap(Member.init(encoded:))
+    }
+
+    /// The members a Fleet segment holds; nothing for every other segment.
+    public static func members<Item: ChatTranscriptItem>(ofFleet segment: ChatTranscriptSegment<Item>) -> [Member] {
+        guard case .entry(let item) = segment.content else { return [] }
+        return members(of: item)
+    }
+
+    /// The lane cards (ChatTranscriptLanes.segmentID) a Fleet segment holds.
+    public static func laneCards<Item: ChatTranscriptItem>(ofFleet segment: ChatTranscriptSegment<Item>) -> [String] {
+        members(ofFleet: segment).filter { $0.kind == .lane }.map { ChatTranscriptLanes.segmentID($0.ref) }
+    }
+
+    /// The Fleets holding a card in `cards`, which a paged window keeps in view as it would the cards.
+    public static func holding<Item: ChatTranscriptItem>(_ cards: Set<String>, in segments: [ChatTranscriptSegment<Item>]) -> Set<String> {
+        guard !cards.isEmpty else { return [] }
+        return Set(segments.compactMap { segment in
+            laneCards(ofFleet: segment).contains(where: cards.contains) ? segment.id : nil
+        })
+    }
+
+    /// The Fleet segment showing a row: its lane's card or the helper it
+    /// started; nil when no Fleet holds it.
+    public static func fleet<Item: ChatTranscriptItem>(holding item: Item, in segments: [ChatTranscriptSegment<Item>]) -> String? {
+        let wanted: Set<String>
+        if let lane = item.dispatchID, !lane.isEmpty, item.kind != ChatTranscriptLanes.kind {
+            wanted = [Member(kind: .lane, ref: lane).encoded]
+        } else if let ids = helpers(of: item) {
+            wanted = Set(ids.map { Member(kind: .helper, ref: $0).encoded })
+        } else {
+            return nil
+        }
+        return segments.first { segment in members(ofFleet: segment).contains { wanted.contains($0.encoded) } }?.id
+    }
+
+    /// One caller's lanes or helpers within a turn, while gathering.
+    private struct FleetGroup {
+        var indices: [Int] = []
+        var members: [Member] = []
+        var helpers: Bool
+    }
+
+    /// The outline with each Fleet's segments replaced by one Fleet segment.
+    /// `lead` names the lead that dispatched a lane (nil when unknown, which
+    /// leaves the lane's card as it is). `make` builds the stand-in from its
+    /// id, the first gathered row and the members: kind `kind`, id the given
+    /// id, the first row's route, member and name, and the members' `encoded`
+    /// forms as its agentIDs.
+    public static func gather<Item: ChatTranscriptItem>(_ segments: [ChatTranscriptSegment<Item>],
+                                                        lead: (_ dispatchID: String) -> String?,
+                                                        make: (_ id: String, _ first: Item, _ members: [Member]) -> Item)
+        -> [ChatTranscriptSegment<Item>] {
+        var groups: [String: FleetGroup] = [:]
+        var order: [String] = []
+        var turn = 0
+        var owner: [Int: String] = [:]
+        for (index, segment) in segments.enumerated() {
+            guard case .entry(let item) = segment.content else { continue }
+            if item.kind == "user" { turn += 1; continue }
+            let key: String
+            let found: [Member]
+            if item.kind == ChatTranscriptLanes.kind, let lane = item.dispatchID, let from = lead(lane), !from.isEmpty {
+                key = "\(turn)\u{1F}lane\u{1F}" + from
+                found = [Member(kind: .lane, ref: lane)]
+            } else if let ids = helpers(of: item) {
+                key = "\(turn)\u{1F}helper\u{1F}" + (item.memberID ?? "")
+                found = ids.map { Member(kind: .helper, ref: $0) }
+            } else {
+                continue
+            }
+            if groups[key] == nil { groups[key] = FleetGroup(helpers: found.first?.kind == .helper); order.append(key) }
+            groups[key]!.indices.append(index)
+            for member in found where !groups[key]!.members.contains(member) { groups[key]!.members.append(member) }
+            owner[index] = key
+        }
+        let fleets = Set(order.filter { key in
+            guard let group = groups[key] else { return false }
+            return group.members.count >= (group.helpers ? minimumHelpers : minimumLanes)
+        })
+        guard !fleets.isEmpty else { return segments }
+        var gathered: [ChatTranscriptSegment<Item>] = []
+        for (index, segment) in segments.enumerated() {
+            guard let key = owner[index], fleets.contains(key), let group = groups[key] else { gathered.append(segment); continue }
+            guard group.indices.first == index, case .entry(let first) = segment.content else { continue }
+            let stand = make(segmentID(first.id), first, group.members)
+            gathered.append(ChatTranscriptSegment(content: .entry(stand), spacing: gathered.isEmpty ? .none : segment.spacing,
+                                                  previousSpeaker: segment.previousSpeaker))
+        }
+        // A speaker header whose rows all joined a Fleet elsewhere heads nothing now.
+        return gathered.enumerated().compactMap { index, segment in
+            guard segment.isSpeaker else { return segment }
+            let next = index + 1 < gathered.count ? gathered[index + 1] : nil
+            guard let next, !next.isSpeaker, next.spacing != .speaker, next.spacing != .none else { return nil }
+            return segment
+        }
+    }
+}

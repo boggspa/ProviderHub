@@ -448,6 +448,54 @@ class AgentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cancel_background(parent, "missing")
 
+    def test_stop_helper_stops_one_lane_and_the_turn_carries_on(self):
+        started = threading.Event()
+        def blocker(payload, cancel, delta):
+            started.set(); cancel.wait(5)
+            raise InterruptedError("Stopped")
+        parent = self.service([call("delegate", {"tasks": [{"task": "Slow"}, {"task": "Quick"}, {"task": "Also quick"}]}),
+                               response("Parent continued")],
+                              [[blocker], [response("Quick done")], [response("Also done")]])
+        self.send(parent)
+        self.assertTrue(started.wait(2))
+        row = next(row for row in parent.chat["entries"] if row.get("tool") == "delegate")
+        slow, quick, other = row["agentIDs"]
+        with self.assertRaises(ValueError):
+            parent.handle({"command": "stop_helper", "id": parent.chat["id"], "agent": "missing"})
+        with self.assertRaises(ValueError):
+            parent.handle({"command": "stop_helper", "id": "another-chat", "agent": slow})
+        self.assertTrue(parent.handle({"command": "stop_helper", "id": parent.chat["id"], "agent": slow}))
+        self.finish(parent)
+        # Only that helper stopped: the others finished, and the parent read
+        # all three results and answered.
+        self.assertFalse(parent.cancel.is_set())
+        self.assertEqual(parent.chat["entries"][-1]["text"], "Parent continued")
+        statuses = {agent["id"]: agent["status"] for agent in parent.chat["agents"]}
+        self.assertEqual(statuses, {slow: "stopped", quick: "ready", other: "ready"})
+        result = next(message for message in parent.chat["messages"] if message["role"] == "user"
+                      and any(part.get("type") == "tool_result" for part in message["content"]))
+        self.assertIn("Quick done", json.dumps(result))
+        # A finished helper is not running any more.
+        with self.assertRaises(ValueError):
+            parent.handle({"command": "stop_helper", "id": parent.chat["id"], "agent": quick})
+
+    def test_stop_helper_reaches_a_shelved_helper(self):
+        started, ended = threading.Event(), threading.Event()
+        def helper(payload, cancel, delta):
+            started.set()
+            try: cancel.wait(3)
+            finally: ended.set()
+            raise InterruptedError("Stopped")
+        parent = self.service([call("delegate", {"task": "Long job", "background": True}), response("Parent continued")],
+                              [[helper]])
+        self.send(parent); self.finish(parent)
+        self.assertTrue(started.wait(2))
+        agent_id = next(iter(background_agents(parent)))
+        self.assertTrue(parent.handle({"command": "stop_helper", "id": parent.chat["id"], "agent": agent_id}))
+        self.assertTrue(ended.wait(2))
+        self.wait_for(lambda: background_agents(parent)[agent_id]["status"] != "working")
+        self.assertEqual(background_agents(parent)[agent_id]["status"], "stopped")
+
     def test_running_delegate_can_be_shelved_into_the_background(self):
         started, release = threading.Event(), threading.Event()
         def helper(payload, cancel, delta):
