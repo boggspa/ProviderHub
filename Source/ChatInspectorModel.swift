@@ -231,6 +231,8 @@ struct ChatTeamMember: Decodable, Identifiable, Equatable {
     /// An edit accepted while this member works; it lands at the member's next safe boundary.
     var pendingChange: ChatTeamPendingChange?
     var memberStoppedByUser: Bool?
+    /// Its place in a Panel ("boss", "captain", "member"); nil from an older Host.
+    var rank: String?
     var statusLabel: String {
         if let pendingChange { return pendingChange.remove ? "Removing…" : "Applying…" }
         if status == "working", memberStoppedByUser == true { return "Stopping…" }
@@ -242,7 +244,7 @@ extension ChatTeamMember {
     private enum CodingKeys: String, CodingKey {
         case id, name, label, choice, route, account, effort, speed, responsibility, status, nextStep, contributions
         case contributionID, usage, context, failureReason, waitReason, modelContext, checkpoints, pendingChange
-        case memberStoppedByUser
+        case memberStoppedByUser, rank
     }
     init(from decoder: Decoder) throws {
         let row = try decoder.container(keyedBy: CodingKeys.self)
@@ -265,6 +267,7 @@ extension ChatTeamMember {
         checkpoints = try? row.decodeIfPresent(Int.self, forKey: .checkpoints)
         pendingChange = try? row.decodeIfPresent(ChatTeamPendingChange.self, forKey: .pendingChange)
         memberStoppedByUser = try? row.decodeIfPresent(Bool.self, forKey: .memberStoppedByUser)
+        rank = try? row.decodeIfPresent(String.self, forKey: .rank)
     }
 }
 /// The target of a Team edit still waiting for its member's boundary.
@@ -291,14 +294,54 @@ struct ChatTeamExecution: Decodable, Equatable {
     var processes: Int = Self.maxProcesses
     var minutes: Int?
     var tokens: Int?
+    /// "team" or "panel" (docs/chat-panel.md); nil keeps the saved choice.
+    var structure: String?
+    var panel: Bool { structure == "panel" }
     var isValid: Bool {
+        (structure.map { ["team", "panel"].contains($0) } ?? true) &&
         ["task", "contribution"].contains(mode) && (16_000...2_000_000).contains(contextTokens) &&
         (1...Self.maxProcesses).contains(processes) && (minutes.map { (1...10_080).contains($0) } ?? true) &&
         (tokens.map { (1...2_000_000_000).contains($0) } ?? true)
     }
     var wire: [String: Any] {
-        ["mode": mode, "contextTokens": contextTokens, "processes": processes,
-         "minutes": minutes.map { $0 as Any } ?? NSNull(), "tokens": tokens.map { $0 as Any } ?? NSNull()]
+        var wire: [String: Any] = ["mode": mode, "contextTokens": contextTokens, "processes": processes,
+                                   "minutes": minutes.map { $0 as Any } ?? NSNull(), "tokens": tokens.map { $0 as Any } ?? NSNull()]
+        if let structure { wire["structure"] = structure }
+        return wire
+    }
+}
+/// One task a Panel lead dispatched to a member (chat_team ledger, newest last).
+/// Read leniently: a field the Host drops or renames never hides the Team.
+struct ChatPanelDispatch: Decodable, Equatable, Identifiable {
+    var id: String
+    var from: String; var fromName: String; var to: String; var toName: String
+    var task: String; var taskTitle: String; var brief: String; var status: String
+    var time: Double?; var ended: Double?; var evidence: Bool?
+    private enum CodingKeys: String, CodingKey { case id, from, fromName, to, toName, task, taskTitle, brief, status, time, ended, evidence }
+    init(from decoder: Decoder) throws {
+        let row = try decoder.container(keyedBy: CodingKeys.self)
+        func text(_ key: CodingKeys) -> String { ((try? row.decodeIfPresent(String.self, forKey: key)) ?? nil) ?? "" }
+        id = text(.id); from = text(.from); fromName = text(.fromName); to = text(.to); toName = text(.toName)
+        task = text(.task); taskTitle = text(.taskTitle); brief = text(.brief); status = text(.status)
+        time = (try? row.decodeIfPresent(Double.self, forKey: .time)) ?? nil
+        ended = (try? row.decodeIfPresent(Double.self, forKey: .ended)) ?? nil
+        evidence = (try? row.decodeIfPresent(Bool.self, forKey: .evidence)) ?? nil
+    }
+    /// Still running: queued for its member or in its member's hands.
+    var running: Bool { status == "queued" || status == "working" }
+    var statusLabel: String {
+        switch status {
+        case "queued": return "Starting"
+        case "working": return "Working"
+        case "done": return "Done"
+        case "error": return "Failed"
+        case "stopped": return "Stopped"
+        case "limit_reached": return "Limit reached"
+        case "superseded": return "Set aside"
+        case "removed": return "Removed"
+        case "interrupted": return "Interrupted"
+        default: return status.isEmpty ? "Dispatched" : status.prefix(1).uppercased() + status.dropFirst()
+        }
     }
 }
 struct ChatTeamRunUsage: Decodable, Equatable {
@@ -310,7 +353,10 @@ struct ChatTeamSnapshot: Decodable, Equatable {
     var enabled: Bool; var status: String; var activeMemberID: String?; var members: [ChatTeamMember]
     var activeMemberIDs: [String]?
     var execution: ChatTeamExecution?; var runUsage: ChatTeamRunUsage?; var limitReason: String?
+    /// A Panel's dispatch ledger; absent for a Team.
+    var dispatches: [ChatPanelDispatch]?
     var taskMode: Bool { execution?.mode == "task" }
+    var panel: Bool { execution?.panel == true }
     var limitAdvice: String? {
         guard status == "limit_reached", let limitReason else { return nil }
         return limitReason + (["Time limit reached", "Token limit reached"].contains(limitReason)

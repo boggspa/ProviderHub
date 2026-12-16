@@ -288,5 +288,63 @@ final class RosterTests: XCTestCase {
         // Team footer summary.
         XCTAssertEqual(ChatRoster.teamSummary(seats: 3, run: ChatRosterRun(mode: "task")), "3 seats · Task mode")
         XCTAssertEqual(ChatRoster.teamSummary(seats: 1, run: ChatRosterRun(mode: "contribution")), "1 seat · One contribution")
+        XCTAssertEqual(ChatRoster.teamSummary(seats: 3, run: ChatRosterRun(mode: "task", structure: "panel")), "Panel · 3 seats · Task mode")
+    }
+
+    /// A Panel (docs/chat-panel.md) keeps the Host's rank rules: one Boss, at
+    /// most three Captains, the first seat when no Boss is named, and a Boss
+    /// that steps down only by naming another.
+    func testPanelRanksKeepOneBossAndAtMostThreeCaptains() {
+        let panel = ChatRosterRun(structure: "panel")
+        var seats = ChatRoster.panelRanks([seat("Sol"), seat("Opus", "opus|"), seat("Kimi"), seat("Grok")], structure: "panel")
+        XCTAssertEqual(seats.map(\.rank), ["boss", "member", "member", "member"])
+        XCTAssertEqual(ChatRoster.panelRanks([seat("Sol")], structure: "team").map(\.rank), ["member"], "a Team's ranks stay as they are")
+        XCTAssertNil(ChatRoster.problem(seats, run: panel, team: true, choices: choices))
+        XCTAssertNil(ChatRoster.setRank(seats, seat: seats[0].id, to: .member), "the Boss steps down only by naming another Boss")
+        seats = ChatRoster.setRank(seats, seat: seats[1].id, to: .boss)!
+        XCTAssertEqual(seats.map(\.rank), ["member", "boss", "member", "member"])
+        for index in [0, 2, 3] { seats = ChatRoster.setRank(seats, seat: seats[index].id, to: .captain)! }
+        XCTAssertEqual(seats.map(\.rank), ["captain", "boss", "captain", "captain"])
+        var five = seats + [seat("Muse")]
+        XCTAssertNil(ChatRoster.setRank(five, seat: five[4].id, to: .captain), "a fourth Captain is refused")
+        five[4].rank = "captain"
+        XCTAssertEqual(ChatRoster.problem(five, run: panel, team: true, choices: choices), "A Panel has at most 3 Captains.")
+        five[0].rank = "boss"
+        XCTAssertEqual(ChatRoster.problem(five, run: panel, team: true, choices: choices), "A Panel has exactly one Boss.")
+        XCTAssertNil(ChatRoster.problem(five, run: ChatRosterRun(), team: true, choices: choices), "a Team ignores ranks")
+
+        // Presets keep ranks and the structure; older presets read as a Team of members.
+        let preset = ChatTeamPreset(name: "Review panel", seats: seats, run: panel)!
+        let restored = try! JSONDecoder().decode(ChatTeamPreset.self, from: JSONEncoder().encode(preset))
+        XCTAssertEqual(restored.run.structure, "panel")
+        XCTAssertEqual(restored.seats { _ in "" }.map(\.rank), seats.map(\.rank))
+        let old = try! JSONDecoder().decode(ChatTeamPreset.self, from: Data(#"{"id":"p","name":"Old","members":[{"name":"Sol","choice":"sol|","effort":"","responsibility":""}],"execution":{"mode":"task","contextTokens":200000,"processes":16}}"#.utf8))
+        XCTAssertEqual(old.run.structure, "team")
+        XCTAssertEqual(old.seats { _ in "" }.map(\.rank), ["member"])
+    }
+
+    /// Ranks and the structure reach only a Host that takes them (remote
+    /// options version 6); an older Host refuses fields it does not know.
+    func testCompanionSendsRanksOnlyToAPanelHost() {
+        let team: RemoteValue = .object([
+            "enabled": .bool(true), "status": .string("ready"),
+            "execution": .object(["mode": .string("task"), "contextTokens": .number(200000), "processes": .number(16), "structure": .string("panel")]),
+            "members": .array([
+                .object(["id": .string("m1"), "name": .string("Sol"), "label": .string("GPT 6.1 Sol"), "choice": .string("sol|"), "effort": .string(""),
+                         "speed": .string(""), "responsibility": .string(""), "rank": .string("boss")]),
+                .object(["id": .string("m2"), "name": .string("Opus"), "label": .string("Opus 5.5"), "choice": .string("opus|"), "effort": .string(""),
+                         "speed": .string(""), "responsibility": .string(""), "rank": .string("captain")])])])
+        let older = CompanionRoster.state(team: team, configuration: .null, models: [], runIsOpen: false)
+        XCTAssertFalse(older.panelAvailable)
+        XCTAssertEqual(older.run.structure, "team", "without the capability the picker offers no Panel")
+        let newer = CompanionRoster.state(team: team, configuration: .null, models: [], runIsOpen: false, panel: true)
+        XCTAssertTrue(newer.panelAvailable)
+        XCTAssertEqual(newer.run.structure, "panel")
+        XCTAssertEqual(newer.seats.map(\.rank), ["boss", "captain"])
+        XCTAssertEqual(CompanionRoster.members(newer.seats)[0]["rank"], .null)
+        XCTAssertEqual(CompanionRoster.members(newer.seats, panel: true)[1]["rank"].text, "captain")
+        XCTAssertEqual(CompanionRoster.execution(newer.run)["structure"], .null)
+        XCTAssertEqual(CompanionRoster.execution(newer.run, panel: true)["structure"].text, "panel")
+        XCTAssertEqual(CompanionRoster.panelVersion, 6)
     }
 }

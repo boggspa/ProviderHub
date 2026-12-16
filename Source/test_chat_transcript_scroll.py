@@ -359,7 +359,8 @@ class TranscriptStackTests(unittest.TestCase):
         transcript = self.section("Source/ChatTranscript.swift", "struct ChatTranscript: View", "private struct ErrorRow")
         self.assertFalse("LazyVStack" in transcript, "the Chat transcript went lazy again")
         self.assertIn("return VStack(alignment: .leading, spacing: 0)", transcript)
-        self.assertIn("let shown = window.visible(segments, liveEntryIDs: liveEntryIDs)", transcript)
+        # A Panel lane's card counts as live while one of its rows is, so it pages like them.
+        self.assertIn("let shown = window.visible(segments, liveEntryIDs: liveEntryIDs.union(ChatPanelLanes.liveCards(model.entries, live: liveEntryIDs)))", transcript)
         # Paged-in history goes again once the reader is back at the latest,
         # and the window a far-back jump opened closes with it; away from the
         # latest the window holds still.
@@ -374,9 +375,10 @@ class TranscriptStackTests(unittest.TestCase):
 
     def test_mac_rows_redraw_only_when_what_they_show_changes(self):
         transcript = self.section("Source/ChatTranscript.swift", "struct ChatTranscript: View", "private struct ErrorRow")
-        # Every kind of row but the speaker header, which holds only values.
-        self.assertEqual(transcript.count("ChatTranscriptRowBox(key: rowKey("), 3)
-        self.assertEqual(transcript.count("}.equatable()"), 3)
+        # Every kind of row but the speaker header, which holds only values:
+        # entries, folds, turn changes and a Panel lane's card.
+        self.assertEqual(transcript.count("ChatTranscriptRowBox(key: rowKey("), 4)
+        self.assertEqual(transcript.count("}.equatable()"), 4)
 
     def test_row_key_compares_every_field_an_entry_has(self):
         """ChatEntry is not Equatable, so the row key compares its fields by

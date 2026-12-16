@@ -319,12 +319,28 @@ public struct ChatRosterSeat: Identifiable, Equatable {
     public var responsibility: String
     /// The name is still its model's own label, so a model change renames it.
     public var defaultName: Bool
+    /// The seat's place in a Panel: "boss", "captain" or "member" (ChatPanelRank).
+    /// A Team keeps it but ignores it.
+    public var rank: String
 
     public init(id: String = UUID().uuidString, member: String? = nil, name: String, choice: String, effort: String = "",
-                speed: String = "", responsibility: String = "", defaultName: Bool = true) {
+                speed: String = "", responsibility: String = "", defaultName: Bool = true, rank: String = ChatPanelRank.member.rawValue) {
         self.id = id; self.member = member; self.name = name; self.choice = choice; self.effort = effort
-        self.speed = speed; self.responsibility = responsibility; self.defaultName = defaultName
+        self.speed = speed; self.responsibility = responsibility; self.defaultName = defaultName; self.rank = rank
     }
+}
+
+/// A seat's place in a Panel (docs/chat-panel.md): the Boss and Captains take
+/// untagged messages and dispatch tasks; members work the tasks.
+public enum ChatPanelRank: String, CaseIterable {
+    case boss, captain, member
+    /// The runtime's MAX_CAPTAINS (chat_team.py).
+    public static let maxCaptains = 3
+    public init(_ text: String) { self = ChatPanelRank(rawValue: text) ?? .member }
+    public var title: String { switch self { case .boss: return "Boss"; case .captain: return "Captain"; case .member: return "Member" } }
+    /// SF Symbols that read on a seat chip at 9–10 points.
+    public var symbol: String { switch self { case .boss: return "crown.fill"; case .captain: return "star.fill"; case .member: return "person.fill" } }
+    public var lead: Bool { self != .member }
 }
 
 /// A Team's run settings as the picker edits them. The limits are typed text:
@@ -338,10 +354,17 @@ public struct ChatRosterRun: Equatable {
     public var tokens: String
     public var contextTokens: Int
     public var processes: Int
+    /// "team": every member takes an untagged message. "panel": the Boss and
+    /// Captains take it and dispatch tasks to the members.
+    public var structure: String
 
-    public init(mode: String = "task", minutes: String = "", tokens: String = "", contextTokens: Int = 200_000, processes: Int = ChatRosterRun.processRange.upperBound) {
+    public init(mode: String = "task", minutes: String = "", tokens: String = "", contextTokens: Int = 200_000,
+                processes: Int = ChatRosterRun.processRange.upperBound, structure: String = "team") {
         self.mode = mode; self.minutes = minutes; self.tokens = tokens; self.contextTokens = contextTokens; self.processes = processes
+        self.structure = structure
     }
+
+    public var panel: Bool { structure == "panel" }
 
     /// A saved custom ceiling stays intact until the user moves the slider.
     public var contextStopIndex: Int {
@@ -376,10 +399,14 @@ public struct ChatRosterState {
     /// One seat is then still a Team, a single agent, so its task board
     /// stays; every other chat keeps the rule that one seat is a solo chat.
     public var board: Bool
+    /// The Host runs Panels, so the picker offers Team or Panel and seat ranks.
+    /// A companion says so only for a Host new enough to take them.
+    public var panelAvailable: Bool
 
     public init(seats: [ChatRosterSeat], stored: [ChatRosterSeat] = [], teamOn: Bool = false, working: Bool = false, run: ChatRosterRun = ChatRosterRun(),
-                board: Bool = false) {
+                board: Bool = false, panelAvailable: Bool = false) {
         self.seats = seats; self.stored = stored; self.teamOn = teamOn; self.working = working; self.run = run; self.board = board
+        self.panelAvailable = panelAvailable
     }
 }
 
@@ -442,6 +469,13 @@ public enum ChatRoster {
             if seat.responsibility.unicodeScalars.count > 2000 { return "Keep \(name)'s responsibility to 2,000 characters." }
         }
         if Set(seats.map { key($0.name) }).count != seats.count { return "Give each member a different name, so an @name tag reaches one member." }
+        if run.panel {
+            let ranks = seats.map { ChatPanelRank($0.rank) }
+            if ranks.filter({ $0 == .boss }).count != 1 { return "A Panel has exactly one Boss." }
+            if ranks.filter({ $0 == .captain }).count > ChatPanelRank.maxCaptains {
+                return "A Panel has at most \(ChatPanelRank.maxCaptains) Captains."
+            }
+        }
         if !run.limitsValid { return "Use whole numbers: 1–10,080 minutes or 1–2 billion tokens. Leave run limits blank for no limit." }
         return nil
     }
@@ -493,7 +527,33 @@ public enum ChatRoster {
     public static func teamSummary(seats: Int, run: ChatRosterRun) -> String {
         let count = seats == 1 ? "1 seat" : "\(seats) seats"
         let mode = run.mode == "task" ? "Task mode" : "One contribution"
-        return "\(count) · \(mode)"
+        return run.panel ? "Panel · \(count) · \(mode)" : "\(count) · \(mode)"
+    }
+
+    /// Ranks as a Panel needs them: one Boss, the first seat when none is
+    /// chosen (as the Host does). A Team's ranks are left as they are.
+    public static func panelRanks(_ seats: [ChatRosterSeat], structure: String) -> [ChatRosterSeat] {
+        guard structure == "panel", !seats.isEmpty, !seats.contains(where: { ChatPanelRank($0.rank) == .boss }) else { return seats }
+        var seats = seats
+        seats[0].rank = ChatPanelRank.boss.rawValue
+        return seats
+    }
+
+    /// Gives a seat a rank. A new Boss makes the old one a Member, so a Panel
+    /// always has one; a Captain past the limit is refused (nil).
+    public static func setRank(_ seats: [ChatRosterSeat], seat id: String, to rank: ChatPanelRank) -> [ChatRosterSeat]? {
+        guard let index = seats.firstIndex(where: { $0.id == id }) else { return nil }
+        var seats = seats
+        let current = ChatPanelRank(seats[index].rank)
+        if current == rank { return seats }
+        if rank == .captain, seats.filter({ ChatPanelRank($0.rank) == .captain }).count >= ChatPanelRank.maxCaptains { return nil }
+        // The Boss steps down only by naming another Boss.
+        if current == .boss { return nil }
+        if rank == .boss {
+            for other in seats.indices where ChatPanelRank(seats[other].rank) == .boss { seats[other].rank = ChatPanelRank.member.rawValue }
+        }
+        seats[index].rank = rank.rawValue
+        return seats
     }
 
     /// A new seat starts on the selected seat's model where it can use tools,
@@ -527,6 +587,8 @@ public struct ChatTeamPreset: Codable, Identifiable {
         public var effort: String
         public var speed: String?
         public var responsibility: String
+        /// Absent in presets saved before Panels.
+        public var rank: String?
     }
     public struct RunSettings: Codable {
         public var mode: String
@@ -534,6 +596,7 @@ public struct ChatTeamPreset: Codable, Identifiable {
         public var tokens: Int?
         public var contextTokens: Int
         public var processes: Int
+        public var structure: String?
     }
     public var id: String
     public var name: String
@@ -548,8 +611,9 @@ public struct ChatTeamPreset: Codable, Identifiable {
         id = UUID().uuidString
         self.name = String(clean.prefix(60))
         members = seats.map { Member(name: $0.name, choice: $0.choice, effort: $0.effort, speed: $0.speed.isEmpty ? nil : $0.speed,
-                                     responsibility: $0.responsibility) }
-        execution = RunSettings(mode: run.mode, minutes: run.minuteLimit, tokens: run.tokenLimit, contextTokens: run.contextTokens, processes: run.processes)
+                                     responsibility: $0.responsibility, rank: $0.rank) }
+        execution = RunSettings(mode: run.mode, minutes: run.minuteLimit, tokens: run.tokenLimit, contextTokens: run.contextTokens,
+                                processes: run.processes, structure: run.structure)
     }
 
     /// The preset as seats to draft. A name that is still its model's own
@@ -557,13 +621,14 @@ public struct ChatTeamPreset: Codable, Identifiable {
     public func seats(label: (String) -> String) -> [ChatRosterSeat] {
         members.map { member in
             ChatRosterSeat(name: member.name, choice: member.choice, effort: member.effort, speed: member.speed ?? "",
-                           responsibility: member.responsibility, defaultName: ChatRoster.isDefault(member.name, label: label(member.choice)))
+                           responsibility: member.responsibility, defaultName: ChatRoster.isDefault(member.name, label: label(member.choice)),
+                           rank: ChatPanelRank(member.rank ?? "").rawValue)
         }
     }
 
     public var run: ChatRosterRun {
         ChatRosterRun(mode: execution.mode, minutes: execution.minutes.map(String.init) ?? "", tokens: execution.tokens.map(String.init) ?? "",
-                      contextTokens: execution.contextTokens, processes: execution.processes)
+                      contextTokens: execution.contextTokens, processes: execution.processes, structure: execution.structure ?? "team")
     }
 }
 

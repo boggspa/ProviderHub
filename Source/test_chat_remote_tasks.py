@@ -375,7 +375,7 @@ class HostTests(Fixture):
     def test_board_through_the_companion(self):
         self.assertEqual(self.ok("remote_tasks"), {"version": 1})
         self.assertEqual(self.panel()["inbox"], [])
-        self.assertEqual(self.ok("remote_options")["version"], 5)
+        self.assertEqual(self.ok("remote_options")["version"], 6)
         # A task with a photo and a link; the staged upload goes once copied in.
         token = self.upload(PNG)
         created = self.ok("task_create", {"title": "Fix the login", "detail": "It fails", "workspace": self.workspace,

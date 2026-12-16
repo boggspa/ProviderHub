@@ -131,6 +131,8 @@ struct ChatEntry: Decodable, Identifiable {
     /// on the user's behalf (chat_tasks.py). Set only by the Host.
     var tasks: [String]?
     var fromTasks: Bool { !(tasks ?? []).isEmpty }
+    /// A Panel lane: the dispatch this member row works on (chat_team.panel_dispatch).
+    var dispatchID: String?
 }
 
 /// A message the Chat Host holds until a set time (docs/chat-host.md,

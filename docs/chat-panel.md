@@ -11,8 +11,33 @@ or `"panel"`, sent in `execution` with `configure_team`. Everything in
 [Team in Chat](chat-team.md) still applies unless this page says otherwise:
 parallel members, private histories, the workspace write gate, approvals,
 the Blackboard, the Team task list, run limits, persistence and recovery.
-The picker's Team/Panel control, rank chips and the per-lane viewports are a
-later client change; this page is the worker's contract.
+
+## In the picker and the transcript
+
+The roster picker (the model chip beside Send) shows a **Team | Panel**
+control under the seat strip whenever the roster is a Team. In a Panel the
+same row has the selected seat's **rank** menu, and each lead's seat chip
+carries its rank: a crown for the Boss, a star for a Captain. Naming a new
+Boss makes the old one a Member, so a Panel always has exactly one; the Boss
+steps down only that way, and a fourth Captain is refused. Switching to Panel
+makes the first seat the Boss when none is chosen. A running Team keeps its
+structure until it is stopped. Presets save the ranks and the structure;
+older presets apply as a Team of members.
+
+On the Mac, each dispatched lane is drawn as one card where its first row
+would stand: the member's provider mark, name, model and task over a window
+of its rows, rimmed in its provider's accent and stronger while it runs. The
+window grows with the rows up to a cap, then scrolls and follows the newest
+row, so a finished lane shows how it ended. The chevron (or a double-click
+on the header) shows every row; Stop stops that member only. A lead's own
+rows, and the turn's changed-files table, which still lists a lane's edits,
+stay in the main column. A jump to a lane's row lands on its card. Team chats
+draw exactly as before.
+
+The iPhone and iPad companion shows the Team/Panel control and ranks for a
+Mac whose remote options are version 6 or later, where Team members carry
+`rank`; for an older Host it sends neither, so a Panel's saved ranks and
+structure are kept. Companions draw lane rows inline, as a Team's.
 
 ## Ranks
 
@@ -116,6 +141,9 @@ results. Everything else is left to the leads and to the Team's own guards
 
 ## Verification
 
+`RosterTests` (Packages/ProviderHubRemote) covers the picker's rank rules,
+presets and the companion's version gate; `test_chat_transcript_scroll.py`
+keeps lane cards inside the transcript's redraw rules.
 `test_chat_panel.py` runs real ChatService scheduling against scripted
 providers: routing to the leads, dispatch and task completion, waits on
 several members, await wake-ups on a finished lane and on a member's message,

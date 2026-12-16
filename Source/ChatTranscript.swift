@@ -154,8 +154,13 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
             && old.text.isEmpty == updated.text.isEmpty
     }
 
+    /// `laneCard` names the card segment a row is drawn in, if any, and
+    /// `gather` folds lanes into their cards (ChatPanelLanes); by default no
+    /// row is in a lane.
     func resolve(chatID: String?, entries items: [ChatEntry], version: UInt64, busy: Bool,
-                 live: Set<String>, deltaEntryID: String? = nil, deltaVersion: UInt64 = 0)
+                 live: Set<String>, deltaEntryID: String? = nil, deltaVersion: UInt64 = 0,
+                 laneCard: (ChatEntry) -> String? = { _ in nil },
+                 gather: ([ChatTranscriptSegment<ChatEntry>]) -> [ChatTranscriptSegment<ChatEntry>] = { $0 })
         -> (segments: [ChatTranscriptSegment<ChatEntry>], hasMemberNames: Bool) {
         let key = chatID ?? ""
         if var cached = entries[key], cached.busy == busy, cached.live == live {
@@ -163,6 +168,16 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
                 if let index = order.firstIndex(of: key), index != order.count - 1 {
                     order.remove(at: index); order.append(key)
                 }
+                return (cached.segments, cached.hasMemberNames)
+            }
+            // A Panel lane's row streaming never moves the outline: its card
+            // reads the lane's rows as it draws.
+            if !key.isEmpty, cached.version &+ 1 == version, deltaVersion == version, cached.entryCount == items.count,
+               let deltaID = deltaEntryID, let card = items.last(where: { $0.id == deltaID }).flatMap(laneCard),
+               cached.segments.contains(where: { $0.id == card }) {
+                entries[key] = nil
+                cached.version = version
+                entries[key] = cached
                 return (cached.segments, cached.hasMemberNames)
             }
             // Only the last delta is identified. If a render skipped versions,
@@ -187,7 +202,7 @@ private final class ChatTranscriptOutlineCache: ObservableObject {
                 return (cached.segments, cached.hasMemberNames)
             }
         }
-        let segments = ChatTranscriptSegment<ChatEntry>.outline(items, open: busy) { live.contains($0.id) }
+        let segments = gather(ChatTranscriptSegment<ChatEntry>.outline(items, open: busy) { live.contains($0.id) })
         let hasMemberNames = items.contains { $0.memberName?.isEmpty == false }
         if !key.isEmpty {
             entries[key] = Entry(version: version, entryCount: items.count, busy: busy, live: live,
@@ -365,16 +380,19 @@ struct ChatTranscript: View {
         let live = liveEntryIDs ?? model.streamingEntryIDs()
         return outlineCache.resolve(chatID: model.stateChatID, entries: model.entries,
                                     version: model.transcriptVersion, busy: model.busy, live: live,
-                                    deltaEntryID: model.lastDeltaEntryID, deltaVersion: model.lastDeltaVersion).segments
+                                    deltaEntryID: model.lastDeltaEntryID, deltaVersion: model.lastDeltaVersion,
+                                    laneCard: ChatPanelLanes.card, gather: ChatPanelLanes.gather).segments
     }
 
     private func content() -> some View {
         let liveEntryIDs = model.streamingEntryIDs()
         let resolved = outlineCache.resolve(chatID: model.stateChatID, entries: model.entries,
                                             version: model.transcriptVersion, busy: model.busy, live: liveEntryIDs,
-                                            deltaEntryID: model.lastDeltaEntryID, deltaVersion: model.lastDeltaVersion)
+                                            deltaEntryID: model.lastDeltaEntryID, deltaVersion: model.lastDeltaVersion,
+                                            laneCard: ChatPanelLanes.card, gather: ChatPanelLanes.gather)
         let segments = resolved.segments
-        let shown = window.visible(segments, liveEntryIDs: liveEntryIDs)
+        // A lane card holds its live rows, so it stays on the page as they would.
+        let shown = window.visible(segments, liveEntryIDs: liveEntryIDs.union(ChatPanelLanes.liveCards(model.entries, live: liveEntryIDs)))
         let repeatedModels = ChatTranscriptSegment.repeatedModels(in: shown.segments)
         // Grown only once held; the probe asks while the reader is away from
         // the latest and nears either end. Also prefetch older server pages
@@ -412,10 +430,17 @@ struct ChatTranscript: View {
         shared.reduceMotion = reduceMotion
         let common = shared
         let disclosureChoices = choices
+        let lanes = ChatPanelLanes.rows(model.entries, shown: shown.segments)
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(shown.segments) { segment in
                 Group {
                     switch segment.content {
+                    case .entry(let entry) where entry.kind == ChatPanelLanes.kind:
+                        let rows = lanes[entry.dispatchID ?? ""] ?? []
+                        ChatTranscriptRowBox(key: rowKey(rows, common, disclosureChoices, liveEntryIDs: liveEntryIDs, last: lastEntryID,
+                                                         lane: laneSignature(entry))) {
+                            laneCard(entry, rows: rows, liveEntryIDs: liveEntryIDs)
+                        }.equatable()
                     case .speaker(let entry):
                         // Values only, so SwiftUI passes over it while they hold.
                         ChatSpeakerHeader(member: entry.memberName, time: entry.time, label: model.label(for: entry.route),
@@ -460,8 +485,9 @@ struct ChatTranscript: View {
     /// their entries: ChatTranscriptRowBox redraws them only when it changes.
     private func rowKey(_ entries: [ChatEntry], _ common: ChatTranscriptRowKey.Shown, _ choices: ChatTranscriptDisclosures.Choices,
                         after speaker: ChatEntry? = nil, liveEntryIDs: Set<String>, last: String?,
-                        fold: String? = nil, live: Bool = false) -> ChatTranscriptRowKey {
+                        fold: String? = nil, live: Bool = false, lane: String = "") -> ChatTranscriptRowKey {
         var shown = common
+        shown.lane = lane
         shown.speaker = speaker?.memberName
         for entry in entries {
             // Its own route's colour, then those of routes its @mentions and reactions name.
@@ -517,7 +543,10 @@ struct ChatTranscript: View {
     /// manual scroll; Latest resumes it.
     private func jump(to entryID: String, proxy: ScrollViewProxy) {
         let segments = outline()
+        // A Panel lane's row is drawn inside its card.
+        let lane = model.entries.last(where: { $0.id == entryID })?.dispatchID.map(ChatPanelLanes.segmentID)
         guard let index = segments.firstIndex(where: { segment in
+            if let lane, segment.id == lane { return true }
             switch segment.content {
             case .entry(let entry): return entry.id == entryID
             case .fold(let entries): return entries.contains { $0.id == entryID }
@@ -635,6 +664,55 @@ struct ChatTranscript: View {
         })
     }
 
+    /// What a lane card shows beside its rows, so its box redraws when the
+    /// lane's status, its member's or the card's disclosure changes.
+    private func laneSignature(_ placeholder: ChatEntry) -> String {
+        let id = placeholder.dispatchID ?? ""
+        let record = model.team?.dispatches?.first { $0.id == id }
+        let member = model.team?.members.first { $0.id == (record?.to ?? placeholder.memberID) }
+        return [record?.status ?? "", member?.status ?? "", member?.name ?? "", member?.route ?? "",
+                choices.expanded.contains(ChatPanelLanes.segmentID(id)) ? "open" : "", model.canControlTeamMember ? "control" : ""]
+            .joined(separator: "\u{1F}")
+    }
+
+    /// A Panel lane (docs/chat-panel.md): the member's rows for one dispatched
+    /// task, in a card in its provider's accent where the lane began.
+    @ViewBuilder private func laneCard(_ placeholder: ChatEntry, rows: [ChatEntry], liveEntryIDs: Set<String>) -> some View {
+        let id = placeholder.dispatchID ?? ""
+        let record = model.team?.dispatches?.first { $0.id == id }
+        let memberID = record?.to ?? placeholder.memberID
+        let member = model.team?.members.first { $0.id == memberID }
+        let route = member?.route ?? placeholder.route
+        let streaming = rows.contains { liveEntryIDs.contains($0.id) }
+        let running = model.busy && (record?.running ?? (streaming || member?.status == "working"))
+        let status = ChatPanelLanes.status(record, member: member, running: running)
+        let segments = ChatTranscriptSegment<ChatEntry>.outline(rows, open: true) { liveEntryIDs.contains($0.id) }
+        let canStop = running && model.canControlTeamMember && memberID != nil
+        ChatPanelLaneCard(title: member?.name ?? placeholder.memberName ?? record?.toName ?? "Member",
+                          modelLabel: model.label(for: route), presentation: model.route(named: route)?.presentation,
+                          accent: model.accent(for: route), task: record?.taskTitle ?? "", lead: record?.fromName ?? "",
+                          status: status, running: running,
+                          revision: rows.count &+ (rows.last?.text.count ?? 0) &+ (rows.last?.detail?.count ?? 0),
+                          expanded: expandedBinding(ChatPanelLanes.segmentID(id)),
+                          stop: canStop ? { model.controlTeamMember(memberID ?? "", start: false) } : nil) {
+            VStack(alignment: .leading, spacing: textStyle.scaled(6)) {
+                ForEach(segments) { segment in
+                    switch segment.content {
+                    case .speaker:
+                        // A later contribution on the same task.
+                        if segment.spacing != .none { Rectangle().fill(Semantic.hairline).frame(height: 1).padding(.vertical, 2) }
+                    case .entry(let entry):
+                        row(entry, liveEntryIDs: liveEntryIDs).id(entry.id)
+                    case .fold(let entries):
+                        fold(entries, live: entries.contains { liveEntryIDs.contains($0.id) }, liveEntryIDs: liveEntryIDs)
+                    case .changes:
+                        EmptyView()
+                    }
+                }
+            }
+        }
+    }
+
     /// A run of local tool rows behind one disclosure. It opens only by hand
     /// (or a jump to a row inside it): opening a live run on each call and
     /// closing it between rounds made busy Team transcripts jump. Collapsed
@@ -717,6 +795,8 @@ private struct ChatTranscriptRowKey: Equatable {
         var style: [Double] = []
         var font = ""
         var reduceMotion = false
+        /// A Panel lane card's status, member and disclosure (laneSignature).
+        var lane = ""
     }
     let entries: [ChatEntry]
     let shown: Shown
@@ -735,7 +815,7 @@ private struct ChatTranscriptRowKey: Equatable {
         guard a.clientRequest == b.clientRequest, a.textOffset == b.textOffset, a.reasoningSummary == b.reasoningSummary,
               a.reasoningSeconds == b.reasoningSeconds, a.presentationRole == b.presentationRole,
               a.mentions == b.mentions, a.scheduledFor == b.scheduledFor,
-              a.tasks == b.tasks else { return false }
+              a.tasks == b.tasks, a.dispatchID == b.dispatchID else { return false }
         return same(a.attachments, b.attachments) && same(a.question, b.question) && same(a.reactions, b.reactions)
     }
     private static func same(_ a: [ChatAttachment]?, _ b: [ChatAttachment]?) -> Bool {
@@ -803,5 +883,199 @@ private struct ErrorRow: View {
         }
         .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
+    }
+}
+
+// MARK: - Panel lanes
+
+/// A Panel's dispatched lanes (docs/chat-panel.md). Each lane, a member's rows
+/// for one dispatched task, is drawn as one card where its first row would
+/// stand. The outline is built as for any Team, so the turn's changed files
+/// still list a lane's edits; only the Mac transcript gathers the rows, and
+/// clients without cards keep them inline.
+enum ChatPanelLanes {
+    static let kind = "panelLane"
+    static func segmentID(_ dispatchID: String) -> String { "panel-lane-" + dispatchID }
+    /// The card a lane's row is drawn in.
+    static func card(_ entry: ChatEntry) -> String? { entry.dispatchID.map(segmentID) }
+
+    /// The cards holding a live row, which the paged window keeps in view.
+    static func liveCards(_ entries: [ChatEntry], live: Set<String>) -> Set<String> {
+        guard !live.isEmpty else { return [] }
+        return Set(entries.lazy.filter { live.contains($0.id) }.compactMap(card))
+    }
+
+    private static func lane(of segment: ChatTranscriptSegment<ChatEntry>) -> String? {
+        switch segment.content {
+        case .speaker(let item), .entry(let item):
+            return item.kind == kind ? nil : item.dispatchID
+        case .fold(let items):
+            guard let first = items.first?.dispatchID, items.allSatisfy({ $0.dispatchID == first }) else { return nil }
+            return first
+        case .changes:
+            return nil
+        }
+    }
+
+    /// The outline with every lane's segments replaced by one card segment.
+    static func gather(_ segments: [ChatTranscriptSegment<ChatEntry>]) -> [ChatTranscriptSegment<ChatEntry>] {
+        guard segments.contains(where: { lane(of: $0) != nil }) else { return segments }
+        var gathered: [ChatTranscriptSegment<ChatEntry>] = []
+        var placed = Set<String>()
+        for segment in segments {
+            guard let id = lane(of: segment) else { gathered.append(segment); continue }
+            guard placed.insert(id).inserted else { continue }
+            let first: ChatEntry? = {
+                switch segment.content {
+                case .speaker(let item), .entry(let item): return item
+                case .fold(let items): return items.first
+                case .changes: return nil
+                }
+            }()
+            let card = ChatEntry(id: segmentID(id), time: first?.time, kind: kind, text: "", route: first?.route ?? "",
+                                 isError: false, changedFiles: [], memberID: first?.memberID, memberName: first?.memberName,
+                                 dispatchID: id)
+            gathered.append(ChatTranscriptSegment(content: .entry(card), spacing: gathered.isEmpty ? .none : .speaker, previousSpeaker: nil))
+        }
+        return gathered
+    }
+
+    /// Each shown lane's rows, oldest first; nothing when the page holds no card.
+    static func rows(_ entries: [ChatEntry], shown: [ChatTranscriptSegment<ChatEntry>]) -> [String: [ChatEntry]] {
+        let cards = Set(shown.compactMap { segment -> String? in
+            if case .entry(let entry) = segment.content, entry.kind == kind { return entry.dispatchID }
+            return nil
+        })
+        guard !cards.isEmpty else { return [:] }
+        return Dictionary(grouping: entries.filter { $0.dispatchID.map(cards.contains) == true }, by: { $0.dispatchID ?? "" })
+    }
+
+    /// The card's status word: the member's own state while its lane runs,
+    /// otherwise how the lane ended.
+    static func status(_ record: ChatPanelDispatch?, member: ChatTeamMember?, running: Bool) -> String {
+        if running, let member {
+            switch member.status {
+            case "waiting": return "Waiting"
+            case "queued": return "Starting"
+            case "continuing": return "Continuing"
+            default: return "Working"
+            }
+        }
+        if let record { return record.running ? "Paused" : record.statusLabel }
+        return member?.statusLabel ?? ""
+    }
+}
+
+/// One Panel lane as a card: the member's mark, name, model and task over a
+/// window of its rows, rimmed in its provider's accent (stronger while it
+/// runs). The window grows with the rows up to a cap, then scrolls and
+/// follows the newest row, so a settled lane shows how it ended; expanded,
+/// it gives way to every row. Stop stops this member only.
+private struct ChatPanelLaneCard<Content: View>: View {
+    var title: String
+    var modelLabel: String
+    var presentation: ProviderPresentation?
+    var accent: Color
+    var task: String
+    var lead: String
+    var status: String
+    var running: Bool
+    var revision: Int
+    @Binding var expanded: Bool
+    var stop: (() -> Void)?
+    @ViewBuilder var content: () -> Content
+    @State private var height: CGFloat = 0
+    @Environment(\.chatTextStyle) private var textStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var cap: CGFloat { textStyle.scaled(240) }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: textStyle.scaled(10), style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Rectangle().fill(accent.opacity(running ? 0.30 : 0.16)).frame(height: 0.5)
+            if expanded {
+                content().padding(textStyle.scaled(10))
+            } else {
+                window
+            }
+        }
+        .background(shape.fill(accent.opacity(running ? 0.05 : 0.025)))
+        .background(shape.fill(Semantic.raisedSurface))
+        .overlay(shape.strokeBorder(accent.opacity(running ? 0.55 : 0.22), lineWidth: running ? 1.1 : 0.75))
+        .clipShape(shape)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title + (task.isEmpty ? "" : ", " + task) + ", " + status)
+    }
+
+    private var header: some View {
+        HStack(spacing: textStyle.scaled(7)) {
+            ChatProviderIcon(presentation: presentation, size: textStyle.scaled(15))
+            Text(title).font(textStyle.system(12.5, weight: .semibold)).foregroundStyle(Semantic.ink).lineLimit(1).layoutPriority(1)
+            Text(modelLabel).font(textStyle.system(11.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+            if !task.isEmpty {
+                Text("·").font(textStyle.system(11.5)).foregroundStyle(Semantic.secondaryInk)
+                Text(task).font(textStyle.system(11.5, weight: .medium)).foregroundStyle(Semantic.ink).lineLimit(1).truncationMode(.tail)
+            }
+            Spacer(minLength: textStyle.scaled(6))
+            HStack(spacing: textStyle.scaled(5)) {
+                if running { ChatSharedSpinner(accent: accent, size: textStyle.scaled(10)).accessibilityHidden(true) }
+                Text(status).font(textStyle.system(11, weight: .medium)).foregroundStyle(running ? accent : Semantic.secondaryInk)
+                    .lineLimit(1).fixedSize()
+            }
+            if let stop {
+                Button(action: stop) {
+                    Image(systemName: "stop.fill").font(.system(size: textStyle.scaled(9), weight: .semibold))
+                        .frame(width: textStyle.scaled(20), height: textStyle.scaled(20)).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
+                .help("Stop " + title + " only; the rest of the Panel carries on.")
+                .accessibilityLabel("Stop " + title)
+            }
+            Button(action: toggle) {
+                Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: textStyle.scaled(9.5), weight: .semibold))
+                    .frame(width: textStyle.scaled(20), height: textStyle.scaled(20)).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
+            .help(expanded ? "Show the latest rows" : "Show every row")
+            .accessibilityLabel(expanded ? "Collapse " + title : "Expand " + title)
+        }
+        .padding(.horizontal, textStyle.scaled(10)).padding(.vertical, textStyle.scaled(7))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2, perform: toggle)
+        .help(lead.isEmpty ? title : "Dispatched by " + lead)
+    }
+
+    /// The rows up to the cap, then a window onto the newest of them.
+    private var window: some View {
+        let tall = height > cap + 1
+        return ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: tall) {
+                VStack(alignment: .leading, spacing: 0) {
+                    content()
+                        .padding(textStyle.scaled(10))
+                        .background(GeometryReader { geometry in
+                            Color.clear.onChange(of: geometry.size.height, initial: true) { _, value in height = value }
+                        })
+                    Color.clear.frame(height: 0).id("lane-end")
+                }
+            }
+            .scrollDisabled(!tall)
+            .frame(height: max(min(height, cap), textStyle.scaled(36)))
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.black.opacity(tall ? 0 : 1), .black], startPoint: .top, endPoint: .bottom)
+                        .frame(height: textStyle.scaled(22))
+                    Color.black
+                }
+            }
+            .onChange(of: revision, initial: true) { _, _ in proxy.scrollTo("lane-end", anchor: .bottom) }
+            .onChange(of: tall) { _, _ in proxy.scrollTo("lane-end", anchor: .bottom) }
+        }
+    }
+
+    private func toggle() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { expanded.toggle() }
     }
 }

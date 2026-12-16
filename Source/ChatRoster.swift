@@ -17,7 +17,8 @@ extension ChatModel {
             let choice = change?.choice ?? member.choice, name = change?.name ?? member.name
             return ChatRosterSeat(id: member.id, member: member.id, name: name, choice: choice, effort: change?.effort ?? member.effort,
                                   speed: change?.speed ?? member.speed ?? "", responsibility: change?.responsibility ?? member.responsibility,
-                                  defaultName: ChatRoster.isDefault(name, label: models.first { $0.id == choice }?.label ?? member.label))
+                                  defaultName: ChatRoster.isDefault(name, label: models.first { $0.id == choice }?.label ?? member.label),
+                                  rank: member.panelRank.rawValue)
         }
         let on = team?.enabled == true && !members.isEmpty
         let pending = selected?.pendingChange
@@ -31,9 +32,12 @@ extension ChatModel {
         let execution = team.map { $0.execution ?? ChatTeamExecution(mode: "contribution") } ?? ChatTeamExecution()
         // A chat on the Tasks board stays a Team at one seat, so its task
         // board survives; every other chat keeps one seat as a solo chat.
-        return ChatRosterState(seats: on ? members : [solo], stored: on ? [] : members, teamOn: on,
-                               working: busy || (on && team?.status == "working"), run: ChatRosterRun(execution),
-                               board: isOnBoard(stateChatID))
+        var state = ChatRosterState(seats: on ? members : [solo], stored: on ? [] : members, teamOn: on,
+                                    working: busy || (on && team?.status == "working"), run: ChatRosterRun(execution),
+                                    board: isOnBoard(stateChatID))
+        // This Mac's own Host always runs a Panel (docs/chat-panel.md).
+        state.panelAvailable = true
+        return state
     }
 
     /// One seat without a Team is the model selection the chat always had.
@@ -50,11 +54,11 @@ extension ChatModel {
         case let .team(enabled, seats, run):
             configureTeam(enabled: enabled, members: seats.map { seat in
                 var member: [String: Any] = ["name": seat.name, "choice": seat.choice, "effort": seat.effort,
-                                             "speed": seat.speed, "responsibility": seat.responsibility]
+                                             "speed": seat.speed, "responsibility": seat.responsibility, "rank": seat.rank]
                 if let id = seat.member { member["id"] = id }
                 return member
             }, execution: ChatTeamExecution(mode: run.mode, contextTokens: run.contextTokens, processes: run.processes,
-                                            minutes: run.minuteLimit, tokens: run.tokenLimit))
+                                            minutes: run.minuteLimit, tokens: run.tokenLimit, structure: run.structure))
         }
     }
 
@@ -66,7 +70,7 @@ extension ChatModel {
 extension ChatRosterRun {
     init(_ execution: ChatTeamExecution) {
         self.init(mode: execution.mode, minutes: execution.minutes.map(String.init) ?? "", tokens: execution.tokens.map(String.init) ?? "",
-                  contextTokens: execution.contextTokens, processes: execution.processes)
+                  contextTokens: execution.contextTokens, processes: execution.processes, structure: execution.structure ?? "team")
     }
 }
 
@@ -205,4 +209,9 @@ struct ChatRosterPicker: View {
         model.commitRoster(commit)
         if case .model = commit { dismiss() } else { sent = model.teamRequest }
     }
+}
+
+extension ChatTeamMember {
+    /// The member's Panel rank; a member saved before ranks is a Member.
+    var panelRank: ChatPanelRank { ChatPanelRank(rank ?? "") }
 }

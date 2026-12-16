@@ -361,7 +361,7 @@ import SwiftUI
         model.createTeam(name: "Sky", folders: ["/Users/x/Developer/BF2"], approvalMode: "manual",
                          seats: [ChatRosterSeat(name: "Sol", choice: "sol", effort: "high")], run: ChatRosterRun())
         let members = sent.last?["members"] as? [[String: Any]]
-        check(sent.last?["command"] as? String == "team_create" && members?.first?.keys.sorted() == ["choice", "effort", "name", "responsibility", "speed"],
+        check(sent.last?["command"] as? String == "team_create" && members?.first?.keys.sorted() == ["choice", "effort", "name", "rank", "responsibility", "speed"],
               "team_create members must be configure_team's")
         model.closeSheet()
         let inbox = snapshot.inbox[0]
@@ -390,7 +390,7 @@ struct ChatApproval: Decodable, Identifiable {
     var id: String; var summary: String; var workspace: String; var detail: String?; var chat: String?
 }
 struct ChatTeamExecution {
-    var mode = "task"; var contextTokens = 200_000; var processes = 16; var minutes: Int?; var tokens: Int?
+    var mode = "task"; var contextTokens = 200_000; var processes = 16; var minutes: Int?; var tokens: Int?; var structure: String?
     var wire: [String: Any] { ["mode": mode] }
 }
 @MainActor final class ChatModel {

@@ -9,8 +9,11 @@ extension CompanionModel {
     /// The roster as the picker starts from it (CompanionRoster in
     /// ProviderHubRemoteCore, which Provider Hub Remote reads too).
     var roster: ChatRosterState {
-        CompanionRoster.state(team: team, configuration: configuration, models: models, runIsOpen: runIsOpen)
+        CompanionRoster.state(team: team, configuration: configuration, models: models, runIsOpen: runIsOpen, panel: panelHost)
     }
+
+    /// The Mac's Host runs Panels and takes ranks (remote options version 6).
+    var panelHost: Bool { (store.controls["options"]?["version"].int ?? 0) >= CompanionRoster.panelVersion }
 
     /// One seat without a Team is the chat's own model, effort and speed.
     /// Anything else configures the Team, whose first member's model becomes
@@ -20,7 +23,8 @@ extension CompanionModel {
         case let .model(choice, effort, speed):
             configure(["choice": .string(choice), "effort": .string(effort), "speed": .string(speed)])
         case let .team(enabled, seats, run):
-            configureMembers(CompanionRoster.members(seats), enabled: enabled, execution: CompanionRoster.execution(run))
+            configureMembers(CompanionRoster.members(seats, panel: panelHost), enabled: enabled,
+                             execution: CompanionRoster.execution(run, panel: panelHost))
         }
     }
 

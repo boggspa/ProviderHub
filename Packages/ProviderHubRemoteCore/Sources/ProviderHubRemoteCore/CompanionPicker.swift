@@ -43,14 +43,18 @@ public enum CompanionRoster {
     /// configuration panels. A member's pending edit is what the user last
     /// asked for, so a new commit starts from there; a member on its way out
     /// is already gone.
-    public static func state(team: RemoteValue, configuration: RemoteValue, models: [RemoteValue], runIsOpen: Bool) -> ChatRosterState {
+    /// `panel`: the Host takes ranks and a Team/Panel structure (remote
+    /// options version 6), so the picker offers them.
+    public static func state(team: RemoteValue, configuration: RemoteValue, models: [RemoteValue], runIsOpen: Bool,
+                             panel: Bool = false) -> ChatRosterState {
         let seats = team["members"].rows.filter { !$0["pendingChange"]["remove"].flag }.map { member -> ChatRosterSeat in
             let change = member["pendingChange"]
             func field(_ key: String) -> String { change[key] == .null ? member[key].text : change[key].text }
             let choice = field("choice"), name = field("name")
             return ChatRosterSeat(id: member["id"].text, member: member["id"].text, name: name, choice: choice,
                                   effort: field("effort"), speed: field("speed"), responsibility: field("responsibility"),
-                                  defaultName: ChatRoster.isDefault(name, label: models.first { $0["id"].text == choice }?["label"].text ?? member["label"].text))
+                                  defaultName: ChatRoster.isDefault(name, label: models.first { $0["id"].text == choice }?["label"].text ?? member["label"].text),
+                                  rank: ChatPanelRank(member["rank"].text).rawValue)
         }
         let on = team["enabled"].flag && !seats.isEmpty
         let pending = configuration["pendingChange"]
@@ -67,24 +71,35 @@ public enum CompanionRoster {
                                 tokens: execution["tokens"].optionalInt.map(String.init) ?? "")
         if let context = execution["contextTokens"].optionalInt { run.contextTokens = context }
         if let processes = execution["processes"].optionalInt { run.processes = processes }
+        if panel, execution["structure"].text == "panel" { run.structure = "panel" }
         return ChatRosterState(seats: on ? seats : [solo], stored: on ? [] : seats, teamOn: on,
-                               working: runIsOpen || (on && team["status"].text == "working"), run: run)
+                               working: runIsOpen || (on && team["status"].text == "working"), run: run, panelAvailable: panel)
     }
 
     /// A Team commit's seats as `configure_team` takes them. A seat already
     /// on the Team keeps its member ID.
-    public static func members(_ seats: [ChatRosterSeat]) -> [RemoteValue] {
+    /// Ranks go only to a Host that takes them (`panel`); an older one refuses
+    /// an unknown member field, and a newer one keeps the saved ranks without them.
+    public static func members(_ seats: [ChatRosterSeat], panel: Bool = false) -> [RemoteValue] {
         seats.map { seat in
             var row: [String: RemoteValue] = ["name": .string(seat.name), "choice": .string(seat.choice), "effort": .string(seat.effort),
                                               "speed": .string(seat.speed), "responsibility": .string(seat.responsibility)]
             if let id = seat.member { row["id"] = .string(id) }
+            if panel { row["rank"] = .string(ChatPanelRank(seat.rank).rawValue) }
             return .object(row)
         }
     }
 
     /// Run settings as `configure_team` takes them; a blank limit is no limit.
-    public static func execution(_ run: ChatRosterRun) -> RemoteValue {
-        .object(["mode": .string(run.mode), "contextTokens": .number(Double(run.contextTokens)), "processes": .number(Double(run.processes)),
-                 "minutes": run.minuteLimit.map { .number(Double($0)) } ?? .null, "tokens": run.tokenLimit.map { .number(Double($0)) } ?? .null])
+    /// The structure goes only to a Host that takes it (`panel`), as ranks do.
+    public static func execution(_ run: ChatRosterRun, panel: Bool = false) -> RemoteValue {
+        var settings: [String: RemoteValue] = [
+            "mode": .string(run.mode), "contextTokens": .number(Double(run.contextTokens)), "processes": .number(Double(run.processes)),
+            "minutes": run.minuteLimit.map { .number(Double($0)) } ?? .null, "tokens": run.tokenLimit.map { .number(Double($0)) } ?? .null]
+        if panel { settings["structure"] = .string(run.panel ? "panel" : "team") }
+        return .object(settings)
     }
+
+    /// The remote options version from which the Host runs Panels.
+    public static let panelVersion = 6
 }

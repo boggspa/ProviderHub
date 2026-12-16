@@ -78,6 +78,7 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
                 if showsTeamHeader {
                     VStack(spacing: 0) {
                         strip
+                        if roster.panelAvailable { structureRow }
                         nameRow
                     }
                     .background(scheme == .dark ? Color.white.opacity(0.025) : Color.black.opacity(0.02))
@@ -238,8 +239,16 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
         let title = seat.name.isEmpty ? (row?.label ?? "Unnamed") : seat.name
         let accent = row?.accent ?? .secondary
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let rank = ChatPanelRank(seat.rank)
+        let ranked = run.panel && roster.panelAvailable && rank.lead
         return Button { selected = seat.id } label: {
             HStack(spacing: 6) {
+                if ranked {
+                    // A lead's rank sits before its mark, in its accent.
+                    Image(systemName: rank.symbol).font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(accent.opacity(current ? 1 : 0.8))
+                        .accessibilityHidden(true)
+                }
                 if let row { mark(row, false, 14) } else { Image(systemName: "questionmark.circle").font(.system(size: 12)).foregroundStyle(.secondary) }
                 Text(title.isEmpty ? "Unnamed" : title)
                     .font(.system(size: 12, weight: current ? .semibold : .medium))
@@ -254,8 +263,60 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
         }
         .buttonStyle(.plain)
         .id(seat.id)
-            .accessibilityLabel(team ? seat.name + ", " + (row?.label ?? "no model") : row?.label ?? "No model")
+            .accessibilityLabel(team ? seat.name + ", " + (ranked ? rank.title + ", " : "") + (row?.label ?? "no model") : row?.label ?? "No model")
             .accessibilityAddTraits(current ? .isSelected : [])
+    }
+
+    /// Team or Panel for the whole roster, and in a Panel the selected seat's
+    /// rank. A running Team keeps its structure until it is stopped (the Host
+    /// refuses the switch mid-run).
+    private var structureRow: some View {
+        let locked = roster.working && roster.teamOn
+        let structure = Binding(get: { run.structure }, set: { value in
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                run.structure = value
+                seats = ChatRoster.panelRanks(seats, structure: value)
+            }
+        })
+        let accent = choices.first { $0.id == seat?.choice }?.accent ?? .accentColor
+        return HStack(spacing: 8) {
+            RosterSegmented(options: [("team", "Team"), ("panel", "Panel")], selection: structure, accent: accent,
+                            disabled: locked || disabled)
+            .fixedSize()
+            .help(locked ? "Stop the Team to switch between Team and Panel."
+                  : run.panel ? "Panel: the Boss and Captains take your messages and dispatch tasks to members."
+                  : "Team: every member takes each message.")
+            Text(run.panel ? "Leads dispatch tasks" : "Everyone takes each message")
+                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 4)
+            if run.panel, let seat { rankMenu(seat) }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+    }
+
+    /// The selected seat's rank. A Panel always has one Boss: naming a new one
+    /// makes the old one a Member, and the Boss steps down only that way.
+    private func rankMenu(_ seat: ChatRosterSeat) -> some View {
+        let current = ChatPanelRank(seat.rank)
+        let captains = seats.filter { ChatPanelRank($0.rank) == .captain }.count
+        return Menu {
+            ForEach(ChatPanelRank.allCases, id: \.self) { rank in
+                Button {
+                    if let ranked = ChatRoster.setRank(seats, seat: seat.id, to: rank) { seats = ranked }
+                } label: {
+                    Label(rank.title + (rank == current ? " ✓" : ""), systemImage: rank.symbol)
+                }
+                .disabled(rank != current && (current == .boss || rank == .captain && captains >= ChatPanelRank.maxCaptains))
+            }
+        } label: {
+            RosterMenuFace(title: current.title, symbol: current.symbol)
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .disabled(disabled)
+        .help(current == .boss ? "The Boss. Make another seat Boss to change it."
+              : "Boss and Captains take your messages and dispatch tasks; Members work the tasks they are given.")
+        .accessibilityLabel("Rank of " + seat.name + ": " + current.title)
     }
 
     /// Simple editable Name field (defaults to model name) and remove button.
@@ -274,12 +335,19 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
                 .background(fieldShape.fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.06)))
                 .overlay(fieldShape.strokeBorder(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08), lineWidth: 0.5))
                 .accessibilityLabel("Member name")
-            Picker("Work mode", selection: $run.mode) {
-                Text("Task").tag("task")
-                Text("One contribution").tag("contribution")
+            Menu {
+                ForEach(["task", "contribution"], id: \.self) { mode in
+                    Button { run.mode = mode } label: {
+                        Text((mode == "task" ? "Task" : "One contribution") + (run.mode == mode ? " ✓" : ""))
+                    }
+                }
+            } label: {
+                RosterMenuFace(title: run.mode == "task" ? "Task" : "One contribution")
             }
-            .pickerStyle(.menu).labelsHidden().controlSize(.small).fixedSize()
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .help(run.mode == "task" ? "Keep working until finished or stopped." : "Each member contributes once and can request another turn.")
+            .accessibilityLabel("Work mode")
+            .accessibilityValue(run.mode == "task" ? "Task" : "One contribution")
             Button(role: .destructive, action: removeSeat) {
                 Image(systemName: "minus.circle")
                     .font(.system(size: 14))
@@ -351,13 +419,18 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     private func removeSeat() {
         guard seats.count > 1, let index = seats.firstIndex(where: { $0.id == selected }) else { return }
         seats.remove(at: index)
+        // Removing the Boss makes the first seat the Boss.
+        seats = ChatRoster.panelRanks(seats, structure: run.structure)
         selected = seats[min(index, seats.count - 1)].id
     }
 
     private func apply(_ preset: ChatTeamPreset) {
-        seats = preset.seats { choice in choices.first { $0.id == choice }?.label ?? "" }
+        var run = preset.run
+        // A Host that cannot run Panels gets the preset as a Team.
+        if !roster.panelAvailable { run.structure = "team" }
+        seats = ChatRoster.panelRanks(preset.seats { choice in choices.first { $0.id == choice }?.label ?? "" }, structure: run.structure)
         selected = seats.first?.id ?? ""
-        run = preset.run
+        self.run = run
     }
 
     private func handleBrowserChange() {
@@ -368,6 +441,71 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     private func send(_ request: ChatRosterCommit) {
         committed = request
         commit(request)
+    }
+}
+
+/// A menu's face in the roster picker, drawn like the Name field (a tinted
+/// fill and a hairline rim) rather than as a system pop-up, so it keeps the
+/// picker's glass and theme on the Mac and iOS.
+private struct RosterMenuFace: View {
+    var title: String
+    var symbol: String? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        HStack(spacing: 5) {
+            if let symbol {
+                Image(systemName: symbol).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.secondary)
+            }
+            Text(title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Color.primary.opacity(0.9)).lineLimit(1)
+            Image(systemName: "chevron.up.chevron.down").font(.system(size: 7.5, weight: .semibold)).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 28)
+        .background(shape.fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.06)))
+        .overlay(shape.strokeBorder(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08), lineWidth: 0.5))
+        .contentShape(shape)
+    }
+}
+
+/// A two-way choice in the roster picker: a track like the Name field's, with
+/// the chosen side lit in the selected seat's accent, as a seat chip is.
+private struct RosterSegmented: View {
+    var options: [(id: String, title: String)]
+    @Binding var selection: String
+    var accent: Color
+    var disabled = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let track = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        HStack(spacing: 2) {
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
+                let on = option.id == selection
+                let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                Button { selection = option.id } label: {
+                    Text(option.title)
+                        .font(.system(size: 11.5, weight: on ? .semibold : .medium))
+                        .foregroundStyle(on ? Color.primary : Color.secondary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 22)
+                        .background(shape.fill(on ? accent.opacity(scheme == .dark ? 0.24 : 0.15) : Color.clear))
+                        .overlay(shape.strokeBorder(on ? accent.opacity(scheme == .dark ? 0.55 : 0.42) : Color.clear, lineWidth: 0.75))
+                        .contentShape(shape)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(track.fill(Color.primary.opacity(scheme == .dark ? 0.07 : 0.06)))
+        .overlay(track.strokeBorder(Color.primary.opacity(scheme == .dark ? 0.10 : 0.08), lineWidth: 0.5))
+        .opacity(disabled ? 0.55 : 1)
+        .disabled(disabled)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Team or Panel")
     }
 }
 

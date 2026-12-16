@@ -241,10 +241,11 @@ final class ChatTasksModel: ObservableObject {
     private func teamSettings(approvalMode: String, seats: [ChatRosterSeat], run: ChatRosterRun) -> [String: Any] {
         // The members exactly as Code's roster picker sends them (configure_team).
         let members: [[String: Any]] = seats.map { seat in
-            ["name": seat.name, "choice": seat.choice, "effort": seat.effort, "speed": seat.speed, "responsibility": seat.responsibility]
+            ["name": seat.name, "choice": seat.choice, "effort": seat.effort, "speed": seat.speed, "responsibility": seat.responsibility,
+             "rank": seat.rank]
         }
         let execution = ChatTeamExecution(mode: run.mode, contextTokens: run.contextTokens, processes: run.processes,
-                                          minutes: run.minuteLimit, tokens: run.tokenLimit)
+                                          minutes: run.minuteLimit, tokens: run.tokenLimit, structure: run.structure)
         return ["approvalMode": approvalMode, "members": members, "execution": execution.wire]
     }
     /// A board Team's own folders beyond its primary (idle only).

@@ -15,7 +15,9 @@ from chat_team import MAX_MEMBERS
 # Team panels name the request they answer.
 # 5: the Tasks board: the global `tasks` panel, the chat-bound `teamTasks`
 # panel and their actions (PLAN.md section 15.7).
-VERSION = 5
+# 6: Panels (docs/chat-panel.md): Team members carry `rank`, and
+# `configure_team` takes ranks and `execution.structure`.
+VERSION = 6
 TASKS_BYTES = 24000
 TEAM_TASKS_BYTES = 16000
 ARCHIVE_BYTES = 48000
@@ -23,7 +25,7 @@ COMPANION_DETAIL = 1000
 TASK_STATUSES = ("pending", "in_progress", "blocked", "paused", "completed")
 FIELDS = {
     "team": ("enabled", "status", "activeMemberID", "activeMemberIDs", "execution", "runUsage", "limitReason", "members"),
-    "member": ("id", "name", "label", "choice", "route", "effort", "speed", "responsibility", "status", "nextStep", "contributions", "contributionID", "usage", "context", "failureReason", "waitReason", "pendingChange", "memberStoppedByUser"),
+    "member": ("id", "name", "label", "choice", "route", "effort", "speed", "responsibility", "status", "nextStep", "contributions", "contributionID", "usage", "context", "failureReason", "waitReason", "pendingChange", "memberStoppedByUser", "rank"),
     "model": ("id", "route", "label", "provider", "accountLabel", "source", "efforts", "speeds", "context", "supportsTools", "presentation", "connectionPresentation"),
     "side": ("id", "label", "route", "effort", "status", "busy", "notice", "entries", "truncated"),
     "process": ("id", "pid", "command", "status", "code", "output", "started", "ended", "memberID", "route", "truncated"),
