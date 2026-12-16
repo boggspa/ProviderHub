@@ -1921,6 +1921,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// it stayed open behind the Hub.
     var chatOpen = false { didSet { model.chatWindowOpen = chatOpen } }
     var tabMenuItems: [HubWindowTab: NSMenuItem] = [:]
+    /// File › New Window's extra Code windows, each its own Chat Host client.
+    var codeWindows: [HubCodeWindowController] = []
+    let projectRequest = HubProjectRequest()
     static let frameName = "ProviderHubWindow"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1935,6 +1938,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let quitItem = NSMenuItem(title: "Quit " + hubName, action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         appMenu.addItem(quitItem); appItem.submenu = appMenu; mainMenu.addItem(appItem)
+        let fileItem = NSMenuItem()
+        fileItem.submenu = HubFileMenu.menu(target: self); mainMenu.addItem(fileItem)
         let editItem = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
         for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
@@ -2064,7 +2069,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 .environment(\.hubWindow, windowContext), for: .settings)
         }
         if tab == .code, !content.has(.code) {
-            content.install(ChatWindow(model: chatModel).environment(\.hubWindow, windowContext), for: .code)
+            content.install(ChatWindow(model: chatModel).modifier(HubNewProjectSheet(request: projectRequest, model: chatModel))
+                .environment(\.hubWindow, windowContext), for: .code)
         }
         if tab == .tasks, !content.has(.tasks) {
             content.install(ChatTasksPart(model: tasksModel, chat: chatModel).environment(\.hubWindow, windowContext), for: .tasks)
@@ -2106,6 +2112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let glass = HubTheme.WindowStyle.mode == .glass
         window.isOpaque = !glass
         window.backgroundColor = glass ? .clear : .windowBackgroundColor
+        for extra in codeWindows { extra.applyWindowStyle() }
     }
 
     @objc func showQuickComposer() { model.quickPanel.show() }
@@ -2146,6 +2153,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         tabs.select(.code); present()
         if reconnect { Task { await chatModel.start() } }
     }
+    /// File › New Chat: a new chat in the Code window in front, the main one
+    /// unless an extra Code window is key.
+    @objc func newChatFromMenu() {
+        if let extra = codeWindows.first(where: { $0.window.isKeyWindow }) { extra.model.newChat(); return }
+        tabs.select(.code); present(); chatModel.newChat()
+    }
+    /// File › New Window: another Code window on the same Chat Host.
+    @objc func newCodeWindow() {
+        let extra = HubCodeWindowController(
+            hub: model, tasks: tasksModel, settings: settingsNavigation,
+            cascadeFrom: codeWindows.last?.window ?? (windowOpen ? window : nil),
+            route: { [weak self] tab in self?.tabs.select(tab); self?.present() },
+            attention: { [weak self] in self?.noticeAttention() })
+        extra.onClose = { [weak self] closed in
+            guard let self else { return }
+            self.codeWindows.removeAll { $0 === closed }
+            if !self.windowOpen && self.codeWindows.isEmpty { NSApp.setActivationPolicy(.accessory) }
+        }
+        codeWindows.append(extra)
+        extra.show()
+    }
+    /// File › New Project…: Code's New Project sheet in the main window.
+    @objc func newProjectFromMenu() {
+        tabs.select(.code); present()
+        projectRequest.showing = true
+    }
+    /// File › Preferences…: Settings › General.
+    @objc func showPreferences() { settingsNavigation.section = .general; tabs.select(.settings); present() }
+    /// File › Model Usage…: Settings › Model Usage.
+    @objc func showModelUsage() { settingsNavigation.section = .modelUsage; tabs.select(.settings); present() }
     @objc func chooseTab(_ sender: NSMenuItem) {
         guard let tab = (sender.representedObject as? String).flatMap(HubWindowTab.init(rawValue:)) else { return }
         tabs.select(tab); present()
@@ -2161,7 +2198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === window else { return }
         windowOpen = false; chatOpen = false
-        NSApp.setActivationPolicy(.accessory)
+        if codeWindows.isEmpty { NSApp.setActivationPolicy(.accessory) }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         if !hasVisibleWindows { present() }
@@ -2265,6 +2302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         model.shuttingDown = true
         if persistentHost { chatModel.detach() } else { chatModel.shutdown() }
+        for extra in codeWindows { extra.detach() }
         Task {
             if model.codexRecoveryNeeded && !model.codexRunning {
                 do { _ = try await model.command("codex-restore"); model.codexRecoveryNeeded = false }

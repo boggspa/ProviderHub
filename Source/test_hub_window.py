@@ -127,6 +127,53 @@ class OneWindowRoutingTests(unittest.TestCase):
         self.assertIn("if desktopOwnedHarnessRunning || activeRequests > 0 {", toggle)
 
 
+class FileMenuTests(unittest.TestCase):
+    """File: New Chat and New Window, New Project, then Settings by job."""
+
+    def setUp(self):
+        self.bridge = read("MistralBridge.swift")
+        self.delegate = self.bridge.split("final class AppDelegate", 1)[1]
+        self.menu = read("HubFileMenu.swift")
+
+    def test_file_menu_sits_after_the_app_menu_in_three_sections(self):
+        launch = between(self.delegate, "func applicationDidFinishLaunching", "NSApp.mainMenu = mainMenu")
+        self.assertLess(launch.index("mainMenu.addItem(appItem)"), launch.index("HubFileMenu.menu(target: self)"))
+        self.assertLess(launch.index("HubFileMenu.menu(target: self)"), launch.index("mainMenu.addItem(editItem)"))
+        sections = between(self.menu, "static let sections: [[Item]] = [", "\n    ]\n")
+        titles = re.findall(r'Item\(title: "([^"]+)"', sections)
+        self.assertEqual(titles, ["New Chat", "New Window", "New Project…", "Preferences…", "Setup Models…", "Model Usage…"])
+        self.assertEqual(sections.count("\n        ],"), 3)
+        self.assertIn("if index > 0 { menu.addItem(.separator()) }", self.menu)
+        self.assertIn("#selector(AppDelegate.showWindow)", between(sections, '"Setup Models…"', "\n"))
+
+    def test_each_item_lands_where_it_says(self):
+        self.assertIn("settingsNavigation.section = .general; tabs.select(.settings); present()",
+                      between(self.delegate, "@objc func showPreferences()", "\n"))
+        self.assertIn("settingsNavigation.section = .modelUsage; tabs.select(.settings); present()",
+                      between(self.delegate, "@objc func showModelUsage()", "\n"))
+        new_chat = between(self.delegate, "@objc func newChatFromMenu() {", "\n    }\n")
+        self.assertIn("extra.model.newChat()", new_chat)
+        self.assertIn("tabs.select(.code); present(); chatModel.newChat()", new_chat)
+        project = between(self.delegate, "@objc func newProjectFromMenu() {", "\n    }\n")
+        self.assertIn("projectRequest.showing = true", project)
+        self.assertIn("ChatWindow(model: chatModel).modifier(HubNewProjectSheet(request: projectRequest, model: chatModel))",
+                      between(self.delegate, "func applyTab() {", "\n    }\n"))
+        self.assertIn("ChatProjectSheet(save: model.createProject)", self.menu)
+
+    def test_new_window_is_another_host_client_that_detaches_on_close(self):
+        controller = between(self.menu, "final class HubCodeWindowController", "\n}\n")
+        self.assertIn("model = ChatModel(bridge: hub)", controller)
+        self.assertIn("ChatWindow(model: model).environment(\\.hubWindow, context)", controller)
+        self.assertIn("detach()", between(controller, "func windowWillClose", "\n    }\n"))
+        self.assertNotIn("shutdown", controller)
+        # Its switch and Settings entries open those parts in the main window.
+        self.assertIn("route(tab)", controller)
+        self.assertIn("for extra in codeWindows { extra.detach() }", between(self.delegate, "func applicationShouldTerminate", "\n    }\n"))
+        close = between(self.delegate, "func windowWillClose(_ notification: Notification) {", "\n    }\n")
+        self.assertIn("if codeWindows.isEmpty { NSApp.setActivationPolicy(.accessory) }", close)
+        self.assertIn('"$SOURCE_DIR/HubFileMenu.swift"', read("build.sh"))
+
+
 class SwitchAndTitleRowTests(unittest.TestCase):
     """The switch is the hub's own control, in one place; the launchers are shared."""
 
