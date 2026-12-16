@@ -110,18 +110,27 @@ final class ActivityStrip: NSView {
         let mark = 13 * zoom
         let buckets = ActivityBucket.group(rows)
         let font = Theme.font(11.5 * zoom, .medium)
-        let width = buckets.reduce(CGFloat.zero) { sum, bucket in
-            let title = "\(bucket.people.count) \(bucket.title)" as NSString
-            return sum + ceil(title.size(withAttributes: [.font: font]).width) + CGFloat(bucket.people.count) * (mark + 2 * zoom) + 12 * zoom
+        func width(_ buckets: [ActivityBucket]) -> CGFloat {
+            buckets.reduce(CGFloat.zero) { sum, bucket in
+                let title = "\(bucket.people.count) \(bucket.title)" as NSString
+                return sum + ceil(title.size(withAttributes: [.font: font]).width) + CGFloat(bucket.people.count) * (mark + 2 * zoom) + 12 * zoom
+            }
         }
         hits.append((NSRect(x: 0, y: y, width: bounds.width, height: lineHeight), nil))
-        if rows.count >= 4 || x + width > bounds.width {
-            let text = NSAttributedString(string: ActivityBucket.overview(buckets), attributes: [.font: font, .foregroundColor: Theme.ink])
-            text.draw(with: NSRect(x: x, y: y + (lineHeight - text.size().height) / 2, width: max(0, bounds.width - x), height: lineHeight),
-                      options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-            return
+        // Four or more members share the overview's states, still with each
+        // member's mark beside its count; only a line too narrow even for
+        // that falls back to the counts alone.
+        var shown = buckets
+        if rows.count >= 4 || x + width(buckets) > bounds.width {
+            shown = ActivityBucket.overviewGroups(buckets)
+            if x + width(shown) > bounds.width {
+                let text = NSAttributedString(string: ActivityBucket.overview(buckets), attributes: [.font: font, .foregroundColor: Theme.ink])
+                text.draw(with: NSRect(x: x, y: y + (lineHeight - text.size().height) / 2, width: max(0, bounds.width - x), height: lineHeight),
+                          options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+                return
+            }
         }
-        for bucket in buckets {
+        for bucket in shown {
             for person in bucket.people {
                 ProviderMark.draw(brand(person.route), in: NSRect(x: x, y: y + (lineHeight - mark) / 2, width: mark, height: mark))
                 x += mark + 2 * zoom

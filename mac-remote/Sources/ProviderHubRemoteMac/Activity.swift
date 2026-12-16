@@ -129,17 +129,28 @@ struct ActivityBucket: Equatable {
     }
 
     static func overview(_ buckets: [ActivityBucket]) -> String {
-        var working = 0, waiting = 0, stopping = 0, interrupting = 0
+        overviewGroups(buckets).map { "\($0.people.count) \($0.title)" }.joined(separator: " · ")
+    }
+
+    /// The overview's states with who is in each, in roster order, so the
+    /// strip can draw each member's mark beside its count.
+    static func overviewGroups(_ buckets: [ActivityBucket]) -> [ActivityBucket] {
+        let order = ["working", "waiting", "stopping", "interrupting for your update"]
+        var groups: [String: ActivityBucket] = [:]
         for bucket in buckets {
+            let title: String
             switch bucket.title {
-            case "Waiting": waiting += bucket.people.count
-            case "Stopping": stopping += bucket.people.count
-            case "Interrupting for your update": interrupting += bucket.people.count
-            default: working += bucket.people.count
+            case "Waiting": title = "waiting"
+            case "Stopping": title = "stopping"
+            case "Interrupting for your update": title = "interrupting for your update"
+            default: title = "working"
             }
+            var group = groups[title] ?? ActivityBucket(title: title, people: [], live: false)
+            group.people += bucket.people
+            group.live = group.live || bucket.live
+            groups[title] = group
         }
-        return [(working, "working"), (waiting, "waiting"), (stopping, "stopping"), (interrupting, "interrupting for your update")]
-            .filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
+        return order.compactMap { groups[$0] }
     }
 }
 

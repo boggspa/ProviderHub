@@ -15,6 +15,17 @@ final class ActivityTests: XCTestCase {
                        "1 interrupting for your update")
     }
 
+    /// Four or more members share the overview's states, and each state keeps
+    /// every member it counts, so the strip draws their marks beside it.
+    func testOverviewGroupsKeepEveryMember() {
+        let rows = [member("A", "Reading"), member("B", "Waiting"), member("C", "Thinking…"), member("D", "Editing"), member("E", "Stopping…")]
+        let groups = ActivityBucket.overviewGroups(ActivityBucket.group(rows))
+        XCTAssertEqual(groups.map(\.title), ["working", "waiting", "stopping"])
+        XCTAssertEqual(groups[0].people.map(\.id), ["A", "C", "D"])
+        XCTAssertTrue(groups[0].live)
+        XCTAssertFalse(groups[1].live)
+    }
+
     func testDisclosureSurvivesAChangeInWorkingMemberCount() {
         let strip = ActivityStrip(frame: NSRect(x: 0, y: 0, width: 240, height: 30))
         let rows = [member("A", "Reading"), member("B", "Waiting"), member("C", "Thinking…"), member("D", "Editing")]
