@@ -234,17 +234,10 @@ struct ChatAppearanceSettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Text size").font(.system(size: 12.5, weight: .medium))
-                            Text("Base reading size before per-window zoom.").font(.caption).foregroundStyle(.secondary)
+                            Text("Reading size in points, before per-window zoom.").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Picker("Text size", selection: $textSize) {
-                            Text("Small").tag(12.0)
-                            Text("Default").tag(13.0)
-                            Text("Large").tag(15.0)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 210)
+                        textSizeControl
                     }
                 }
                 .padding(14)
@@ -253,6 +246,38 @@ struct ChatAppearanceSettingsView: View {
             }
         }
     }
+    /// The reading size in points: drag the slider, type a size or step by
+    /// half a point; the arrow returns to the standard 13 points.
+    private var textSizeControl: some View {
+        let size = Binding(get: { ChatTextSize.clamp(textSize) }, set: { textSize = ChatTextSize.clamp($0) })
+        return HStack(spacing: 7) {
+            Text("A").font(.system(size: 10)).foregroundStyle(.secondary).accessibilityHidden(true)
+            Slider(value: size, in: ChatTextSize.range)
+                .frame(width: 130)
+                .accessibilityLabel("Text size")
+                .accessibilityValue(ChatTextSize.label(textSize))
+            Text("A").font(.system(size: 15)).foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField("Text size", value: size, format: .number.precision(.fractionLength(0...1)))
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 46)
+                .labelsHidden()
+                .accessibilityLabel("Text size in points")
+            Text("pt").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            Stepper("Text size", value: size, in: ChatTextSize.range, step: ChatTextSize.step)
+                .labelsHidden()
+                .accessibilityLabel("Text size")
+                .accessibilityValue(ChatTextSize.label(textSize))
+            Button { textSize = ChatTextSize.standard } label: {
+                Image(systemName: "arrow.counterclockwise").font(.system(size: 10.5, weight: .semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(ChatTextSize.clamp(textSize) == ChatTextSize.standard)
+            .help("Back to 13 pt")
+            .accessibilityLabel("Reset text size to 13 points")
+        }
+    }
+
     private var selectedFont: String { ChatFonts.selection(fontChoice, legacyMonospaced: monospaced) }
     private var seasonalChoice: ChatSeasonChoice { ChatSeasonChoice(rawValue: seasonalChoiceRaw) ?? .auto }
     private var customFontTitle: String {

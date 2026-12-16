@@ -353,14 +353,17 @@ System, System Mono, Inter, Source
 Serif 4 and JetBrains Mono. **Custom…** opens the native macOS font panel for
 fonts installed through Font Book. Only the chosen font name is saved; custom
 font files are never copied. An unavailable custom font falls back to System.
-Theme and surface reuse the Hub's existing preferences. Text choices affect
-the transcript and composer; code and diffs keep their monospace treatment.
+Theme and surface reuse the Hub's existing preferences. **Text size** is the
+reading size in points, from 10 to 32: drag the slider, type a size, or step
+by half a point; the arrow returns to the standard 13 points. The font panel's
+size sets it too. Text choices affect the transcript and composer; code and
+diffs keep their monospace treatment.
 
 **Zoom** enlarges the conversation without rescaling the app. Use View › Zoom
 In (⌘+), Zoom Out (⌘−) and Actual Size (⌘0) while the Chat window is in front.
 Away from 100% the header shows the zoom as a small chip: hover it for − and
 +, or click the percentage for actual size.
-Steps run from 85% to 300% on top of the Text size choice. Transcript text,
+Steps run from 85% to 300% on top of the Text size. Transcript text,
 tool rows, glyphs, tables and the composer scale, and the reading column
 widens with them; the header, rail and buttons keep their size. The
 zoom is saved across launches.
@@ -455,7 +458,10 @@ its own history; each continuation uses one of those four slots.
 Its alternative `tasks` form runs two or three read-only lanes together; all count
 toward the same four-helper limit. Set `background: true` to continue while
 helpers run, or choose **Run in background** beside a running delegate's activity
-row. **delegate_status** retrieves their status and recorded output.
+row. **delegate_status** retrieves their status and recorded output. When one
+speaker delegates three or more helpers in a turn, the Mac gathers them into a
+[Fleet](chat-fleet.md) card: a provider icon per helper, and a click on one
+shows its task, status, Stop (that helper only) and its own rows.
 Read-only lanes have read/search local tools only,
 even in YOLO. Stop cancels every lane and waits for cleanup before the parent
 continues; an update leaves lanes running and reaches the parent after their

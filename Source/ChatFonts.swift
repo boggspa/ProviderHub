@@ -47,6 +47,27 @@ enum ChatFonts {
     }
 }
 
+/// The reading text size in points (Settings › Appearance › Text size), the
+/// base the reading zoom multiplies. Half-point steps from 10 to 32 points,
+/// the range the font itself accepts.
+enum ChatTextSize {
+    static let defaultsKey = "chatTextSize"
+    static let standard = 13.0
+    static let range: ClosedRange<Double> = 10...32
+    static let step = 0.5
+
+    /// A typed, slid or stepped value as the setting keeps it.
+    static func clamp(_ value: Double) -> Double {
+        guard value.isFinite else { return standard }
+        return min(max((value / step).rounded() * step, range.lowerBound), range.upperBound)
+    }
+    /// "13 pt", "13.5 pt".
+    static func label(_ value: Double) -> String {
+        let size = clamp(value)
+        return (size.rounded() == size ? String(Int(size)) : String(format: "%.1f", size)) + " pt"
+    }
+}
+
 struct ChatTextStyle {
     var size: Double = 13
     var selection = "system"
