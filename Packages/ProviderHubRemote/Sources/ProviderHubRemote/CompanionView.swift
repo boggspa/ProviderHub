@@ -943,11 +943,12 @@ struct CompanionChatList: View {
                         // How the chat stands, its age and its banked messages never
                         // give way, as the Mac rail's do not: the model truncates first.
                         // The age keeps its own time, so an idle list does not show a stale one.
+                        // It counts from the user's last message, the list's order.
                         HStack(spacing: 0) {
                             Text(chat.displayModel).lineLimit(1)
                             if let standing = chat.standing { Text(" · " + standing).fixedSize() }
-                            if let updated = chat.updated {
-                                TimelineView(.everyMinute) { _ in Text(" · " + ChatRailTime.short(Date(timeIntervalSince1970: updated))).fixedSize() }
+                            if let listed = chat.listTime {
+                                TimelineView(.everyMinute) { _ in Text(" · " + ChatRailTime.short(Date(timeIntervalSince1970: listed))).fixedSize() }
                             }
                         }.font(.caption).foregroundStyle(CompanionTheme.secondary)
                     }

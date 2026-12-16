@@ -30,7 +30,8 @@ struct ChatSummary: Decodable, Identifiable, Equatable {
     /// A mid-turn solo model switch waiting for the running tool to finish.
     var pendingChange: ChatPendingSoloChange? = nil
 
-    /// The chat's place in lists: its user's last message, else `updated`.
+    /// The chat's place in lists, and the age its row shows: its user's last
+    /// message, else `updated`. One time for both keeps ages in list order.
     var listOrder: String { lastUserMessage ?? updated }
 
     /// Newest message first, ties by id, so a list never reorders while

@@ -88,6 +88,7 @@ final class ScheduleTests: XCTestCase {
         XCTAssertEqual(chat.updated, 1_796_139_480, "the companion's updated is a number")
         XCTAssertEqual(chat.lastUserMessage, 1_796_139_400, "the list's order key is a number too")
         XCTAssertEqual(chat.listOrder, 1_796_139_400)
+        XCTAssertEqual(chat.listTime, 1_796_139_400, "the row's age counts from the last message, not `updated`")
         XCTAssertEqual(chat.scheduledCount, 2)
         XCTAssertEqual(model.store.visibleEntries.first?.scheduledFor, 1_796_139_480)
 

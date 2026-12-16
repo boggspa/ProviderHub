@@ -483,10 +483,11 @@ private struct ChatRailRow: View {
                 }
                 // The age never gives way: the place and model truncate before it.
                 // It keeps its own time, so an idle window does not show a stale one.
+                // It counts from the user's last message, the rail's order.
                 HStack(spacing: 0) {
                     Text(detail(route)).lineLimit(1).truncationMode(.tail)
                     TimelineView(.everyMinute) { _ in
-                        if let age = ChatRailTime.short(chat.updated) { Text(" · " + age).fixedSize() }
+                        if let age = ChatRailTime.short(chat.listOrder) { Text(" · " + age).fixedSize() }
                     }
                 }.font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
             }.frame(maxWidth: .infinity, alignment: .leading)

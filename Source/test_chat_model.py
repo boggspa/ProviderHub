@@ -306,6 +306,10 @@ import Combine
         replied[2].lastUserMessage = "2026-10-10T10:00:00Z"
         let repliedRail = ChatWorkspaceGroup.rail(chats: replied, folders: ["/tmp", "/var/tmp/proj"], projects: model.workspaceProjects)
         check(repliedRail.recents.map(\.id) == ["r3", "r2", "r1", "r4"], "a later reply moved its chat up the rail")
+        // A row's age counts from the same time, so ages read in rail order.
+        let railClock = ISO8601DateFormatter().date(from: "2026-10-12T10:00:00Z")!
+        check(repliedRail.recents.map { ChatRailTime.short($0.listOrder, now: railClock) ?? "" } == ["2d", "2d", "2d", "4d"]
+              && replied[1].listOrder == "2026-10-10T09:00:00Z", "a row's age did not count from the user's last message")
         replied[0].lastUserMessage = "2026-10-12T10:00:00Z"
         let messagedRail = ChatWorkspaceGroup.rail(chats: replied, folders: ["/tmp", "/var/tmp/proj"], projects: model.workspaceProjects)
         check(messagedRail.recents.map(\.id) == ["r1", "r3", "r2", "r4"] && messagedRail.projects[0].chats.map(\.id) == ["r1", "r3"],

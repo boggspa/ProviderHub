@@ -58,6 +58,11 @@ final class ShellTests: RemoteTestCase {
         }
         XCTAssertEqual(recents([busy, asked, old]), ["asked", "old", "busy"])
         XCTAssertEqual(RemoteChat.newestFirst([busy, asked, old]).map(\.id), ["asked", "old", "busy"])
+        // Ages count from the same time, so they read in the rail's order.
+        let clock = Date(timeIntervalSince1970: now)
+        XCTAssertEqual([asked, old, busy].map { Rail.age($0, now: clock) }, ["1m", "2m", "5m"])
+        XCTAssertEqual(WelcomeState.chooseChat(chats: [busy, asked, old], canCreate: true, models: [], now: clock).recents.map(\.detail),
+                       ["app · 1m", "app · 2m", "app · 5m"])
         // A new message or a steer moves it up, in the rail and the welcome pane.
         busy.lastUserMessage = now + 5
         XCTAssertEqual(recents([busy, asked, old]), ["busy", "asked", "old"])

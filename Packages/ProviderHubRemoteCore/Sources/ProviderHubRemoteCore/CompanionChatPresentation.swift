@@ -115,9 +115,13 @@ public struct CompanionGitSummary: Equatable {
 }
 
 public extension RemoteChat {
-    /// The chat's place in lists: the user's last message, else `updated`
-    /// from a Host before the field.
-    var listOrder: Double { lastUserMessage ?? updated ?? 0 }
+    /// The time a list shows for the chat and sorts it by: the user's last
+    /// message, else `updated` from a Host before the field. A row's age
+    /// uses it too, so the ages read in the list's order.
+    var listTime: Double? { lastUserMessage ?? updated }
+
+    /// The chat's place in lists (`listTime`; no time sorts last).
+    var listOrder: Double { listTime ?? 0 }
 
     /// Newest message first, as the Mac lists them. Ties keep the Host's
     /// order, which it breaks finer than whole seconds, so rows never swap

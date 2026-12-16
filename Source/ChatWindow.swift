@@ -713,8 +713,8 @@ struct ChatWelcome: View {
 
     private func row(_ chat: ChatSummary) -> some View {
         let route = model.models.first { $0.route == chat.route && $0.account == chat.account }
-        // The age as the rail writes it.
-        let age = ChatRailTime.short(chat.updated) ?? ""
+        // The age as the rail writes it: since the user's last message.
+        let age = ChatRailTime.short(chat.listOrder) ?? ""
         return Button { open(chat.id) } label: {
             HStack(spacing: 9) {
                 ChatProviderIcon(presentation: route?.presentation, size: 15)

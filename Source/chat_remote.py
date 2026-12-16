@@ -585,11 +585,12 @@ def project_event(event):
                 # The folder the Mac's rail groups the chat under (Workspaces).
                 "workspace": str(row.get("workspace") or "")[:512],
             }
-            # Last activity, as the Mac rail shows it ("2 hr ago"), in whole seconds.
+            # Last activity, in whole seconds.
             try: projected["updated"] = int(datetime.fromisoformat(row["updated"]).timestamp())
             except (KeyError, TypeError, ValueError): pass
-            # The list's order: the user's last message, which replies and
-            # helpers never move (chat_sessions.last_user_message).
+            # The list's order and the age a row shows ("2 hr ago"): the user's
+            # last message, which replies and helpers never move
+            # (chat_sessions.last_user_message).
             try: projected["lastUserMessage"] = int(datetime.fromisoformat(row["lastUserMessage"]).timestamp())
             except (KeyError, TypeError, ValueError): pass
             # The list's clock: present only while the chat holds scheduled messages.

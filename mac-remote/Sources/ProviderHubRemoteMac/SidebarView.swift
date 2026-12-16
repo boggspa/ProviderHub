@@ -119,9 +119,10 @@ enum Rail {
         return parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    /// "now", "5m", "22h", "2d", as the Mac's rail writes a chat's age.
+    /// "now", "5m", "22h", "2d", as the Mac's rail writes a chat's age: since
+    /// the user's last message, the time the rail is ordered by.
     static func age(_ chat: RemoteChat, now: Date = Date()) -> String? {
-        chat.updated.map { ChatRailTime.short(Date(timeIntervalSince1970: $0), now: now) }
+        chat.listTime.map { ChatRailTime.short(Date(timeIntervalSince1970: $0), now: now) }
     }
 }
 
