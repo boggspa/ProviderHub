@@ -66,9 +66,18 @@ _BUNDLED = {
                           "thinking_levels": ["low", "medium", "high"]},
     "mistral-vibe-cli-latest": {"max_context_length": 262144, "supports_images": True,
                                 "thinking_levels": ["off", "high"]},
+    # Mistral 5 (17 Dec 2026): /v1/models advertises a 1M window, vision and
+    # reasoning; the on/off ladder matches the API route until levels are documented.
+    "mistral-5-flash": {"max_context_length": 1048576, "supports_images": True,
+                        "thinking_levels": ["off", "high"]},
+    "mistral-5-nano": {"max_context_length": 1048576, "supports_images": True,
+                       "thinking_levels": ["off", "high"]},
 }
 # These presets extend Vibe's built-in list in the isolated ACP profile.
+# A preset with a bundled card also declares that card to Vibe.
 _EXTRA_MODELS = {
+    "mistral-5-flash": "Mistral 5 Flash",
+    "mistral-5-nano": "Mistral 5 Nano",
     "zai-glm-5-3-flash": "GLM 5.3 Flash",
     "deepseek-v4-1-flash-1017": "DeepSeek V4.1 Flash 1017",
 }
@@ -230,7 +239,9 @@ def _prepare(config_dir, root, *, tools_path=None, max_tokens=None):
     # Top-level keys precede the [[models]] tables, which would claim them.
     (profile / "config.toml").write_text(f"default_agent = {json.dumps(_AGENT)}\n\n" + "".join(
         f'[[models]]\nname = {json.dumps(model)}\nalias = {json.dumps(model)}\n'
-        f'provider = "mistral"\ndisplay_name = {json.dumps(label)}\n\n'
+        f'provider = "mistral"\ndisplay_name = {json.dumps(label)}\n'
+        + "".join(f"{field} = {json.dumps(value)}\n"
+                  for field, value in _BUNDLED.get(model, {}).items()) + "\n"
         for model, label in _EXTRA_MODELS.items()
     ) + (_server_table(tools_path) if mcp else ""), encoding="utf-8")
     (profile / "agents").mkdir(mode=0o700)
