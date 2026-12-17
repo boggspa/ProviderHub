@@ -6,6 +6,7 @@ from effort_map import (
     DEEPSEEK_EFFORT_ALIASES,
     EFFORT_ORDER,
     MISTRAL_EFFORT_ALIASES,
+    MISTRAL_5_EFFORTS,
     MISTRAL_GLM_EFFORTS,
     MISTRAL_LARGE_4_EFFORTS,
     MISTRAL_NARROW_EFFORTS,
@@ -136,6 +137,26 @@ class EffortMapUnitTests(unittest.TestCase):
         # Non-reasoning models advertise no ladder at all.
         self.assertEqual(mistral_effort_modes("mistral-large-2512", False), [])
         self.assertEqual(mistral_effort_modes("mistral-large-2512", None), [])
+
+    def test_mistral_5_uses_native_low_high_max_ladder(self):
+        for identifier in (
+            "mistral-5-flash", "mistral-5-nano", "mistral-5-0-flash", "mistral-5-0-nano-2612",
+            "mistral/mistral-5-flash", "Mistral 5 Flash", "Mistral 5 Nano",
+        ):
+            with self.subTest(identifier=identifier):
+                self.assertEqual(mistral_effort_modes(identifier, True), list(MISTRAL_5_EFFORTS))
+                self.assertEqual(mistral_ladder_for_model(identifier, True), list(MISTRAL_5_EFFORTS))
+        self.assertEqual(mistral_ladder_for_model("opaque-id", True, ("Mistral 5 Nano",)),
+                         list(MISTRAL_5_EFFORTS))
+        # Neighbouring names keep their own ladders.
+        for identifier, expected in (
+            ("mistral-medium-3-5", MISTRAL_REASONING_EFFORTS), ("mistral-small-2603", MISTRAL_REASONING_EFFORTS),
+            ("mistral-large-4-0", MISTRAL_LARGE_4_EFFORTS), ("ministral-8b-2512", MISTRAL_NARROW_EFFORTS),
+            ("mistral-50-flash", MISTRAL_NARROW_EFFORTS),
+        ):
+            with self.subTest(identifier=identifier):
+                self.assertEqual(mistral_effort_modes(identifier, True), list(expected))
+        self.assertEqual(mistral_effort_modes("mistral-5-flash", False), [])
 
     def test_ladder_for_model_checks_every_catalogue_name(self):
         # An opaque raw ID must not narrow a full ladder when the card's other
@@ -295,6 +316,29 @@ class EffortTransportTests(unittest.TestCase):
         self.assertEqual(projected[0]["effort_modes"], ["low", "high", "max"])
         self.assertEqual(mistral_wire_effort("max", projected[0]["effort_modes"]), "max")
         self.assertIsNone(mistral_wire_effort("none", projected[0]["effort_modes"]))
+
+    def test_mistral_discovery_gives_mistral_5_native_low_high_max(self):
+        def transport(_plan):
+            return {"data": [{
+                "id": model_id, "name": model_id, "max_context_length": 1048576,
+                "aliases": [model_id.replace("mistral-5-", "mistral-5-0-")],
+                "capabilities": {"completion_chat": True, "function_calling": True,
+                                 "vision": True, "reasoning": True},
+            } for model_id in ("mistral-5-flash", "mistral-5-nano")]}
+
+        discovered = discover("mistral", {}, "key", transport=transport)
+        self.assertEqual({model["id"]: model["effort_modes"] for model in discovered["models"]},
+                         {"mistral-5-flash": ["low", "high", "max"], "mistral-5-nano": ["low", "high", "max"]})
+        spec = {"reasoning": True, "effort_modes": list(MISTRAL_5_EFFORTS)}
+        for requested, expected in (
+            (None, "high"), ("minimal", "low"), ("low", "low"), ("medium", "high"),
+            ("high", "high"), ("xhigh", "max"), ("max", "max"), ("ultra", "max"),
+        ):
+            with self.subTest(requested=requested):
+                payload = text_prompt() if requested is None else text_prompt(output_config={"effort": requested})
+                plan = prepare_request("mistral", {}, "key", payload, "mistral-5-nano", spec)
+                self.assertEqual(plan["body"]["reasoning_effort"], expected)
+        self.assertIsNone(mistral_wire_effort("none", spec["effort_modes"]))
 
     def test_deepseek_ultra_maps_to_max(self):
         spec = {"reasoning": True, "effort_modes": ["none", "low", "high", "max"]}

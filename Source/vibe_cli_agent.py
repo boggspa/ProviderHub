@@ -66,12 +66,12 @@ _BUNDLED = {
                           "thinking_levels": ["low", "medium", "high"]},
     "mistral-vibe-cli-latest": {"max_context_length": 262144, "supports_images": True,
                                 "thinking_levels": ["off", "high"]},
-    # Mistral 5 (17 Dec 2026): /v1/models advertises a 1M window, vision and
-    # reasoning; the on/off ladder matches the API route until levels are documented.
+    # Mistral 5 (17 Dec 2026): 1M window, vision, and the model cards' reasoning
+    # efforts low | high | max (default high, no off); matches effort_map.MISTRAL_5_EFFORTS.
     "mistral-5-flash": {"max_context_length": 1048576, "supports_images": True,
-                        "thinking_levels": ["off", "high"]},
+                        "thinking_levels": ["low", "high", "max"]},
     "mistral-5-nano": {"max_context_length": 1048576, "supports_images": True,
-                       "thinking_levels": ["off", "high"]},
+                       "thinking_levels": ["low", "high", "max"]},
 }
 # These presets extend Vibe's built-in list in the isolated ACP profile.
 # A preset with a bundled card also declares that card to Vibe.

@@ -263,7 +263,7 @@ class VibeCliTests(unittest.TestCase):
         ])
         nano = self.session.config["models"][1]
         self.assertEqual((nano["thinking_levels"], nano["supports_images"], nano["max_context_length"]),
-                         (["off", "high"], True, 1048576))
+                         (["low", "high", "max"], True, 1048576))
         self.assertNotIn("thinking_levels", self.session.config["models"][2])
         self.assertEqual(self.session.env["VIBE_DISABLED_TOOLS"], '["*"]')
         for var in ("MISTRAL_API_KEY", "MISTRAL_TOKEN", "VIBE_MODELS"):

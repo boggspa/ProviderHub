@@ -55,14 +55,17 @@ MISTRAL_NARROW_EFFORTS = ["none", "high"]
 # ``reasoning_effort`` values directly on the wire and cannot disable thinking:
 # - Z.ai GLM 5.3 / 5.4 (Mistral Hosted): low | high | max (no "none")
 # - Mistral Large 4: low | medium | high (no "none")
+# - Mistral 5 Flash / Nano: low | high | max, default high (model cards, Dec 2026)
 MISTRAL_GLM_EFFORTS = ["low", "high", "max"]
 MISTRAL_LARGE_4_EFFORTS = ["low", "medium", "high"]
+MISTRAL_5_EFFORTS = ["low", "high", "max"]
 
 _MISTRAL_GLM_NATIVE_RE = re.compile(
     r"(?:^|-)glm-(?:5-(?:[3-9]|\d{2,}|latest)|[6-9]|latest)(?:-|$)"
 )
 _MISTRAL_GLM_FIVE_BARE_RE = re.compile(r"^(?:zai-)?glm-5$")
 _MISTRAL_LARGE_4_RE = re.compile(r"(?:^|-)mistral-large-(?:[4-9]|latest)(?:-|$)")
+_MISTRAL_5_RE = re.compile(r"(?:^|-)mistral-5(?:-|$)")
 
 
 def _normalize_mistral_name(name: str) -> str:
@@ -89,6 +92,11 @@ def _mistral_large_4_name(name: str) -> bool:
     return bool(_MISTRAL_LARGE_4_RE.search(_normalize_mistral_name(name)))
 
 
+def _mistral_5_name(name: str) -> bool:
+    """True for Mistral 5 models (mistral-5-flash, mistral-5-0-nano, "Mistral 5 Nano")."""
+    return bool(_MISTRAL_5_RE.search(_normalize_mistral_name(name)))
+
+
 def _mistral_full_ladder_name(name: str) -> bool:
     """True when one model name identifies a legacy 5-position Mistral model.
 
@@ -108,6 +116,8 @@ def mistral_effort_modes(identifier: str, reasoning: bool | None) -> list[str]:
         return list(MISTRAL_GLM_EFFORTS)
     if _mistral_large_4_name(identifier):
         return list(MISTRAL_LARGE_4_EFFORTS)
+    if _mistral_5_name(identifier):
+        return list(MISTRAL_5_EFFORTS)
     name = identifier.rsplit("/", 1)[-1].casefold()
     if _mistral_full_ladder_name(name):
         return list(MISTRAL_REASONING_EFFORTS)
@@ -136,6 +146,8 @@ def mistral_ladder_for_model(identifier: str, reasoning: bool | None,
         return list(MISTRAL_GLM_EFFORTS)
     if any(_mistral_large_4_name(candidate) for candidate in candidates):
         return list(MISTRAL_LARGE_4_EFFORTS)
+    if any(_mistral_5_name(candidate) for candidate in candidates):
+        return list(MISTRAL_5_EFFORTS)
     if any(_mistral_full_ladder_name(candidate.rsplit("/", 1)[-1].casefold())
            for candidate in candidates):
         return list(MISTRAL_REASONING_EFFORTS)
