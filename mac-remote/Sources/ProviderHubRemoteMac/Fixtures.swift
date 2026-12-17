@@ -275,9 +275,9 @@ enum Fixtures {
     /// The Mac's opening snapshot with one chat selected. Between turns its
     /// last exchange (the grep still running) is not there yet. `extra`
     /// panels go over the chat's own, as a Mac with that state would send them.
-    static func snapshot(_ chat: String, busy: Bool, approval: Bool = false, extra: [String: Any] = [:]) -> [String: Any] {
+    static func snapshot(_ chat: String, busy: Bool, approval: Bool = false, optionsVersion: Int = 2, extra: [String: Any] = [:]) -> [String: Any] {
         var controls: [String: Any] = ["version": 1, "extensionVersion": 6, "models": models,
-                                       "options": ["version": 2, "host": ["version": "0.5.70", "build": "135"],
+                                       "options": ["version": optionsVersion, "host": ["version": "0.5.70", "build": "135"],
                                                    "workspaces": [["path": workspace, "name": "BF2-Rework"],
                                                                   ["path": "/Users/x/Developer/Provider Hub", "name": "Provider Hub"]]]]
         for (key, value) in panels(chat, busy: busy) { controls[key] = value }
@@ -322,13 +322,16 @@ enum Fixtures {
 
     /// A Team panel of seats on the fixture models, as the Mac's render
     /// harness draws its pickers: the first seat on Fast, `working` the one at work.
-    static func teamPanel(_ seats: [(name: String, model: String, responsibility: String)], enabled: Bool = true, working: String? = "m2",
+    static func teamPanel(_ seats: [(name: String, model: String, responsibility: String)], enabled: Bool = true, working: String? = "m2", ranks: [String] = [],
                           execution: [String: Any] = ["mode": "task", "contextTokens": 200_000, "processes": 8, "minutes": 60]) -> [String: Any] {
         let members: [[String: Any]] = seats.enumerated().map { index, seat in
             let route = routes[seat.model] ?? ""
-            return ["id": "m\(index + 1)", "name": seat.name, "label": labels[seat.model] ?? "", "choice": route + "|", "route": route,
-                    "effort": "high", "speed": index == 0 ? "fast" : "", "responsibility": seat.responsibility,
-                    "status": working == "m\(index + 1)" ? "working" : "queued", "nextStep": "", "contributions": 1]
+            var member: [String: Any] = [
+                "id": "m\(index + 1)", "name": seat.name, "label": labels[seat.model] ?? "", "choice": route + "|", "route": route,
+                "effort": "high", "speed": index == 0 ? "fast" : "", "responsibility": seat.responsibility,
+                "status": working == "m\(index + 1)" ? "working" : "queued", "nextStep": "", "contributions": 1]
+            if ranks.indices.contains(index) { member["rank"] = ranks[index] }
+            return member
         }
         return ["enabled": enabled, "status": working == nil ? "ready" : "working", "activeMemberID": working ?? "",
                 "members": members, "execution": execution]
@@ -501,6 +504,10 @@ enum Fixtures {
         switch name {
         case "picker-solo": return [snapshot(solo, busy: false)]
         case "picker-team": return [snapshot(team, busy: true, extra: ["team": teamPanel(trio)])]
+        case "picker-panel":
+            let panel = teamPanel(trio, working: nil, ranks: ["boss", "captain", "member"],
+                                  execution: ["structure": "panel", "mode": "task", "contextTokens": 200_000, "processes": 8])
+            return [snapshot(team, busy: false, optionsVersion: CompanionRoster.panelVersion, extra: ["team": panel])]
         case "picker-six": return [snapshot(team, busy: false, extra: ["team": teamPanel(six, working: nil)])]
         case "picker-off": return [snapshot(solo, busy: false, extra: ["team": teamPanel(trio, enabled: false, working: nil)])]
         case "picker-error":
@@ -534,7 +541,8 @@ enum Fixtures {
         case "tasks", "tasks-expanded", "tasks-task", "tasks-new-team", "tasks-team-pane", "tasks-archive", "tasks-held":
             // A Mac with Tasks and the board's edits (extension 10): the board,
             // and the Team chat's task board.
-            return [snapshot(team, busy: true, extra: ["extensionVersion": 10, "tasks": board(), "teamTasks": teamTasks()])]
+            let version = name == "tasks-new-team" ? CompanionRoster.panelVersion : 2
+            return [snapshot(team, busy: true, optionsVersion: version, extra: ["extensionVersion": 10, "tasks": board(), "teamTasks": teamTasks()])]
         case "tasks-truncated":
             // The Kamino Team's lists cut to fit the frame, as the Mac marks them.
             var cut = board()
@@ -621,7 +629,7 @@ final class DemoHost: RemoteTransport {
 
     private func sendSnapshot() {
         var controls: [String: Any] = ["version": 1, "extensionVersion": 7, "models": Fixtures.models,
-                                       "options": ["version": 2, "workspaces": [["path": Fixtures.workspace, "name": "BF2-Rework"],
+                                       "options": ["version": CompanionRoster.panelVersion, "workspaces": [["path": Fixtures.workspace, "name": "BF2-Rework"],
                                                                                 ["path": Fixtures.hubWorkspace, "name": "Provider Hub"]]]]
         for (key, value) in panels(selected) where key != "blackboard" { controls[key] = value }
         var params: [String: Any] = ["cursor": cursor, "chats": chats(),
@@ -719,6 +727,7 @@ final class DemoHost: RemoteTransport {
                 return ["id": row["id"].text.isEmpty ? "demo-m\(counter + index + 1)" : row["id"].text, "name": row["name"].text,
                         "label": model?["label"] as? String ?? "", "choice": choice, "route": model?["route"] as? String ?? "",
                         "effort": row["effort"].text, "speed": row["speed"].text, "responsibility": row["responsibility"].text,
+                        "rank": ChatPanelRank(row["rank"].text).rawValue,
                         "status": "queued", "nextStep": "", "contributions": 0]
             }
             counter += rows.count
@@ -762,7 +771,8 @@ final class DemoHost: RemoteTransport {
             if let data = Self.thumbnail(arguments["attachment"]?.text ?? "") {
                 ack(command, result: ["id": arguments["attachment"]?.text ?? "", "data": data.base64EncodedString(), "mime": "image/jpeg"])
             } else { ack(command, error: "No thumbnail available") }
-        case "remote_options": ack(command, result: ["version": 2])
+        case "remote_options": ack(command, result: ["version": CompanionRoster.panelVersion])
+        case "remote_models": ack(command, result: ["models": Fixtures.models, "nextOffset": NSNull()])
         case "configure":
             var setting = settings[chat] ?? (nil, "high", chat == Fixtures.idle ? "accept_edits" : "manual")
             if let choice = arguments["choice"]?.text, !choice.isEmpty { setting.choice = choice }
@@ -967,11 +977,15 @@ final class DemoHost: RemoteTransport {
             let members: [[String: Any]] = (arguments["members"]?.rows ?? []).enumerated().map { index, row in
                 let model = Fixtures.models.first { $0["id"] as? String == row["choice"].text }
                 return ["id": "n\(index + 1)", "name": row["name"].text, "choice": row["choice"].text,
-                        "route": model?["route"] as? String ?? "", "status": "", "failure": ""]
+                        "rank": ChatPanelRank(row["rank"].text).rawValue, "effort": row["effort"].text, "speed": row["speed"].text,
+                        "responsibility": row["responsibility"].text, "route": model?["route"] as? String ?? "", "status": "", "failure": ""]
             }
+            teams[chat] = ["enabled": true, "status": "ready", "members": members,
+                           "execution": arguments["execution"].map(json) ?? [String: Any]()]
             let folders: [[String: Any]] = (arguments["folders"]?.rows ?? []).map { ["path": $0.text, "name": ($0.text as NSString).lastPathComponent] }
             teamRows.append(["chat": chat, "title": arguments["name"]?.text ?? "", "state": "idle", "waitReason": "", "failure": "",
-                             "approvalMode": arguments["approvalMode"]?.text ?? "manual", "mode": "task", "enabled": true, "busy": false, "held": 0,
+                             "approvalMode": arguments["approvalMode"]?.text ?? "manual", "mode": arguments["execution"]?["mode"].text ?? "task",
+                             "enabled": true, "busy": false, "held": 0,
                              "folders": folders, "members": members, "approval": NSNull(), "counts": [String: Any](), "tasks": [Any](), "updated": now])
             result = ["chat": chat]
         case "task_send_now":

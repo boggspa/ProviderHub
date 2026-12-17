@@ -381,6 +381,8 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     private var loading = Set<String>()
     private var previewSession = UUID()
     var onLoadOlder: (() -> Void)?
+    var onStopLane: ((_ chat: String, _ member: String) -> Void)?
+    private(set) var laneViews: [String: LaneScrollView] = [:]
     var onEscape: (() -> Void)? {
         get { textView.onEscape }
         set { textView.onEscape = newValue }
@@ -490,7 +492,11 @@ final class TranscriptView: NSView, NSTextViewDelegate {
             previewSession = UUID()
             attempted.removeAll()
             loading.removeAll()
-            if next?.chat.id != chatID { thumbnails.removeAll() }
+            if next?.chat.id != chatID {
+                thumbnails.removeAll()
+                laneViews.values.forEach { $0.removeFromSuperview() }
+                laneViews.removeAll()
+            }
         }
         guard let next else {
             guard chatID != nil || document.storage.length > 0 else { return }
@@ -556,6 +562,25 @@ final class TranscriptView: NSView, NSTextViewDelegate {
                 }
             }
         }
+        var active = Set<String>()
+        for index in layout.keys.indices {
+            guard let lane = layout.keys[index].selectedLane else { continue }
+            active.insert(lane.id)
+            let view = laneViews[lane.id] ?? LaneScrollView()
+            if laneViews[lane.id] == nil {
+                laneViews[lane.id] = view
+                view.body.delegate = self
+                view.body.onEscape = { [weak self] in self?.onEscape?() }
+                view.body.message = { [weak self, weak view] character in
+                    guard let view else { return nil }
+                    return self?.message(at: character, in: view.document)
+                }
+                textView.addSubview(view)
+            }
+            view.body.setAccessibilityLabel(lane.help)
+            layout.keys[index].laneHeight = view.measure(layout.keys[index], width: document.container.size.width, zoom: style.zoom)
+        }
+        for id in laneViews.keys where !active.contains(id) { laneViews.removeValue(forKey: id)?.removeFromSuperview() }
         thumbnails = thumbnails.filter { visible.contains($0.key) }
         attempted.formIntersection(visible.union(loading))
         return layout
@@ -632,10 +657,22 @@ final class TranscriptView: NSView, NSTextViewDelegate {
             let baseline = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + manager.location(forGlyphAt: glyph).y
             target = min(limit, max(0, baseline + textView.textContainerOrigin.y - anchor.offset))
         }
-        defer { placeSpinners(); textView.rehover() }
+        defer { placeSpinners(); placeLanes(); textView.rehover() }
         guard abs(target - clip.bounds.minY) > 0.5 else { return }
         clip.scroll(to: NSPoint(x: 0, y: target))
         scroll.reflectScrolledClipView(clip)
+    }
+
+    private func placeLanes() {
+        guard !laneViews.isEmpty else { return }
+        let origin = textView.textContainerOrigin
+        let manager = document.layoutManager
+        for (index, key) in document.keys.enumerated() {
+            guard let lane = key.selectedLane, let view = laneViews[lane.id] else { continue }
+            let last = document.offset(ofSegment: index) + document.lengths[index] - 1
+            let slot = manager.lineFragmentRect(forGlyphAt: manager.glyphIndexForCharacter(at: last), effectiveRange: nil)
+            view.setFrameOrigin(NSPoint(x: origin.x + document.fonts.z(12), y: origin.y + slot.minY + document.fonts.z(8)))
+        }
     }
 
     /// The small spinners after working speakers' names, laid over the room
@@ -766,9 +803,13 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     /// headers and change summaries can refer to the very same entry.
     @discardableResult
     func reveal(entry id: String) -> Bool {
+        let row = outline.laneItems.first { $0.id == id }
+        let card = row.flatMap { ChatTranscriptLanes.card($0) }
+        let fleet = row.flatMap { ChatTranscriptFleets.fleet(holding: $0, in: outline.segments) }
+        let targetID = fleet ?? card ?? id
         guard !id.isEmpty, let targetIndex = outline.segments.firstIndex(where: { segment in
             switch segment.content {
-            case .entry(let item): return item.id == id
+            case .entry(let item): return item.id == targetID
             case .fold(let items): return items.contains { $0.id == id }
             case .speaker, .changes: return false
             }
@@ -776,7 +817,8 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         let segment = outline.segments[targetIndex]
         let window = page.window.around(targetIndex, in: outline.segments)
         if case .fold = segment.content { expansion.folds[segment.id] = true }
-        if window != page.window || document.keys.contains(where: { $0.id == segment.id && $0.kind == .fold && !$0.open }) {
+        if let fleet, let lane = row?.dispatchID { expansion.fleetSelections[fleet] = lane }
+        if card != nil || window != page.window || document.keys.contains(where: { $0.id == segment.id && $0.kind == .fold && !$0.open }) {
             page.window = window
             pinned = false
             refresh(outline)
@@ -863,16 +905,31 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         guard let action = link as? String, action.hasPrefix("phr:") else { return true }
         let parts = action.dropFirst(4).split(separator: ":", maxSplits: 1).map(String.init)
         let argument = parts.count > 1 ? parts[1] : ""
+        let source = textView === self.textView ? document : laneViews.values.first { $0.body === textView }?.document
+        guard let source else { return true }
         switch parts.first {
+        case "fleet", "lane", "expand-lane", "stop-lane":
+            guard let index = source.segment(at: charIndex), source.keys[index].kind == .panel else { return true }
+            let card = source.keys[index]
+            switch parts.first {
+            case "fleet": expansion.fleetSelections[card.id] = card.selectedLane == nil ? card.lanes.first?.id : nil
+            case "lane":
+                guard card.lanes.contains(where: { $0.id == argument }) else { return true }
+                expansion.fleetSelections[card.id] = card.selectedLane?.id == argument ? nil : argument
+            case "expand-lane": if let lane = card.selectedLane { toggle(&expansion.expandedLanes, lane.id) }
+            default:
+                if let chatID, let lane = card.selectedLane, lane.canStop { onStopLane?(chatID, lane.memberID) }
+                return true
+            }
         case "image":
-            if let chatID, let index = document.segment(at: charIndex),
-               let file = document.keys[index].visibleImages.first(where: { $0.id == argument }) {
+            if let chatID, let index = source.segment(at: charIndex),
+               let file = source.keys[index].visibleImages.first(where: { $0.id == argument }) {
                 onImage?(file, chatID)
             }
             return true
         case "older": askOlder(); return true
         case "fold":
-            let open = document.keys.first { $0.id == argument }?.open ?? false
+            let open = source.keys.first { $0.id == argument }?.open ?? false
             expansion.folds[argument] = !open
         case "tool": toggle(&expansion.tools, argument)
         case "sources": toggle(&expansion.sources, argument)
@@ -880,7 +937,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
         case "change": toggle(&expansion.changeFiles, argument)
         case "changes-all": expansion.allChanges.insert(argument)
         case "copy":
-            if let text = document.storage.attribute(.payload, at: charIndex, effectiveRange: nil) as? String {
+            if let text = source.storage.attribute(.payload, at: charIndex, effectiveRange: nil) as? String {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
                 expansion.copied = argument
@@ -901,7 +958,8 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     }
 
     /// What Copy Message copies for the row under a click.
-    private func message(at character: Int) -> String? {
+    private func message(at character: Int, in source: TranscriptDocument? = nil) -> String? {
+        let document = source ?? self.document
         guard let index = document.segment(at: character) else { return nil }
         let key = document.keys[index]
         func message(_ entry: RemoteEntry) -> String {

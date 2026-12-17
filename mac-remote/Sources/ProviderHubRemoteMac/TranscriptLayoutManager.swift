@@ -28,6 +28,16 @@ final class TranscriptLayoutManager: NSLayoutManager {
                 Theme.raised.setFill()
                 NSBezierPath(roundedRect: rect, xRadius: Theme.Radius.row * unit, yRadius: Theme.Radius.row * unit).fill()
             }
+            each(.laneRim, storage, shown, whole) { _, range in
+                guard let color = storage.attribute(.laneTint, at: range.location, effectiveRange: nil) as? NSColor,
+                      let extent = textExtent(NSRange(location: range.location, length: 1), storage) else { return }
+                let last = lineFragmentRect(forGlyphAt: glyphIndexForCharacter(at: NSMaxRange(range) - 1), effectiveRange: nil)
+                let top = extent.top - 7
+                let rect = NSRect(x: origin.x + 0.5, y: origin.y + top, width: container.size.width - 1, height: last.maxY - top - 1)
+                let border = NSBezierPath(roundedRect: rect, xRadius: Theme.Radius.card, yRadius: Theme.Radius.card)
+                color.setStroke()
+                border.stroke()
+            }
             each(.block, storage, shown, whole) { value, range in
                 if let style = value as? BlockStyle { drawBlock(style, range, storage, container, origin) }
             }

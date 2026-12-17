@@ -370,6 +370,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             }
         }
         center.transcript.onImage = { [weak self] file, chat in self?.model.openTranscriptImage(file, chat: chat) }
+        center.transcript.onStopLane = { [weak self] chat, member in self?.model.stopLane(chat: chat, member: member) }
         center.transcript.onLoadOlder = { [weak self] in self?.model.loadOlder() }
         center.transcript.onEscape = { [weak self] in _ = self?.escape() }
         // The welcome's recents open a chat as the sidebar does; its button starts one as ⌘N does.
@@ -866,6 +867,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         state.enabled = model.isConnected && !model.store.needsSnapshot
         state.zoom = zoom
         if let phase = model.connectionPhase { state.placeholder = phase == "Connecting" ? "Connecting…" : "Offline" }
+        else if team && model.team["execution"]["structure"].text == "panel" { state.placeholder = "Message the leads, or @ a member…" }
         else if team { state.placeholder = model.mentionTargets.isEmpty ? "Message the Team…" : "Message the Team, or @ a member…" }
         else { state.placeholder = "Message " + chat.displayModel + "…" }
         state.approvalMode = model.approvalMode
@@ -1165,6 +1167,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
             }
         }
         view.transcript.onImage = { [weak model] in model?.openTranscriptImage($0, chat: $1) }
+        view.transcript.onStopLane = { [weak model] chat, member in model?.stopLane(chat: chat, member: member) }
         view.transcript.onLoadOlder = { [weak model] in model?.loadOlder() }
         view.approval.onDecide = { [weak model] in model?.decide($0) }
         view.notice.onClose = { [weak model] in model?.clearNotices() }

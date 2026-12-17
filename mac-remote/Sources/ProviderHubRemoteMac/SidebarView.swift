@@ -538,7 +538,7 @@ private final class RailCell: NSView {
         case .chat(_, _, let showsFolder):
             setAccessibilityLabel(row.map { row in
                 [row.chat.title, Rail.detail(row.chat, showsFolder: showsFolder), row.chat.running ? "Working" : nil,
-                 row.selected ? "Selected" : nil].compactMap { $0 }.joined(separator: ", ")
+                 Rail.scheduledLabel(row.chat), row.selected ? "Selected" : nil].compactMap { $0 }.joined(separator: ", ")
             })
         case .scheduled(let open): setAccessibilityLabel("Scheduled, " + (open ? "expanded" : "collapsed"))
         case .recents(let open): setAccessibilityLabel("Recents, " + (open ? "expanded" : "collapsed"))
@@ -843,4 +843,14 @@ final class RailMenuAction: NSObject {
     private let run: () -> Void
     init(_ run: @escaping () -> Void) { self.run = run }
     @objc func fire(_ sender: Any?) { run() }
+}
+
+extension Rail {
+    /// The clock's words: how many are banked and, without a next time,
+    /// whether the rest wait on work or failed.
+    static func scheduledLabel(_ chat: RemoteChat) -> String? {
+        guard let count = chat.scheduledCount, count > 0 else { return nil }
+        if chat.scheduledNext != nil { return "\(count) scheduled" }
+        return "\(count) scheduled, " + ((chat.scheduledAfter ?? 0) > 0 ? "waiting on work" : "failed")
+    }
 }

@@ -481,8 +481,7 @@ final class TeamSheet: NSObject, NSTextFieldDelegate {
 
     init(model: RemoteModel, presets: UserDefaults = .standard) {
         self.model = model
-        let seat = ChatRoster.newSeat(after: nil, taken: [], choices: model.pickerChoices)
-        roster = ChatRosterState(seats: seat.map { [$0] } ?? [], teamOn: false)
+        roster = model.newTeamRoster
         picker = RosterPicker(roster: roster, presets: presets)
         picker.commitTitle = "Create Team"
         let size = NSSize(width: Self.side + 1 + RosterPicker.size.width, height: RosterPicker.size.height)
@@ -574,7 +573,9 @@ final class TeamSheet: NSObject, NSTextFieldDelegate {
 
     /// The catalogue as it is now, on every refresh while the sheet shows.
     func update(notice: String = "") {
-        picker.update(choices: model.pickerChoices, models: model.models, roster: roster, disabled: !model.isConnected || creating,
+        roster.panelAvailable = model.panelHost
+        picker.update(choices: model.pickerChoices, models: model.models, roster: roster,
+                      disabled: !model.isConnected || !model.tasksAvailable || creating,
                       pending: creating, notice: notice)
     }
 
@@ -655,21 +656,19 @@ final class TeamSheet: NSObject, NSTextFieldDelegate {
         let title = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, title.count <= 120 else { show("Name the Team (at most 120 characters)."); window.makeFirstResponder(name); return }
         guard !folders.isEmpty else { show("Choose folders that exist."); return }
-        let members: [RemoteValue], execution: RemoteValue?
+        let seats: [ChatRosterSeat], run: ChatRosterRun
         switch commit {
+        case let .team(_, members, settings): seats = members; run = settings
         case let .model(choice, effort, speed):
-            // One seat: a Team of one, as a board Team keeps its last seat.
             let label = model.pickerChoices.first { $0.id == choice }?.label ?? "Agent"
-            members = CompanionRoster.members([ChatRosterSeat(name: label, choice: choice, effort: effort, speed: speed)])
-            execution = nil
-        case let .team(_, seats, run):
-            members = CompanionRoster.members(seats)
-            execution = CompanionRoster.execution(run)
+            seats = [ChatRosterSeat(name: ChatRoster.name(for: label, taken: []), choice: choice, effort: effort, speed: speed)]
+            run = ChatRosterRun()
         }
+        guard !seats.isEmpty else { show("Choose a member for the Team."); return }
         creating = true
         show("")
         update()
-        model.tasks(RemoteTasksCommand.createTeam(name: title, folders: folders, approvalMode: mode, members: members, execution: execution)) { [weak self] refusal in
+        model.createTeam(name: title, folders: folders, approvalMode: mode, seats: seats, run: run) { [weak self] refusal in
             guard let self else { return }
             self.creating = false
             self.update(notice: refusal ?? "")

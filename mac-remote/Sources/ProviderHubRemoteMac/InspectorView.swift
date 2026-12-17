@@ -560,7 +560,10 @@ final class InspectorView: FillView {
             return
         }
         let mode = state.team["execution"]["mode"].text
-        add(text(mode == "contribution" ? "One contribution each." : "One task, worked independently.", Theme.font(11.5), Theme.secondaryInk), gap: 10)
+        let panel = state.team["execution"]["structure"].text == "panel"
+        let detail = panel ? "Panel · The Boss and Captains dispatch tasks to members."
+            : mode == "contribution" ? "One contribution each." : "One task, worked independently."
+        add(text(detail, Theme.font(11.5), Theme.secondaryInk), gap: 10)
         if !state.team["enabled"].flag {
             // The roster picker offers a roster of two or more back.
             add(text(members.count > 1 ? "Team is off. Edit, or the model chip in the composer, restores it." : "Team is off.",
@@ -579,7 +582,7 @@ final class InspectorView: FillView {
         }
         let live = state.connected && state.ready
         for member in members {
-            let card = MemberCard(member, brand: state.brand(member: member), width: width, canControl: control, needsInput: needsInput) { [weak self] start in
+            let card = MemberCard(member, brand: state.brand(member: member), width: width, canControl: control, needsInput: needsInput, panel: panel) { [weak self] start in
                 self?.onControl?(start ? "team_member_start" : "team_member_stop", ["member": member["id"]])
             }
             // A task chip dropped on the member's card is assigned to it, as
@@ -1241,7 +1244,7 @@ final class MemberCard: CardView {
 
     /// `control` starts (true) or stops this member; it is offered while the
     /// Team is on and this chat's controls reach the Mac.
-    init(_ member: RemoteValue, brand: Presentation, width: CGFloat, canControl: Bool, needsInput: Bool, control: @escaping (Bool) -> Void) {
+    init(_ member: RemoteValue, brand: Presentation, width: CGFloat, canControl: Bool, needsInput: Bool, panel: Bool = false, control: @escaping (Bool) -> Void) {
         self.control = control
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -1278,7 +1281,7 @@ final class MemberCard: CardView {
         }
         column.add(headerRow(ProviderMark.image(brand, size: 14), name, trailing: trailing))
         let effort = member["effort"].text
-        let model = [member["label"].text.isEmpty ? brand.label : member["label"].text, effort.isEmpty ? "" : ChatSharedEffort.title(effort)]
+        let model = [panel ? ChatPanelRank(member["rank"].text).title : "", member["label"].text.isEmpty ? brand.label : member["label"].text, effort.isEmpty ? "" : ChatSharedEffort.title(effort)]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         column.add(Make.label(model, Theme.font(11), Theme.secondaryInk))
         if let change = member["pendingChange"]["label"].text.nilIfEmpty {

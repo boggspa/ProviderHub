@@ -11,9 +11,14 @@ extension RemoteModel {
     /// The Mac's catalogue as the pickers list it.
     var pickerChoices: [CompanionPickerChoice] { models.map(CompanionPickerChoice.init) }
 
+    /// Options version, independent of the Tasks extension and named replies.
+    var panelHost: Bool { (store.controls["options"]?["version"].int ?? 0) >= CompanionRoster.panelVersion }
+
     /// The roster as the picker starts from it, read as the iOS companion reads it.
     var roster: ChatRosterState {
-        CompanionRoster.state(team: team, configuration: configuration, models: models, runIsOpen: runIsOpen)
+        var state = CompanionRoster.state(team: team, configuration: configuration, models: models, runIsOpen: runIsOpen, panel: panelHost)
+        state.board = selectedOnBoard == true
+        return state
     }
 
     /// The Mac has bound this chat here and takes Team changes for it. A
@@ -38,8 +43,8 @@ extension RemoteModel {
             configure(["choice": .string(choice), "effort": .string(effort), "speed": .string(speed)])
             answered(nil, nil)
         case let .team(enabled, seats, run):
-            performControl("configure_team", ["enabled": .bool(enabled), "members": .array(CompanionRoster.members(seats)),
-                                               "execution": CompanionRoster.execution(run)]) { [weak self] result in
+            performControl("configure_team", ["enabled": .bool(enabled), "members": .array(CompanionRoster.members(seats, panel: panelHost)),
+                                               "execution": CompanionRoster.execution(run, panel: panelHost)]) { [weak self] result in
                 // The completion runs as the store takes the ack, so the last
                 // acknowledged request is this one.
                 if case .failure(let error) = result { answered(error.message, nil) } else { answered(nil, self?.store.lastAcknowledged) }

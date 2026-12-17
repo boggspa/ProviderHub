@@ -212,16 +212,19 @@ final class AppearanceTests: RemoteTestCase {
         defer { settings.window?.close() }
         XCTAssertEqual(settings.shown.theme, "System")
         XCTAssertEqual(settings.shown.font, "System")
-        XCTAssertEqual(settings.shown.size, "Default")
+        XCTAssertEqual(settings.shown.size, "13 pt")
         Appearance.mode = .dark
         Typography.selection = "jetbrains-mono"
         Typography.size = 15
         XCTAssertEqual(settings.shown.theme, "Dark")
         XCTAssertEqual(settings.shown.font, "JetBrains Mono")
-        XCTAssertEqual(settings.shown.size, "Large")
-        // A size from the font panel that is none of the three selects none.
-        Typography.size = 14
-        XCTAssertEqual(settings.shown.size, "")
+        XCTAssertEqual(settings.shown.size, "15 pt")
+        Typography.size = 14.4
+        XCTAssertEqual(Typography.size, 14.5)
+        XCTAssertEqual(preferences.double(forKey: "chatTextSize"), 14.5)
+        XCTAssertEqual(Typography.readingSize(1), 10)
+        XCTAssertEqual(Typography.readingSize(.nan), 13)
+        XCTAssertEqual(Typography.readingSize(99), 32)
         Appearance.mode = .system
     }
 }

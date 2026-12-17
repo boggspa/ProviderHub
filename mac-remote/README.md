@@ -13,7 +13,14 @@ model's question, attach files, schedule messages for later, start a chat,
 and see the chat's changes, Team, to-dos, Blackboard and background
 processes. The composer's model chip opens the same roster picker as the Mac
 and iPhone: pick the model, reasoning and speed between turns, or set up and
-change a Team (its members, run settings and presets) at any time. Provider
+change a Team (its members, run settings and presets) at any time. On a Mac
+whose Provider Hub runs Panels, the Team / Panel switch above the seats picks
+whether everyone takes each message or the leads dispatch tasks, and a seat's
+rank (Boss, Captain or Member) is set from the menu beside it; a running Team must
+stop before it switches. A Panel's dispatches draw as lane cards in the
+transcript, one lane per member with its status, and a wide fan-out of Panel
+dispatches or delegated helpers gathers into one Fleet card by the same rule as
+the Mac and iPhone; click a lane to read it, or stop a running one. Provider
 Hub does all the work: models, provider keys, tools and files stay on that
 Mac. This app is a window onto it, over the same end-to-end encrypted channel
 the iPhone companion uses.
@@ -68,7 +75,8 @@ Settings (⌘,; Preferences before macOS 13) holds the Mac's Appearance settings
 that are this app's own: the theme, following macOS or pinned Light or Dark
 (also View > Appearance); the window's glass; the seasonal touches and sky; the
 reading font (System, System Mono, Inter, Source Serif 4, JetBrains Mono, or
-any font from the font panel) and its size, which the zoom then scales; and
+any font from the font panel) and its size in points, set with a slider, a
+field or a stepper and reset to 13 pt, which the zoom then scales; and
 Custom Colours, a hue for the transcript's background, its text, the composer
 and your bubble, previewed in Light and Dark, with a warning, never a fix,
 where text would be hard to read. Tool rows and the window's chrome keep the
@@ -181,12 +189,14 @@ swift test --package-path mac-remote
 and `files` open that section of the Team pane; the size defaults to
 1120x720. The composer's scenarios have the Mac render harness's names, so the
 two can be laid side by side: `picker-solo`, `picker-team`, `picker-six`,
-`picker-off`, `picker-error` and `picker-run` draw the roster picker alone,
+`picker-off`, `picker-error`, `picker-run` and `picker-panel` draw the roster picker alone,
 `sched-later` and `sched-list` the schedule panel alone, and `sched-one` and
 `sched-three` the window with messages banked; `context` shows the composer's
 context ring with reported token usage. The
 transcript's are `rows` (an error, a notice and a call still running),
 `rows-team` (a member parked after failures, and a checkpoint),
+`rows-panel` (a Panel's lane cards), `rows-fleet` (a fan-out gathered into a
+Fleet card),
 `history` (a chat far longer than one page) and `history-short` (its first
 rows on screen while the quiet row waits for the page before). `--glass off`
 (the default) draws the opaque window; `--glass on` draws the glass over a

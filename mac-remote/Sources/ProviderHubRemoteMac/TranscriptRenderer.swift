@@ -124,6 +124,7 @@ enum TranscriptRenderer {
         // A reply's Markdown is fixed piece by piece as it is rendered.
         defer { if key.entries.first?.role != "assistant" || key.kind != .entry { fix(out) } }
         switch key.kind {
+        case .panel: panel(key, fonts, out)
         case .speaker: speaker(key, fonts, out)
         case .entry:
             switch key.entries.first?.role {
@@ -154,6 +155,64 @@ enum TranscriptRenderer {
             append(pen, style: paragraphStyle(before: key.gap, alignment: .center), to: out)
         }
         return out
+    }
+
+    /// The header lives in the transcript so it scrolls and selects with it.
+    /// Its last line reserves room for the independently scrolling lane body.
+    private static func panel(_ key: SegmentKey, _ fonts: TranscriptFonts, _ out: NSMutableAttributedString) {
+        let pad = fonts.z(12), gap = fonts.z(8)
+        var before = key.gap + gap
+        func line(_ pen: Pen) {
+            append(pen, style: paragraphStyle(before: before, first: pad, head: pad, tail: -pad, lineSpacing: fonts.z(3)), to: out)
+            before = gap
+        }
+        func mark(_ lane: PanelLane, link: String, size: CGFloat) -> NSAttributedString {
+            let glyph = NSMutableAttributedString(attributedString: InlineGlyph.mark(lane.brand, size: fonts.z(size), beside: fonts.speaker))
+            glyph.addAttributes([.link: link as NSString, .toolTip: lane.help as NSString], range: NSRange(location: 0, length: glyph.length))
+            return glyph
+        }
+        if key.lanes.count > 1 {
+            let pen = Pen()
+            let summary = ChatTranscriptFleets.summary(total: key.lanes.count, running: key.lanes.filter(\.running).count,
+                                                       failed: key.lanes.filter(\.failed).count, done: key.lanes.filter(\.done).count)
+            let link: Attributes = [.link: "phr:fleet" as NSString]
+            pen.add(key.selectedLane == nil ? "▸  " : "▾  ", fonts.speaker, key.brand.accent, link)
+            pen.add(summary, fonts.speaker, Theme.ink, link)
+            if !key.note.isEmpty { pen.add("   " + key.note, fonts.small, Theme.secondaryInk, link) }
+            for lane in key.lanes {
+                pen.add(fonts.space(9, fonts.speaker))
+                let action = "phr:lane:" + lane.id
+                pen.add(mark(lane, link: action, size: 17))
+                let selected = key.selectedLane?.id == lane.id
+                let color = lane.failed ? Theme.failure : lane.running || selected ? lane.brand.accent : Theme.secondaryInk
+                pen.add(selected ? "▴" : lane.running || lane.failed ? "•" : lane.done ? "" : "–", fonts.tiny, color,
+                        [.link: action as NSString, .toolTip: lane.help as NSString])
+            }
+            line(pen)
+        }
+        if let lane = key.selectedLane {
+            let pen = Pen()
+            let link: Attributes = [.link: "phr:expand-lane" as NSString, .toolTip: (key.open ? "Collapse lane" : "Show all rows") as NSString]
+            pen.add(mark(lane, link: "phr:expand-lane", size: 16))
+            pen.add("  " + lane.name, fonts.speaker, Theme.ink, link)
+            pen.add("   " + lane.brand.label, fonts.small, Theme.secondaryInk, link)
+            if !lane.status.isEmpty { pen.add("   " + lane.status, fonts.smallMedium, lane.failed ? Theme.failure : lane.brand.accent, link) }
+            if lane.canStop { pen.add("   Stop", fonts.smallMedium, Theme.failure, [.link: "phr:stop-lane" as NSString, .toolTip: ("Stop " + lane.name) as NSString]) }
+            pen.add(key.open ? "   Collapse ▴" : "   Expand ▾", fonts.caption, Theme.secondaryInk, link)
+            line(pen)
+            if !lane.task.isEmpty {
+                let task = Pen()
+                task.add(lane.task, fonts.subject, Theme.ink, link)
+                if !lane.lead.isEmpty { task.add("   from " + lane.lead, fonts.caption, Theme.secondaryInk, link) }
+                line(task)
+            }
+        }
+        let slot = paragraphStyle()
+        slot.minimumLineHeight = key.laneHeight + gap * 2
+        slot.maximumLineHeight = slot.minimumLineHeight
+        append(Pen(), style: slot, to: out)
+        let rim = key.brand.accent.withAlphaComponent(key.lanes.contains(where: \.running) ? 0.72 : 0.35)
+        out.addAttributes([.laneRim: key.id as NSString, .laneTint: rim], range: NSRange(location: 0, length: out.length))
     }
 
     /// The storage will substitute fonts for symbols the system font lacks;

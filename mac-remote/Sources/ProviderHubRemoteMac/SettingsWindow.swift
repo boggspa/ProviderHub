@@ -136,7 +136,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let skyDetail = Make.label("", Theme.font(11), Theme.secondaryInk, lines: 0)
     private var chips: [FontChip] = []
     private lazy var custom = FontChip("Custom…", target: self, action: #selector(customFont(_:)))
-    private let size = NSSegmentedControl(labels: Typography.sizes.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
+    private let size = NSSlider()
+    private let points = NSTextField()
+    private let step = NSStepper()
+    private lazy var reset = Make.icon("arrow.counterclockwise", label: "Reset to 13 pt", target: self, action: #selector(resetSize(_:)))
 
     static let width: CGFloat = 560
 
@@ -161,7 +164,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { nil }
 
     private func build(in window: NSWindow) {
-        for control in [theme, surface, season, size] {
+        for control in [theme, surface, season] {
             control.target = self
             control.segmentStyle = .rounded
             control.controlSize = .small
@@ -169,14 +172,34 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         theme.action = #selector(themeChosen(_:))
         surface.action = #selector(surfaceChosen(_:))
         season.action = #selector(seasonChosen(_:))
-        size.action = #selector(sizeChosen(_:))
+        for control in [size, points, step] as [NSControl] {
+            control.target = self
+            control.action = #selector(sizeChosen(_:))
+            control.controlSize = .small
+            control.setAccessibilityLabel("Text size in points")
+        }
+        size.minValue = Typography.sizeRange.lowerBound
+        size.maxValue = Typography.sizeRange.upperBound
+        size.widthAnchor.constraint(equalToConstant: 114).isActive = true
+        step.minValue = size.minValue
+        step.maxValue = size.maxValue
+        step.increment = Typography.sizeStep
+        step.valueWraps = false
+        points.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        points.alignment = .right
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.maximumFractionDigits = 1
+        points.formatter = formatter
+        points.cell?.sendsActionOnEndEditing = true
+        reset.toolTip = "Reset to 13 pt"
         for toggle in [seasonal, sky] { toggle.target = self; toggle.controlSize = .small }
         seasonal.action = #selector(seasonalToggled(_:))
         sky.action = #selector(skyToggled(_:))
         theme.setAccessibilityLabel("Theme")
         surface.setAccessibilityLabel("Window surface")
         season.setAccessibilityLabel("Season")
-        size.setAccessibilityLabel("Text size")
         seasonal.setAccessibilityLabel("Seasonal touches")
         sky.setAccessibilityLabel("Sky effects")
         colours.controlSize = .small
@@ -215,7 +238,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         typeCard.rule()
         typeCard.row("Text size", Make.label("Base reading size before the window's zoom.", Theme.font(11), Theme.secondaryInk, lines: 0),
-                     control: size)
+                     control: Make.stack(.horizontal, spacing: 5, [size, points, Make.label("pt", Theme.font(11)), step, reset]))
 
         let column = Column(spacing: 14, insets: NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20))
         column.add(Make.label("Appearance", Theme.font(15, .semibold), Theme.ink))
@@ -250,7 +273,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         for chip in chips { chip.on = chip.identifier?.rawValue == selection }
         custom.on = selection == "custom"
         custom.title = Typography.customTitle
-        size.selectedSegment = Typography.sizes.firstIndex { $0.points == Typography.size } ?? -1
+        size.doubleValue = Double(Typography.size)
+        step.doubleValue = size.doubleValue
+        points.doubleValue = size.doubleValue
+        reset.isEnabled = size.doubleValue != Typography.defaultSize
         if let content = window?.contentView { window?.setContentSize(content.fittingSize) }
     }
 
@@ -273,15 +299,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         Typography.selection = id
     }
     @objc private func customFont(_ sender: Any?) { FontPanelController.shared.show() }
-    @objc private func sizeChosen(_ sender: NSSegmentedControl) {
-        guard Typography.sizes.indices.contains(sender.selectedSegment) else { return }
-        Typography.size = Typography.sizes[sender.selectedSegment].points
+    @objc private func sizeChosen(_ sender: NSControl) {
+        if sender === points && points.stringValue.isEmpty { refresh(); return }
+        let value = Typography.readingSize(sender.doubleValue)
+        if value == Double(Typography.size) { refresh() } else { Typography.size = CGFloat(value) }
     }
+
+    @objc private func resetSize(_ sender: Any?) { Typography.size = CGFloat(Typography.defaultSize) }
 
     // MARK: Test access
 
     var shown: (theme: String, surface: String, font: String, size: String) {
         (theme.label(forSegment: theme.selectedSegment) ?? "", surface.label(forSegment: surface.selectedSegment) ?? "",
-         (chips + [custom]).first(where: \.on)?.title ?? "", size.selectedSegment >= 0 ? size.label(forSegment: size.selectedSegment) ?? "" : "")
+         (chips + [custom]).first(where: \.on)?.title ?? "", points.stringValue + " pt")
     }
 }

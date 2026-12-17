@@ -1,4 +1,5 @@
 import Foundation
+import ProviderHubRemoteCore
 
 extension Fixtures {
     /// Snapshot scenarios for the transcript's rows and its history paging.
@@ -35,6 +36,22 @@ extension Fixtures {
                 ["role": "tool", "tool": "run_shell", "summary": ask, "detail": "Running…"],
             ]
             return [selected(other, busy: true, rows: numberedRows(rows, prefix: "r", route: claude), hasMore: false)]
+        case "rows-panel", "rows-fleet":
+            let seats = trio + [("Scout", "sol", "Lighting"), ("Lin", "opus", "Tests")]
+            var panel = teamPanel(seats, ranks: ["boss", "member", "member", "member", "member"], execution: ["structure": "panel", "mode": "task"])
+            let tasks = ["Check the importer", "Review the notes", "Compare the lighting", "Run the tests"]
+            let answers = ["The water plane now uses the level height. I’m checking the rotation next.", "The notes match the updated importer.", "Sun direction matches the reference.", "The importer tests passed."]
+            var ledger: [[String: Any]] = []
+            var rows: [[String: Any]] = [["role": "user", "text": "Check the importer changes before we ship."],
+                                         ["role": "assistant", "memberID": "m1", "memberName": "Sol", "text": "I’ll split the checks across the Panel."]]
+            for index in 0..<(name == "rows-panel" ? 2 : 4) {
+                let id = "d\(index)", member = "m\(index + 2)"
+                ledger.append(["id": id, "from": "m1", "fromName": "Sol", "to": member, "taskTitle": tasks[index], "status": index == 0 ? "working" : "done"])
+                rows.append(["role": "assistant", "memberID": member, "memberName": seats[index + 1].name, "text": answers[index], "dispatchID": id, "route": ""])
+            }
+            panel["dispatches"] = ledger
+            return [selected(team, busy: true, rows: numberedRows(rows, prefix: "lane", route: "codex/gpt-6.1-sol"), hasMore: false,
+                             extra: ["team": panel, "options": ["version": CompanionRoster.panelVersion]])]
         case "rows-team":
             var rows = entries(team)
             let parked: [String: Any] = ["id": "t-failed", "role": "notice", "route": "mistral/mistral-medium", "memberID": "m3", "memberName": "Medium",
@@ -61,8 +78,8 @@ extension Fixtures {
     }
 
     /// The opening snapshot for `chat` with these rows as its latest page.
-    private static func selected(_ chat: String, busy: Bool, rows: [[String: Any]], hasMore: Bool) -> [String: Any] {
-        var message = snapshot(chat, busy: busy)
+    private static func selected(_ chat: String, busy: Bool, rows: [[String: Any]], hasMore: Bool, extra: [String: Any] = [:]) -> [String: Any] {
+        var message = snapshot(chat, busy: busy, extra: extra)
         var params = message["params"] as? [String: Any] ?? [:]
         var selected = params["selected"] as? [String: Any] ?? [:]
         selected["entries"] = rows

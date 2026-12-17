@@ -19,7 +19,8 @@ struct TranscriptItem: ChatTranscriptItem {
     var memberID: String? { entry.memberID.isEmpty ? (entry.memberName.isEmpty ? nil : entry.memberName) : entry.memberID }
     var memberName: String? { entry.memberName.isEmpty ? nil : entry.memberName }
     var agentID: String? { entry.agentID.isEmpty ? nil : entry.agentID }
-    var agentIDs: [String]? { nil }
+    var agentIDs: [String]? { entry.fleetMembers.isEmpty ? nil : entry.fleetMembers }
+    var dispatchID: String? { entry.dispatchID.isEmpty ? nil : entry.dispatchID }
     var changedFiles: [String] { entry.changedFiles }
 }
 
@@ -37,6 +38,8 @@ struct TranscriptSnapshot {
     var activities: [Activity] = []
     var workspace = ""
     var teamEnabled = false
+    var dispatches: [RemoteValue] = []
+    var canStopLane = false
     /// The Mac has not sent this chat's entries yet.
     var opening = false
     /// The link to the Mac is up, so an earlier page can be asked for.
@@ -61,6 +64,8 @@ extension RemoteModel {
         snapshot.activities = liveActivities
         snapshot.workspace = configuration["workspace"].text
         snapshot.teamEnabled = team["enabled"].flag
+        snapshot.dispatches = team["dispatches"].rows
+        snapshot.canStopLane = teamEditable && snapshot.teamEnabled
         snapshot.supportsPreviews = extendedControlsAvailable
         snapshot.connected = isConnected
         return snapshot
@@ -69,6 +74,8 @@ extension RemoteModel {
 
 /// What the reader has opened. It belongs to the view, not to the chat's data.
 struct TranscriptExpansion: Equatable {
+    var fleetSelections: [String: String] = [:]
+    var expandedLanes: Set<String> = []
     var folds: [String: Bool] = [:]
     var tools: Set<String> = []
     var sources: Set<String> = []
@@ -90,7 +97,7 @@ struct TranscriptStyle: Equatable {
 /// nothing else, so two equal keys draw the same text and an unchanged key
 /// means the stretch can be left exactly as it is.
 struct SegmentKey: Equatable {
-    enum Kind: Equatable { case speaker, entry, fold, changes, older, thinking, invitation, opening }
+    enum Kind: Equatable { case speaker, entry, panel, fold, changes, older, thinking, invitation, opening }
     var id: String
     var kind: Kind
     var gap: CGFloat = 0
@@ -114,7 +121,13 @@ struct SegmentKey: Equatable {
     var thumbnails: [String: Data] = [:]
     var summary: RemoteValue = .null
 
+    var lanes: [PanelLane] = []
+    var selectedLane: PanelLane?
+    var laneRows: [SegmentKey] = []
+    var laneHeight: CGFloat = 0
+
     var visibleImages: [RemoteAttachment] {
+        if kind == .panel { return laneRows.flatMap(\.visibleImages) }
         guard kind == .entry || kind == .fold else { return [] }
         return entries.filter { kind == .entry || open || $0.isError }
             .filter { $0.role != "tool" || (kind == .entry ? open : openTools.contains($0.id)) }
@@ -127,6 +140,7 @@ struct SegmentKey: Equatable {
 /// rows and the window over them.
 struct TranscriptOutline {
     var segments: [ChatTranscriptSegment<TranscriptItem>] = []
+    var laneItems: [TranscriptItem] = []
     var live: Set<String> = []
 }
 
@@ -168,8 +182,21 @@ enum TranscriptBuilder {
     static func outline(_ snapshot: TranscriptSnapshot) -> TranscriptOutline {
         guard !snapshot.opening else { return TranscriptOutline() }
         let live = Activity.liveEntryIDs(entries: snapshot.entries, runIsOpen: snapshot.runIsOpen, activities: snapshot.activities)
-        return TranscriptOutline(segments: ChatTranscriptSegment.outline(snapshot.entries.map(TranscriptItem.init), open: snapshot.runIsOpen,
-                                                                         isLive: { live.contains($0.id) }), live: live)
+        let items = snapshot.entries.map(TranscriptItem.init)
+        let segments = ChatTranscriptSegment.outline(items, open: snapshot.runIsOpen, isLive: { live.contains($0.id) })
+        guard items.contains(where: { $0.dispatchID != nil }) else { return TranscriptOutline(segments: segments, live: live) }
+        let lanes = ChatTranscriptLanes.gather(segments) { lane, first in
+            TranscriptItem(entry: .laneCard(lane, first: first.entry))
+        }
+        let ledger = Dictionary(snapshot.dispatches.map { ($0["id"].text, $0) }, uniquingKeysWith: { first, _ in first })
+        // The companion protocol links Panel lanes to their lead, but does not
+        // link a parallel delegate call to all its helpers. Keep delegates inline.
+        let cards = ChatTranscriptFleets.gather(lanes, lead: { ledger[$0]?["from"].text }, helpers: false) { id, first, members in
+            TranscriptItem(entry: .fleet(id, first: first.entry, members: members.map(\.encoded), lead: ledger[first.entry.dispatchID]?["from"].text))
+        }
+        let running = ChatTranscriptLanes.liveCards(items, live: live)
+        return TranscriptOutline(segments: cards, laneItems: items,
+                                 live: live.union(running).union(ChatTranscriptFleets.holding(running, in: cards)))
     }
 
     /// The latest page, as a reader following the chat sees it.
@@ -195,12 +222,12 @@ enum TranscriptBuilder {
     }
 
     static func layout(_ snapshot: TranscriptSnapshot, outline: TranscriptOutline, expansion: TranscriptExpansion, style: TranscriptStyle,
-                       page: TranscriptPage) -> TranscriptLayout {
+                       page: TranscriptPage, insideLane: Bool = false) -> TranscriptLayout {
         let zoom = style.zoom
         if snapshot.opening { return TranscriptLayout(keys: [SegmentKey(id: "~opening", kind: .opening, gap: 60 * zoom)]) }
         let live = outline.live
         // The latest page of a chat no longer than a page is all of it.
-        let shown = page.window == ChatTranscriptWindow() && outline.segments.count <= ChatTranscriptWindow.page
+        let shown = insideLane || page.window == ChatTranscriptWindow() && outline.segments.count <= ChatTranscriptWindow.page
             ? (segments: outline.segments, hasEarlier: false, hasLater: false, borrowed: Set<String>())
             : page.window.visible(outline.segments, liveEntryIDs: live)
         let speaking = liveSpeakers(shown.segments, live: live)
@@ -230,6 +257,7 @@ enum TranscriptBuilder {
             brands[cacheKey] = made
             return made
         }
+        let byLane = ChatTranscriptLanes.rows(outline.laneItems, shown: shown.segments)
         for segment in shown.segments {
             let gap: CGFloat
             switch segment.spacing {
@@ -248,6 +276,35 @@ enum TranscriptBuilder {
                 key = SegmentKey(id: segment.id, kind: .speaker, gap: gap, entries: [who], brand: brand(item),
                                  note: time.label, detail: time.help)
                 if speaking.contains(segment.id) { key.flags = ["live"] }
+            case .entry(let item) where item.kind == ChatTranscriptLanes.kind || item.kind == ChatTranscriptFleets.kind:
+                let fleet = item.kind == ChatTranscriptFleets.kind
+                let ids = fleet ? ChatTranscriptFleets.members(of: item).map(\.ref) : [item.entry.dispatchID]
+                key = SegmentKey(id: segment.id, kind: .panel, gap: gap)
+                key.lanes = ids.compactMap { id in
+                    guard let rows = byLane[id], let first = rows.first else { return nil }
+                    return PanelLane(id: id, rows: rows, brand: brand(first), snapshot: snapshot, live: live)
+                }
+                if fleet {
+                    var caller = item.entry
+                    caller.route = ""
+                    key.brand = brand(TranscriptItem(entry: caller))
+                    key.note = snapshot.members.first { $0["id"].text == caller.memberID }?["name"].text ?? key.lanes.first?.lead ?? ""
+                    key.selectedLane = key.lanes.first { $0.id == expansion.fleetSelections[segment.id] }
+                } else { key.selectedLane = key.lanes.first }
+                if let lane = key.selectedLane, let rows = byLane[lane.id] {
+                    key.brand = lane.brand
+                    key.open = expansion.expandedLanes.contains(lane.id)
+                    // Reuse the normal row renderer, without a second set of
+                    // speakers, change tables, paging or dispatch gathering.
+                    let sections = ChatTranscriptSegment.outline(rows, open: true, isLive: { live.contains($0.id) })
+                    let inner = TranscriptOutline(segments: sections.filter {
+                        switch $0.content { case .entry, .fold: return true; default: return false }
+                    }, live: live)
+                    var body = snapshot
+                    body.hasOlder = false
+                    body.runIsOpen = false
+                    key.laneRows = layout(body, outline: inner, expansion: expansion, style: style, page: TranscriptPage(), insideLane: true).keys
+                }
             case .entry(let item):
                 key = SegmentKey(id: segment.id, kind: .entry, gap: gap, entries: [item.entry], brand: brand(item), team: snapshot.teamEnabled)
                 if live.contains(item.id) { key.live = [item.id] }

@@ -53,8 +53,19 @@ enum SelfTest {
             check(ToolGlyph.paths[name].map { !$0.isEmpty } ?? false, "tool glyph missing: \(name)")
         }
 
-        // The transcript: a full build, then 500 streamed deltas.
         let defaults = UserDefaults(suiteName: "com.mistralbridge.providerhub.remote.selftest") ?? .standard
+        // Exercise the Panel fixture through the same store and transport as the picker.
+        let wire = NullTransport()
+        let panel = RemoteModel(transport: wire, preferences: defaults)
+        panel.load(Fixtures.scenario("picker-panel") ?? [])
+        let roster = panel.roster
+        check(roster.panelAvailable && roster.run.panel, "picker-panel did not open as a Panel")
+        panel.commitRoster(.team(enabled: true, seats: roster.seats, run: roster.run)) { _, _ in }
+        let sent = wire.sent.last { $0.action == "configure_team" }?.arguments
+        check(sent?["execution"]?["structure"].text == "panel" && sent?["members"]?.rows.map { $0["rank"].text } == ["boss", "captain", "member"],
+              "picker-panel lost its structure or ranks")
+
+        // The transcript: a full build, then 500 streamed deltas.
         let model = RemoteModel(transport: NullTransport(), preferences: defaults)
         model.load(Fixtures.session("chat"))
         let style = TranscriptStyle(zoom: 1, width: Theme.column)

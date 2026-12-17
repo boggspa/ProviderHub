@@ -73,13 +73,18 @@ final class ShellTests: RemoteTestCase {
         var soon = chat("soon", "Soon", folder: nil, updated: 1)
         var later = chat("later", "Later", folder: nil, updated: 3)
         var failed = chat("failed", "Failed", folder: nil, updated: 5)
+        var waiting = chat("waiting", "Waiting", folder: nil, updated: 2)
         soon.scheduledCount = 2; soon.scheduledNext = 100
         later.scheduledCount = 1; later.scheduledNext = 200
         failed.scheduledCount = 1
-        let chats = [failed, later, soon]
+        waiting.scheduledCount = 1; waiting.scheduledAfter = 1
+        let chats = [failed, waiting, later, soon]
         let items = Rail.items(chats, collapsed: [Rail.recentsKey])
-        XCTAssertEqual(Array(items.dropFirst(2)), [soon, later, failed].map { .chat(id: $0.id, place: "scheduled:" + $0.id, showsFolder: true) })
+        XCTAssertEqual(Array(items.dropFirst(2)), [soon, later, waiting, failed].map { .chat(id: $0.id, place: "scheduled:" + $0.id, showsFolder: true) })
         XCTAssertEqual(Rail.items(chats, collapsed: [], search: "soon").count, 1)
+        XCTAssertEqual(Rail.scheduledLabel(waiting), "1 scheduled, waiting on work")
+        XCTAssertEqual(Rail.scheduledLabel(failed), "1 scheduled, failed")
+        XCTAssertEqual(Rail.scheduledLabel(soon), "2 scheduled")
     }
 
     func testFoldingAndTwoFoldersWithOneName() {

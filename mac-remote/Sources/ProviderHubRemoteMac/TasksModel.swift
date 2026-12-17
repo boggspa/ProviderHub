@@ -163,6 +163,20 @@ extension RemoteModel {
         }
     }
 
+    /// Even the first seat of a new board Team has a name and run settings.
+    var newTeamRoster: ChatRosterState {
+        let current = ChatRosterSeat(name: "", choice: configuration["choice"].text)
+        let seat = ChatRoster.newSeat(after: current, taken: [], choices: pickerChoices)
+        return ChatRosterState(seats: seat.map { [$0] } ?? [], teamOn: false, board: true, panelAvailable: panelHost)
+    }
+
+    func createTeam(name: String, folders: [String], approvalMode: String, seats: [ChatRosterSeat], run: ChatRosterRun,
+                    done: @escaping (String?) -> Void) {
+        tasks(RemoteTasksCommand.createTeam(name: name, folders: folders, approvalMode: approvalMode,
+                                            members: CompanionRoster.members(seats, panel: panelHost),
+                                            execution: CompanionRoster.execution(run, panel: panelHost)), done: done)
+    }
+
     /// The archive, newest first; `done` gets its rows, or the Mac's refusal.
     func loadArchive(done: @escaping (Result<[RemoteArchivedTask], RemoteFailure>) -> Void) {
         guard tasksAvailable else { done(.failure(RemoteFailure("Update Provider Hub on your Mac to use Tasks."))); return }

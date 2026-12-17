@@ -228,6 +228,98 @@ final class RosterTests: RemoteTestCase {
 
     // MARK: The picker
 
+    func testPanelLeadChipsBossTransferRemovalAndTransport() throws {
+        let (model, transport) = make("picker-panel")
+        let picker = picker(model)
+        picker.view.layoutSubtreeIfNeeded()
+        let structure = try XCTUnwrap(views(NSSegmentedControl.self, in: picker.view).first { $0.accessibilityLabel() == "Team or Panel" })
+        let rank = try XCTUnwrap(views(NSPopUpButton.self, in: picker.view).first { $0.accessibilityLabel() == "Rank of Sol: Boss" })
+        XCTAssertEqual(structure.selectedSegment, 1)
+        XCTAssertFalse(structure.isHidden)
+        XCTAssertEqual(rank.itemTitles, ["Boss", "Captain", "Member"])
+        XCTAssertEqual(rank.itemArray.map(\.isEnabled), [true, false, false])
+        XCTAssertTrue(rank.itemArray.allSatisfy { $0.image != nil })
+        func chip(_ label: String) -> NSButton? {
+            views(NSButton.self, in: picker.view).first { $0.accessibilityLabel() == label }
+        }
+        XCTAssertNotNil(chip("Sol, Boss, GPT 6.1 Sol"))
+        try XCTUnwrap(chip("Opus, Captain, Claude Opus 5.5")).performClick(nil)
+        XCTAssertEqual(rank.titleOfSelectedItem, "Captain")
+        rank.selectItem(withTitle: "Boss")
+        rank.sendAction(rank.action, to: rank.target)
+        XCTAssertEqual(picker.shown.seats.map(\.rank), ["member", "boss", "member"])
+        XCTAssertNotNil(chip("Opus, Boss, Claude Opus 5.5"))
+        picker.onCommit = { model.commitRoster($0) { _, _ in } }
+        picker.perform(NSSelectorFromString("commit:"), with: nil)
+        let sent = try XCTUnwrap(control(transport, "configure_team")?.arguments)
+        XCTAssertEqual(sent["members"]?.rows.map { $0["id"].text }, ["m1", "m2", "m3"])
+        XCTAssertEqual(sent["members"]?.rows.map { $0["rank"].text }, ["member", "boss", "member"])
+        XCTAssertEqual(sent["execution"]?["structure"], .string("panel"))
+        picker.perform(NSSelectorFromString("removeSeat:"), with: nil)
+        XCTAssertEqual(picker.shown.seats.map(\.rank), ["boss", "member"])
+        structure.selectedSegment = 0
+        structure.sendAction(structure.action, to: structure.target)
+        picker.view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(rank.isHidden)
+        XCTAssertNotNil(chip("Sol, GPT 6.1 Sol"))
+        picker.perform(NSSelectorFromString("commit:"), with: nil)
+        XCTAssertEqual(control(transport, "configure_team")?.arguments?["execution"]?["structure"], .string("team"))
+    }
+
+    func testPanelSwitchSeedsBossAndLocksOnlyStructureDuringWork() throws {
+        let (model, _) = make("picker-six")
+        deliver(model, ["event": "control", "panel": "options", "value": ["version": 6], "notice": ""])
+        let picker = picker(model)
+        let structure = try XCTUnwrap(views(NSSegmentedControl.self, in: picker.view).first { $0.accessibilityLabel() == "Team or Panel" })
+        structure.selectedSegment = 1
+        structure.sendAction(structure.action, to: structure.target)
+        XCTAssertEqual(picker.shown.seats.first?.rank, "boss")
+        var live = model.roster
+        live.run.structure = "panel"
+        live.working = true
+        picker.update(choices: model.pickerChoices, models: model.models, roster: live, disabled: false, pending: false, notice: "")
+        picker.view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(structure.isEnabled)
+        let rank = try XCTUnwrap(views(NSPopUpButton.self, in: picker.view).first { $0.accessibilityLabel() == "Rank of Sol: Boss" })
+        XCTAssertTrue(rank.isEnabled)
+        for name in ["Opus", "Medium", "Scout", "Pax"] {
+            let chip = try XCTUnwrap(views(NSButton.self, in: picker.view).first { $0.accessibilityLabel()?.hasPrefix(name + ", ") == true })
+            chip.performClick(nil)
+            if name == "Pax" { break }
+            rank.selectItem(withTitle: "Captain")
+            rank.sendAction(rank.action, to: rank.target)
+        }
+        XCTAssertEqual(picker.shown.seats.filter { $0.rank == "captain" }.count, 3)
+        XCTAssertEqual(rank.item(withTitle: "Captain")?.isEnabled, false)
+        XCTAssertTrue(picker.shown.enabled)
+    }
+
+    func testPanelPresetOnVersionFiveDraftsATeamAndOmitsUnknownFields() throws {
+        let (panel, _) = make("picker-panel")
+        let store = defaults()
+        let preset = try XCTUnwrap(ChatTeamPreset(name: "Leads", seats: panel.roster.seats, run: panel.roster.run))
+        ChatTeamPresets.store([preset], in: store)
+        let (model, transport) = make("picker-six")
+        deliver(model, ["event": "control", "panel": "options", "value": ["version": 5], "notice": ""])
+        XCTAssertFalse(model.roster.panelAvailable)
+        let picker = picker(model, presets: store)
+        picker.perform(NSSelectorFromString("applyPreset:"), with: picker.presetsMenu().item(withTitle: "Leads"))
+        picker.view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(views(NSSegmentedControl.self, in: picker.view).allSatisfy(\.isHiddenOrHasHiddenAncestor))
+        XCTAssertEqual(views(NSPopUpButton.self, in: picker.view).filter { !$0.isHiddenOrHasHiddenAncestor }.map { $0.accessibilityLabel() }, ["Work mode"])
+        picker.onCommit = { commit in
+            guard case let .team(_, _, run) = commit else { return XCTFail("Expected a Team") }
+            XCTAssertFalse(run.panel)
+            model.commitRoster(commit) { _, _ in }
+        }
+        picker.perform(NSSelectorFromString("commit:"), with: nil)
+        let sent = try XCTUnwrap(control(transport, "configure_team")?.arguments)
+        XCTAssertEqual(sent["members"]?.rows.map { $0["name"].text }, ["Sol", "Opus", "Medium"])
+        XCTAssertTrue(try XCTUnwrap(sent["members"]).rows.allSatisfy { $0.object["rank"] == nil && $0.object["id"] == nil })
+        XCTAssertNil(sent["execution"]?.object["structure"])
+        XCTAssertTrue(try XCTUnwrap(ChatTeamPresets.load(from: store).first).run.panel)
+    }
+
     func testThePickerDraftsATeamAndSaysWhatStopsIt() {
         let (model, _) = make("picker-solo")
         let picker = picker(model)
@@ -255,6 +347,22 @@ final class RosterTests: RemoteTestCase {
         guard case let .team(enabled, seats, _)? = sent.last else { return XCTFail("no Team commit") }
         XCTAssertTrue(enabled)
         XCTAssertEqual(seats.map(\.name), ["GPT 6.1 Sol", "Scout"])
+    }
+
+    func testWorkingBoardTeamKeepsItsLastSeatEnabled() throws {
+        let (model, transport) = make("tasks")
+        XCTAssertTrue(model.roster.board)
+        XCTAssertTrue(model.roster.working)
+        let picker = picker(model)
+        for _ in model.roster.seats.dropFirst() { picker.perform(NSSelectorFromString("removeSeat:"), with: nil) }
+        XCTAssertEqual(picker.shown.seats.count, 1)
+        XCTAssertEqual(picker.shown.commit, "Save Team")
+        XCTAssertTrue(picker.shown.enabled)
+        picker.onCommit = { model.commitRoster($0) { _, _ in } }
+        picker.perform(NSSelectorFromString("commit:"), with: nil)
+        let sent = try XCTUnwrap(control(transport, "configure_team")?.arguments)
+        XCTAssertEqual(sent["enabled"], .bool(true))
+        XCTAssertEqual(sent["members"]?.rows.map { $0["id"].text }, [try XCTUnwrap(model.roster.seats.last?.member)])
     }
 
     func testAWorkingTeamCannotDropToOneModel() {

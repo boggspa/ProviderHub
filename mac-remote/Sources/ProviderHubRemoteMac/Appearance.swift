@@ -70,8 +70,14 @@ enum Typography {
         Choice(id: "source-serif", title: "Source Serif 4", postScriptName: "SourceSerif4Roman-Regular", resource: "sourceserif4/SourceSerif4[opsz,wght].ttf"),
         Choice(id: "jetbrains-mono", title: "JetBrains Mono", postScriptName: "JetBrainsMono-Regular", resource: "jetbrainsmono/JetBrainsMono[wght].ttf"),
     ]
-    /// The Mac's Text size choices: the reading size before the zoom.
-    static let sizes: [(title: String, points: CGFloat)] = [("Small", 12), ("Default", 13), ("Large", 15)]
+    static let sizeRange = 10.0...32.0
+    static let sizeStep = 0.5
+    static let defaultSize = 13.0
+
+    static func readingSize(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultSize }
+        return min(sizeRange.upperBound, max(sizeRange.lowerBound, (value / sizeStep).rounded() * sizeStep))
+    }
 
     static let choiceKey = "chatFontChoice", customKey = "chatCustomFontName", sizeKey = "chatTextSize"
     static let changed = Notification.Name("ProviderHubRemote.typographyChanged")
@@ -110,10 +116,10 @@ enum Typography {
     /// The reading size in points, 10 to 32, 13 by default.
     static var size: CGFloat {
         get {
-            let stored = preferences.object(forKey: sizeKey) as? Double ?? 13
-            return stored.isFinite ? CGFloat(min(max(stored, 10), 32)) : 13
+            let stored = preferences.object(forKey: sizeKey) as? Double ?? defaultSize
+            return CGFloat(readingSize(stored))
         }
-        set { preferences.set(Double(newValue), forKey: sizeKey); post() }
+        set { preferences.set(readingSize(Double(newValue)), forKey: sizeKey); post() }
     }
 
     /// What the fonts are made from, so a font set made for one is not used for another.

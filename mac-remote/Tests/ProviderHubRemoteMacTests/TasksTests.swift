@@ -245,6 +245,63 @@ final class TasksTests: RemoteTestCase {
         XCTAssertEqual(create.arguments?["execution"]?["minutes"], .number(60))
     }
 
+    func testNewTeamKeepsOneNamedBossAndWorkMode() throws {
+        let (model, transport) = make("tasks")
+        let sheet = TeamSheet(model: model, presets: defaults())
+        sheet.setName("Review")
+        let picker = sheet.picker
+        // Options can arrive after the sheet opens. Keep the name already typed.
+        let name = try XCTUnwrap(views(NSTextField.self, in: picker.view).first { $0.placeholderString == "Member name" })
+        name.stringValue = "Scout"
+        picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: name))
+        deliver(model, ["event": "control", "panel": "options", "value": ["version": 6], "notice": ""])
+        sheet.update()
+        picker.view.layoutSubtreeIfNeeded()
+        let structure = try XCTUnwrap(views(NSSegmentedControl.self, in: picker.view).first { $0.accessibilityLabel() == "Team or Panel" })
+        XCTAssertFalse(structure.isHidden)
+        structure.selectedSegment = 1
+        structure.sendAction(structure.action, to: structure.target)
+        let mode = try XCTUnwrap(views(NSPopUpButton.self, in: picker.view).first { $0.accessibilityLabel() == "Work mode" })
+        XCTAssertEqual(mode.itemTitles, ["Task", "One contribution"])
+        mode.selectItem(at: 1)
+        mode.sendAction(mode.action, to: mode.target)
+        picker.perform(NSSelectorFromString("commit:"), with: nil)
+        let sent = try XCTUnwrap(control(transport, "team_create")?.arguments)
+        XCTAssertEqual(sent["members"]?.rows.map { $0["name"].text }, ["Scout"])
+        XCTAssertEqual(sent["members"]?.rows.map { $0["rank"].text }, ["boss"])
+        XCTAssertEqual(sent["execution"]?["structure"], .string("panel"))
+        XCTAssertEqual(sent["execution"]?["mode"], .string("contribution"))
+    }
+
+    func testNewTeamAppliesPanelPresetAccordingToOptionsVersion() throws {
+        let (panel, _) = make("picker-panel")
+        let store = defaults()
+        let preset = try XCTUnwrap(ChatTeamPreset(name: "Review", seats: panel.roster.seats, run: panel.roster.run))
+        ChatTeamPresets.store([preset], in: store)
+        for version in [5, 6] {
+            let (model, transport) = make("tasks")
+            deliver(model, ["event": "control", "panel": "options", "value": ["version": version], "notice": ""])
+            let sheet = TeamSheet(model: model, presets: store)
+            sheet.setName("Review")
+            let picker = sheet.picker
+            let item = try XCTUnwrap(picker.presetsMenu().item(withTitle: "Review"))
+            picker.perform(NSSelectorFromString("applyPreset:"), with: item)
+            picker.perform(NSSelectorFromString("commit:"), with: nil)
+            let sent = try XCTUnwrap(control(transport, "team_create")?.arguments)
+            let rows = try XCTUnwrap(sent["members"]).rows
+            XCTAssertEqual(rows.map { $0["name"].text }, ["Sol", "Opus", "Medium"])
+            XCTAssertTrue(rows.allSatisfy { $0.object["id"] == nil })
+            XCTAssertEqual(sent["execution"]?["processes"], .number(8))
+            if version == 6 {
+                XCTAssertEqual(rows.map { $0["rank"].text }, ["boss", "captain", "member"])
+                XCTAssertEqual(sent["execution"]?["structure"], .string("panel"))
+            } else {
+                XCTAssertTrue(rows.allSatisfy { $0.object["rank"] == nil })
+                XCTAssertNil(sent["execution"]?.object["structure"])
+            }
+        }
+    }
+
     func testTheInspectorShowsTheTeamsTasksAndMovesThem() throws {
         let (model, transport) = make("tasks-team-pane")
         XCTAssertEqual(model.teamTaskBoard?.tasks.count, 8)

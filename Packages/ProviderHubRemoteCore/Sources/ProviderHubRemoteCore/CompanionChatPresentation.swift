@@ -132,10 +132,17 @@ public extension RemoteChat {
         }.map(\.element)
     }
 
+    /// Chats holding banked messages, as the Mac's rail ranks them: timed
+    /// messages by their next time, then chats whose messages wait on work
+    /// (a turn, a member or a task), then those that only failed.
     static func scheduled(in chats: [Self]) -> [Self] {
-        chats.filter { ($0.scheduledCount ?? 0) > 0 }.sorted {
-            ($0.scheduledNext ?? .infinity, -$0.listOrder, $0.id)
-                < ($1.scheduledNext ?? .infinity, -$1.listOrder, $1.id)
+        func rank(_ chat: Self) -> (Int, Double) {
+            if let next = chat.scheduledNext { return (0, next) }
+            return ((chat.scheduledAfter ?? 0) > 0 ? 1 : 2, 0)
+        }
+        return chats.filter { ($0.scheduledCount ?? 0) > 0 }.sorted {
+            let a = rank($0), b = rank($1)
+            return (a.0, a.1, -$0.listOrder, $0.id) < (b.0, b.1, -$1.listOrder, $1.id)
         }
     }
 
