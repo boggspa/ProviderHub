@@ -273,6 +273,27 @@ extension Color {
         self.init(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255, blue: Double(value & 255) / 255)
     }
 }
+/// Decoded provider artwork, shared by every mark. `ProviderMark.body` runs on
+/// each window update (sidebar rows, transcript speakers, roster chips), and
+/// reading the PNG from the bundle there took a quarter of the main thread
+/// while a Team streamed. Bundle files never change while the app runs, so a
+/// missing file is remembered too.
+enum ProviderMarkImages {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [String: NSImage?] = [:]
+
+    static func image(named file: String) -> NSImage? {
+        lock.lock()
+        if let hit = cache[file] { lock.unlock(); return hit }
+        lock.unlock()
+        let image = Bundle.main.resourceURL
+            .map { $0.appendingPathComponent("worker").appendingPathComponent(file) }
+            .flatMap { NSImage(contentsOf: $0) }
+        lock.lock(); cache[file] = image; lock.unlock()
+        return image
+    }
+}
+
 struct ProviderMark: View {
     @Environment(\.colorScheme) private var colorScheme
     var presentation: ProviderPresentation
@@ -280,9 +301,7 @@ struct ProviderMark: View {
     var accentSilhouette = false
     var body: some View {
         Group {
-            if let logo = presentation.logo,
-               let url = Bundle.main.resourceURL?.appendingPathComponent("worker").appendingPathComponent(logoFileName(logo)),
-               let image = NSImage(contentsOf: url) {
+            if let logo = presentation.logo, let image = ProviderMarkImages.image(named: logoFileName(logo)) {
                 if accentSilhouette || logo.tint == "accent" {
                     artwork(image, logo: logo).foregroundStyle(presentation.color).scaleEffect(logo.scale ?? 1)
                 } else {

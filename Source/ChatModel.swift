@@ -2370,8 +2370,10 @@ struct ChatLineFramer {
 /// Each worker owns a serial reader. FIFO dispatch onto the main queue keeps
 /// snapshots, stream offsets and inspector request acknowledgements ordered.
 /// Contiguous text deltas per chat are coalesced to display
-/// cadence (30 Hz) after an immediate first-word flush, while any non-delta
-/// event flushes pending deltas ahead of itself to preserve strict order.
+/// cadence (30 Hz, stretched up to 4 Hz while the main thread lags) after an
+/// immediate first-word flush, while any non-delta event flushes pending
+/// deltas ahead of itself to preserve strict order. At most one batch is on
+/// the main queue at a time; later events join the next batch.
 final class ChatEventReader {
     private let queue = DispatchQueue(label: "ProviderHub.chat.events", qos: .userInitiated)
     private var framer = ChatLineFramer()
@@ -2380,8 +2382,13 @@ final class ChatEventReader {
     private var arrival = 0
     private var flushWork: DispatchWorkItem?
     private var lastDeltaFlush: TimeInterval = 0
-    private var deltaApply: (@MainActor (ChatParsedEvent) -> Void)?
-    private static let deltaInterval: TimeInterval = 1.0 / 30.0
+    private var applyEvent: (@MainActor (ChatParsedEvent) -> Void)?
+    /// Events parsed in arrival order, waiting for the batch in flight.
+    private var outbox: [ChatParsedEvent] = []
+    private var inFlight = false
+    private static let baseDeltaInterval: TimeInterval = 1.0 / 30.0
+    private static let maxDeltaInterval: TimeInterval = 0.25
+    private var deltaInterval = ChatEventReader.baseDeltaInterval
 
     private struct DeltaRun {
         var event: [String: Any]
@@ -2431,54 +2438,79 @@ final class ChatEventReader {
         return events
     }
 
-    private func dispatchToMain(_ events: [ChatParsedEvent], apply: @escaping @MainActor (ChatParsedEvent) -> Void) {
-        guard !events.isEmpty else { return }
+    /// Send one ordered batch to the main actor. Only one batch is in flight:
+    /// while the main thread is still busy rendering the last update, later
+    /// events wait here and leave together, so a busy Team thread cannot queue
+    /// more window updates than the main thread can draw. The time the batch
+    /// waited for the main thread sets how long text deltas merge next.
+    private func send(_ events: [ChatParsedEvent]) {
+        guard !events.isEmpty, let apply = applyEvent else { return }
+        inFlight = true
+        let sent = ProcessInfo.processInfo.systemUptime
         DispatchQueue.main.async {
+            let lag = ProcessInfo.processInfo.systemUptime - sent
             for parsed in events { apply(parsed) }
+            self.queue.async {
+                self.inFlight = false
+                self.adapt(toLag: lag)
+                self.pump()
+            }
         }
     }
 
-    private func flushPendingDeltas() {
-        flushWork?.cancel(); flushWork = nil
-        guard !pendingDeltas.isEmpty, let apply = deltaApply else { return }
-        dispatchToMain(takeDeltas(), apply: apply)
+    /// Merge text for twice as long as the main thread is lagging, between
+    /// display cadence and a quarter second; ease back once it keeps up.
+    private func adapt(toLag lag: TimeInterval) {
+        let target = min(Self.maxDeltaInterval, max(Self.baseDeltaInterval, lag * 2))
+        deltaInterval = target >= deltaInterval ? target : deltaInterval * 0.7 + target * 0.3
+    }
+
+    private func pump() {
+        guard !inFlight else { return }
+        var batch = outbox
+        outbox.removeAll(keepingCapacity: true)
+        if !pendingDeltas.isEmpty {
+            let elapsed = ProcessInfo.processInfo.systemUptime - lastDeltaFlush
+            if elapsed >= deltaInterval {
+                flushWork?.cancel(); flushWork = nil
+                batch.append(contentsOf: takeDeltas())
+            } else if flushWork == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    self?.flushWork = nil
+                    self?.pump()
+                }
+                flushWork = work
+                queue.asyncAfter(deadline: .now() + max(0.001, deltaInterval - elapsed), execute: work)
+            }
+        }
+        send(batch)
     }
 
     func consume(_ data: Data, apply: @escaping @MainActor (ChatParsedEvent) -> Void) {
         queue.async {
-            self.deltaApply = apply
+            self.applyEvent = apply
             let batch = self.framer.lines(appending: data).compactMap(ChatParsedEvent.init(line:))
             guard !batch.isEmpty else { return }
-            var immediate: [ChatParsedEvent] = []
             for parsed in batch {
                 if parsed.event["event"] as? String == "delta", self.enqueueDelta(parsed.event) { continue }
-                if !self.pendingDeltas.isEmpty { immediate.append(contentsOf: self.takeDeltas()) }
-                immediate.append(parsed)
+                if !self.pendingDeltas.isEmpty { self.outbox.append(contentsOf: self.takeDeltas()) }
+                self.outbox.append(parsed)
             }
-            if !immediate.isEmpty {
-                if self.pendingDeltas.isEmpty {
-                    self.flushWork?.cancel(); self.flushWork = nil
-                }
-                self.dispatchToMain(immediate, apply: apply)
-            }
-            if !self.pendingDeltas.isEmpty {
-                let now = ProcessInfo.processInfo.systemUptime
-                let elapsed = now - self.lastDeltaFlush
-                if elapsed >= Self.deltaInterval {
-                    self.flushPendingDeltas()
-                } else if self.flushWork == nil {
-                    let remaining = max(0.001, Self.deltaInterval - elapsed)
-                    let work = DispatchWorkItem { [weak self] in self?.flushPendingDeltas() }
-                    self.flushWork = work
-                    self.queue.asyncAfter(deadline: .now() + remaining, execute: work)
-                }
-            }
+            self.pump()
         }
     }
     func finish(_ completion: @escaping @MainActor () -> Void) {
         queue.async {
-            self.flushPendingDeltas()
-            DispatchQueue.main.async { completion() }
+            self.flushWork?.cancel(); self.flushWork = nil
+            var rest = self.outbox
+            self.outbox.removeAll()
+            if !self.pendingDeltas.isEmpty { rest.append(contentsOf: self.takeDeltas()) }
+            // FIFO on the main queue keeps this after any batch still in flight.
+            let apply = self.applyEvent
+            DispatchQueue.main.async {
+                if let apply { for parsed in rest { apply(parsed) } }
+                completion()
+            }
         }
     }
 }
