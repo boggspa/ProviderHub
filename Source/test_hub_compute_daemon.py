@@ -16,7 +16,11 @@ import hub_compute_daemon as daemon
 import hub_compute_policy as policy
 
 
-def wait_until(predicate, seconds=5):
+def wait_until(predicate, seconds=30):
+    # The poll returns as soon as the predicate holds, so a passing wait is
+    # just as fast; the ceiling only bounds how long a stuck wait takes to
+    # fail. Five seconds was too tight for a loaded CI runner, where reaping
+    # a daemon or job process after SIGTERM can take longer, so allow 30.
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if predicate():
