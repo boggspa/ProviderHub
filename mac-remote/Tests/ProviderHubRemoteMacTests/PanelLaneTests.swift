@@ -81,4 +81,23 @@ final class PanelLaneTests: RemoteTestCase {
         for index in snapshot.entries.indices { snapshot.entries[index].dispatchID = "" }
         XCTAssertTrue(cards().isEmpty)
     }
+
+    func testPanelFixturesKeepLeadsRankedAndOutOfLanes() throws {
+        for scenario in ["rows-panel", "rows-fleet"] {
+            let (model, _) = make(scenario)
+            let snapshot = try XCTUnwrap(model.transcript)
+            let members = Dictionary(uniqueKeysWithValues: snapshot.members.map { member in
+                (member["id"].text, member)
+            })
+            let assignees = Set(snapshot.dispatches.map { $0["to"].text })
+            for dispatch in snapshot.dispatches {
+                let leadID = dispatch["from"].text
+                let lead = try XCTUnwrap(members[leadID], "\(scenario) lead \(leadID)")
+                let target = try XCTUnwrap(members[dispatch["to"].text], "\(scenario) target")
+                XCTAssertTrue(lead["rank"].text == "boss" || lead["rank"].text == "captain", scenario)
+                XCTAssertEqual(target["rank"].text, "member", scenario)
+                XCTAssertFalse(assignees.contains(leadID), "\(scenario) lead \(leadID) is also assigned")
+            }
+        }
+    }
 }

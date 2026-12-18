@@ -38,7 +38,10 @@ extension Fixtures {
             return [selected(other, busy: true, rows: numberedRows(rows, prefix: "r", route: claude), hasMore: false)]
         case "rows-panel", "rows-fleet":
             let seats = trio + [("Scout", "sol", "Lighting"), ("Lin", "opus", "Tests")]
-            var panel = teamPanel(seats, ranks: ["boss", "member", "member", "member", "member"], execution: ["structure": "panel", "mode": "task"])
+            let ranks = name == "rows-panel"
+                ? ["boss", "member", "member", "captain", "member"]
+                : ["boss", "member", "member", "member", "member"]
+            var panel = teamPanel(seats, ranks: ranks, execution: ["structure": "panel", "mode": "task"])
             let tasks = ["Check the importer", "Review the notes", "Compare the lighting", "Run the tests"]
             let answers = ["The water plane now uses the level height. I’m checking the rotation next.", "The notes match the updated importer.", "Sun direction matches the reference.", "The importer tests passed."]
             var ledger: [[String: Any]] = []
@@ -47,8 +50,9 @@ extension Fixtures {
             for index in 0..<(name == "rows-panel" ? 2 : 4) {
                 let id = "d\(index)", member = "m\(index + 2)"
                 // rows-panel keeps lane cards: its two lanes come from two leads,
-                // since two lanes from one lead gather into a Fleet.
-                let lead = name == "rows-panel" && index == 1 ? ("m2", seats[1].name) : ("m1", "Sol")
+                // since two lanes from one lead gather into a Fleet. Scout is a
+                // Captain and is not assigned to either lane, as Panel leads must be.
+                let lead = name == "rows-panel" && index == 1 ? ("m4", seats[3].name) : ("m1", "Sol")
                 ledger.append(["id": id, "from": lead.0, "fromName": lead.1, "to": member, "taskTitle": tasks[index], "status": index == 0 ? "working" : "done"])
                 rows.append(["role": "assistant", "memberID": member, "memberName": seats[index + 1].name, "text": answers[index], "dispatchID": id, "route": ""])
             }
