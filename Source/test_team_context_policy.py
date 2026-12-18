@@ -119,7 +119,7 @@ class TeamContextPolicyTests(unittest.TestCase):
         recovered = chat_memory.execute(self.parent.chat, "read_history", {"entry_id": routine_id})
         self.assertIn("A routine peer finding", str(recovered))
 
-    def _replay(self, route, rounds=120):
+    def _replay(self, route, rounds=120, source="cli"):
         """Real payload path: which rounds break a waiting CLI's continuation."""
         from test_chat_team_peer_context import waiting
         reader = self.children[1]
@@ -128,7 +128,7 @@ class TeamContextPolicyTests(unittest.TestCase):
             return {"role": "user", "content": [
                 {"type": "text", "text": "[Saved to-dos: progress notes]\n" + f"v{version['n']} " + "t" * 2000},
                 {"type": "text", "text": "[Saved decision notebook]\n" + "n" * 4000}]}
-        choice = {**reader.choice(), "source": "cli", "route": route, "context": 100000, "max_output": None}
+        choice = {**reader.choice(), "source": source, "route": route, "context": 100000, "max_output": None}
         self.parent.chat["team"]["execution"]["contextTokens"] = 64000
         reader.chat.update(route=route, messages=[{"role": "user", "content": [{"type": "text", "text": "Pinned task"}]}])
         breaks = []
@@ -151,6 +151,15 @@ class TeamContextPolicyTests(unittest.TestCase):
         self.assertEqual(saved.count("Provider Hub removed"), 1)
         self.assertLessEqual(len(breaks), 8)
         self.assertFalse(any(b - a == 1 for a, b in zip(breaks, breaks[1:])), breaks)
+        self.assertTrue(all(b - a >= 10 for a, b in zip(breaks, breaks[1:])), breaks)
+        self.assertIn("Pinned task", saved)
+
+    def test_vibe_keeps_its_live_session_across_host_trims(self):
+        # Vibe compacts its own session too; a host trim must not restart it.
+        breaks, reader = self._replay("mistral/mistral-5-flash", source="vibe")
+        saved = json.dumps(reader.chat["messages"])
+        self.assertEqual(saved.count("Provider Hub removed"), 1)
+        self.assertLessEqual(len(breaks), 8)
         self.assertTrue(all(b - a >= 10 for a, b in zip(breaks, breaks[1:])), breaks)
         self.assertIn("Pinned task", saved)
 

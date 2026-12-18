@@ -60,10 +60,18 @@ def native_window_lineage(choice):
     (``auto_compact_threshold_percent``), and its cold-start replay is
     bounded by the adapter. Trimming the host's saved history therefore
     shrinks nothing Grok sees; it only broke the waiting process's prefix
-    and forced a cold restart from a short transcript. Other CLIs replay or
-    inject the wire history, so they keep the ordinary trim.
+    and forced a cold restart from a short transcript.
+
+    Mistral Vibe (vibe-acp 3.1.4) is the same: its live process keeps its own
+    session and compacts it at ``auto_compact_threshold``. Under a Team's
+    context cap the host trim restarted Mistral 5 Flash's process every 15-25
+    steps, and each restart re-read the transcript and re-announced the task
+    (Team chat b6d10240, 18 Dec 2026). Other CLIs replay or inject the wire
+    history, so they keep the ordinary trim.
     """
-    return choice.get("source") == "cli" and choice.get("route", "").split("/", 1)[0] == "grok"
+    provider = choice.get("route", "").split("/", 1)[0]
+    source = choice.get("source")
+    return source == "cli" and provider == "grok" or source == "vibe" and provider == "mistral"
 
 
 def _reference_parts(reference):
