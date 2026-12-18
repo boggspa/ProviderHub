@@ -16,13 +16,15 @@ import hub_compute_daemon as daemon
 import hub_compute_policy as policy
 
 
+# A runner can start this suite with SIGTERM blocked or ignored, and both
+# the signal mask and an ignored disposition are inherited across
+# fork/exec: a daemon spawned from this process would then never act on
+# the SIGTERM these tests send it (blocked, it stays pending forever;
+# ignored, it is discarded), so the daemon never exits and its jobs run
+# to completion. Restore default delivery here, before any daemon spawns.
 if hasattr(signal, "pthread_sigmask"):
-    # A runner can start this suite with SIGTERM blocked, and the signal
-    # mask is inherited across fork/exec: a daemon spawned from this
-    # process would then never receive the SIGTERM these tests send it
-    # (the signal stays pending forever, so the daemon never exits).
-    # Unblock it here, before any daemon is spawned.
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 def wait_until(predicate, seconds=30):
