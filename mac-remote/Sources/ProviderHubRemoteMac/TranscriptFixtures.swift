@@ -46,7 +46,10 @@ extension Fixtures {
                                          ["role": "assistant", "memberID": "m1", "memberName": "Sol", "text": "I’ll split the checks across the Panel."]]
             for index in 0..<(name == "rows-panel" ? 2 : 4) {
                 let id = "d\(index)", member = "m\(index + 2)"
-                ledger.append(["id": id, "from": "m1", "fromName": "Sol", "to": member, "taskTitle": tasks[index], "status": index == 0 ? "working" : "done"])
+                // rows-panel keeps lane cards: its two lanes come from two leads,
+                // since two lanes from one lead gather into a Fleet.
+                let lead = name == "rows-panel" && index == 1 ? ("m2", seats[1].name) : ("m1", "Sol")
+                ledger.append(["id": id, "from": lead.0, "fromName": lead.1, "to": member, "taskTitle": tasks[index], "status": index == 0 ? "working" : "done"])
                 rows.append(["role": "assistant", "memberID": member, "memberName": seats[index + 1].name, "text": answers[index], "dispatchID": id, "route": ""])
             }
             panel["dispatches"] = ledger

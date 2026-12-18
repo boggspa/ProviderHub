@@ -32,7 +32,7 @@ row, so a finished lane shows how it ended. The chevron (or a double-click
 on the header) shows every row; Stop stops that member only. A lead's own
 rows, and the turn's changed-files table, which still lists a lane's edits,
 stay in the main column. A jump to a lane's row lands on its card. Team chats
-draw exactly as before. When one lead dispatches more than three lanes in a
+draw exactly as before. When one lead dispatches more than one lane in a
 turn, the Mac and the companion gather their cards into one Fleet card, with
 a provider icon per lane to pick which lane it shows
 ([Fleets in Chat](chat-fleet.md)).

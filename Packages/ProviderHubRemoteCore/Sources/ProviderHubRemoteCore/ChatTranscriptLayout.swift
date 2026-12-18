@@ -1071,18 +1071,18 @@ public enum ChatTranscriptLanes {
 // MARK: - Fleets
 
 /// A Fleet (docs/chat-fleet.md): one caller's wide fan-out drawn as one card.
-/// Within a turn, more than three Panel lanes one lead dispatched, or more than
-/// two helpers one speaker delegated, gather into a card where the first of
+/// Within a turn, more than one Panel lane one lead dispatched, or more than
+/// one helper one speaker delegated, gather into a card where the first of
 /// them stood. Lanes are gathered into their cards first (ChatTranscriptLanes),
 /// so a Fleet of lanes takes those cards' places; a Fleet of helpers takes the
 /// places of the delegate rows that started them. Fewer stay as they were.
 public enum ChatTranscriptFleets {
     /// The kind of the stand-in item a Fleet segment carries.
     public static let kind = "fleet"
-    /// More than three lanes from one lead make a Fleet.
-    public static let minimumLanes = 4
-    /// More than two helpers from one speaker make a Fleet.
-    public static let minimumHelpers = 3
+    /// More than one lane from one lead makes a Fleet.
+    public static let minimumLanes = 2
+    /// More than one helper from one speaker makes a Fleet.
+    public static let minimumHelpers = 2
 
     /// A Fleet segment's id, which is also its stand-in item's.
     public static func segmentID(_ first: String) -> String { "fleet-" + first }

@@ -4,7 +4,7 @@ import XCTest
 @testable import ProviderHubRemoteCore
 
 /// Fleets in the transcript (docs/chat-fleet.md): within a turn, more than
-/// three lanes one lead dispatched, or more than two helpers one speaker
+/// one lane one lead dispatched, or more than one helper one speaker
 /// delegated, gather into one card where the first of them stood.
 final class FleetTests: XCTestCase {
     private struct Item: ChatTranscriptItem {
@@ -79,20 +79,22 @@ final class FleetTests: XCTestCase {
         XCTAssertEqual(ChatTranscriptFleets.laneCards(ofFleet: segments[ids.firstIndex(of: "fleet-panel-lane-d1")!]).count, 4)
     }
 
-    func testThreeLanesOrLanesSplitAcrossLeadsOrTurnsStayCards() {
-        let three = [user("u"), say("s1"), lane("a1", "d1", member: "sol"), lane("b1", "d2", member: "luna"), lane("c1", "d3", member: "terra")]
-        let leads = ["d1": "boss", "d2": "boss", "d3": "boss", "d4": "captain"]
-        XCTAssertFalse(outline(three, leads: leads).contains { $0.id.hasPrefix("fleet-") })
-        // Two leads with two lanes each: neither has more than three.
-        let split = three + [lane("e1", "d4", member: "medium")]
+    func testOneLaneOrLanesSplitAcrossLeadsOrTurnsStayCards() {
+        let one = [user("u"), say("s1"), lane("a1", "d1", member: "sol")]
+        let leads = ["d1": "boss", "d2": "boss", "d4": "captain"]
+        XCTAssertFalse(outline(one, leads: leads).contains { $0.id.hasPrefix("fleet-") })
+        // Two leads with one lane each: neither has more than one.
+        let split = one + [lane("e1", "d4", member: "medium")]
         XCTAssertFalse(outline(split, leads: leads).contains { $0.id.hasPrefix("fleet-") })
         // The same lead, but across two turns.
-        let turns = [user("u"), lane("a1", "d1", member: "sol"), lane("b1", "d2", member: "luna"),
-                     user("v"), lane("c1", "d3", member: "terra"), lane("e1", "d5", member: "medium")]
-        XCTAssertFalse(outline(turns, leads: leads.merging(["d5": "boss"]) { $1 }).contains { $0.id.hasPrefix("fleet-") })
+        let turns = [user("u"), lane("a1", "d1", member: "sol"), user("v"), lane("b1", "d2", member: "luna")]
+        XCTAssertFalse(outline(turns, leads: leads).contains { $0.id.hasPrefix("fleet-") })
         // A lane whose lead is not known yet stays a card.
-        let unknown = three + [lane("e1", "d9", member: "medium")]
+        let unknown = one + [lane("e1", "d9", member: "medium")]
         XCTAssertFalse(outline(unknown, leads: leads).contains { $0.id.hasPrefix("fleet-") })
+        // Two lanes from one lead are a Fleet.
+        let two = one + [lane("b1", "d2", member: "luna")]
+        XCTAssertEqual(outline(two, leads: leads).filter { $0.id.hasPrefix("fleet-") }.map(\.id), ["fleet-panel-lane-d1"])
     }
 
     func testThreeHelpersFromOneSpeakerGatherWhereTheFirstDelegateStood() {
@@ -106,10 +108,12 @@ final class FleetTests: XCTestCase {
         guard case .entry(let fleet) = segments[ids.firstIndex(of: "fleet-g1")!].content else { return XCTFail("no Fleet") }
         XCTAssertEqual(ChatTranscriptFleets.members(of: fleet).map(\.encoded), ["helper:h1", "helper:h2", "helper:h3"])
         XCTAssertEqual(ChatTranscriptFleets.fleet(holding: items[4], in: segments), "fleet-g1")
-        // Two helpers are not a Fleet; a continued helper counts once.
-        let two = [user("u"), say("s1", member: nil), delegate("g1", ["h1"], member: nil), delegate("g2", ["h2"], member: nil),
-                   delegate("g3", ["h1"], member: nil)]
-        XCTAssertFalse(outline(two, leads: [:]).contains { $0.id.hasPrefix("fleet-") })
+        // One helper is not a Fleet; a continued helper counts once.
+        let one = [user("u"), say("s1", member: nil), delegate("g1", ["h1"], member: nil), delegate("g3", ["h1"], member: nil)]
+        XCTAssertFalse(outline(one, leads: [:]).contains { $0.id.hasPrefix("fleet-") })
+        // Two helpers are.
+        let two = [user("u"), say("s1", member: nil), delegate("g1", ["h1"], member: nil), delegate("g2", ["h2"], member: nil)]
+        XCTAssertEqual(outline(two, leads: [:]).filter { $0.id.hasPrefix("fleet-") }.map(\.id), ["fleet-g1"])
     }
 
     func testHelpersGroupByTheTeamMemberThatDelegatedThem() {
@@ -181,7 +185,7 @@ final class FleetTests: XCTestCase {
         XCTAssertNil(items[0].agentIDs)
     }
 
-    func testTheCompanionKeepsCardsWithoutALeadAndBelowFour() {
+    func testTheCompanionKeepsCardsWithoutALeadAndForOneLane() {
         let lanes = [("d1", "sol"), ("d2", "luna"), ("d3", "terra"), ("d4", "medium")]
         let entries = [wire("s1", member: "boss")] + lanes.map { wire("a-" + $0.0, member: $0.1, lane: $0.0) }
         let items = entries.map(RemoteTranscriptItem.init)
@@ -189,10 +193,10 @@ final class FleetTests: XCTestCase {
         let none = CompanionTranscript.outline(items, open: false, live: [], leads: CompanionTranscript.leads([]))
         XCTAssertEqual(none.filter { $0.id.hasPrefix("panel-lane-") }.count, 4)
         XCTAssertFalse(none.contains { $0.id.hasPrefix("fleet-") })
-        // Three lanes from one lead stay cards.
-        let three = CompanionTranscript.outline(Array(items.prefix(4)), open: false, live: [], leads: CompanionTranscript.leads(ledger(lanes)))
-        XCTAssertEqual(three.filter { $0.id.hasPrefix("panel-lane-") }.count, 3)
-        XCTAssertFalse(three.contains { $0.id.hasPrefix("fleet-") })
+        // One lane from its lead stays a card.
+        let one = CompanionTranscript.outline(Array(items.prefix(2)), open: false, live: [], leads: CompanionTranscript.leads(ledger(lanes)))
+        XCTAssertEqual(one.filter { $0.id.hasPrefix("panel-lane-") }.count, 1)
+        XCTAssertFalse(one.contains { $0.id.hasPrefix("fleet-") })
     }
 
     func testTheCompanionLeavesHelperDelegateRowsInline() {

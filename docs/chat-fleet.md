@@ -8,16 +8,17 @@ out several helpers, takes one row instead of a screenful of cards.
 
 Within one turn (the rows between two of your messages):
 
-- **Panel lanes.** More than three lanes (four or more) that one lead
+- **Panel lanes.** More than one lane (two or more) that one lead
   dispatched. The lead comes from the Panel's dispatch ledger (`dispatches`
   on the Team control, docs/chat-panel.md); a lane whose lead the ledger does
   not name yet stays its own card until it does.
-- **Helpers.** More than two helpers (three or more) that one speaker
+- **Helpers.** More than one helper (two or more) that one speaker
   delegated: the chat's own model in a solo chat, or one Team or Panel member.
   A parallel `delegate` call brings each of its lanes; single and background
   calls bring one helper each; a helper continued with `agent_id` counts once.
 
-Fewer stay exactly as before: lane cards, delegate rows and their lane grid.
+A single lane or helper stays exactly as before: its lane card, or its
+delegate row.
 Lanes and helpers never share a Fleet, and nothing changes in saved history:
 the rule is presentation only (ChatTranscriptFleets, beside
 ChatTranscriptLanes in ChatTranscriptLayout.swift). A delegate row inside a
@@ -71,7 +72,7 @@ and the companion; Mac Remote falls back to the counts alone.
 The Mac draws Fleets of lanes and of helpers. The gathering rule is shared in
 Core (ChatTranscriptFleets), along with the top row's summary wording.
 
-The iPhone and iPad companion draws Fleets of lanes: four or more lanes one
+The iPhone and iPad companion draws Fleets of lanes: two or more lanes one
 lead dispatched in a turn gather into one card, sized for a phone. The
 Fleet's row names its caller and how it is doing, with a provider mark per
 lane (a dot while it runs, a red dot when it failed, dimmed when stopped); on

@@ -102,7 +102,7 @@ struct CompanionTranscript: View {
         }, uniquingKeysWith: { first, _ in first })
     }
     /// The outline as drawn: each Panel lane's rows gathered into one card
-    /// where the lane began (ChatTranscriptLanes), and more than three lanes
+    /// where the lane began (ChatTranscriptLanes), and more than one lane
     /// one lead dispatched in a turn into one Fleet (ChatTranscriptFleets), as
     /// on the Mac. Helpers stay delegate rows: the wire does not link a
     /// parallel delegate row to its helpers.
@@ -538,7 +538,7 @@ struct CompanionTranscript: View {
         }
     }
 
-    /// A Fleet (docs/chat-fleet.md): more than three lanes one lead
+    /// A Fleet (docs/chat-fleet.md): more than one lane one lead
     /// dispatched in a turn, in one card where the first of them stood.
     private func fleetCard(_ fleet: RemoteTranscriptItem, lanes: [String: [RemoteTranscriptItem]], live: Set<String>) -> some View {
         let id = fleet.id

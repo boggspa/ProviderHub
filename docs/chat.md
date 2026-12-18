@@ -459,7 +459,7 @@ Its alternative `tasks` form runs two or three read-only lanes together; all cou
 toward the same four-helper limit. Set `background: true` to continue while
 helpers run, or choose **Run in background** beside a running delegate's activity
 row. **delegate_status** retrieves their status and recorded output. When one
-speaker delegates three or more helpers in a turn, the Mac gathers them into a
+speaker delegates two or more helpers in a turn, the Mac gathers them into a
 [Fleet](chat-fleet.md) card: a provider icon per helper, and a click on one
 shows its task, status, Stop (that helper only) and its own rows.
 Read-only lanes have read/search local tools only,
