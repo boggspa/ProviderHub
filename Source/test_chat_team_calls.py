@@ -185,17 +185,15 @@ class TeamCallRuleTests(unittest.TestCase):
         self.call(child, second["id"])
         self.assertEqual(len(second["pendingCalls"]), 2)
 
-    def test_calls_are_bounded_per_pair_per_caller_and_per_run(self):
+    def test_calls_are_not_capped_and_are_counted_per_run(self):
         parent, members, child = self.caller(4)
-        for _ in range(chat_team.MAX_PAIR_CALLS): self.call(child)
-        with self.assertRaisesRegex(ValueError, "called Member 2 3 times"): self.call(child)
-        for _ in range(chat_team.MAX_MEMBER_CALLS - chat_team.MAX_PAIR_CALLS): self.call(child, "Member 3")
-        with self.assertRaisesRegex(ValueError, "made 6 calls"): self.call(child, "Member 4")
+        # Past the old limits (16 per run, 6 per caller, 3 per pair).
+        for _ in range(20): self.call(child)
+        for _ in range(5): self.call(child, "Member 3")
         counts = parent.chat["team"]["callCounts"]
-        counts["total"] = chat_team.MAX_RUN_CALLS
-        other = SimpleNamespace(**{**vars(child), "team_member": members[3]})
-        with self.assertRaisesRegex(ValueError, "used all 16 member calls"): self.call(other, "Member 1")
-        # A new run, a new allowance.
+        self.assertEqual(counts["total"], 25)
+        self.assertEqual(counts["pairs"][members[0]["id"] + ">" + members[1]["id"]], 20)
+        # A new run starts a new tally.
         parent.chat["team"]["runID"] = "next-run"
         child.team_run_id = "next-run"
         self.call(child)

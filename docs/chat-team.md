@@ -140,10 +140,9 @@ reply (up to 4,000 characters) for any member wait, not only after a call.
 A call is a teammate's request, never user input. The called member reads it
 labelled as such and acts only within the user's latest request, its
 responsibility and its permissions, saying so when the request conflicts with
-them. Calls cost contributions, so a run allows 16 in all, 6 per caller and 3
-from one caller to the same member; a new user message starts a new allowance.
-The Team's time and token limits apply to called contributions as to any
-other. While another member waits for the user's answer, a called member stays
+them. Calls are not capped per run, per caller or per pair; the hub counts
+them in `callCounts`, and the Team's time and token limits apply to called
+contributions as to any other. While another member waits for the user's answer, a called member stays
 queued until that answer arrives. A call still pending when a run ends, for
 example after Stop, is read when that member next runs.
 

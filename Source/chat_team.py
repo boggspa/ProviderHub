@@ -42,9 +42,9 @@ CALL_TOOL = _tool("team_call", "Call another Team member back to work now: rewor
         "request": {"type": "string", "maxLength": 4000},
         "reason": {"type": "string", "enum": list(CALL_REASONS)},
         "wait": {"type": "boolean"}}, ["member", "request", "reason"])
-# Calls are contributions someone else pays for: a run allows this many in
-# all, per caller, and from one caller to the same member.
-MAX_RUN_CALLS, MAX_MEMBER_CALLS, MAX_PAIR_CALLS = 16, 6, 3
+# Member calls are not capped: limits cut members off mid-conversation. The
+# Team's time and token limits still bound what called contributions cost,
+# and callCounts keeps the per-run tally.
 CALLABLE = {"done", "ready", "waiting", "queued", "continuing", "working"}
 GUIDANCE = """You are one member of a Team in this chat. Work on your part and finish normally when done.
 Reads/model turns overlap; patches and mutating shells queue per workspace. Re-read files before editing and never bypass denials.
@@ -1036,16 +1036,6 @@ def call(child, args):
                 # starts no new work, so it is not counted as a call.
                 steering = True
         counts, pair = _call_counts(team), caller["id"] + ">" + target["id"]
-        if steering:
-            pass
-        elif counts["total"] >= MAX_RUN_CALLS:
-            raise ValueError(f"This Team run has used all {MAX_RUN_CALLS} member calls. Finish with what you have; "
-                             "the user can start more work.")
-        elif counts["callers"].get(caller["id"], 0) >= MAX_MEMBER_CALLS:
-            raise ValueError(f"You have made {MAX_MEMBER_CALLS} calls in this run. Finish with what you have.")
-        elif counts["pairs"].get(pair, 0) >= MAX_PAIR_CALLS:
-            raise ValueError(f"You have called {name} {MAX_PAIR_CALLS} times in this run. "
-                             "Report what is still missing instead of calling again.")
         status, peers = target["status"], {m["id"]: m for m in team["members"]}
         paused = {target["id"]} if status == "waiting" else set()
         if wait and _wait_cycle(peers, caller["id"], target["id"], paused=paused):
