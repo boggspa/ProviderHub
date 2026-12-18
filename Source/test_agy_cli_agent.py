@@ -642,6 +642,55 @@ gpt-oss-120b-medium	GPT-OSS 120B (Medium)
                 argv = build_argv("gemini-4-neon", effort=effort)
                 self.assertEqual(argv[argv.index("--model") + 1], f"gemini-4-neon-{rung}")
 
+    def test_agy_1_6_0_listing_coalesces_helium_into_one_laddered_family(self):
+        from agy_cli_agent import AgyCliAgentError, _collapse_models, _parse_models, build_argv
+        from claude_context import _ANTIGRAVITY_GEMINI_MODELS
+
+        listing = "\n".join((
+            "gemini-helium-high\tGemini Helium (High)",
+            "gemini-helium-xhigh\tGemini Helium (XHigh)",
+            "gemini-helium-medium\tGemini Helium (Medium)",
+            "gemini-helium-low\tGemini Helium (Low)",
+            "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+            "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+        ))
+        rows = _collapse_models(_parse_models(listing))
+        by_id = {row["id"]: row for row in rows}
+        self.assertEqual(set(by_id), {"gemini-helium", "gemini-4-hydrogen"})
+        helium = by_id["gemini-helium"]
+        self.assertEqual(helium["display_name"], "Gemini Helium")
+        self.assertEqual(helium["effort_modes"],
+                         ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+        self.assertEqual(helium["provider_effort_modes"], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(helium["default_effort"], "medium")
+        self.assertEqual(set(helium["aliases"]),
+                         {"gemini-helium-low", "gemini-helium-medium",
+                          "gemini-helium-high", "gemini-helium-xhigh"})
+        self.assertEqual(helium["context"], 1_000_000)
+        self.assertIn("gemini-helium", helium["context_evidence"])
+        self.assertIn("gemini-helium", _ANTIGRAVITY_GEMINI_MODELS)
+        for row in _parse_models(listing):
+            if row["id"].startswith("gemini-helium-"):
+                self.assertEqual(row["reasoning_levels"], ["low", "medium", "high", "xhigh"])
+        for effort, rung in (("none", "low"), ("minimal", "low"), ("low", "low"),
+                             (None, "medium"), ("medium", "medium"), ("high", "high"),
+                             ("xhigh", "xhigh"), ("max", "xhigh"), ("ultra", "xhigh")):
+            with self.subTest(effort=effort):
+                argv = build_argv("gemini-helium", effort=effort)
+                self.assertEqual(argv[argv.index("--model") + 1], f"gemini-helium-{rung}")
+                if effort is not None:
+                    self.assertEqual(argv[argv.index("--effort") + 1], rung)
+        # The account inventory narrows the offered rungs to what agy listed.
+        argv = build_argv("gemini-helium", effort="ultra",
+                          available_rows=["gemini-helium-low", "gemini-helium-high"])
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-helium-high")
+        with self.assertRaises(AgyCliAgentError):
+            build_argv("gemini-helium", effort="high", available_rows=["gemini-4-neon-low"])
+        # A saved native row id keeps its own rung whatever the request asks.
+        argv = build_argv("gemini-helium-xhigh", effort="ultra")
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-helium-xhigh")
+        self.assertEqual(argv[argv.index("--effort") + 1], "xhigh")
+
     def test_catalogue_empty_output(self):
         """Test catalogue handles empty agy models output."""
         from agy_cli_agent import catalogue

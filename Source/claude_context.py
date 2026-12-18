@@ -21,6 +21,7 @@ _CODEX_DEFAULT_CONTEXT = 256_000
 _ANTIGRAVITY_GEMINI_MODELS = frozenset({
     "gemini-3.1-pro", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash",
     "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
+    "gemini-helium",
 })
 
 
@@ -79,7 +80,9 @@ def claude_context_spec(spec: dict, settings: dict) -> dict:
         family = re.sub(r"-(?:low|medium|high|xhigh)$", "", model)
         if family not in _ANTIGRAVITY_GEMINI_MODELS:
             return spec
-        if family.startswith("gemini-4-") and (
+        # Helium uses a gemini-helium id rather than the gemini-4- prefix;
+        # it keeps account-reported limits like its gemini-4- siblings.
+        if (family.startswith("gemini-4-") or family == "gemini-helium") and (
                 type(spec.get("context")) is int and spec["context"] > 0 or
                 any(type(value) is int and value > 0 for value in spec.get("context_options") or [])):
             return spec

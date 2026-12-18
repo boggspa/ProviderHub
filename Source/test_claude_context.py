@@ -209,6 +209,20 @@ model_context_window = 800_000
                     self.assertEqual(row["max_tokens"], 1_000_000)
                     self.assertTrue(row["id"].endswith("[1m]"))
 
+    def test_antigravity_helium_keeps_reported_limits_and_gains_1m_when_absent(self):
+        for model, existing, expected in (
+                ("gemini-helium", 400_000, 400_000),
+                ("gemini-helium", None, 1_000_000),
+                ("gemini-helium-xhigh", None, 1_000_000),
+                ("gemini-helium-low", 300_000, 300_000)):
+            with self.subTest(model=model, existing=existing):
+                spec = {"id": f"antigravity/{model}", "provider_id": "antigravity",
+                        "model_id": model}
+                if existing is not None:
+                    spec["context"] = existing
+                resolved = claude_context_spec(spec, self.settings)
+                self.assertEqual(resolved["context"], expected)
+
     def test_other_models_and_codex_api_routes_keep_their_metadata(self):
         self.configure("model_context_window = 1_000_000\n")
         for provider, model in (("antigravity", "claude-opus-5.5"),

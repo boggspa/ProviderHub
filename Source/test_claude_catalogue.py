@@ -154,11 +154,13 @@ class ClaudeCatalogueTests(unittest.TestCase):
         inventory = {"source": "cli", "models": [
             {"id": "gemini-4-hydrogen", "context": None},
             {"id": "gemini-4-carbon", "context": 300000},
+            {"id": "gemini-helium", "context": None},
             {"id": "gemini-future", "context": None}]}
         before = copy.deepcopy(inventory)
         rows = project_catalogue("antigravity", inventory, self.config)
         self.assertEqual({row["model_id"]: row.get("context") for row in rows}, {
             "gemini-4-hydrogen": 1000000, "gemini-4-carbon": 300000,
+            "gemini-helium": 1000000,
             "gemini-future": None})
         self.assertEqual(inventory, before)
 
