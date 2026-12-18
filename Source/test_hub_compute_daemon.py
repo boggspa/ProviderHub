@@ -16,11 +16,20 @@ import hub_compute_daemon as daemon
 import hub_compute_policy as policy
 
 
+if hasattr(signal, "pthread_sigmask"):
+    # A runner can start this suite with SIGTERM blocked, and the signal
+    # mask is inherited across fork/exec: a daemon spawned from this
+    # process would then never receive the SIGTERM these tests send it
+    # (the signal stays pending forever, so the daemon never exits).
+    # Unblock it here, before any daemon is spawned.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+
+
 def wait_until(predicate, seconds=30):
     # The poll returns as soon as the predicate holds, so a passing wait is
     # just as fast; the ceiling only bounds how long a stuck wait takes to
-    # fail. Five seconds was too tight for a loaded CI runner, where reaping
-    # a daemon or job process after SIGTERM can take longer, so allow 30.
+    # fail. A loaded machine can take more than five seconds to reap a
+    # signalled daemon or job, so allow 30.
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         if predicate():
