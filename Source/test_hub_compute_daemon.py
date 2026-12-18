@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,17 +15,6 @@ from unittest.mock import patch
 
 import hub_compute_daemon as daemon
 import hub_compute_policy as policy
-
-
-# A runner can start this suite with SIGTERM blocked or ignored, and both
-# the signal mask and an ignored disposition are inherited across
-# fork/exec: a daemon spawned from this process would then never act on
-# the SIGTERM these tests send it (blocked, it stays pending forever;
-# ignored, it is discarded), so the daemon never exits and its jobs run
-# to completion. Restore default delivery here, before any daemon spawns.
-if hasattr(signal, "pthread_sigmask"):
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 def wait_until(predicate, seconds=30):
@@ -38,6 +28,14 @@ def wait_until(predicate, seconds=30):
             return
         time.sleep(.025)
     raise AssertionError("Timed out waiting for job state")
+
+
+def _diag(pid):
+    """Dump process state when a service-loss check fails on a runner."""
+    ps = subprocess.run(["ps", "-o", "pid,ppid,stat,command", "-p", str(pid)],
+                        capture_output=True, text=True).stdout.strip()
+    print(f"diag pid={pid} sigterm_handler={signal.getsignal(signal.SIGTERM)} ps={ps!r}",
+          file=sys.stderr)
 
 
 class ComputeServiceTests(unittest.TestCase):
@@ -134,8 +132,17 @@ class ComputeServiceTests(unittest.TestCase):
             self.assertEqual((job["status"], job["exit_code"], job["started"]), ("cancelled", 130, None))
         pending = self.submit("open('should-not-exist', 'w').close()")
         pid = daemon.request({"op": "status"})["daemon_pid"]
-        os.kill(pid, signal.SIGTERM)
-        wait_until(lambda: not alive(pid))
+        # SIGKILL, not SIGTERM: a runner can start this suite with SIGTERM
+        # blocked or ignored, and both are inherited across fork/exec, so the
+        # daemon would never act on it. SIGKILL is unmaskable and simulates
+        # the same abrupt service loss; the daemon installs no SIGTERM
+        # handler, so a default-disposition SIGTERM kills it identically.
+        os.kill(pid, signal.SIGKILL)
+        try:
+            wait_until(lambda: not alive(pid))
+        except AssertionError:
+            _diag(pid)
+            raise
         jobs = {job["id"]: job for job in daemon.request({"op": "resume"})["jobs"]}
         self.assertEqual(jobs[job_id]["status"], "cancelled")
         self.assertEqual(jobs[pending]["status"], "interrupted")
@@ -178,9 +185,16 @@ class ComputeServiceTests(unittest.TestCase):
         wait_until(lambda: path.is_file() and path.stat().st_size)
         pid = int(path.read_text())
         server = daemon.request({"op": "status"})["daemon_pid"]
-        os.kill(server, signal.SIGTERM)
-        wait_until(lambda: not alive(pid))
+        os.kill(server, signal.SIGKILL)  # unmaskable; see the queue test above
+        try:
+            wait_until(lambda: not alive(pid))
+        except AssertionError:
+            _diag(pid)
+            _diag(server)
+            raise
         job = self.finish(job_id)
+        if (job["status"], job["exit_code"]) != ("interrupted", 75):
+            _diag(server)
         self.assertEqual((job["status"], job["exit_code"]), ("interrupted", 75))
         self.assertEqual(path.read_text(), f"{pid}\n")
 
