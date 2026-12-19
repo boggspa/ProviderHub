@@ -19,6 +19,17 @@ Within one turn (the rows between two of your messages):
 
 A single lane or helper stays exactly as before: its lane card, or its
 delegate row.
+
+**Waves.** A Fleet reaches at most 30 rows (`waveSpan`) below the row it
+stands in. A lane or helper the same caller sends further down the turn
+starts that caller's next wave: a Fleet of its own where it was sent (or its
+own card or delegate row when the wave has only one member). A Fleet
+therefore stops growing once the conversation has moved on, so a long
+autonomous turn never keeps adding members to a card far above the rows you
+are following. Nothing in that card shifts the scroll position, and a live
+member never draws a far earlier Fleet above the latest page. A helper
+continued with `agent_id` in a later wave joins that wave as well. The rule
+reads only the saved rows, so a chat reopened later gathers the same way.
 Lanes and helpers never share a Fleet, and nothing changes in saved history:
 the rule is presentation only (ChatTranscriptFleets, beside
 ChatTranscriptLanes in ChatTranscriptLayout.swift). A delegate row inside a
@@ -34,6 +45,8 @@ The Fleet stands where its first lane card or delegate row stood.
   stopped. A running member's icon carries a dot in its accent, a failed
   one's a red dot, and a stopped one is dimmed. Hover an icon for the
   member's name, model, status and task.
+- **Waves:** a later wave shows "Wave 2" (and so on) beside the Fleet mark.
+  A click there scrolls to the wave before and opens it.
 - **Closed** (the default): only the top row.
 - **Open:** a click on an icon shows that member under the top row, as a
   Panel lane card does: its icon, name, model and task, its status, Stop (that
@@ -48,7 +61,8 @@ A lane's rows are its member's transcript rows. A helper's rows are its own
 transcript as the Host publishes it (the newest 100 rows of the newest 20
 helpers); an older helper that has left that list shows the delegate row that
 recorded its result. Jumps from the activity strip to a lane's row or a
-delegate row open the Fleet on that member. A Fleet holding a live lane stays
+delegate row open the Fleet on that member, in the wave the row was made in
+(by its time; without one, the latest wave holding that member). A Fleet holding a live lane stays
 on the paged window, as the lane card would.
 
 ## Stopping one helper
@@ -69,8 +83,10 @@ and the companion; Mac Remote falls back to the counts alone.
 
 ## Clients
 
-The Mac draws Fleets of lanes and of helpers. The gathering rule is shared in
-Core (ChatTranscriptFleets), along with the top row's summary wording.
+The Mac draws Fleets of lanes and of helpers. The gathering rule, waves
+included, is shared in Core (ChatTranscriptFleets), along with the top row's
+summary wording. The companion splits waves the same way; only the Mac shows
+the "Wave 2" link.
 
 The iPhone and iPad companion draws Fleets of lanes: two or more lanes one
 lead dispatched in a turn gather into one card, sized for a phone. The
@@ -99,7 +115,8 @@ delegate rows inline.
 ## Verification
 
 `FleetTests` (Packages/ProviderHubRemote) covers the gathering thresholds, the
-per-lead, per-speaker and per-turn grouping, lane rows and live cards inside a
+per-lead, per-speaker, per-turn and per-wave grouping (wave numbers, the wave
+before, a continued helper in two waves), lane rows and live cards inside a
 Fleet, jumps, the summary wording, the companion's path (wire rows, the
 ledger's leads, the stand-in's members, helpers left inline), and the
 activity overview's icon groups; `ActivityTests`

@@ -454,6 +454,13 @@ struct ChatTranscript: View {
         let common = shared
         let disclosureChoices = choices
         let lanes = ChatPanelLanes.rows(model.entries, shown: shown.segments)
+        // Each shown Fleet's wave among its caller's in the turn (docs/chat-fleet.md).
+        var waves: [String: (number: Int, previous: String?)] = [:]
+        for segment in shown.segments {
+            guard case .entry(let entry) = segment.content, entry.kind == ChatFleets.kind,
+                  let wave = ChatTranscriptFleets.wave(of: segment.id, in: segments) else { continue }
+            waves[segment.id] = wave
+        }
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(shown.segments) { segment in
                 Group {
@@ -466,9 +473,10 @@ struct ChatTranscript: View {
                         }.equatable()
                     case .entry(let entry) where entry.kind == ChatFleets.kind:
                         let rows = ChatTranscriptFleets.members(of: entry).filter { $0.kind == .lane }.flatMap { lanes[$0.ref] ?? [] }
+                        let wave = waves[entry.id]
                         ChatTranscriptRowBox(key: rowKey(rows, common, disclosureChoices, liveEntryIDs: liveEntryIDs, last: lastEntryID,
-                                                         lane: fleetSignature(entry))) {
-                            fleetCard(entry, lanes: lanes, liveEntryIDs: liveEntryIDs)
+                                                         lane: fleetSignature(entry) + "\u{1F}wave\(wave?.number ?? 1)" + (wave?.previous ?? ""))) {
+                            fleetCard(entry, wave: wave, lanes: lanes, liveEntryIDs: liveEntryIDs)
                         }.equatable()
                     case .speaker(let entry):
                         // Values only, so SwiftUI passes over it while they hold.
@@ -588,6 +596,8 @@ struct ChatTranscript: View {
         guard let index = segments.firstIndex(where: { segment in
             if let fleet, segment.id == fleet { return true }
             if let lane, segment.id == lane { return true }
+            // A Fleet's own id, as a later wave's link asks for the one before.
+            if jumped == nil, segment.id == entryID { return true }
             switch segment.content {
             case .entry(let entry): return entry.id == entryID
             case .fold(let entries): return entries.contains { $0.id == entryID }
@@ -790,7 +800,8 @@ struct ChatTranscript: View {
 
     /// A Fleet (docs/chat-fleet.md): one caller's lanes or helpers in one
     /// card, its marks row over the member the reader opened.
-    @ViewBuilder private func fleetCard(_ placeholder: ChatEntry, lanes: [String: [ChatEntry]], liveEntryIDs: Set<String>) -> some View {
+    @ViewBuilder private func fleetCard(_ placeholder: ChatEntry, wave: (number: Int, previous: String?)?, lanes: [String: [ChatEntry]],
+                                        liveEntryIDs: Set<String>) -> some View {
         let id = placeholder.id
         let members = ChatTranscriptFleets.members(of: placeholder)
         let shown = members.enumerated().map { index, member in
@@ -803,7 +814,8 @@ struct ChatTranscript: View {
                       callerAccent: model.accent(for: callerRoute),
                       noun: members.first?.kind == .helper ? "helpers" : "lanes", members: shown,
                       selection: fleetSelection(id), open: expandedBinding(id), showsAll: expandedBinding(id + "/all"),
-                      revision: fleetRevision(selected, lanes: lanes)) { member in
+                      revision: fleetRevision(selected, lanes: lanes), wave: wave?.number ?? 1,
+                      earlierWave: wave?.previous.map { previous in { model.jump(to: previous) } }) { member in
             fleetPreview(member.id, lanes: lanes, liveEntryIDs: liveEntryIDs)
         }
     }

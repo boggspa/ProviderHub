@@ -1083,6 +1083,11 @@ public enum ChatTranscriptFleets {
     public static let minimumLanes = 2
     /// More than one helper from one speaker makes a Fleet.
     public static let minimumHelpers = 2
+    /// The most segments a Fleet reaches below the row it stands in. A lane
+    /// or helper that would join further down starts the caller's next wave
+    /// (a Fleet of its own, or its own card), so a Fleet never grows far
+    /// above the rows the reader is following.
+    public static let waveSpan = 30
 
     /// A Fleet segment's id, which is also its stand-in item's.
     public static func segmentID(_ first: String) -> String { "fleet-" + first }
@@ -1148,7 +1153,35 @@ public enum ChatTranscriptFleets {
         } else {
             return nil
         }
-        return segments.first { segment in members(ofFleet: segment).contains { wanted.contains($0.encoded) } }?.id
+        // A helper continued in a later wave sits in more than one Fleet: the
+        // row belongs to the latest wave that began no later than it did.
+        let holding = segments.filter { segment in members(ofFleet: segment).contains { wanted.contains($0.encoded) } }
+        guard let time = item.time else { return holding.last?.id }
+        return (holding.last { segment in
+            guard case .entry(let stand) = segment.content, let start = stand.time else { return false }
+            return start <= time
+        } ?? holding.first)?.id
+    }
+
+    /// A Fleet's place among its caller's waves in its turn: 1 for the first,
+    /// with the Fleet of the wave before (nil for the first). Waves of one
+    /// caller are Fleets of the same kind (lanes or helpers) from the same
+    /// caller between two of the user's messages; nil for every other segment.
+    public static func wave<Item: ChatTranscriptItem>(of fleetID: String, in segments: [ChatTranscriptSegment<Item>])
+        -> (number: Int, previous: String?)? {
+        guard let index = segments.firstIndex(where: { $0.id == fleetID }),
+              case .entry(let stand) = segments[index].content, stand.kind == kind,
+              let noun = members(of: stand).first?.kind else { return nil }
+        var number = 1
+        var previous: String?
+        for segment in segments[..<index].reversed() {
+            guard case .entry(let item) = segment.content else { continue }
+            if item.kind == "user" { break }
+            guard item.kind == kind, item.memberID == stand.memberID, members(of: item).first?.kind == noun else { continue }
+            number += 1
+            if previous == nil { previous = segment.id }
+        }
+        return (number, previous)
     }
 
     /// The top row's summary: running while any member runs, otherwise how
@@ -1160,8 +1193,9 @@ public enum ChatTranscriptFleets {
         return (["Fleet finished"] + parts).joined(separator: " · ")
     }
 
-    /// One caller's lanes or helpers within a turn, while gathering.
+    /// One caller's lanes or helpers within a turn and wave, while gathering.
     private struct FleetGroup {
+        var anchor: Int
         var indices: [Int] = []
         var members: [Member] = []
         var helpers: Bool
@@ -1183,21 +1217,27 @@ public enum ChatTranscriptFleets {
         var order: [String] = []
         var turn = 0
         var owner: [Int: String] = [:]
+        // Each caller's current wave in the turn, by turn, kind and caller.
+        var waves: [String: Int] = [:]
         for (index, segment) in segments.enumerated() {
             guard case .entry(let item) = segment.content else { continue }
             if item.kind == "user" { turn += 1; continue }
-            let key: String
+            let caller: String
             let found: [Member]
             if item.kind == ChatTranscriptLanes.kind, let lane = item.dispatchID, let from = lead(lane), !from.isEmpty {
-                key = "\(turn)\u{1F}lane\u{1F}" + from
+                caller = "\(turn)\u{1F}lane\u{1F}" + from
                 found = [Member(kind: .lane, ref: lane)]
             } else if gathersHelpers, let ids = helpers(of: item) {
-                key = "\(turn)\u{1F}helper\u{1F}" + (item.memberID ?? "")
+                caller = "\(turn)\u{1F}helper\u{1F}" + (item.memberID ?? "")
                 found = ids.map { Member(kind: .helper, ref: $0) }
             } else {
                 continue
             }
-            if groups[key] == nil { groups[key] = FleetGroup(helpers: found.first?.kind == .helper); order.append(key) }
+            var wave = waves[caller] ?? 0
+            if let current = groups[caller + "\u{1F}\(wave)"], index - current.anchor > waveSpan { wave += 1 }
+            waves[caller] = wave
+            let key = caller + "\u{1F}\(wave)"
+            if groups[key] == nil { groups[key] = FleetGroup(anchor: index, helpers: found.first?.kind == .helper); order.append(key) }
             groups[key]!.indices.append(index)
             for member in found where !groups[key]!.members.contains(member) { groups[key]!.members.append(member) }
             owner[index] = key

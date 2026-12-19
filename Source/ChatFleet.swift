@@ -88,6 +88,10 @@ struct ChatFleetCard<Preview: View>: View {
     @Binding var showsAll: Bool
     /// Changes when the shown member's rows do, so the window follows them.
     var revision: Int
+    /// The caller's wave in the turn (1 for the first), and a jump to the
+    /// wave before, which a later wave offers beside its title.
+    var wave = 1
+    var earlierWave: (() -> Void)?
     @ViewBuilder var preview: (ChatFleetMember) -> Preview
     @State private var height: CGFloat = 0
     @Environment(\.chatTextStyle) private var textStyle
@@ -134,6 +138,7 @@ struct ChatFleetCard<Preview: View>: View {
                     .foregroundStyle(callerAccent).accessibilityHidden(true)
                 Text("Fleet").font(textStyle.system(12.5, weight: .semibold)).foregroundStyle(Semantic.ink).lineLimit(1).fixedSize()
             }
+            if wave > 1 { waveLink }
             ViewThatFits(in: .horizontal) {
                 icons
                 ScrollView(.horizontal, showsIndicators: false) { icons }
@@ -157,6 +162,26 @@ struct ChatFleetCard<Preview: View>: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2, perform: toggle)
         .help(caller + " · \(members.count) " + noun)
+    }
+
+    /// "Wave 2 ↑": this caller dispatched again further down the turn; the
+    /// link scrolls to the wave before.
+    private var waveLink: some View {
+        Button { earlierWave?() } label: {
+            HStack(spacing: textStyle.scaled(3)) {
+                Text("Wave \(wave)").font(textStyle.system(11, weight: .medium)).lineLimit(1).fixedSize()
+                if earlierWave != nil {
+                    Image(systemName: "arrow.up").font(.system(size: textStyle.scaled(8.5), weight: .semibold)).accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, textStyle.scaled(5)).padding(.vertical, textStyle.scaled(1.5))
+            .background(Capsule().fill(Semantic.secondaryInk.opacity(0.10)))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain).foregroundStyle(Semantic.secondaryInk)
+        .disabled(earlierWave == nil)
+        .help("Wave \(wave) of " + caller + "’s " + noun + " this turn. Show the wave before.")
+        .accessibilityLabel("Wave \(wave). Show the wave before")
     }
 
     private var icons: some View {

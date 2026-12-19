@@ -21,6 +21,7 @@ final class FleetTests: XCTestCase {
         var agentIDs: [String]?
         var contributionID: String?
         var dispatchID: String?
+        var time: Double?
     }
     private typealias Segment = ChatTranscriptSegment<Item>
     private typealias Member = ChatTranscriptFleets.Member
@@ -50,7 +51,7 @@ final class FleetTests: XCTestCase {
         return ChatTranscriptFleets.gather(lanes, lead: { leads[$0] }) { id, first, members in
             let lead = first.kind == ChatTranscriptLanes.kind ? first.dispatchID.flatMap { leads[$0] } : nil
             return Item(id: id, kind: ChatTranscriptFleets.kind, text: "", route: first.route, memberID: lead ?? first.memberID,
-                        agentIDs: members.map(\.encoded))
+                        agentIDs: members.map(\.encoded), time: first.time)
         }
     }
 
@@ -129,6 +130,62 @@ final class FleetTests: XCTestCase {
         for (index, segment) in segments.enumerated() where segment.isSpeaker {
             XCTAssertTrue(index + 1 < segments.count && !segments[index + 1].isSpeaker, segment.id)
         }
+    }
+
+    // MARK: Waves
+
+    /// Rows enough to carry a later dispatch past a Fleet's wave span.
+    private func filler(_ prefix: String, member: String? = "boss") -> [Item] {
+        (0...ChatTranscriptFleets.waveSpan).map { say(prefix + String($0), member: member, contribution: prefix + String($0)) }
+    }
+
+    func testHelpersFarBelowAFleetStartTheCallersNextWave() {
+        var g1 = delegate("g1", ["h1", "h2"], member: nil); g1.time = 10
+        var g2 = delegate("g2", ["h3", "h1"], member: nil); g2.time = 20
+        let items = [user("u"), say("s1", member: nil), g1] + filler("f", member: nil) + [g2, say("s2", member: nil)]
+        let segments = outline(items, leads: [:])
+        XCTAssertEqual(segments.filter { $0.id.hasPrefix("fleet-") }.map(\.id), ["fleet-g1", "fleet-g2"],
+                       "the first Fleet stops growing; the later delegation stands where it was made")
+        let later = segments.first { $0.id == "fleet-g2" }!
+        XCTAssertEqual(ChatTranscriptFleets.members(ofFleet: later).map(\.ref), ["h3", "h1"], "a continued helper joins the later wave too")
+        XCTAssertEqual(ChatTranscriptFleets.members(ofFleet: segments.first { $0.id == "fleet-g1" }!).map(\.ref), ["h1", "h2"])
+        XCTAssertEqual(ChatTranscriptFleets.wave(of: "fleet-g1", in: segments)?.number, 1)
+        XCTAssertNil(ChatTranscriptFleets.wave(of: "fleet-g1", in: segments)?.previous)
+        XCTAssertEqual(ChatTranscriptFleets.wave(of: "fleet-g2", in: segments)?.number, 2)
+        XCTAssertEqual(ChatTranscriptFleets.wave(of: "fleet-g2", in: segments)?.previous, "fleet-g1")
+        XCTAssertNil(ChatTranscriptFleets.wave(of: "s2", in: segments))
+        // A jump finds the wave its row was made in; without a time, the latest wave.
+        XCTAssertEqual(ChatTranscriptFleets.fleet(holding: g1, in: segments), "fleet-g1")
+        XCTAssertEqual(ChatTranscriptFleets.fleet(holding: g2, in: segments), "fleet-g2")
+        var untimed = g1; untimed.time = nil
+        XCTAssertEqual(ChatTranscriptFleets.fleet(holding: untimed, in: segments), "fleet-g2")
+        // Within the span, rows apart still share one Fleet.
+        let near = [user("u"), say("s1", member: nil), g1] + Array(filler("f", member: nil).prefix(10)) + [g2]
+        XCTAssertEqual(outline(near, leads: [:]).filter { $0.id.hasPrefix("fleet-") }.map(\.id), ["fleet-g1"])
+        // A new turn starts the waves again.
+        let turns = [user("u"), g1] + filler("f", member: nil) + [user("v"), g2]
+        let split = outline(turns, leads: [:])
+        XCTAssertEqual(ChatTranscriptFleets.wave(of: "fleet-g2", in: split)?.number, 1)
+    }
+
+    func testLanesFarBelowAFleetStartANewWaveAndALoneLaneStaysACard() {
+        let leads = ["d1": "boss", "d2": "boss", "d3": "boss", "d4": "boss", "d5": "boss"]
+        let first = [user("u"), say("s1"), lane("a1", "d1", member: "sol"), lane("b1", "d2", member: "luna")]
+        let second = [lane("c1", "d3", member: "terra"), lane("e1", "d4", member: "medium")]
+        let items = first + filler("f") + second + filler("g") + [lane("i1", "d5", member: "ivy")]
+        let segments = outline(items, leads: leads)
+        let ids = segments.map(\.id)
+        XCTAssertEqual(ids.filter { $0.hasPrefix("fleet-") }, ["fleet-panel-lane-d1", "fleet-panel-lane-d3"])
+        XCTAssertTrue(ids.contains("panel-lane-d5"), "a wave of one lane stays its card")
+        XCTAssertEqual(ChatTranscriptFleets.wave(of: "fleet-panel-lane-d3", in: segments)?.previous, "fleet-panel-lane-d1")
+        // Every Fleet stands within the span of each of its members' cards.
+        let lanes = ChatTranscriptLanes.gather(Segment.outline(items, open: true, isLive: { _ in false })) { id, first in
+            Item(id: ChatTranscriptLanes.segmentID(id), kind: ChatTranscriptLanes.kind, text: "", route: first.route,
+                 memberID: first.memberID, memberName: first.memberName, dispatchID: id)
+        }
+        let at = { (id: String) in lanes.firstIndex { $0.id == id }! }
+        XCTAssertLessThanOrEqual(at("panel-lane-d4") - at("panel-lane-d3"), ChatTranscriptFleets.waveSpan)
+        XCTAssertGreaterThan(at("panel-lane-d3") - at("panel-lane-d1"), ChatTranscriptFleets.waveSpan)
     }
 
     // MARK: The companion's path (RemoteEntry from the wire)
