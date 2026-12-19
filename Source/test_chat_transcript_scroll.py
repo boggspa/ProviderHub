@@ -383,8 +383,9 @@ class TranscriptStackTests(unittest.TestCase):
         self.assertEqual(transcript.count("ChatTranscriptRowBox(key: rowKey("), 5)
         self.assertEqual(transcript.count("}.equatable()"), 5)
         # A Fleet's box also redraws when a member's state, the shown member
-        # or its disclosure changes, as a lane card's does.
-        self.assertIn("lane: fleetSignature(entry))) {", transcript)
+        # or its disclosure changes, as a lane card's does, and when its wave
+        # or the wave before it changes (docs/chat-fleet.md).
+        self.assertIn('lane: fleetSignature(entry) + "\\u{1F}wave\\(wave?.number ?? 1)" + (wave?.previous ?? ""))) {', transcript)
 
     def test_row_key_compares_every_field_an_entry_has(self):
         """ChatEntry is not Equatable, so the row key compares its fields by
