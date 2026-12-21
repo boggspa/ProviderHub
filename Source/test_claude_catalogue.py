@@ -17,12 +17,14 @@ EXPECTED = {
     "claude-fable-5-1": "Claude Fable 5.1 (Legacy)",
     "claude-fable-5": "Claude Fable 5 (Legacy)",
     "claude-mythos-5-2": "Claude Mythos 5.2",
-    "claude-opus-5-5": "Claude Opus 5.5",
+    "claude-opus-5-6": "Claude Opus 5.6",
+    "claude-opus-5-5": "Claude Opus 5.5 (Legacy)",
     "claude-opus-5": "Claude Opus 5 (Legacy)",
     "claude-opus-4-8": "Claude Opus 4.8 (Legacy)",
     "claude-opus-4-7": "Claude Opus 4.7 (Legacy)",
     "claude-opus-4-6": "Claude Opus 4.6 (Legacy)",
-    "claude-sonnet-5-5": "Claude Sonnet 5.5",
+    "claude-sonnet-5-6": "Claude Sonnet 5.6",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5 (Legacy)",
     "claude-sonnet-5": "Claude Sonnet 5 (Legacy)",
     "claude-sonnet-4-6": "Claude Sonnet 4.6 (Legacy)",
     "claude-haiku-5-5": "Claude Haiku 5.5",
@@ -53,7 +55,7 @@ class ClaudeCatalogueTests(unittest.TestCase):
         self.adapter.start()
         self.addCleanup(self.adapter.stop)
 
-    def test_repeated_discovery_offers_fourteen_versions_without_alias_rows(self):
+    def test_repeated_discovery_offers_sixteen_versions_without_alias_rows(self):
         with patch.object(claude_cli_agent, "auth_state", return_value={"state": "authenticated"}):
             for _ in range(2):
                 inventory = cli_routes.discover_via_cli("claude")
@@ -63,8 +65,8 @@ class ClaudeCatalogueTests(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--model") + 1], row["id"])
 
     def test_saved_aliases_request_the_displayed_version(self):
-        for alias, version in (("fable", "claude-fable-5-2"), ("opus", "claude-opus-5-5"),
-                               ("sonnet", "claude-sonnet-5-5"), ("haiku", "claude-haiku-5-5"),
+        for alias, version in (("fable", "claude-fable-5-2"), ("opus", "claude-opus-5-6"),
+                               ("sonnet", "claude-sonnet-5-6"), ("haiku", "claude-haiku-5-5"),
                                ("claude-fable-5-1", "claude-fable-5-1"), ("claude-fable-5", "claude-fable-5"),
                                ("claude-future", "claude-future")):
             with self.subTest(model=alias):
@@ -78,8 +80,8 @@ class ClaudeCatalogueTests(unittest.TestCase):
         self.assertEqual(inventory, before)
         self.assertEqual({row["model_id"]: row["display_name"] for row in projected}, EXPECTED)
         specs = route_specs({"models": projected})
-        for alias, version in (("fable", "claude-fable-5-2"), ("opus", "claude-opus-5-5"),
-                               ("sonnet", "claude-sonnet-5-5"), ("haiku", "claude-haiku-5-5")):
+        for alias, version in (("fable", "claude-fable-5-2"), ("opus", "claude-opus-5-6"),
+                               ("sonnet", "claude-sonnet-5-6"), ("haiku", "claude-haiku-5-5")):
             self.assertIs(specs["claude/" + alias], specs["claude/" + version])
         self.assertIsNot(specs["claude/fable"], specs["claude/claude-fable-5"])
         self.assertIsNot(specs["claude/fable"], specs["claude/claude-fable-5-1"])
@@ -105,8 +107,8 @@ class ClaudeCatalogueTests(unittest.TestCase):
                 codex = project_codex(config, {"models": rows})
                 self.assertEqual(codex["excluded"], [])
                 self.assertIn(default, {row["slug"] for row in codex["models"]})
-                expected = {"Claude Opus 5.5", "Claude Opus 5 (Legacy)", "Claude Fable 5.2",
-                            "Claude Fable 5 (Legacy)", "Claude Sonnet 5.5"}
+                expected = {"Claude Opus 5.6", "Claude Opus 5 (Legacy)", "Claude Fable 5.2",
+                            "Claude Fable 5 (Legacy)", "Claude Sonnet 5.6"}
                 self.assertEqual([len(codex["models"]), len(model_catalog(config)["data"])], [5, 5])
                 self.assertEqual({row["display_name"] for row in codex["models"]}, expected)
                 self.assertEqual({row["display_name"] for row in model_catalog(config)["data"]}, expected)

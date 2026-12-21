@@ -136,7 +136,9 @@ class FastModelTests(unittest.TestCase):
                 ("codex", "gpt-6.1-sol", True),
                 ("codex", "gpt-6.1-terra", True),
                 ("codex", "gpt-5.5-pro", False),
-                ("claude", "opus", True),
+                ("claude", "opus", False),
+                ("claude", "claude-opus-5-6", False),
+                ("claude", "claude-opus-5-5", True),
                 ("claude", "claude-opus-4-8", True),
                 ("claude", "claude-opus-4-7", False),
                 ("antigravity", "gemini-3.8-flash", False),
@@ -148,14 +150,14 @@ class FastModelTests(unittest.TestCase):
                     self.assertEqual(row["speed_tier"], fixed_speed_tier(provider, model))
 
         message = {"messages": [{"role": "user", "content": "Hello"}]}
-        claude_fast = plan_turn("claude", "opus", {**message, "service_tier": "fast"},
+        claude_fast = plan_turn("claude", "claude-opus-5-5", {**message, "service_tier": "fast"},
                                 {"fast_mode": True}, wanted_output=100)["body"]
         self.assertIs(claude_fast["fast_mode"], True)
-        claude_standard = plan_turn("claude", "opus", {**message, "speed": "standard"},
+        claude_standard = plan_turn("claude", "claude-opus-5-5", {**message, "speed": "standard"},
                                     {"fast_mode": True}, wanted_output=100)["body"]
         self.assertIs(claude_standard["fast_mode"], False)
         for tier in ("fast", "priority"):
-            claude_fast = plan_turn("claude", "opus", {**message, "service_tier": tier},
+            claude_fast = plan_turn("claude", "claude-opus-5-5", {**message, "service_tier": tier},
                                     {"fast_mode": True}, wanted_output=100)["body"]
             self.assertIs(claude_fast["fast_mode"], True)
             for model in ("gpt-6-sol", "gpt-6.1-terra"):
@@ -167,14 +169,17 @@ class FastModelTests(unittest.TestCase):
                       {"fast_mode": False}, wanted_output=100)
 
     def test_claude_print_mode_receives_per_turn_fast_setting(self):
-        on = build_argv("opus", fast_mode=True)
-        off = build_argv("opus", fast_mode=False)
+        on = build_argv("claude-opus-5-5", fast_mode=True)
+        off = build_argv("claude-opus-5-5", fast_mode=False)
         self.assertEqual(on[on.index("--settings") + 1], '{"fastMode":true}')
         self.assertEqual(off[off.index("--settings") + 1], '{"fastMode":false}')
         self.assertLess(on.index("--settings"), on.index("--tools"))
         self.assertEqual(on[on.index("--model") + 1], "claude-opus-5-5")
         with self.assertRaises(ClaudeCliAgentError):
             build_argv("claude-opus-4-7", fast_mode=True)
+        # Opus 5.6 Fast is Google Cloud-only, so the opus alias has none.
+        with self.assertRaises(ClaudeCliAgentError):
+            build_argv("opus", fast_mode=True)
 
     def test_claude_desktop_model_catalogue_carries_exact_speed_metadata(self):
         for provider, model, fast, fixed in (
@@ -207,7 +212,8 @@ class SpeedLadderTests(unittest.TestCase):
         self.assertEqual([o["id"] for o in speed_options("codex", "gpt-6.2-sol")], ["fast", "ultrafast"])
         self.assertEqual([o["id"] for o in speed_options("codex", "gpt-6.1-terra")], ["fast"])
         self.assertEqual(speed_options("codex", "gpt-5.5-pro"), [])
-        self.assertEqual([o["id"] for o in speed_options("claude", "opus")], ["fast"])
+        self.assertEqual([o["id"] for o in speed_options("claude", "claude-opus-5-5")], ["fast"])
+        self.assertEqual(speed_options("claude", "opus"), [])
         self.assertEqual(speed_options("antigravity", "gemini-3.8-flash"), [])
 
     def test_subscription_routes_offer_only_what_the_account_card_lists(self):
@@ -259,7 +265,7 @@ class SpeedLadderTests(unittest.TestCase):
         with self.assertRaises(CliRouteError):
             plan_turn("codex", "gpt-6.2-sol", {**self.message, "service_tier": "ultrafast"}, plain, wanted_output=100)
         with self.assertRaises(CliRouteError):
-            plan_turn("claude", "opus", {**self.message, "speed": "ultrafast"}, {"fast_mode": True}, wanted_output=100)
+            plan_turn("claude", "claude-opus-5-5", {**self.message, "speed": "ultrafast"}, {"fast_mode": True}, wanted_output=100)
         fast = plan_turn("codex", "gpt-6.2-sol", {**self.message, "speed": "fast"}, plain, wanted_output=100)["body"]
         self.assertEqual(fast["service_tier"], "fast")
 

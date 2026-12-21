@@ -14,7 +14,9 @@ surface, and provider entitlement; a catalogue entry cannot grant access.
 
 Claude Opus 4.7 is excluded because Anthropic rejects Fast requests for it.
 Opus 4.6 is excluded because its Fast request falls back to Standard. A saved
-Claude Code `opus` alias resolves to the current versioned Opus 5.5 route.
+Claude Code `opus` alias resolves to the current versioned Opus 5.6 route.
+Opus 5.6 is not on the Fast list: Anthropic offers its Fast mode only on
+Claude Models on Google Cloud, not the Claude API (checked 2026-12-21).
 The Anthropic Fast feature is a research preview with account requirements.
 Claude Desktop determines when its own native toggle appears; the hub passes
 supported Fast requests through and rejects unsupported ones, but cannot force
