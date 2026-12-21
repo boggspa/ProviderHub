@@ -391,7 +391,7 @@ final class BridgeModel: ObservableObject {
     /// The gateway's own lease when the Ollama connection names none.
     /// Kept equal to ollama_lifecycle.DEFAULT_LEASE_SECONDS so the picker
     /// shows the seconds the worker will actually use.
-    static let defaultIdleUnloadSeconds = 90
+    static let defaultIdleUnloadSeconds = 300
 
     /// Seconds an Ollama model stays resident after the turn that used it.
     /// Reading falls back to the gateway default rather than to an empty

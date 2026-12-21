@@ -46,11 +46,14 @@ import json
 import urllib.parse
 
 #: The lease handed to a model the hub has just used, in seconds, when the
-#: connection does not name its own. Long enough for a steer, a queued
-#: message or a follow-up to land on warm weights; short enough that a
-#: finished conversation does not hold memory for the daemon's five
-#: minutes.
-DEFAULT_LEASE_SECONDS = 90
+#: connection does not name its own. It equals the daemon's native keep_alive
+#: default (five minutes), so inside a conversation the hub is behavior-neutral:
+#: any follow-up within five minutes of the last turn lands on warm weights
+#: exactly as it would against a bare daemon, and an abandoned conversation
+#: still gives its memory back on the daemon's own schedule instead of being
+#: pinned. A shorter or longer lease stays the connection's choice
+#: (``idle_unload_seconds``), not the module's.
+DEFAULT_LEASE_SECONDS = 300
 
 #: Ollama reads a negative keep_alive as "never expire". Kept as a named
 #: value because it is the one setting that switches idle eviction off
