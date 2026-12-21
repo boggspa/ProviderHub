@@ -1349,7 +1349,7 @@ def handle_responses(handler):
                     slot_held = False
                     continue
                 started_at = time.monotonic()
-            connection, endpoint = runtime.upstream(plan["url"])
+            connection, endpoint = runtime.inference_upstream(plan)
             with runtime.lock:
                 runtime.connections.add(connection)
             connection.request("POST", endpoint, json.dumps(plan["body"]).encode(), headers)

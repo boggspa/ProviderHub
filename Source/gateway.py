@@ -35,7 +35,9 @@ from catalogue_lifecycle import (CataloguePreparationError, catalogue_fingerprin
 from catalogue import build_catalogue, read_observations
 from hub_config import CHAT_SOURCE_LABELS, chat_extra_source, claude_routes, cli_account_dir, connection_signature, provider_presentations, qualify, split_route
 from launch_selection import apply_plan, effective_launch_settings, require_launchable, servable_shortfall, usable_providers, write_plan
-from ollama_lifecycle import http_transport, lease_seconds, release as release_resident_model
+from ollama_lifecycle import (PREFILL_TIMEOUT_SECONDS, RuntimeContexts, canonical_model, cloud_model,
+                              http_transport, lease_seconds, release as release_resident_model,
+                              running_contexts, serving_context, with_runtime_context)
 from providers import PROVIDERS, prepare_request, ProviderError
 from rate_limit import (MAX_UPSTREAM_ATTEMPTS, RETRYABLE_STATUSES, SLOT_RETRY_AFTER, SLOT_WAIT_TIMEOUT,
                         THROTTLE_CAP, ProviderAdmission, ProviderThrottle, parse_retry_after)
@@ -201,6 +203,9 @@ class Runtime:
         # (provider_id, upstream_model) -> the image ceiling that provider
         # stated in a rejection; see IMAGE_LIMIT_ERRORS.
         self.image_limits = {}
+        # The context each Ollama model was last loaded with; see
+        # ollama_lifecycle.RuntimeContexts.
+        self.ollama_contexts = RuntimeContexts(root)
         self.active = 0
         self.completed = 0
         self.failed = 0
@@ -477,6 +482,11 @@ class Runtime:
                 payload = {key: value for key, value in payload.items() if key != "_web_search"}
         if payload.get("_provider_hub_surface") not in {"responses", "chat"}:
             spec = claude_context_spec(spec, self.settings)
+        if provider_id == "ollama":
+            # Ollama trims a prompt past its loaded window without saying so,
+            # so compact and bound the request to that window, not the far
+            # larger maximum the model declares.
+            spec = with_runtime_context(spec, self.ollama_context_for(connection, upstream_model))
         context = _effective_context(spec)
         options = mapping_options_for(payload.get("model"), {} if is_chat else self.settings)
         if not is_chat:
@@ -681,6 +691,37 @@ class Runtime:
                     self.root, plan["body"], round_id, payload.get("_provider_hub_persistent_previous"), owner)
         return plan
 
+    def ollama_context_for(self, connection, model):
+        """The context window Ollama will serve for ``model`` right now.
+
+        A resident runner reports its loaded ``context_length``; a cold model
+        reports ``serving_context_length`` from ``/api/show``. Either is the
+        window the daemon will actually keep, unlike the model maximum the
+        catalogue may carry. Cloud tags are remote and keep their own spec.
+        Daemon housekeeping must never fail a request: any transport problem
+        falls back to the last observed value, then to the catalogue spec.
+        """
+        contexts = getattr(self, "ollama_contexts", None)
+        if contexts is None or cloud_model(model):
+            return None
+        try:
+            base_url = (connection or {}).get("base_url")
+            if not base_url:
+                return contexts.get(model)
+            transport = http_transport()
+            observed = running_contexts(base_url, transport=transport)
+            contexts.observe(observed)
+            canonical = canonical_model(model)
+            if canonical in observed:
+                return observed[canonical]
+            serving = serving_context(base_url, model, transport=transport)
+            if serving is not None:
+                contexts.observe({canonical: serving})
+                return serving
+            return contexts.get(model)
+        except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+            return contexts.get(model)
+
     def release_local_model(self, plan):
         """Hand this turn's Ollama model its idle lease, and nothing else.
 
@@ -693,10 +734,12 @@ class Runtime:
         """
         if not isinstance(plan, dict) or plan.get("provider_id") != "ollama":
             return
+        contexts = getattr(self, "ollama_contexts", None)
         try:
             connection = self.settings["providers"]["ollama"]
             release_resident_model(connection["base_url"], split_route(plan["route"])[1],
-                                   lease_seconds(connection), transport=http_transport())
+                                   lease_seconds(connection), transport=http_transport(),
+                                   observe=contexts.observe if contexts is not None else None)
         except (OSError, ValueError, TypeError, KeyError):
             pass
 
@@ -815,6 +858,19 @@ class Runtime:
         else:
             raise BridgeError("Hosted provider connections require HTTPS.")
         return connection, parsed.path + ("?" + parsed.query if parsed.query else "")
+
+    def inference_upstream(self, plan):
+        """The upstream connection for a model request.
+
+        A local Ollama daemon answers nothing until it has read the whole
+        prompt, which on a deep thread with a cold cache takes minutes; see
+        ollama_lifecycle.PREFILL_TIMEOUT_SECONDS. Hosted routes keep the
+        ordinary read timeout. A test harness override keeps its short one.
+        """
+        connection, endpoint = self.upstream(plan["url"])
+        if plan.get("provider_id") == "ollama" and self.upstream_url is None:
+            connection.timeout = PREFILL_TIMEOUT_SECONDS
+        return connection, endpoint
 
 
 def error_type(status):
@@ -1203,7 +1259,8 @@ they exit or restart, so none of them can interrupt another's requests.
                 chat_specs = chat_source_specs(live, self.runtime.root)
             settings = {**live, "_model_specs": projected["_model_specs"],
                         "_chat_source_specs": chat_specs,
-                        "_vibe_chat_specs": projected.get("_vibe_chat_specs")}
+                        "_vibe_chat_specs": projected.get("_vibe_chat_specs"),
+                        "_ollama_runtime_contexts": self.runtime.ollama_contexts.snapshot()}
             self.json_response(200, {"models": chat_choices(settings)})
         elif path == "/v1/agents/sessions":
             return self._handle_list_agent_sessions()
@@ -1420,7 +1477,7 @@ they exit or restart, so none of them can interrupt another's requests.
                     slot_held = False
                     continue
                 started_at = time.monotonic()
-                connection, endpoint = self.runtime.upstream(plan["url"])
+                connection, endpoint = self.runtime.inference_upstream(plan)
                 with self.runtime.lock:
                     self.runtime.connections.add(connection)
                 # Queue only the structured request. Keep it for a possible image

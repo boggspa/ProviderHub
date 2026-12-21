@@ -56,6 +56,7 @@ from chat_git_overview import handle as handle_git_overview
 from chat_provider_activity import LatestProviderActivity, uses_provider_activity
 from chat_workspaces import NO_FOLDER, ChatWorkspaces, available_workspace
 from protocol import compact_conversation, estimated_tokens
+from ollama_lifecycle import CLIENT_TIMEOUT_SECONDS as OLLAMA_CLIENT_TIMEOUT
 from responses_visualize import FENCE_OPEN
 
 MAX_ROUNDS = 24
@@ -1367,8 +1368,8 @@ class GatewayClient:
                 self._subagents = (key, value)
         return copy.deepcopy(value)
 
-    def connect(self):
-        connection = http.client.HTTPConnection("127.0.0.1", load_settings(self.root)["port"], timeout=120)
+    def connect(self, timeout=120):
+        connection = http.client.HTTPConnection("127.0.0.1", load_settings(self.root)["port"], timeout=timeout)
         connection.connect()
         with self._mutex:
             self._socket = connection.sock
@@ -1424,7 +1425,11 @@ class GatewayClient:
                 time.sleep(0.03)
 
     def stream(self, payload, cancel, delta):
-        connection = self.connect()
+        # The gateway sends no headers until the provider's first byte. A
+        # local Ollama model reading a deep thread from a cold cache stays
+        # silent for minutes, so its read timeout outlasts the gateway's own.
+        local = payload.get("model", "").partition("/")[0] == "ollama"
+        connection = self.connect(timeout=OLLAMA_CLIENT_TIMEOUT) if local else self.connect()
         persistent = payload.get("_provider_hub_persistent_round")
         persistent_api = payload.get("_provider_hub_persistent_api")
         with self._mutex:

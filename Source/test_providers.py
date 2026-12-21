@@ -401,6 +401,7 @@ class DiscoveryTests(unittest.TestCase):
                 return {
                     "capabilities": ["completion", "tools", "vision", "thinking"],
                     "details": {"family": "show-family"},
+                    "serving_context_length": 65536,
                     "model_info": {
                         "general.architecture": "textarch",
                         "textarch.context_length": 131072,
@@ -425,8 +426,8 @@ class DiscoveryTests(unittest.TestCase):
         by_id = {model["id"]: model for model in result["models"]}
         self.assertEqual(set(by_id), {"vision-model", "coder-model:cloud"})
         model = by_id["vision-model"]
-        self.assertEqual(model["context"], 131072)
-        self.assertEqual(model["context_kind"], "model_declared_maximum")
+        self.assertEqual(model["context"], 65536)
+        self.assertEqual(model["context_kind"], "daemon_serving")
         self.assertTrue(model["tools"])
         self.assertTrue(model["vision"])
         self.assertTrue(model["reasoning"])
@@ -436,6 +437,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertFalse(coder["vision"])
         self.assertTrue(coder["reasoning"])
         self.assertEqual(coder["context"], 1048576)
+        self.assertEqual(coder["context_kind"], "model_declared_maximum")
         self.assertTrue(any("embed-model" in warning and "omitted" in warning for warning in result["warnings"]))
 
     def test_a_publishers_window_supersedes_an_ollama_declared_maximum(self):

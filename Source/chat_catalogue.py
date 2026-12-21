@@ -19,6 +19,7 @@ from codex_catalogue import choices as codex_choices
 from hub_config import (CHAT_SOURCE_LABELS, chat_extra_source, chat_sources, claude_routes, cli_account_dir,
                         connection_signature, split_chat_account)
 from model_names import friendly_model_name
+from ollama_lifecycle import canonical_model, with_runtime_context
 from effort_map import display_effort_modes
 from fast_models import route_speeds, speed_options
 from openai_persistent import EFFORT as PERSISTENT_EFFORT, supported as persistent_supported
@@ -151,6 +152,11 @@ def _rows(settings, specs, candidates, *, source=None, only=None, native=None, p
             identifier = mode + ":" + account["id"] if source is not None or provider == "mistral" else account["id"]
             _, _, directory, scope = chat_connection(settings, provider, identifier)
             account_spec = spec
+            if provider == "ollama":
+                # The window the daemon loaded the model with, once a turn
+                # has seen it; Chat compacts to this, not the declared maximum.
+                account_spec = with_runtime_context(
+                    spec, (settings.get("_ollama_runtime_contexts") or {}).get(canonical_model(model)))
             account_speeds = speeds
             account_efforts = efforts
             if mode == "cli":

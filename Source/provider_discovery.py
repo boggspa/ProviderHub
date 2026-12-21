@@ -311,15 +311,31 @@ def _ollama_models(raw: dict, connection: dict, api_key: str | None, fetch) -> t
         if capabilities is not None and "completion" not in capabilities:
             warnings.append(f"Ollama model {identifier} is not advertised for completion and was omitted.")
             continue
-        context = _ollama_declared_context(show)
+        declared = _ollama_declared_context(show)
+        serving = _positive_integer(show.get("serving_context_length"))
+        published, published_evidence = _published_ollama_context(identifier, declared)
+        candidates = [value for value in (serving, published) if value is not None]
+        context = min(candidates) if candidates else None
         per_model_warnings = []
         if context is None:
-            per_model_warnings.append("The model's declared maximum context is not reported by /api/show.")
-        per_model_warnings.append(
-            "The daemon's effective runtime context is not reported by /api/show and may be lower than the model maximum."
-        )
+            per_model_warnings.append("The model's context is not reported by /api/show.")
+        if serving is None:
+            per_model_warnings.append(
+                "The daemon's effective runtime context is not reported by /api/show and may be lower than the model maximum."
+            )
         details = show.get("details") if isinstance(show.get("details"), dict) else card.get("details")
-        context, published_evidence = _published_ollama_context(identifier, context)
+        if serving is not None and context == serving:
+            context_kind = "daemon_serving"
+            evidence = show_plan["url"]
+        elif published_evidence:
+            context_kind = "publisher_documented"
+            evidence = published_evidence
+        elif context is not None:
+            context_kind = "model_declared_maximum"
+            evidence = show_plan["url"]
+        else:
+            context_kind = "unknown"
+            evidence = show_plan["url"]
         models.append(_catalogue_entry(
             identifier,
             display_name=card.get("name") if isinstance(card.get("name"), str) else identifier,
@@ -330,10 +346,9 @@ def _ollama_models(raw: dict, connection: dict, api_key: str | None, fetch) -> t
             effort_modes=ollama_effort_modes(identifier, ("thinking" in capabilities) if capabilities is not None else None),
             fast_mode=False,
             source="ollama_daemon",
-            evidence=published_evidence or show_plan["url"],
+            evidence=evidence,
             details=copy.deepcopy(details) if isinstance(details, dict) else {},
-            context_kind=("publisher_documented" if published_evidence
-                          else "model_declared_maximum" if context is not None else "unknown"),
+            context_kind=context_kind,
             runtime_context=None,
             capability_source="ollama_api_show" if capabilities is not None else "unknown",
             warnings=per_model_warnings,
@@ -802,7 +817,7 @@ def discover(provider_id: str, connection: dict | None, api_key: str | None, *, 
         models, detail_warnings = _ollama_models(raw, normalized, api_key, fetch)
         warnings.extend(detail_warnings)
         warnings.append(
-            "Ollama context values are model-declared maxima from /api/show; the daemon's effective runtime allocation remains provider-managed."
+            "Ollama context values are the daemon's serving context from /api/show when reported, otherwise the model-declared maximum; a resident runner's loaded window may still be lower."
         )
     else:
         enriched = None
