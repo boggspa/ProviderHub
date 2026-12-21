@@ -1457,8 +1457,11 @@ def _append_note(message, note):
     return merged
 
 
+# The optional tail absorbs the recall directive the note carries when the
+# payload declares the recall tools; notes written before that directive
+# existed still match, so old saved history strips cleanly.
 _REMOVED_NOTE = re.compile(r"\[Provider Hub removed ([\d,]+) earlier messages? from this conversation "
-                           r"so it fits the model's context window\.\]")
+                           r"so it fits the model's context window\.(?:[^\]\n]*)?\]")
 
 
 def _without_removed_notes(message):
@@ -1555,6 +1558,80 @@ def limit_image_history(messages: list, max_images: int, provider_name: str = "M
     return copied, {"removed": removed, "kept": len(found) - removed}
 
 
+#: How many of the newest tool results a salvage pass keeps whole, and how many
+#: characters of each older result's text survive as its excerpt. An agent
+#: transcript's bulk is tool output - file reads, search hits, command results
+#: - and when a conversation outgrows its window the oldest of those are the
+#: least load-bearing: the chat host saves tool output as searchable transcript
+#: entries, and the model can re-run a tool.
+TRIM_TOOL_RESULTS_RECENT = 4
+TRIM_TOOL_RESULTS_HEAD = 1200
+
+
+def _tool_result_text(content):
+    """The plain text a tool-result block carries, for size decisions."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(block.get("text", "") for block in content
+                         if isinstance(block, dict) and block.get("type") == "text")
+    return ""
+
+
+def trim_stale_tool_results(messages, *, keep_recent=TRIM_TOOL_RESULTS_RECENT, head_chars=TRIM_TOOL_RESULTS_HEAD):
+    """Collapse every tool result but the newest ``keep_recent`` to a head excerpt.
+
+    The over-window refusal's last resort. The wire history is only a view of
+    the chat's saved transcript, and old tool output is its heaviest, least
+    load-bearing part. Each collapsed result keeps its opening ``head_chars``
+    characters plus a counted stub, and the block itself stays in place, so
+    every tool call remains paired with its result and no upstream ever sees a
+    dangling id. A result whose text already fits the excerpt is left alone,
+    and a replacement is only written when it is genuinely shorter, so a pass
+    never grows history. A result whose content held image blocks collapses to
+    its text (images have their own limit pass). The caller's messages are
+    never mutated; returns ``(messages, stats)`` where stats is
+    ``{"trimmed": n, "characters_freed": m, "kept": k}``.
+    """
+    stats = {"trimmed": 0, "characters_freed": 0, "kept": 0}
+    if type(messages) is not list:
+        return messages, stats
+    found = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            found.extend(block for block in content
+                        if isinstance(block, dict) and block.get("type") == "tool_result")
+    stats["kept"] = len(found)
+    if len(found) <= keep_recent:
+        return messages, stats
+    stale = {id(block) for block in found[:len(found) - keep_recent]}
+    result = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list) or not any(isinstance(block, dict) and id(block) in stale
+                                                    for block in content):
+            result.append(message)
+            continue
+        blocks = []
+        for block in content:
+            if isinstance(block, dict) and id(block) in stale:
+                text = _tool_result_text(block.get("content"))
+                removed = len(text) - head_chars
+                if removed > 0:
+                    stub = (f"[Provider Hub trimmed {removed:,} characters from this earlier tool result "
+                            "to fit the model's context window; rerun or narrow the tool to see it again.]")
+                    new_text = text[:head_chars] + "\n\n" + stub
+                    if len(new_text) < len(text):
+                        blocks.append({**block, "content": new_text})
+                        stats["trimmed"] += 1
+                        stats["characters_freed"] += len(text) - len(new_text)
+                        continue
+            blocks.append(block)
+        result.append({**message, "content": blocks})
+    return result, stats
+
+
 def compact_conversation(payload: dict, max_tokens: int, estimate=None) -> dict:
     """Compact conversation history to fit within max_tokens budget.
 
@@ -1568,6 +1645,9 @@ def compact_conversation(payload: dict, max_tokens: int, estimate=None) -> dict:
     turn, which chat and Messages upstreams both require. The newest unit is
     kept even when it does not fit on its own. Returns a new payload; the
     input is unchanged.
+    When the payload declares the recall tools (search_history, read_history),
+    the cut note names them, so the dropped turns stay recoverable from the
+    chat's saved transcript instead of being silently gone.
     """
     import copy
     estimator = estimate or estimated_tokens
@@ -1640,8 +1720,13 @@ def compact_conversation(payload: dict, max_tokens: int, estimate=None) -> dict:
             kept[0], count = _without_removed_notes(kept[0])
             earlier += count
         total = dropped + earlier
+        recall = sorted({"search_history", "read_history"} & {tool.get("name") for tool in result.get("tools") or []
+                                         if isinstance(tool, dict)})
         note = (f"[Provider Hub removed {total} earlier message{'s' if total != 1 else ''} from this conversation "
-                "so it fits the model's context window.]")
+                "so it fits the model's context window."
+                + (f" The removed turns remain in this chat's saved transcript; {' and '.join(recall)} can recall them."
+                   if recall else "")
+                + "]")
         if kept and isinstance(kept[0], dict) and kept[0].get("role") == "user":
             kept[0] = _user_with_note(kept[0], note, prefix=head[0] if head else None)
         else:

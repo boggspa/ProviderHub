@@ -51,7 +51,7 @@ from devin_agent import (DESCRIPTOR as DEVIN_DESCRIPTOR, DevinAgentError,
                          catalogue as devin_catalogue)
 from cerebras_replay import CerebrasReplayError, CerebrasStreamAdapter, sanitize_compacted_messages, sign_thinking, validate_messages
 from gemini_provider import GeminiError, GeminiStreamAdapter, translate_response as translate_gemini_response, _estimated_input_tokens as estimated_gemini_tokens
-from protocol import (StreamTranslator, apply_mapping_options, apply_mistral_prefix, compact_conversation, compact_threshold, estimated_tokens, limit_image_history, mapping_options_for, reported_input_tokens, TokenCalibration, validate_mistral_roles,
+from protocol import (StreamTranslator, apply_mapping_options, apply_mistral_prefix, compact_conversation, compact_threshold, estimated_tokens, limit_image_history, mapping_options_for, reported_input_tokens, TokenCalibration, trim_stale_tool_results, validate_mistral_roles,
                       model_catalog, normalize_native_message, resolve_model, response_shape, rewrite_context_reminders, translate_request,
                       ultracode_active, with_ultracode_note, with_identity_note, without_reasoning_controls, mask_effort_rejection,
                       translate_response, _effective_context)
@@ -539,6 +539,22 @@ class Runtime:
         calibration_factor = self.calibration.factor(route)
         estimate_fn = lambda value: max(1, int(raw_estimate_fn(value) * calibration_factor))
         estimate = estimate_fn(payload)
+        tool_result_trimming = None
+        if type(context) is int and estimate >= context:
+            # Last resort before the refusal below: an agent transcript's bulk
+            # is old tool output, and the wire history is only a view of the
+            # chat's saved transcript. Collapse every tool result but the
+            # newest few *before* compaction runs, so the freed room lets the
+            # compactor keep more of the conversation instead of the refusal
+            # firing on what is left. Nothing trimmed here is persisted; the
+            # client keeps its own history and the host stores the full text
+            # of every tool result as a searchable transcript entry.
+            trimmed, trim_stats = trim_stale_tool_results(payload.get("messages") or [])
+            if trim_stats["trimmed"]:
+                payload = {**payload, "messages": trimmed}
+                estimate = estimate_fn(payload)
+                tool_result_trimming = trim_stats
+                self.record("tool_results_trimmed", route, 200, trim_stats)
         # Compact before enforcing the hard window: Claude Desktop meters the
         # session at 200K/1M regardless of the selected route, so a small-window
         # route would otherwise fail instead of trimming old turns first. The
@@ -651,6 +667,8 @@ class Runtime:
             plan.setdefault("compatibility", {})["omitted_mapping_fields"] = dropped
         if auto_compact is not None:
             plan.setdefault("compatibility", {})["auto_compact"] = auto_compact
+        if tool_result_trimming is not None:
+            plan.setdefault("compatibility", {})["tool_result_trimming"] = tool_result_trimming
         if image_compaction is not None:
             plan.setdefault("compatibility", {})[provider_id + "_image_compaction"] = image_compaction
         if cerebras_repair is not None and cerebras_repair.get("repaired"):
