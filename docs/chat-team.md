@@ -25,6 +25,10 @@ A Team can also run as a **Panel**, where a Boss and Captains take your
 messages and dispatch tasks to the other members. See
 [Panel in Chat](chat-panel.md).
 
+To follow a busy Team without reading its transcript, switch to **Lanes** (⌘3):
+one lane for each member, and whatever needs you above the composer. See
+[Lanes](chat-lanes.md).
+
 ## Contributions and continuation
 
 Each new user message starts one contribution from each member together.

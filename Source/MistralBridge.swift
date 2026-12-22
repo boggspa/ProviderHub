@@ -1903,7 +1903,7 @@ struct BridgeWindow: View {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     var model: BridgeModel!
     var statusItem: NSStatusItem!
-    /// The one window. Providers (the Hub) and Code (Chat) are its halves.
+    /// The one window, with a part each for Code (Chat), Tasks, Lanes and Settings (the Hub).
     var window: NSWindow!
     var content: HubWindowContent!
     var tabs: HubWindowTabs!
@@ -1948,7 +1948,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         editItem.submenu = editMenu; mainMenu.addItem(editItem)
         let viewItem = NSMenuItem()
         let viewMenu = ChatZoomCommands.shared.menu()
-        // ⌘1 and ⌘2 do what the switch at the top of the sidebar does; ⌘,
+        // ⌘1, ⌘2 and ⌘3 do what the switch at the top of the sidebar does; ⌘,
         // (in the app menu) opens Settings.
         for (index, tab) in HubWindowTab.switchable.enumerated() {
             let item = NSMenuItem(title: tab.title, action: #selector(chooseTab(_:)), keyEquivalent: String(index + 1))
@@ -1976,17 +1976,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self.model.noteActivityChange()
             self.applyWindowStyle()
         }
-        // A chat is seen only while the window shows Code in front of the
-        // user. What a chat raises out of sight becomes a notification, and
-        // a click on one comes back to that chat.
+        // A chat is seen only while the window shows Code or Lanes in front
+        // of the user. What a chat raises out of sight becomes a
+        // notification, and a click on one comes back to that chat.
         chatModel.isFrontmost = { [weak self] in
             guard let self, let window = self.window else { return false }
-            return NSApp.isActive && window.occlusionState.contains(.visible) && self.tabs?.current == .code
+            return NSApp.isActive && window.occlusionState.contains(.visible) && self.tabs?.current.showsChat == true
         }
         chatModel.onAttention = { ChatNotifications.shared.post($0) }
         ChatNotifications.shared.open = { [weak self] chat in
             guard let self else { return }
-            self.tabs.select(.code); self.present(); self.chatModel.select(chat)
+            // Lanes shows what a chat wants of its user as well as Code does,
+            // so someone working there stays there.
+            if self.tabs.current != .lanes { self.tabs.select(.code) }
+            self.present(); self.chatModel.select(chat)
         }
         tasksModel = ChatTasksModel(chat: chatModel)
         // "Open in Code" on the board: the same way back as a notification's.
@@ -2004,8 +2007,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         tabs = HubWindowTabs()
         // Overlap persistent ChatHost socket attach and detached gateway probe with
-        // AppKit/SwiftUI window setup when launching directly into Code or Tasks.
-        if tabs.current == .code || tabs.current == .tasks {
+        // AppKit/SwiftUI window setup when launching directly into a part that uses it.
+        if tabs.current.usesChat {
             chatOpen = true
             Task { @MainActor in await self.chatModel.start() }
         }
@@ -2027,9 +2030,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         tabs.onSelect = { [weak self] tab in
             guard let self else { return }
             self.applyTab()
-            // Tasks draws Code's chats from the same worker, so it brings
-            // Chat up exactly as Code does.
-            if tab == .code || tab == .tasks { self.openChat() }
+            // Tasks and Lanes draw Code's chats from the same worker, so they
+            // bring Chat up exactly as Code does.
+            if tab.usesChat { self.openChat() }
         }
         applyTab()
         // One remembered frame. The first launch after the merge takes the
@@ -2068,17 +2071,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             content.install(HubSettingsPart(tabs: tabs, navigation: settingsNavigation, hub: model, chat: chatModel)
                 .environment(\.hubWindow, windowContext), for: .settings)
         }
-        if tab == .code, !content.has(.code) {
+        // Lanes runs Code's threads, so Code is installed behind it: Code's
+        // browser answers a lane's tools, and Open in Code is immediate.
+        if tab.showsChat, !content.has(.code) {
             content.install(ChatWindow(model: chatModel).modifier(HubNewProjectSheet(request: projectRequest, model: chatModel))
                 .environment(\.hubWindow, windowContext), for: .code)
         }
         if tab == .tasks, !content.has(.tasks) {
             content.install(ChatTasksPart(model: tasksModel, chat: chatModel).environment(\.hubWindow, windowContext), for: .tasks)
         }
+        if tab == .lanes, !content.has(.lanes) {
+            content.install(ChatLanesPart(model: chatModel).environment(\.hubWindow, windowContext), for: .lanes)
+        }
         content.show(tab)
-        if tab == .code { chatModel.markFrontChatRead() }
-        // The zoom and pane commands act on Chat's text, so only while it shows.
-        ChatZoomCommands.shared.window = tab == .code ? window : nil
+        chatModel.lanesInFront = tab == .lanes
+        if tab.showsChat {
+            chatModel.markFrontChatRead()
+            // The other part's composer holds the same draft.
+            chatModel.resyncComposers()
+        }
+        // The zoom commands act on Chat's text, so only while it shows, and
+        // the pane commands on Code's panes.
+        ChatZoomCommands.shared.window = tab.showsChat ? window : nil
+        ChatPaneCommands.shared.showing = tab == .code
         for (item, menuItem) in tabMenuItems { menuItem.state = item == tab ? .on : .off }
         window.minSize = minimumSize
         growToMinimum()
@@ -2092,6 +2107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if tabs.current == .code { return NSSize(width: 720, height: 536) }
         // The board's narrow layout hides the Inbox, as Code hides its rail.
         if tabs.current == .tasks { return NSSize(width: 720, height: 536) }
+        if tabs.current == .lanes { return NSSize(width: 720, height: 536) }
         return NSSize(width: 760, height: 536)
     }
 
@@ -2133,7 +2149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         NSApp.setActivationPolicy(.regular)
         window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
         windowOpen = true
-        if tabs.current == .code || tabs.current == .tasks { openChat() }
+        if tabs.current.usesChat { openChat() }
     }
     /// Providers & Settings: Settings, on its Providers section.
     @objc func showWindow() { settingsNavigation.section = .providers; tabs.select(.settings); present() }
@@ -2154,10 +2170,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if reconnect { Task { await chatModel.start() } }
     }
     /// File › New Chat: a new chat in the Code window in front, the main one
-    /// unless an extra Code window is key.
+    /// unless an extra Code window is key. Lanes starts its own.
     @objc func newChatFromMenu() {
         if let extra = codeWindows.first(where: { $0.window.isKeyWindow }) { extra.model.newChat(); return }
-        tabs.select(.code); present(); chatModel.newChat()
+        if tabs.current != .lanes { tabs.select(.code) }
+        present(); chatModel.newChat()
     }
     /// File › New Window: another Code window on the same Chat Host.
     @objc func newCodeWindow() {

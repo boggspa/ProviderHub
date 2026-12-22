@@ -6,6 +6,35 @@ import SwiftUI
     @Published var answers: [String: [String: [String]]] = [:]
     @Published var custom: Set<String> = []
     @Published var text: [String: String] = [:]
+
+    // One thing a question asks, by the question's id: Code's stack, the
+    // transcript's card and Lanes all answer through here, so a choice made
+    // in one is already made in the others.
+    func chosen(_ item: ChatQuestionRecord.Item, of question: String) -> [String] { answers[question]?[item.id] ?? [] }
+    func choose(_ option: String, for item: ChatQuestionRecord.Item, of question: String) {
+        var values = chosen(item, of: question)
+        if !item.multiSelect { values = [option] }
+        else if values.contains(option) { values.removeAll { $0 == option } } else { values.append(option) }
+        answers[question, default: [:]][item.id] = values
+    }
+    /// Typing an answer instead of choosing one; the only way without options.
+    func isWriting(_ item: ChatQuestionRecord.Item, of question: String) -> Bool {
+        item.options.isEmpty || custom.contains(question + ":" + item.id)
+    }
+    func setWriting(_ writing: Bool, _ item: ChatQuestionRecord.Item, of question: String) {
+        if writing { custom.insert(question + ":" + item.id) } else { custom.remove(question + ":" + item.id) }
+        answers[question, default: [:]][item.id] = []
+    }
+    func written(_ item: ChatQuestionRecord.Item, of question: String) -> String { text[question + ":" + item.id] ?? "" }
+    func write(_ value: String, for item: ChatQuestionRecord.Item, of question: String) {
+        text[question + ":" + item.id] = value
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        answers[question, default: [:]][item.id] = trimmed.isEmpty ? [] : [trimmed]
+    }
+    /// Everything asked has an answer.
+    func isComplete(_ question: ChatQuestionRecord) -> Bool {
+        question.questions.allSatisfy { !chosen($0, of: question.id).isEmpty }
+    }
     func clear(_ id: String) {
         answers.removeValue(forKey: id)
         custom = custom.filter { !$0.hasPrefix(id + ":") }
@@ -154,33 +183,24 @@ struct ChatCappedHeight: Layout {
     }
 
     @ViewBuilder private func controls(_ item: ChatQuestionRecord.Item) -> some View {
-        let key = question.id + ":" + item.id
-        let custom = item.options.isEmpty || drafts.custom.contains(key)
-        if !custom {
+        if !drafts.isWriting(item, of: question.id) {
             VStack(spacing: 2) {
                 ForEach(item.options) { option in
-                    let selected = (drafts.answers[question.id]?[item.id] ?? []).contains(option.label)
-                    ChatQuestionOption(option: option, multiSelect: item.multiSelect, selected: selected, accent: accent) {
-                        var values = drafts.answers[question.id]?[item.id] ?? []
-                        if item.multiSelect {
-                            if selected { values.removeAll { $0 == option.label } } else { values.append(option.label) }
-                        } else { values = [option.label] }
-                        drafts.answers[question.id, default: [:]][item.id] = values
+                    ChatQuestionOption(option: option, multiSelect: item.multiSelect,
+                                       selected: drafts.chosen(item, of: question.id).contains(option.label), accent: accent) {
+                        drafts.choose(option.label, for: item, of: question.id)
                     }
                 }
             }
-            Button("Other…") { drafts.custom.insert(key); drafts.answers[question.id, default: [:]][item.id] = [] }
+            Button("Other…") { drafts.setWriting(true, item, of: question.id) }
                 .buttonStyle(.plain).font(textStyle.system(11.5)).foregroundStyle(accent).padding(.leading, 10)
         } else {
-            TextField("Your answer…", text: Binding(get: { drafts.text[key] ?? "" }, set: { value in
-                drafts.text[key] = value
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                drafts.answers[question.id, default: [:]][item.id] = trimmed.isEmpty ? [] : [trimmed]
-            }), axis: .vertical).lineLimit(2...6).textFieldStyle(.plain).font(textStyle.system(12.5))
+            TextField("Your answer…", text: Binding(get: { drafts.written(item, of: question.id) },
+                                                    set: { drafts.write($0, for: item, of: question.id) }), axis: .vertical).lineLimit(2...6).textFieldStyle(.plain).font(textStyle.system(12.5))
                 .padding(10).background(HubTheme.Semantic.raisedSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .accessibilityLabel("Your answer to " + item.question)
             if !item.options.isEmpty {
-                Button("Back to options") { drafts.custom.remove(key); drafts.answers[question.id, default: [:]][item.id] = [] }
+                Button("Back to options") { drafts.setWriting(false, item, of: question.id) }
                     .buttonStyle(.plain).font(textStyle.system(11.5)).foregroundStyle(HubTheme.Semantic.secondaryInk).padding(.leading, 10)
             }
         }
@@ -231,9 +251,7 @@ struct ChatCappedHeight: Layout {
     let enabled: Bool
     var answer: ([String: [String]], Bool) -> Void
     @ObservedObject private var drafts = QuestionDrafts.shared
-    private var complete: Bool {
-        question.questions.allSatisfy { !(drafts.answers[question.id]?[$0.id] ?? []).isEmpty }
-    }
+    private var complete: Bool { drafts.isComplete(question) }
     var body: some View {
         HStack {
             Button("Dismiss") { answer([:], true) }

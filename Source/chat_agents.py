@@ -267,7 +267,8 @@ def continuable(parent, agent_id):
 
 
 def visible(chat):
-    result = {key: chat.get(key) for key in ("id", "route", "account", "label", "task", "effort", "status", "usage", "workspace", "readOnly")}
+    result = {key: chat.get(key) for key in ("id", "route", "account", "label", "task", "effort", "status", "usage", "workspace", "readOnly",
+                                               "memberID")}
     result["entries"] = copy.deepcopy(chat["entries"][-100:])
     for item in result["entries"]:
         for field in ("text", "detail"):

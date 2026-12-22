@@ -1,17 +1,17 @@
 import SwiftUI
 
-// The sidebar Code and Tasks share. Both parts draw the same column: the
-// window's Code | Tasks switch at its head, their action rows (New chat and
-// Search, or New task and New Team) in one style, their own list under quiet
-// section headers, and the same Settings row at its foot. One width and one
-// shown/hidden preference serve both, so switching parts never moves the
-// switch or the content edge.
+// The sidebar Code, Tasks and Lanes share. They draw the same column: the
+// window's Code | Tasks | Lanes switch at its head, their action rows (New
+// chat and Search, or New task and New Team) in one style, their own list
+// under quiet section headers, and the same Settings row at its foot. One
+// width and one shown/hidden preference serve them all, so switching parts
+// never moves the switch or the content edge.
 
 private typealias Semantic = HubTheme.Semantic
 
 enum HubSidebarMetrics {
-    /// Shared by Code and Tasks; the keys are Code's, so a width users
-    /// already chose carries over to Tasks.
+    /// Shared by Code, Tasks and Lanes; the keys are Code's, so a width users
+    /// already chose carries over.
     static let visibleKey = "chatRailVisible"
     static let widthKey = "chatRailWidth"
 }
@@ -23,7 +23,7 @@ struct HubSidebar<Content: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // The window's Code | Tasks switch heads the sidebar in every part.
+            // The window's switch heads the sidebar in every part.
             if let tabs { HubModeSwitchBand(tabs: tabs) }
             content.frame(maxHeight: .infinity, alignment: .top)
             Divider()
@@ -65,7 +65,7 @@ struct HubSidebarActionLabel: View {
     }
 }
 
-/// The action rows' stack, padded the same in both parts.
+/// The action rows' stack, padded the same in every part.
 struct HubSidebarActions<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {

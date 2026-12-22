@@ -46,6 +46,8 @@ extension ChatModel {
 /// members. The composer's model picker already names a solo model.
 struct ChatNewThreadWelcome: View {
     @ObservedObject var model: ChatModel
+    /// Lanes lists the members itself, under the composer.
+    var roster = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
@@ -67,7 +69,7 @@ struct ChatNewThreadWelcome: View {
                 }
                 .foregroundStyle(Semantic.ink)
             }
-            if let team = model.team, team.enabled, !team.members.isEmpty {
+            if roster, let team = model.team, team.enabled, !team.members.isEmpty {
                 ChatNewThreadProviderRow(members: team.members, routes: model.models)
                     .font(HubTheme.Typography.detail).foregroundStyle(Semantic.secondaryInk)
             }

@@ -322,6 +322,19 @@ struct ComposerTextView: NSViewRepresentable {
         }
     }
 
+    /// Hands the keyboard to the composer on screen, with the caret after its
+    /// text: a part's hidden composer is passed over.
+    @MainActor static func focusShown() {
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow, let root = window.contentView else { return }
+        func find(_ view: NSView) -> SendTextView? {
+            guard !view.isHidden else { return nil }
+            return view as? SendTextView ?? view.subviews.lazy.compactMap(find).first
+        }
+        guard let view = find(root) else { return }
+        window.makeFirstResponder(view)
+        view.setSelectedRange(NSRange(location: (view.string as NSString).length, length: 0))
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {

@@ -155,6 +155,8 @@ struct ChatAgent: Decodable, Identifiable {
     var workspace: String?
     var truncated: Bool?
     var readOnly: Bool?
+    /// The Team member that sent for it; nil in a solo chat.
+    var memberID: String?
     var busy: Bool { ["working", "running", "approval"].contains(status) }
 }
 struct ChatSide: Decodable, Identifiable {
@@ -731,6 +733,7 @@ struct ChatTeamSnapshot: Decodable, Equatable {
             if tasks != teamTasks { teamTasks = tasks }
             let tasksNotice = event["notice"] as? String ?? ""
             if tasksNotice != teamTasksNotice { teamTasksNotice = tasksNotice }
+            if !isOnBoard(chat) { settleTask(refused: !tasksNotice.isEmpty) }
         default: break
         }
     }

@@ -1,4 +1,4 @@
-"""Code, Tasks and Settings share one window: a Code | Tasks switch picks the working part, and Settings (with Providers) is the third."""
+"""Code, Tasks, Lanes and Settings share one window: a Code | Tasks | Lanes switch picks the working part, and Settings (with Providers) is the fourth."""
 from pathlib import Path
 import platform
 import re
@@ -42,12 +42,18 @@ class OneWindowRoutingTests(unittest.TestCase):
         apply = between(self.delegate, "func applyTab() {", "\n    }\n")
         self.assertIn("if tab == .settings, !content.has(.settings)", apply)
         self.assertIn("content.install(HubSettingsPart(tabs: tabs, navigation: settingsNavigation, hub: model, chat: chatModel)", apply)
-        self.assertIn("if tab == .code, !content.has(.code)", apply)
+        # Lanes runs Code's threads, so Code is installed for it too: hidden,
+        # its browser answers a lane's tools and its panes keep the selection.
+        self.assertIn("if tab.showsChat, !content.has(.code)", apply)
         # Tasks is installed lazily like Code, and always before it shows, so
         # the window is never blank on the third part.
         self.assertIn("if tab == .tasks, !content.has(.tasks)", apply)
         self.assertIn("content.install(ChatTasksPart(model: tasksModel, chat: chatModel).environment(\\.hubWindow, windowContext), for: .tasks)", apply)
         self.assertLess(apply.index("if tab == .tasks, !content.has(.tasks)"), apply.index("content.show(tab)"))
+        self.assertIn("if tab == .lanes, !content.has(.lanes)", apply)
+        self.assertIn("content.install(ChatLanesPart(model: chatModel).environment(\\.hubWindow, windowContext), for: .lanes)", apply)
+        self.assertLess(apply.index("if tab.showsChat, !content.has(.code)"), apply.index("if tab == .lanes, !content.has(.lanes)"))
+        self.assertLess(apply.index("if tab == .lanes, !content.has(.lanes)"), apply.index("content.show(tab)"))
         self.assertIn("content.show(tab)", apply)
         content = between(read("HubWindow.swift"), "final class HubWindowContent", "\n}\n")
         self.assertIn("host.isHidden = key != tab", content)
@@ -66,14 +72,19 @@ class OneWindowRoutingTests(unittest.TestCase):
         self.assertIn('add(menu, "Chat with Model…", #selector(showChat), "k")', menu)
         self.assertIn('add(menu, "Providers & Settings…", #selector(showWindow), ",")', menu)
         self.assertNotIn("Design", menu)
-        # ⌘1 and ⌘2 in the View menu do what the switch does: one item per switchable part.
+        # ⌘1, ⌘2 and ⌘3 in the View menu do what the switch does: one item per switchable part.
         self.assertIn("for (index, tab) in HubWindowTab.switchable.enumerated()", self.delegate)
         self.assertIn("#selector(chooseTab(_:)), keyEquivalent: String(index + 1)", self.delegate)
-        self.assertIn("case code, tasks, settings", read("HubWindow.swift"))
-        # Tasks brings Chat's worker up as Code does, and Open in Code lands
-        # on Code with that chat, as a notification's click does.
-        self.assertIn("if tab == .code || tab == .tasks { self.openChat() }", self.delegate)
-        self.assertIn("if tabs.current == .code || tabs.current == .tasks { openChat() }", between(self.delegate, "func present() {", "\n    }\n"))
+        self.assertIn("case code, tasks, lanes, settings", read("HubWindow.swift"))
+        # Tasks and Lanes bring Chat's worker up as Code does, and Open in Code
+        # lands on Code with that chat, as a notification's click does.
+        self.assertIn("var usesChat: Bool { self != .settings }", read("HubWindow.swift"))
+        self.assertIn("if tab.usesChat { self.openChat() }", self.delegate)
+        self.assertIn("if tabs.current.usesChat { openChat() }", between(self.delegate, "func present() {", "\n    }\n"))
+        # A notification's click, and New Chat, leave someone in Lanes there.
+        clicked = between(self.delegate, "ChatNotifications.shared.open = {", "\n        }\n")
+        self.assertIn("if self.tabs.current != .lanes { self.tabs.select(.code) }", clicked)
+        self.assertIn("self.present(); self.chatModel.select(chat)", clicked)
         open_in_code = between(self.delegate, "tasksModel.openInCode = {", "\n        }\n")
         self.assertIn("self.tabs.select(.code); self.present(); self.chatModel.select(chat)", open_in_code)
         self.assertIn("tabs.select(tab); present()", between(self.delegate, "@objc func chooseTab(", "\n    }\n"))
@@ -103,9 +114,19 @@ class OneWindowRoutingTests(unittest.TestCase):
         minimum = between(self.delegate, "var minimumSize: NSSize {", "\n    }\n")
         self.assertIn("if tabs.current == .code { return NSSize(width: 720, height: 536) }", minimum)
         self.assertIn("if tabs.current == .tasks { return NSSize(width: 720, height: 536) }", minimum)
+        self.assertIn("if tabs.current == .lanes { return NSSize(width: 720, height: 536) }", minimum)
         self.assertIn("return NSSize(width: 760, height: 536)", minimum)
         apply = between(self.delegate, "func applyTab() {", "\n    }\n")
-        self.assertIn("ChatZoomCommands.shared.window = tab == .code ? window : nil", apply)
+        # Lanes shows Chat's text, so it zooms; only Code has panes to command.
+        self.assertIn("ChatZoomCommands.shared.window = tab.showsChat ? window : nil", apply)
+        self.assertIn("ChatPaneCommands.shared.showing = tab == .code", apply)
+        # Code and Lanes have a composer each on one draft, and a chat seen in
+        # either is seen.
+        self.assertIn("chatModel.lanesInFront = tab == .lanes", apply)
+        self.assertIn("chatModel.resyncComposers()", between(apply, "if tab.showsChat {", "\n        }\n"))
+        self.assertIn("chatModel.markFrontChatRead()", between(apply, "if tab.showsChat {", "\n        }\n"))
+        self.assertIn("var showsChat: Bool { self == .code || self == .lanes }", read("HubWindow.swift"))
+        self.assertIn("self.tabs?.current.showsChat == true", between(self.delegate, "chatModel.isFrontmost = {", "\n        }\n"))
         self.assertIn("window.minSize = minimumSize", apply)
         style = between(self.delegate, "func applyWindowStyle() {", "\n    }\n")
         self.assertIn("let glass = HubTheme.WindowStyle.mode == .glass", style)
@@ -153,7 +174,8 @@ class FileMenuTests(unittest.TestCase):
                       between(self.delegate, "@objc func showModelUsage()", "\n"))
         new_chat = between(self.delegate, "@objc func newChatFromMenu() {", "\n    }\n")
         self.assertIn("extra.model.newChat()", new_chat)
-        self.assertIn("tabs.select(.code); present(); chatModel.newChat()", new_chat)
+        self.assertIn("if tabs.current != .lanes { tabs.select(.code) }", new_chat)
+        self.assertIn("present(); chatModel.newChat()", new_chat)
         project = between(self.delegate, "@objc func newProjectFromMenu() {", "\n    }\n")
         self.assertIn("projectRequest.showing = true", project)
         self.assertIn("ChatWindow(model: chatModel).modifier(HubNewProjectSheet(request: projectRequest, model: chatModel))",
@@ -190,11 +212,11 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         for token in ("Capsule().fill(Semantic.raisedSurface)", "Capsule().strokeBorder(Semantic.hairline",
                       "Capsule().fill(Semantic.selection)", ".buttonStyle(.plain)", "accessibilityAddTraits(on ? .isSelected : [])"):
             self.assertIn(token, switch)
-        # Three parts, each with its label; the switch offers Code and Tasks.
+        # Four parts, each with its label; the switch offers the three that work.
         tab = between(self.window, "enum HubWindowTab: String, CaseIterable {", "\n}\n")
-        self.assertIn("case code, tasks, settings", tab)
-        self.assertIn("static let switchable: [HubWindowTab] = [.code, .tasks]", tab)
-        for label in ('case .code: return "Code"', 'case .tasks: return "Tasks"', 'case .settings: return "Settings"'):
+        self.assertIn("case code, tasks, lanes, settings", tab)
+        self.assertIn("static let switchable: [HubWindowTab] = [.code, .tasks, .lanes]", tab)
+        for label in ('case .code: return "Code"', 'case .tasks: return "Tasks"', 'case .lanes: return "Lanes"', 'case .settings: return "Settings"'):
             self.assertIn(label, tab)
         self.assertIn("ForEach(HubWindowTab.switchable, id: \\.self) { segment($0) }", switch)
         # The compact form is the same capsule with a mark per part, and each
@@ -206,16 +228,16 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         self.assertIn("frame(width: compact ? Self.compactWidth : Self.width", switch)
 
     def test_switch_sits_in_the_same_place_in_every_half(self):
-        # Code and Tasks share one sidebar: the band at its head, their own
-        # list, then Settings at its foot.
+        # Code, Tasks and Lanes share one sidebar: the band at its head, their
+        # own list, then Settings at its foot.
         column = between(self.sidebar, "struct HubSidebar<Content: View>: View {", "\n}\n")
         self.assertLess(column.index("if let tabs { HubModeSwitchBand(tabs: tabs) }"), column.index("content.frame("))
         self.assertLess(column.index("content.frame("), column.index("HubSidebarSettingsButton()"))
         rail = between(self.chat, "if panes.rail > 0 {", ".hubGlassPane(.sidebar)")
         self.assertLess(rail.index("HubSidebar(tabs: hubWindow?.tabs) {"), rail.index("ChatWorkspaceRail(model: model)"))
         self.assertIn("if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }", self.chat)
-        # One width and one shown/hidden choice for both parts.
-        for name in ("ChatWindow.swift", "ChatTasksBoard.swift"):
+        # One width and one shown/hidden choice for every part.
+        for name in ("ChatWindow.swift", "ChatTasksBoard.swift", "ChatLanesPart.swift"):
             source = read(name)
             self.assertIn("@AppStorage(HubSidebarMetrics.visibleKey) private var railPreferred = true", source)
             self.assertIn("@AppStorage(HubSidebarMetrics.widthKey) private var railWidth", source)
@@ -248,6 +270,11 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         # at its head and the same 150-point minimum.
         tasks = read("ChatTasksBoard.swift")
         self.assertLess(tasks.index("HubSidebar(tabs: switchTabs) {"), tasks.index("ChatTasksInbox("))
+        # Lanes keeps Code's own rail there, or the band alone without one.
+        lanes = read("ChatLanesPart.swift")
+        self.assertIn("HubSidebar(tabs: hubWindow?.tabs) { ChatWorkspaceRail(model: model, lanes: true) }", lanes)
+        self.assertIn("if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }", lanes)
+        self.assertIn("railWidth = Double(ChatPaneSizing.clamp($0, 150, 360))", lanes)
         self.assertIn("railWidth = Double(ChatPaneSizing.clamp($0, 150, 360))", tasks)
 
     def test_code_title_row_reuses_the_hub_launchers_and_gateway(self):
@@ -321,8 +348,10 @@ struct Half: View {
         check(tabs.previous == .code, "Settings must go back to Code when nothing else was shown")
         var selected: [HubWindowTab] = []
         tabs.onSelect = { selected.append($0) }
-        check(HubWindowTab.allCases == [.code, .tasks, .settings], "the window must have three parts")
-        check(HubWindowTab.switchable == [.code, .tasks], "the switch must offer Code and Tasks in order")
+        check(HubWindowTab.allCases == [.code, .tasks, .lanes, .settings], "the window must have four parts")
+        check(HubWindowTab.switchable == [.code, .tasks, .lanes], "the switch must offer Code, Tasks and Lanes in order")
+        check(HubWindowTab.allCases.filter(\.usesChat) == [.code, .tasks, .lanes], "every working part brings Chat up")
+        check(HubWindowTab.allCases.filter(\.showsChat) == [.code, .lanes], "Code and Lanes show a chat to its user")
         tabs.select(.code); tabs.select(.code)
         check(selected == [.code], "choosing the shown half switched again")
         check(HubWindowTabs(defaults: defaults).current == .code, "the chosen half did not persist")
@@ -332,6 +361,10 @@ struct Half: View {
         check(tabs.previous != .settings, "leaving Settings must not make it the way back")
         tabs.select(.settings)
         check(tabs.previous == .code, "Settings must go back to the last working part")
+        tabs.select(.lanes)
+        check(HubWindowTabs(defaults: defaults).current == .lanes, "Lanes did not persist")
+        tabs.select(.settings)
+        check(tabs.previous == .lanes, "Settings must go back to Lanes when it was opened from there")
         defaults.set("providers", forKey: HubWindowTabs.defaultsKey)
         check(HubWindowTabs(defaults: defaults).current == .settings, "a stored Providers part must open Settings")
 

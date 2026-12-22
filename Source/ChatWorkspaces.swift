@@ -80,6 +80,43 @@ struct ChatWorkspaceGroup: Identifiable {
     }
 }
 
+extension ChatStanding {
+    var asks: Bool { if case .asks = self { return true }; return false }
+    /// In a few words, for a row's second line.
+    var note: String? {
+        switch self {
+        case .asks(let note), .working(let note), .failed(let note): return note
+        case .idle: return nil
+        }
+    }
+    var tone: Color? {
+        switch self {
+        case .asks: return Semantic.approvalManual
+        case .failed: return Semantic.approvalYolo
+        case .working, .idle: return nil
+        }
+    }
+}
+
+/// The chats with something going on, for the head of Lanes' sidebar: those
+/// held up on the user or failed unseen, then those at work.
+struct ChatLiveChats {
+    var needs: [ChatSummary] = []
+    var working: [ChatSummary] = []
+    var ids: Set<String> { Set((needs + working).map(\.id)) }
+
+    init() {}
+    init(_ chats: [ChatSummary], standing: (String) -> ChatStanding) {
+        for chat in chats.sorted(by: ChatSummary.newestFirst) {
+            switch standing(chat.id) {
+            case .asks, .failed: needs.append(chat)
+            case .working: working.append(chat)
+            case .idle: break
+            }
+        }
+    }
+}
+
 struct ChatRailGroups {
     var projects: [ChatWorkspaceGroup]
     var workspaces: [ChatWorkspaceGroup]
@@ -144,6 +181,9 @@ private typealias Semantic = HubTheme.Semantic
 
 struct ChatWorkspaceRail: View {
     @ObservedObject var model: ChatModel
+    /// Lanes' sidebar: the chats that need the user and those at work come
+    /// first, each saying what it is doing.
+    var lanes = false
     @Environment(\.chatPaneOpener) private var paneOpener
     @Environment(\.chatSearchRequest) private var searchRequest
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -159,6 +199,8 @@ struct ChatWorkspaceRail: View {
     /// and only the row that was asked, though its chat may sit in two places.
     @State private var renaming: String?
 
+    private static let needsKey = "chat-rail-needs"
+    private static let workingKey = "chat-rail-working"
     private static let recentsKey = "chat-rail-recents"
     private static let scheduledKey = "chat-rail-scheduled"
 
@@ -213,10 +255,16 @@ struct ChatWorkspaceRail: View {
                     } else {
                     // Give each placement its own lazy-stack identity; commands
                     // continue to use the original ChatSummary.id.
-                    collapsibleSection("Recents", key: Self.recentsKey)
-                    if expansion.isOpen(Self.recentsKey) {
-                        ForEach(rail.recents) { chat in chatRow(chat, place: "recent:\(chat.id)", showWorkspace: true) }
-                        if rail.recents.isEmpty && model.connected { noChats }
+                    let live = lanes ? ChatLiveChats(model.chats, standing: model.standing) : ChatLiveChats()
+                    liveSection("Needs you", key: Self.needsKey, chats: live.needs)
+                    liveSection("Working", key: Self.workingKey, chats: live.working)
+                    let recents = rail.recents.filter { !live.ids.contains($0.id) }
+                    if live.ids.isEmpty || !recents.isEmpty {
+                        collapsibleSection("Recents", key: Self.recentsKey)
+                        if expansion.isOpen(Self.recentsKey) {
+                            ForEach(recents) { chat in chatRow(chat, place: "recent:\(chat.id)", showWorkspace: true) }
+                            if recents.isEmpty && model.connected { noChats }
+                        }
                     }
                     if !rail.scheduled.isEmpty {
                         collapsibleSection("Scheduled", key: Self.scheduledKey)
@@ -371,8 +419,18 @@ struct ChatWorkspaceRail: View {
         .accessibilityLabel(isPrimary ? "Primary folder \(label)" : "Attached folder \(label)")
     }
 
-    private func chatRow(_ chat: ChatSummary, place: String, showWorkspace: Bool = false) -> some View {
-        ChatRailRow(model: model, chat: chat, showWorkspace: showWorkspace, unread: model.unreadChats.contains(chat.id),
+    @ViewBuilder private func liveSection(_ title: String, key: String, chats: [ChatSummary]) -> some View {
+        if !chats.isEmpty {
+            collapsibleSection(title, key: key)
+            if expansion.isOpen(key) {
+                ForEach(chats) { chat in chatRow(chat, place: key + ":" + chat.id, says: true) }
+            }
+        }
+    }
+
+    private func chatRow(_ chat: ChatSummary, place: String, showWorkspace: Bool = false, says: Bool = false) -> some View {
+        ChatRailRow(model: model, chat: chat, showWorkspace: showWorkspace, standing: lanes ? model.standing(of: chat.id) : nil, says: says,
+                    unread: model.unreadChats.contains(chat.id),
                     renaming: Binding(get: { renaming == place }, set: { renaming = $0 ? place : nil })) { pendingDelete = chat }
             .id(place)
     }
@@ -402,6 +460,11 @@ private struct ChatRailRow: View {
     @ObservedObject var model: ChatModel
     var chat: ChatSummary
     var showWorkspace = false
+    /// What it is doing, for its mark in Lanes: a hand for whatever it asks,
+    /// not an approval alone, and a triangle for a failure not yet seen.
+    var standing: ChatStanding? = nil
+    /// Says so too, in place of where and on what it runs.
+    var says = false
     /// Finished, failed or stopped to ask since the user last looked at it.
     /// The model decides that (`ChatModel.unreadChats`); the rail only draws it.
     var unread = false
@@ -485,7 +548,9 @@ private struct ChatRailRow: View {
                 // It keeps its own time, so an idle window does not show a stale one.
                 // It counts from the user's last message, the rail's order.
                 HStack(spacing: 0) {
-                    Text(detail(route)).lineLimit(1).truncationMode(.tail)
+                    let note = says ? standing?.note : nil
+                    Text(note ?? detail(route)).lineLimit(1).truncationMode(.tail)
+                        .foregroundStyle((note == nil ? nil : standing?.tone) ?? Semantic.secondaryInk).help(note ?? "")
                     TimelineView(.everyMinute) { _ in
                         if let age = ChatRailTime.short(chat.listOrder) { Text(" · " + age).fixedSize() }
                     }
@@ -527,9 +592,12 @@ private struct ChatRailRow: View {
     /// Exactly one mark: waiting on the user, working, finished unseen, or on
     /// screen in another pane.
     @ViewBuilder private func status(_ route: ChatRoute?) -> some View {
-        if model.needsApproval(chat.id) {
+        if model.needsApproval(chat.id) || standing?.asks == true {
             Image(systemName: "hand.raised.fill").font(.system(size: 11))
-                .foregroundStyle(Semantic.approvalManual).accessibilityLabel("Needs approval")
+                .foregroundStyle(Semantic.approvalManual).accessibilityLabel(standing?.note ?? "Needs approval")
+        } else if case .failed(let why) = standing {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5))
+                .foregroundStyle(Semantic.approvalYolo).accessibilityLabel("Failed: " + why)
         } else if !paneOpener.openChats.contains(chat.id) && model.isActive(chat.id) {
             ChatSharedSpinner(accent: route?.accent ?? Semantic.secondaryInk)
         } else if unread {

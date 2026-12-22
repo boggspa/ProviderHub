@@ -1,10 +1,11 @@
 import AppKit
 import SwiftUI
 
-// Provider Hub's one window. Code (Chat) and Tasks (the Teams board over
-// Code's chats) are its working parts, chosen by a switch at the top of the
+// Provider Hub's one window. Code (Chat), Tasks (the Teams board over Code's
+// chats) and Lanes (what each agent on a chat has in hand, without the
+// transcript) are its working parts, chosen by a switch at the top of the
 // sidebar they share; Settings, which holds Providers, the desktop apps and
-// the gateway beside Chat's own preferences, is the third part, opened from
+// the gateway beside Chat's own preferences, is the fourth part, opened from
 // that sidebar's footer, ⌘, or the menu bar. All of them live in one view
 // hierarchy and only one is shown, so switching never rebuilds a view:
 // unsaved hub edits, chats, split panes and scroll positions all stay where
@@ -14,23 +15,29 @@ import SwiftUI
 private typealias Semantic = HubTheme.Semantic
 
 enum HubWindowTab: String, CaseIterable {
-    case code, tasks, settings
+    case code, tasks, lanes, settings
 
     /// The parts the switch offers, in its order. Settings is reached from
     /// the shared sidebar's footer, ⌘, and the menu bar instead.
-    static let switchable: [HubWindowTab] = [.code, .tasks]
+    static let switchable: [HubWindowTab] = [.code, .tasks, .lanes]
 
     var title: String {
         switch self {
         case .code: return "Code"
         case .tasks: return "Tasks"
+        case .lanes: return "Lanes"
         case .settings: return "Settings"
         }
     }
+    /// The parts that work on Code's chats, and so bring Chat up.
+    var usesChat: Bool { self != .settings }
+    /// The parts that show one chat of Code's to its user.
+    var showsChat: Bool { self == .code || self == .lanes }
     var help: String {
         switch self {
         case .code: return "Chat with a model in your folders (⌘1)"
         case .tasks: return "Teams and the tasks you give them (⌘2)"
+        case .lanes: return "What each agent has in hand, and what needs you (⌘3)"
         case .settings: return "Providers, desktop apps, gateway and Chat preferences (⌘,)"
         }
     }
@@ -39,6 +46,7 @@ enum HubWindowTab: String, CaseIterable {
         switch self {
         case .code: return "chevron.left.forwardslash.chevron.right"
         case .tasks: return "checklist"
+        case .lanes: return "rectangle.grid.1x2"
         case .settings: return "gearshape"
         }
     }
@@ -132,18 +140,19 @@ enum HubWindowMetrics {
 
 // MARK: - The switch
 
-/// "Code | Tasks" as the shell mockup's .seg control: a capsule track with the
+/// "Code | Tasks | Lanes" as the shell mockup's .seg control: a capsule track with the
 /// chosen part on a raised thumb. Its width is fixed, not the sidebar's, so it
-/// sits exactly the same in every part; in Settings neither segment is
-/// raised, and either one leaves Settings for its part. A band too narrow for
+/// sits exactly the same in every part; in Settings no segment is
+/// raised, and any of them leaves Settings for its part. A band too narrow for
 /// the labels (a rail dragged to its 150 pt minimum, less the 12 pt inset)
 /// gets the compact switch: the same capsule with one mark per part, each
 /// still named for VoiceOver and in its help.
 struct HubModeSwitch: View {
     @ObservedObject var tabs: HubWindowTabs
     var compact = false
-    static let width: CGFloat = 148
-    static let compactWidth: CGFloat = 84
+    /// The default rail less the switch's inset on both sides.
+    static let width: CGFloat = 208
+    static let compactWidth: CGFloat = 122
     static let height: CGFloat = 26
 
     var body: some View {
@@ -184,7 +193,7 @@ struct HubModeSwitch: View {
 }
 
 /// The sidebar header that holds the switch, directly under the title row in
-/// every part: at the head of the sidebar Code and Tasks share, and of the
+/// every part: at the head of the sidebar Code, Tasks and Lanes share, and of the
 /// Settings sidebar. A band narrower than the labelled switch (a rail dragged
 /// down to its 150-point minimum) shows the compact one in the same place.
 struct HubModeSwitchBand: View {
@@ -430,7 +439,7 @@ struct HubLaunchCluster: View {
     }
 }
 
-/// What Code's and Tasks' title rows add: the gateway without its address,
+/// What Code's, Tasks' and Lanes' title rows add: the gateway without its address,
 /// the launchers, Save while hub settings are unsaved, and the hub's busy
 /// spinner, since a launch can take a while.
 struct HubQuickControls: View {
@@ -464,10 +473,10 @@ struct HubSaveButton: View {
 
 // MARK: - Settings part
 
-/// Settings as the window's third part: the same title row as Code and Tasks
+/// Settings as the window's fourth part: the same title row as the others
 /// (with the gateway's address, since this is where it is configured), then
 /// the Settings sidebar and the chosen section. Providers is its first
-/// section. "Back to Code" (or Tasks) returns to the part it was opened from.
+/// section. "Back to Code" (or Tasks, or Lanes) returns to the part it was opened from.
 struct HubSettingsPart: View {
     @ObservedObject var tabs: HubWindowTabs
     @ObservedObject var navigation: HubSettingsNavigation

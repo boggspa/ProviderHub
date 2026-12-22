@@ -156,9 +156,11 @@ final class ChatPaneCommands: NSObject, NSMenuItemValidation {
     static let shared = ChatPaneCommands()
     var perform: ((String) -> Void)?
     var enabled: ((String) -> Bool)?
+    /// The window shows Code. Lanes zooms its text too, but has no panes.
+    var showing = true
     @objc private func invoke(_ sender: NSMenuItem) { if let command = sender.representedObject as? String { perform?(command) } }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        guard ChatZoomCommands.shared.window?.isKeyWindow == true, let command = item.representedObject as? String else { return false }
+        guard showing, ChatZoomCommands.shared.window?.isKeyWindow == true, let command = item.representedObject as? String else { return false }
         return enabled?(command) ?? false
     }
     func add(to menu: NSMenu) {
@@ -182,6 +184,21 @@ extension EnvironmentValues {
     var chatTextStyle: ChatTextStyle {
         get { self[ChatTextStyleKey.self] }
         set { self[ChatTextStyleKey.self] = newValue }
+    }
+}
+
+/// The reading font, size and zoom the user chose, for the text under it.
+struct ChatReadingStyle: ViewModifier {
+    @AppStorage("chatMonospacedText") private var monospacedText = false
+    @AppStorage("chatFontChoice") private var fontChoice = ""
+    @AppStorage("chatCustomFontName") private var customFontName = ""
+    @AppStorage("chatTextSize") private var textSize = 13.0
+    @AppStorage(ChatZoom.defaultsKey) private var zoom = 1.0
+
+    func body(content: Content) -> some View {
+        content.environment(\.chatTextStyle, ChatTextStyle(size: textSize,
+            selection: ChatFonts.selection(fontChoice, legacyMonospaced: monospacedText), customName: customFontName,
+            zoom: ChatZoom.clamp(zoom)))
     }
 }
 

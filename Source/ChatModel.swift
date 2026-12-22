@@ -279,6 +279,9 @@ struct ChatApproval: Decodable, Identifiable {
     var workspace: String
     var detail: String?
     var chat: String?
+    /// The Team member whose action it is; nil for the chat's own.
+    var memberID: String? = nil
+    var memberName: String? = nil
 }
 struct ChatGitStatus: Decodable, Equatable {
     var files: Int
@@ -351,15 +354,22 @@ private struct ChatSessionState {
     /// A draft being banked: cleared from the composer like a send, and put
     /// back if the Host refuses it.
     var pendingSchedule: (request: String, text: String, attachments: [ChatAttachment])?
+    /// A draft on its way to the Team's task board, put back the same way.
+    var pendingTask: (request: String, title: String, text: String, attachments: [ChatAttachment])?
     /// The newest reply or error as one line, kept for chats in no pane too,
     /// so a notification can say how a turn ended.
     var lastLine = ""
+    /// Questions asked and not yet answered, by id, kept for chats in no pane
+    /// too: their rows are not, and Lanes' rail lists who is waiting.
+    var openQuestions: Set<String> = []
+    /// How the last turn ended, or what it last stopped for.
+    var lastMoment: ChatAttention.Kind?
     var active: Bool {
         busy || approval != nil || branchBusy || teamRequest != nil || sideOpening || sideChat?.busy == true || agents.contains(where: \.busy)
     }
     var unsent: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty ||
-        !sideDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingSend != nil || pendingSideText != nil || pendingSchedule != nil
+        !sideDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingSend != nil || pendingSideText != nil || pendingSchedule != nil || pendingTask != nil
     }
 }
 
@@ -531,6 +541,16 @@ private final class ChatSessionStorage {
     var unselected = ChatSessionState()
     var sideRequests: [String: String] = [:]
     var cachedTranscriptOrder: [String] = []
+}
+
+/// What a chat is doing, for a list that cannot see its transcript.
+enum ChatStanding: Equatable {
+    /// Held up on the user: what it wants, in a few words.
+    case asks(String)
+    case working(String)
+    /// Its last turn failed and the user has not looked since.
+    case failed(String)
+    case idle
 }
 
 /// A request to show one transcript row, from the activity strip; the token
@@ -868,7 +888,12 @@ final class ChatModel: ObservableObject {
     }
     var hasPaneFocus: Bool {
         guard let owner = paneOwner else { return true }
-        return (owner.paneFocusManaged ? owner.focusedViewChatID : owner.selectedID) == selectedID
+        return owner.focusedChatID == selectedID
+    }
+    /// Lanes is in front: it shows the selected chat and no other, whichever
+    /// of Code's panes last had the focus.
+    var lanesInFront = false {
+        didSet { if lanesInFront != oldValue { for pane in paneModels.values { pane.objectWillChange.send() } } }
     }
     func setPaneFocus(_ chat: String?) {
         paneFocusManaged = true; focusedViewChatID = chat
@@ -888,7 +913,7 @@ final class ChatModel: ObservableObject {
     /// window being visible on the Code half.
     var isFrontmost: () -> Bool = { NSApp?.isActive ?? false }
 
-    private var focusedChatID: String? { paneFocusManaged ? focusedViewChatID : selectedID }
+    private var focusedChatID: String? { paneFocusManaged && !lanesInFront ? focusedViewChatID : selectedID }
     private func markRead(_ chat: String) { if unreadChats.contains(chat) { unreadChats.remove(chat) } }
     /// The user is back in front of Chat: the focused pane's chat is seen.
     func markFrontChatRead() {
@@ -896,7 +921,9 @@ final class ChatModel: ObservableObject {
     }
     private func raise(_ kind: ChatAttention.Kind, _ detail: String) {
         guard let chat = stateChatID else { return }
-        let reach = ChatAttention.reach(chat: chat, front: isFrontmost(), focused: focusedChatID, onScreen: isObserved(chat))
+        storage.sessions[chat]?.lastMoment = kind
+        let reach = ChatAttention.reach(chat: chat, front: isFrontmost(), focused: focusedChatID,
+                                        onScreen: lanesInFront ? chat == selectedID : isObserved(chat))
         if reach.unread, !unreadChats.contains(chat) { unreadChats.insert(chat) }
         onAttention?(ChatAttention(kind: kind, chat: chat, title: chats.first { $0.id == chat }?.title ?? "",
                                    detail: ChatAttention.line(detail), notify: reach.notify))
@@ -930,7 +957,8 @@ final class ChatModel: ObservableObject {
                 write(command)
             }
         }
-        for id in Array(paneModels.keys) where !valid.contains(id) { paneModels[id] = nil }
+        // Lanes draws the selected chat from its pane model, in a pane or not.
+        for id in Array(paneModels.keys) where !valid.contains(id) && id != selectedID { paneModels[id] = nil }
         trimTranscriptCache()
     }
 
@@ -1048,6 +1076,46 @@ final class ChatModel: ObservableObject {
     func isBusy(_ chatID: String) -> Bool { sessions[chatID]?.busy == true }
     func needsApproval(_ chatID: String) -> Bool { sessions[chatID]?.approval != nil }
     func isActive(_ chatID: String) -> Bool { sessions[chatID]?.active == true }
+    /// What a chat is up to, whether or not a pane shows it (Lanes' rail).
+    func standing(of chatID: String) -> ChatStanding {
+        guard let state = sessions[chatID] else { return .idle }
+        let team = state.team?.enabled == true ? state.team : nil
+        func name(_ member: String?) -> String { team?.members.first { $0.id == member }?.name ?? "" }
+        if let approval = state.approval {
+            let who = approval.memberName ?? name(approval.memberID)
+            return .asks(who.isEmpty ? "Needs your approval" : who + " needs your approval")
+        }
+        if !state.openQuestions.isEmpty {
+            return .asks(state.openQuestions.count == 1 ? "Has a question" : "Has \(state.openQuestions.count) questions")
+        }
+        if let asker = team?.members.first(where: { $0.status == "needs_input" }) { return .asks(asker.name + " needs your reply") }
+        if state.busy {
+            guard let team, team.members.count > 1 else { return .working("Working") }
+            let working = team.members.filter { ["working", "continuing"].contains($0.status) }.count
+            let waiting = team.members.filter { ["waiting", "queued"].contains($0.status) }.count
+            let parts = [(working, "working"), (waiting, "waiting")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
+            return .working(parts.isEmpty ? "Working" : parts.joined(separator: " · "))
+        }
+        return state.lastMoment == .failed && rootModel.unreadChats.contains(chatID) ? .failed(state.lastLine.isEmpty ? "Failed" : state.lastLine) : .idle
+    }
+    /// A question asked or settled in any chat. One in no pane redraws only
+    /// the rail, which is the only place it shows.
+    private func noteQuestion(_ entry: ChatEntry) {
+        guard entry.kind == "question", let question = entry.question, let id = stateChatID else { return }
+        let before = storage.sessions[id]?.openQuestions ?? []
+        var open = before
+        if question.status == "pending" { open.insert(question.id) } else { open.remove(question.id) }
+        guard open != before else { return }
+        storage.sessions[id, default: ChatSessionState()].openQuestions = open
+        (paneOwner ?? self).invalidateSession(id, rowChanged: true)
+    }
+    /// Code and Lanes each have a composer on the same draft. Typing in one
+    /// deliberately publishes nothing, so the other catches up as it shows.
+    func resyncComposers() {
+        let root = rootModel
+        root.objectWillChange.send()
+        for pane in root.paneModels.values { pane.objectWillChange.send() }
+    }
     var approvalMode: String { selected?.approvalMode ?? "manual" }
     /// Permissions can be adjusted mid-turn and take effect immediately or before the next tool action.
     var canEditApprovalMode: Bool { connected && stateChatID != nil && !interrupting && !branchBusy }
@@ -1750,6 +1818,37 @@ final class ChatModel: ObservableObject {
             withChat(chat) { notice = "Chat is disconnected." }
         }
     }
+    /// A task for this chat's Team, written in Lanes' composer. A Team on the
+    /// Tasks board takes it through the board, which posts it once the Team is
+    /// free; any other Team's task list gains the row, as the inspector adds
+    /// one. Nobody is interrupted. A refusal puts the draft back.
+    func addTeamTask(title: String, detail: String, owner: String) {
+        guard connected, team?.enabled == true, let chat = stateChatID, sessions[chat]?.pendingTask == nil else { return }
+        let request = UUID().uuidString, board = isOnBoard(chat)
+        var command: [String: Any] = ["title": title, "detail": detail, "owner": owner, "request": request]
+        let files = board ? attachments : []
+        if board {
+            command["command"] = "task_create"; command["team"] = chat; command["references"] = files.map(\.request)
+            rootModel.boardRequests[request] = chat
+        } else {
+            command["command"] = "team_task_user"; command["id"] = chat; command["chat"] = chat
+        }
+        notice = ""; teamTasksNotice = ""
+        let text = draft
+        guard write(command) else { rootModel.boardRequests[request] = nil; notice = "Chat is disconnected."; return }
+        storage.sessions[chat]?.pendingTask = (request, title, text, files)
+        draft = ""
+        if board { attachments = [] }
+    }
+    /// The Host took the task, or said why not.
+    func settleTask(refused: Bool) {
+        guard let chat = stateChatID, let pending = sessions[chat]?.pendingTask else { return }
+        guard refused || isOnBoard(chat) || teamTasks.contains(where: { $0.title == pending.title }) else { return }
+        storage.sessions[chat]?.pendingTask = nil
+        guard refused else { return }
+        draft = draft.isEmpty ? pending.text : pending.text + "\n\n" + draft
+        attachments = pending.attachments + attachments
+    }
     /// One line to the worker for the Tasks board (PLAN section 15.3).
     @discardableResult func tasksCommand(_ command: [String: Any]) -> Bool {
         if let paneOwner { return paneOwner.tasksCommand(command) }
@@ -1760,9 +1859,12 @@ final class ChatModel: ObservableObject {
             let members = teams.compactMap { $0["chat"] as? String }
             if members != boardChats { boardChats = members }
         }
-        if let request = event["request"] as? String, let chat = boardRequests.removeValue(forKey: request),
-           let refusal = event["notice"] as? String, !refusal.isEmpty {
-            withChat(chat) { notice = refusal }
+        if let request = event["request"] as? String, let chat = boardRequests.removeValue(forKey: request) {
+            let refusal = event["notice"] as? String ?? ""
+            withChat(chat) {
+                if !refusal.isEmpty { notice = refusal }
+                if sessions[chat]?.pendingTask?.request == request { settleTask(refused: !refusal.isEmpty) }
+            }
         }
     }
     func delete(_ id: String) { guard !isActive(id) else { return }; write(["command": "delete", "id": id, "chat": id]) }
@@ -1773,7 +1875,7 @@ final class ChatModel: ObservableObject {
         if value && !busy {
             turnStartedAt = uptime()
             // The last turn's closing line does not describe this one.
-            if let stateChatID { storage.sessions[stateChatID]?.lastLine = "" }
+            if let stateChatID { storage.sessions[stateChatID]?.lastLine = ""; storage.sessions[stateChatID]?.lastMoment = nil }
         }
         if !value { turnStartedAt = nil; interrupting = false }
         busy = value
@@ -1807,7 +1909,7 @@ final class ChatModel: ObservableObject {
             withChat(id) {
                 let orphaned = runningProcessCount > 0
                 storage.sessions[id]?.transcriptToken = nil
-                restorePendingSend(); restorePendingSchedule(); setBusy(false); approval = nil
+                restorePendingSend(); restorePendingSchedule(); settleTask(refused: true); setBusy(false); approval = nil
                 if scheduleState.request != nil { scheduleState.request = nil }
                 resetInspector(clearSessions: true); notice = message
                 // Only an orderly worker shutdown is known to end them.
@@ -2073,6 +2175,9 @@ final class ChatModel: ObservableObject {
         } else {
             let decoded = (try? payload([ChatEntry].self, "entries")) ?? []
             entries = decoded
+            if let id = stateChatID {
+                storage.sessions[id]?.openQuestions = Set(decoded.compactMap { $0.question?.status == "pending" ? $0.question?.id : nil })
+            }
             let total = event["totalEntries"] as? Int ?? decoded.count
             let earlier = event["hasEarlier"] as? Bool ?? false
             if let id = stateChatID {
@@ -2106,6 +2211,7 @@ final class ChatModel: ObservableObject {
             if entry.kind == "user", let pendingSend, entry.clientRequest == pendingSend.request { self.pendingSend = nil }
             // Before the pane check: a chat in no pane asks and finishes too.
             // The line is written straight to storage, so it redraws nothing.
+            noteQuestion(entry)
             if entry.kind == "question", let question = entry.question, question.status == "pending" {
                 raise(.question, question.questions.first?.question ?? "")
             } else if ["assistant", "error"].contains(entry.kind), !entry.text.isEmpty, let stateChatID {

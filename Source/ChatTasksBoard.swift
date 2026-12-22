@@ -1768,7 +1768,7 @@ extension ChatTaskThread {
 /// The Team's progress as one thin strip: a segment per part, in the order
 /// the work moves (done, in hand, held up, waiting). An empty Team draws a
 /// quiet track, so every card keeps the same shape.
-private struct ChatTasksProgressBar: View {
+struct ChatTasksProgressBar: View {
     var progress: ChatTaskProgress
 
     var body: some View {
@@ -2024,11 +2024,11 @@ private struct ChatTasksApprovalWell: View {
                     ChatProviderIcon(presentation: routes.first { $0.id == seat.choice }?.presentation, size: 13)
                     Text(seat.name).font(.system(size: 12, weight: .semibold)).foregroundStyle(Semantic.ink)
                 }
-                Text(heading).font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk)
+                Text(approval.heading).font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk)
                 Spacer(minLength: 0)
             }
             .lineLimit(1)
-            Text(command).font(.system(size: 11, design: .monospaced)).foregroundStyle(Semantic.ink)
+            Text(approval.command).font(.system(size: 11, design: .monospaced)).foregroundStyle(Semantic.ink)
                 .lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 9).padding(.vertical, 7)
                 .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.raisedSurface))
@@ -2042,19 +2042,28 @@ private struct ChatTasksApprovalWell: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Approval needed: \(approval.summary)")
     }
+}
+
+extension ChatApproval {
+    /// The summary without the "Team · Name: " the Host puts before a
+    /// member's: the card already says whose it is.
+    private var said: String {
+        guard let memberName, summary.hasPrefix("Team · " + memberName + ": ") else { return summary }
+        return String(summary.dropFirst(("Team · " + memberName + ": ").count))
+    }
 
     /// "asks to run in Provider Hub" for a command; the summary's own first
     /// line for anything else.
-    private var heading: String {
-        let first = approval.summary.components(separatedBy: "\n")[0]
-        if first.hasPrefix("Run in ") { return "asks to run in " + ChatTasksTeam.folderName(approval.workspace) }
+    var heading: String {
+        let first = said.components(separatedBy: "\n")[0]
+        if first.hasPrefix("Run in ") { return "asks to run in " + ChatTasksTeam.folderName(workspace) }
         return "asks: " + first.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
     }
 
     /// The action without the "Run in <folder>:" line the heading already says.
-    private var command: String {
-        let lines = approval.summary.components(separatedBy: "\n")
-        guard lines.count > 1, lines[0].hasPrefix("Run in ") else { return approval.summary }
+    var command: String {
+        let lines = said.components(separatedBy: "\n")
+        guard lines.count > 1, lines[0].hasPrefix("Run in ") else { return said }
         return lines.dropFirst().joined(separator: "\n")
     }
 }

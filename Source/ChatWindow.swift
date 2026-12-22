@@ -53,13 +53,7 @@ struct ChatWindow: View {
     @AppStorage(HubSidebarMetrics.widthKey) private var railWidth = Double(ChatPaneSizing.railDefault)
     @AppStorage("chatInspectorWidth") private var inspectorWidth = 0.0
     @AppStorage(HubTheme.WindowStyle.defaultsKey) private var windowStyle = HubTheme.WindowStyle.Mode.glass
-    @AppStorage("chatMonospacedText") private var monospacedText = false
-    @AppStorage("chatFontChoice") private var fontChoice = ""
-    @AppStorage("chatCustomFontName") private var customFontName = ""
-    @AppStorage("chatTextSize") private var textSize = 13.0
-    @AppStorage(ChatZoom.defaultsKey) private var zoom = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dropTargeted = false
     @State private var railSearchRequest: UUID?
     @State private var settingsOpen = false
     @State private var settingsSection: HubSettingsSection = .general
@@ -75,17 +69,7 @@ struct ChatWindow: View {
     var body: some View {
         VStack(spacing: 0) {
             titleBar
-            if !model.connectionError.isEmpty {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle")
-                    Text(model.connectionError).font(.caption).textSelection(.enabled)
-                        .lineLimit(5).frame(maxWidth: .infinity, alignment: .leading)
-                        .help(model.connectionError)
-                    Button("Retry connection") { Task { await model.start() } }
-                }
-                .padding(12)
-                .background(Semantic.selection)
-            }
+            ChatConnectionNotice(model: model)
             GeometryReader { proxy in
                 let panes = ChatPaneSizing.layout(window: proxy.size.width, railPreferred: railPreferred,
                     inspectorVisible: model.inspectorVisible, rail: railWidth, inspector: inspectorWidth)
@@ -161,9 +145,7 @@ struct ChatWindow: View {
                 .keyboardShortcut("f", modifiers: [.command, .shift]).frame(width: 0, height: 0).opacity(0)
         }
         .environment(\.hubSurfaceStyle, windowStyle)
-        .environment(\.chatTextStyle, ChatTextStyle(size: textSize,
-            selection: ChatFonts.selection(fontChoice, legacyMonospaced: monospacedText), customName: customFontName,
-            zoom: ChatZoom.clamp(zoom)))
+        .modifier(ChatReadingStyle())
         .chatHues()
         .chatSeasonal()
         .background {
@@ -176,8 +158,7 @@ struct ChatWindow: View {
         // Chat's own settings menu also switches Glass/Solid, which the
         // window, not this view, has to apply.
         .onChange(of: windowStyle) { _, _ in (NSApp.delegate as? AppDelegate)?.applyWindowStyle() }
-        .dropDestination(for: URL.self, action: { urls, _ in model.acceptChatDrop(urls) }, isTargeted: { dropTargeted = $0 })
-        .overlay { if dropTargeted { dropHint } }
+        .modifier(ChatFileDrop(model: model))
         .onAppear {
             if !model.chats.isEmpty { workspace.reconcile(model) }
             if let root = hubWindow?.hub.root {
@@ -206,8 +187,20 @@ struct ChatWindow: View {
             if let hubWindow { HubQuickControls(model: hubWindow.hub, attention: hubWindow.attention) }
         }
     }
+}
 
-    private var dropHint: some View {
+/// Files and folders dropped anywhere on a part that shows a chat.
+struct ChatFileDrop: ViewModifier {
+    @ObservedObject var model: ChatModel
+    @State private var targeted = false
+
+    func body(content: Content) -> some View {
+        content
+            .dropDestination(for: URL.self, action: { urls, _ in model.acceptChatDrop(urls) }, isTargeted: { targeted = $0 })
+            .overlay { if targeted { hint } }
+    }
+
+    private var hint: some View {
         RoundedRectangle(cornerRadius: HubTheme.Radius.panel)
             .stroke(model.activeAccent.opacity(0.7), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
             .padding(10)
@@ -218,6 +211,24 @@ struct ChatWindow: View {
                     .hubCard(cornerRadius: HubTheme.Radius.row, accent: model.activeAccent)
             }
             .allowsHitTesting(false)
+    }
+}
+
+/// Why Chat is not connected, and the way to try again.
+struct ChatConnectionNotice: View {
+    @ObservedObject var model: ChatModel
+    var body: some View {
+        if !model.connectionError.isEmpty {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "exclamationmark.triangle")
+                Text(model.connectionError).font(.caption).textSelection(.enabled)
+                    .lineLimit(5).frame(maxWidth: .infinity, alignment: .leading)
+                    .help(model.connectionError)
+                Button("Retry connection") { Task { await model.start() } }
+            }
+            .padding(12)
+            .background(Semantic.selection)
+        }
     }
 }
 
@@ -457,6 +468,8 @@ private struct ChatHubUsageStrip: View {
 /// Workspace controls and the live Git summary share the composer's reading column.
 private struct ChatWorkspaceFooter: View {
     @ObservedObject var model: ChatModel
+    /// Shows the changes elsewhere, for a part without an inspector.
+    var inspect: (() -> Void)? = nil
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -482,7 +495,7 @@ private struct ChatWorkspaceFooter: View {
     }
 
     private var gitSummary: some View {
-        Button { model.showInspector(.changes) } label: {
+        Button { if let inspect { inspect() } else { model.showInspector(.changes) } } label: {
             ChatGitIndicator(model: model).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -506,6 +519,26 @@ private struct ChatWorkspaceFooter: View {
         .disabled(!model.connected || model.busy || model.branchBusy)
         .accessibilityLabel(project.map { "Project: " + $0.name } ?? "Working folder")
         .help(path == "providerhub:no-folder" ? "No Folder · private scratch space" : shortPath(path) + " — choose a workspace")
+    }
+}
+
+/// Lanes' composer: Code's own, with its scheduled messages and its footer,
+/// and one more button. "Add as task" puts the draft on the Team's task board
+/// where Send would interrupt with it.
+struct ChatLanesComposer: View {
+    @ObservedObject var model: ChatModel
+    /// Nil where there is no Team to give a task to.
+    var addTask: (() -> Void)?
+    var inspect: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !model.scheduled.isEmpty { ChatScheduledLine(model: model) }
+            ChatComposer(model: model, addTask: addTask)
+            if model.selectedID != nil {
+                ChatWorkspaceFooter(model: model, inspect: inspect).padding(.horizontal, 4).padding(.top, 5)
+            }
+        }
     }
 }
 
@@ -602,7 +635,7 @@ private struct ChatHeader: View {
 /// while it is away from 100%: a chip such as "115%" that resets on a click
 /// and shows − and + under the pointer. The View menu offers the same steps
 /// as ⌘+, ⌘− and ⌘0 at any zoom.
-private struct ChatZoomControl: View {
+struct ChatZoomControl: View {
     @AppStorage(ChatZoom.defaultsKey) private var zoom = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
@@ -850,6 +883,8 @@ private struct ChatComposer: View {
     @Environment(\.chatHues) private var hues
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var model: ChatModel
+    /// Puts the draft on the Team's task board instead of sending it (Lanes).
+    var addTask: (() -> Void)? = nil
     @State private var height: CGFloat = 24
     @State private var focused = false
     @State private var cardDropTargeted = false
@@ -952,7 +987,7 @@ private struct ChatComposer: View {
     private var placeholder: String {
         guard model.connected else { return model.connectionError.isEmpty ? "Connecting…" : "Chat disconnected" }
         guard model.selectedID != nil else { return "Start a new chat to begin" }
-        if model.team?.enabled == true { return "Message the Team, or @ a member…" }
+        if model.team?.enabled == true { return addTask == nil ? "Message the Team, or @ a member…" : "Message the Team, or @ a lane…" }
         guard model.selectedRoute != nil else { return "Choose a model below" }
         return "Message…"
     }
@@ -976,6 +1011,7 @@ private struct ChatComposer: View {
                 }
                 ChatTurnTime(model: model)
                 if model.selectedID != nil { ChatScheduleButton(model: model) }
+                if let addTask, !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { taskButton(addTask) }
                 if model.busy {
                     if hasDraft { updateButton }
                     stopButton
@@ -1008,6 +1044,17 @@ private struct ChatComposer: View {
         }.buttonStyle(.plain).disabled(!model.canSteer)
             .help("Send this update to the running turn (Return). Work in progress keeps going; Stop cancels it.")
             .accessibilityLabel("Send update to the running turn")
+    }
+
+    private func taskButton(_ add: @escaping () -> Void) -> some View {
+        Button(action: add) {
+            Image(systemName: "checklist").font(.system(size: 13, weight: .medium)).foregroundStyle(Semantic.secondaryInk)
+                .frame(width: 28, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).modifier(ChatHoverFill()).disabled(!model.connected)
+        .keyboardShortcut(.return, modifiers: [.command, .option])
+        .help("Add as a task without interrupting anyone (⌥⌘Return). Start it with @Name to give it to that lane.")
+        .accessibilityLabel("Add as a task")
     }
 
     /// A plain-styled menu, so the label keeps its dot and colour: AppKit's
@@ -1061,7 +1108,7 @@ private struct ChatComposer: View {
 
 /// Fill the band between two contours of the surface. At half a point,
 /// SwiftUI's rounded-rectangle stroke can drop straight segments on screen.
-private struct ChatComposerOutline: Shape {
+struct ChatComposerOutline: Shape {
     let surface: RoundedRectangle
     let width: CGFloat
 

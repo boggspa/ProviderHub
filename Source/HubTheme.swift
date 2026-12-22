@@ -117,6 +117,10 @@ enum HubTheme {
         /// Translucency retains the window's Glass/Solid character.
         static let cardFill = dynamic(light: NSColor.black.withAlphaComponent(0.065),
                                       dark: NSColor.black.withAlphaComponent(0.12))
+        /// An opaque card on the paper: a lane, and what waits on the user
+        /// above it. It stands on the sky, so nothing may show through.
+        static let laneFill = dynamic(light: NSColor(red: 252 / 255, green: 252 / 255, blue: 253 / 255, alpha: 1),
+                                      dark: NSColor(red: 27 / 255, green: 27 / 255, blue: 29 / 255, alpha: 1))
         /// A restrained brand fallback for containers without a provider.
         static let cardRim = accentOnSurface.opacity(0.20)
         /// An opaque writing surface, lifted above the surrounding window.

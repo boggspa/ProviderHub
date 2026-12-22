@@ -33,7 +33,8 @@ class ChatAttentionWiringTests(unittest.TestCase):
         self.assertIn("chatModel.onAttention = { ChatNotifications.shared.post($0) }", bridge)
         # Chat is in front when the app is active, its window in view and on
         # the Code half; each of the three coming true marks the chat read.
-        self.assertIn("if tab == .code { chatModel.markFrontChatRead() }", bridge)
+        # A chat shown in Code or in Lanes has been seen.
+        self.assertIn("chatModel.markFrontChatRead()", bridge.split("if tab.showsChat {", 1)[1].split("\n        }\n", 1)[0])
         became_active = bridge.split("func applicationDidBecomeActive(_ notification: Notification) {", 1)[1].split("\n    }", 1)[0]
         self.assertIn("chatModel?.markFrontChatRead()", became_active)
         self.assertIn("func windowDidChangeOcclusionState(_ notification: Notification) { chatModel?.markFrontChatRead() }", bridge)
@@ -52,7 +53,7 @@ struct ProviderPresentation: Decodable { var accent: String; var runtimeProvider
 enum HubTheme {
     enum Semantic {
         static let ink = Color.primary; static let secondaryInk = Color.secondary; static let selection = Color.gray
-        static let raisedSurface = Color.gray; static let approvalManual = Color.blue
+        static let raisedSurface = Color.gray; static let approvalManual = Color.blue; static let approvalYolo = Color.red
     }
     enum Typography { static let detail = Font.system(size: 11) }
     enum Radius { static let row: CGFloat = 6 }

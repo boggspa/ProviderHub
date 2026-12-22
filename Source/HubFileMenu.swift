@@ -10,8 +10,8 @@ import SwiftUI
 // own ChatModel, attached to the Host's socket like the Mac Remote and the
 // companion are, so it lists the same chats and can show a different one,
 // while runs, approvals and scheduled messages stay in the Host. Closing it
-// detaches; nothing it started stops. Its Code | Tasks switch and its
-// Settings entries open those parts in the main window.
+// detaches; nothing it started stops. Its switch and its Settings entries
+// open the other parts in the main window.
 
 enum HubFileMenu {
     struct Item: Equatable {
@@ -80,7 +80,7 @@ final class HubCodeWindowController: NSObject, NSWindowDelegate {
     var onClose: ((HubCodeWindowController) -> Void)?
 
     /// - Parameters:
-    ///   - route: opens Tasks or Settings in the main window, from this
+    ///   - route: opens Tasks, Lanes or Settings in the main window, from this
     ///     window's switch or its Settings entries.
     init(hub: BridgeModel, tasks: ChatTasksModel?, settings: HubSettingsNavigation,
          cascadeFrom: NSWindow?, route: @escaping (HubWindowTab) -> Void,
