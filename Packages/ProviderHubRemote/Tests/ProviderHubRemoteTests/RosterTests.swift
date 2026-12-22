@@ -321,6 +321,14 @@ final class RosterTests: XCTestCase {
         let old = try! JSONDecoder().decode(ChatTeamPreset.self, from: Data(#"{"id":"p","name":"Old","members":[{"name":"Sol","choice":"sol|","effort":"","responsibility":""}],"execution":{"mode":"task","contextTokens":200000,"processes":16}}"#.utf8))
         XCTAssertEqual(old.run.structure, "team")
         XCTAssertEqual(old.seats { _ in "" }.map(\.rank), ["member"])
+
+        // A preset keeps the choice to resume at a usage-limit reset; one saved before it is on.
+        XCTAssertTrue(ChatRosterRun().resumeAtReset)
+        XCTAssertTrue(old.run.resumeAtReset)
+        XCTAssertTrue(restored.run.resumeAtReset)
+        let manual = ChatTeamPreset(name: "Manual", seats: seats, run: ChatRosterRun(resumeAtReset: false))!
+        XCTAssertFalse(try! JSONDecoder().decode(ChatTeamPreset.self, from: JSONEncoder().encode(manual)).run.resumeAtReset)
+        XCTAssertNotEqual(ChatRosterRun(resumeAtReset: false), ChatRosterRun(), "switching it is a change the picker can apply")
     }
 
     /// Ranks and the structure reach only a Host that takes them (remote

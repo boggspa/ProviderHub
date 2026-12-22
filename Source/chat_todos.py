@@ -24,7 +24,7 @@ import uuid
 from datetime import datetime, timezone
 
 import chat_execution
-from chat_tools import _tool
+from chat_tools import _tool, given
 
 MAIN = "main"
 SHARED = "shared"
@@ -76,6 +76,7 @@ TEAM_TOOLS = [
                    "required": ["kind", "ref"], "additionalProperties": False},
            "unpin": {"type": "string"}}, []),
 ]
+_DEFINITIONS = {tool["name"]: tool for tool in TEAM_TOOLS}
 
 GUIDANCE = "Track multi-step work with todo_write; your saved list is shown before the conversation."
 TEAM_GUIDANCE = GUIDANCE + " Use list=shared for Team todos and todo_read for peers. Coordinate task ownership/status via team_tasks_read and team_task_update (read before creating/claiming; new tasks start unassigned and pending, so claim by ID before working; no Blackboard claim posts)."
@@ -265,7 +266,10 @@ def task_update(chat, *, member, task_id=None, title=None, status=None, pin=None
         return row
     row = next((row for row in rows if row["id"] == task_id), None)
     if row is None: raise ValueError("That task no longer exists.")
-    if title is not None: raise ValueError("Existing task titles cannot be changed through this tool.")
+    # Restating the title is not a rename.
+    if title is not None and (not isinstance(title, str) or
+                              " ".join(title.split()).casefold() not in ("", " ".join(row["title"].split()).casefold())):
+        raise ValueError(f"Existing task titles cannot be changed through this tool. This task's title is \"{row['title']}\"; omit title to update it.")
     if status is not None and status not in TASK_STATUSES: raise ValueError("Invalid task status.")
     # Pinning annotates any task; claiming or changing status needs the task.
     annotating = status is None and (pin is not None or unpin is not None)
@@ -659,6 +663,7 @@ def execute(service, name, args):
     """Mutate under the owning chat's lock; the run loop saves the tool result with it."""
     from chat_runtime import now
     describe(name, args)
+    args = given(args, _DEFINITIONS[name])
     team = service.role == "team"
     if name in {"team_tasks_read", "team_task_update"}:
         if not team: raise ValueError("Team tasks are available only to Team members.")

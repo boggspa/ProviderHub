@@ -298,6 +298,8 @@ struct ChatTeamExecution: Decodable, Equatable {
     var tokens: Int?
     /// "team" or "panel" (docs/chat-panel.md); nil keeps the saved choice.
     var structure: String?
+    /// Whether members resume when a usage limit resets; nil keeps the saved choice.
+    var resumeAtReset: Bool?
     var panel: Bool { structure == "panel" }
     var isValid: Bool {
         (structure.map { ["team", "panel"].contains($0) } ?? true) &&
@@ -309,6 +311,7 @@ struct ChatTeamExecution: Decodable, Equatable {
         var wire: [String: Any] = ["mode": mode, "contextTokens": contextTokens, "processes": processes,
                                    "minutes": minutes.map { $0 as Any } ?? NSNull(), "tokens": tokens.map { $0 as Any } ?? NSNull()]
         if let structure { wire["structure"] = structure }
+        if let resumeAtReset { wire["resumeAtReset"] = resumeAtReset }
         return wire
     }
 }

@@ -74,7 +74,7 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
     var body: some View {
         let activeAccent = choices.first { $0.id == seat?.choice }?.accent ?? .clear
         VStack(spacing: 0) {
-            if showingLimits { ChatRosterLimits(run: $run) { showingLimits = false } } else {
+            if showingLimits { ChatRosterLimits(run: $run, resume: roster.resumeAvailable) { showingLimits = false } } else {
                 if showsTeamHeader {
                     VStack(spacing: 0) {
                         strip
@@ -225,8 +225,10 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
                         Button("Turn Team off") { send(.team(enabled: false, seats: seats, run: run)) }
                     } message: { Text("You can restore this roster later.") }
             }
+            // The page also holds the usage-limit choice where the client offers it.
+            let limits = roster.resumeAvailable ? "Run limits and usage-limit resets" : "Time and token limits"
             Button { showingLimits = true } label: { actionIcon("ellipsis") }
-                .buttonStyle(.plain).help("Time and token limits").accessibilityLabel("Time and token limits")
+                .buttonStyle(.plain).help(limits).accessibilityLabel(limits)
         }
         .padding(.horizontal, 10)
         .padding(.top, 10)
@@ -428,6 +430,8 @@ struct ChatSharedRosterPicker<Choice: ChatPickerChoice, Mark: View>: View {
         var run = preset.run
         // A Host that cannot run Panels gets the preset as a Team.
         if !roster.panelAvailable { run.structure = "team" }
+        // Where the picker does not offer the setting, a preset does not change it.
+        if !roster.resumeAvailable { run.resumeAtReset = self.run.resumeAtReset }
         seats = ChatRoster.panelRanks(preset.seats { choice in choices.first { $0.id == choice }?.label ?? "" }, structure: run.structure)
         selected = seats.first?.id ?? ""
         self.run = run
@@ -509,9 +513,11 @@ private struct RosterSegmented: View {
     }
 }
 
-/// The optional budgets shared across a Team run.
+/// The optional budgets shared across a Team run, and what happens when a
+/// member's own plan runs out (`resume`: the client sends that setting).
 struct ChatRosterLimits: View {
     @Binding var run: ChatRosterRun
+    var resume = false
     var back: () -> Void
 
     var body: some View {
@@ -525,6 +531,16 @@ struct ChatRosterLimits: View {
                 setting("Reported token limit") { limit($run.tokens, label: "Reported token limit") }
                 Text("Leave either field blank for no limit. A new message or Resume resets the allowance. Limits are checked between requests and actions, so work in progress can go over. A token limit pauses the run if usage is unavailable.")
                     .font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if resume {
+                    Divider().padding(.vertical, 2)
+                    Text("Plan and usage limits").font(.system(size: 14, weight: .semibold))
+                    Toggle("Resume members when a usage limit resets", isOn: $run.resumeAtReset)
+                        #if os(macOS)
+                        .toggleStyle(.checkbox)
+                        #endif
+                    Text("A member that reaches its plan's limit stops and names the reset time. When this is on, it is tried again shortly after that time, on the same model and account, even if the run has ended. It never happens after you stop the Team, and stops after three tries in a row with no reply. When this is off, the member waits for you to resume it.")
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }.font(.system(size: 12)).padding(.horizontal, 16).padding(.vertical, 12)
         }
     }

@@ -38,9 +38,11 @@ Use record_decision (with source entry IDs) for durable decisions, verified find
 
 def _integer(args, key, default, maximum=None):
     value = args.get(key, default)
-    if type(value) is not int or value < (0 if key == "offset" else 1) or (maximum and value > maximum):
+    if type(value) is not int or key == "offset" and value < 0:
         raise ValueError("Invalid history " + key + ".")
-    return value
+    if not maximum: return value
+    # A route that fills every number sends 0, which asks for nothing in particular.
+    return default if value < 1 else min(value, maximum)
 
 
 def _text(args, key, maximum):
@@ -191,6 +193,12 @@ def execute(chat, name, args):
         notes = _notes(chat)
         updated = [note for note in notes if not (note["key"] == key and note["workspace"] == chat["workspace"])]
         if name == "record_decision":
+            clipped = None
+            if isinstance(args.get("text"), str) and (size := len(args["text"].encode("utf-8"))) > MAX_NOTE_BYTES:
+                # Stripped first, so the part kept is never only whitespace.
+                args = {**args, "text": args["text"].strip().encode("utf-8")[:MAX_NOTE_BYTES].decode("utf-8", "ignore").rstrip()}
+                clipped = (f"text was {size} UTF-8 bytes; the limit is {MAX_NOTE_BYTES}, so the note was clipped to its first "
+                           f"{len(args['text'].encode('utf-8'))}. Save the rest under another key if it matters.")
             text = _text(args, "text", MAX_NOTE_BYTES)
             sources = args.get("source_ids")
             if not isinstance(sources, list) or not 1 <= len(sources) <= 4 or any(not isinstance(s, str) for s in sources):
@@ -217,5 +225,6 @@ def execute(chat, name, args):
         chat["decisions"] = updated
         output = {"key": key, "status": "saved" if name == "record_decision" else "forgotten",
                   "notebook": json.loads(notebook(chat)), "capacity": capacity(updated)}
+        if name == "record_decision" and clipped: output["clipped"] = clipped
     return {"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=False)}],
             "is_error": False, "summary": description["summary"], "changed_files": []}

@@ -10,7 +10,6 @@ import copy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import shlex
 import subprocess
 import threading
 import time
@@ -21,8 +20,9 @@ from chat_processes import ProcessRegistry
 import chat_execution
 import chat_schedule
 import chat_tasks
-from chat_team import live_editable as live_team_edit
-from chat_tools import ChatToolRunner, shell_env_overrides
+from chat_team import live_editable as live_team_edit, resume_header
+from chat_tools import (ChatToolRunner, _is_readonly_shell_command,  # noqa: F401 - tests import the classifier from here
+                        readonly_shell, shell_env_overrides, shell_lease)
 from chat_workspaces import ChatWorkspaces, workspace_identity
 
 MAX_ACTIVE_CHATS = 16
@@ -57,7 +57,7 @@ def list_order(row):
 
 
 def chat_header(chat):
-    result = {**{key: chat.get(key) for key in HEADER_KEYS}, **chat_schedule.header(chat)}
+    result = {**{key: chat.get(key) for key in HEADER_KEYS}, **chat_schedule.header(chat), **resume_header(chat)}
     # A header read from a chat saved before the field existed is listed by its `updated`.
     result["lastUserMessage"] = chat.get("lastUserMessage") or chat.get("updated")
     if chat.get("projectID"):
@@ -176,232 +176,6 @@ class SessionTransport:
             self.host._requests.release()
 
 
-_SAFE_ENV_VARS = frozenset({"LC_ALL", "LANG", "PAGER", "GIT_PAGER", "NO_COLOR", "CLICOLOR", "COLUMNS", "TERM"})
-_SAFE_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"})
-_READONLY_SIMPLE_COMMANDS = frozenset({
-    "ls", "cat", "head", "tail", "wc", "stat", "pwd", "which", "dirname",
-    "basename", "realpath", "readlink", "uname", "id", "whoami", "true", "false",
-    "echo", "printf", "grep", "egrep", "fgrep", "ag", "diff", "cmp",
-    "comm", "cut", "tr", "nl", "md5", "shasum", "sha256sum", "cksum",
-    "du", "df", "jq",
-})
-_READONLY_GIT_SUBCOMMANDS = frozenset({
-    "status", "diff", "log", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
-    "describe", "shortlog", "blame", "annotate", "grep", "cat-file", "merge-base",
-    "name-rev", "check-ignore", "count-objects", "for-each-ref", "show-ref",
-    "diff-index", "diff-files", "diff-tree", "verify-commit", "verify-tag",
-})
-_FORBIDDEN_SHELL_TOKENS = frozenset({";", "&", ">", ">>", "<", "<<", "<>", ">&", "<&", "(", ")"})
-_FIND_MUTATING_FLAGS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"})
-_GIT_BRANCH_MUTATING = frozenset({
-    "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--delete", "--move", "--copy",
-    "--force", "--set-upstream", "--set-upstream-to", "--unset-upstream",
-    "--edit-description", "--create-reflog", "--track", "--no-track",
-})
-_GIT_BRANCH_LIST_FLAGS = frozenset({
-    "-l", "--list", "-a", "--all", "-r", "--remotes", "--show-current",
-    "--contains", "--no-contains", "--merged", "--no-merged",
-})
-_GIT_TAG_MUTATING = frozenset({"-a", "-s", "-u", "-d", "-f", "-m", "-F", "--annotate", "--sign", "--delete", "--force", "--message", "--file"})
-_GIT_CONFIG_MUTATING = frozenset({"--add", "--replace-all", "--unset", "--unset-all", "--remove-section", "--rename-section", "-e", "--edit"})
-
-
-def _has_unquoted_dollar(command: str) -> bool:
-    """Return True if an unescaped '$' appears outside single quotes.
-
-    Prevents shell variable expansion (e.g. `uniq $ARGS` or `tree $FLAGS`) from
-    turning a token-checked command into a file-writing invocation at runtime,
-    while still allowing single-quoted regex anchors like `rg 'foo$'`.
-    """
-    in_single = False
-    in_double = False
-    escaped = False
-    for ch in command:
-        if escaped:
-            escaped = False
-            continue
-        if in_single:
-            if ch == "'":
-                in_single = False
-            continue
-        if ch == "\\":
-            escaped = True
-            continue
-        if in_double:
-            if ch == '"':
-                in_double = False
-            elif ch == "$":
-                return True
-            continue
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch == "$":
-            return True
-    return False
-
-
-def _has_forbidden_flag(args: list[str], *, short_chars: str = "", long_names: tuple[str, ...] = ()) -> bool:
-    """Check flags before `--`, including clustered short options like `-ao`."""
-    for tok in args:
-        if tok == "--":
-            break
-        if tok.startswith("--"):
-            for name in long_names:
-                if tok == name or tok.startswith(name + "="):
-                    return True
-        elif tok.startswith("-") and len(tok) > 1:
-            if short_chars and any(ch in tok[1:] for ch in short_chars):
-                return True
-    return False
-
-
-def _is_readonly_uniq(args: list[str]) -> bool:
-    """`uniq [opts] [input [output]]` writes its second positional argument.
-
-    Allow only when at most one non-option token (including `-` for stdin and
-    any token after `--`) is present; option arguments like `-f 1 in` count
-    conservatively as extra non-option tokens and fall back to the writer lock.
-    """
-    positional = 0
-    after_double_dash = False
-    for tok in args:
-        if after_double_dash:
-            positional += 1
-        elif tok == "--":
-            after_double_dash = True
-        elif tok == "-" or not tok.startswith("-"):
-            positional += 1
-        if positional > 1:
-            return False
-    return True
-
-
-def _is_readonly_git(args: list[str]) -> bool:
-    idx = 0
-    while idx < len(args):
-        tok = args[idx]
-        if tok in {"-P", "--no-pager", "--literal-pathspecs", "--no-optional-locks"}:
-            idx += 1
-        elif tok in {"-C", "--git-dir", "--work-tree"}:
-            idx += 2
-        elif tok.startswith(("--git-dir=", "--work-tree=")):
-            idx += 1
-        elif tok.startswith("-"):
-            # Reject -c / --config-env or any unknown global flag.
-            return False
-        else:
-            break
-    if idx >= len(args):
-        return False
-    sub = args[idx]
-    rest = args[idx + 1:]
-    if _has_forbidden_flag(rest, long_names=("--output", "--ext-diff", "--open-files-in-pager")):
-        return False
-    if sub == "grep" and _has_forbidden_flag(rest, short_chars="O"):
-        return False
-    if sub in _READONLY_GIT_SUBCOMMANDS:
-        return True
-    if sub == "branch":
-        if any(tok in _GIT_BRANCH_MUTATING or tok.startswith("--set-upstream-to=") for tok in rest):
-            return False
-        return (not rest
-                or any(tok in _GIT_BRANCH_LIST_FLAGS for tok in rest)
-                or all(tok.startswith("-") for tok in rest))
-    if sub == "tag":
-        if any(tok in _GIT_TAG_MUTATING for tok in rest):
-            return False
-        return not rest or any(tok in {"-l", "--list"} for tok in rest)
-    if sub == "stash":
-        return bool(rest) and rest[0] in {"list", "show"}
-    if sub == "remote":
-        return not rest or rest[0] in {"-v", "--verbose", "show", "get-url"}
-    if sub == "config":
-        if any(tok in _GIT_CONFIG_MUTATING for tok in rest):
-            return False
-        return any(tok in {"--get", "--get-all", "--get-regexp", "--list", "-l"} for tok in rest)
-    return False
-
-
-def _is_readonly_segment(tokens: list[str]) -> bool:
-    idx = 0
-    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
-        name, _ = tokens[idx].split("=", 1)
-        if name not in _SAFE_ENV_VARS:
-            return False
-        idx += 1
-    if idx >= len(tokens):
-        return False
-    raw_cmd = tokens[idx]
-    args = tokens[idx + 1:]
-    if "/" in raw_cmd:
-        if str(Path(raw_cmd).parent) not in _SAFE_BIN_DIRS:
-            return False
-        cmd = Path(raw_cmd).name
-    else:
-        cmd = raw_cmd
-    if cmd in _READONLY_SIMPLE_COMMANDS:
-        return True
-    if cmd == "uniq":
-        return _is_readonly_uniq(args)
-    if cmd == "tree":
-        return not _has_forbidden_flag(args, short_chars="o", long_names=("--output",))
-    if cmd == "file":
-        return not _has_forbidden_flag(args, short_chars="C", long_names=("--compile",))
-    if cmd == "sort":
-        return not _has_forbidden_flag(args, short_chars="o", long_names=("--output",))
-    if cmd == "find":
-        return not any(tok in _FIND_MUTATING_FLAGS for tok in args)
-    if cmd == "rg":
-        return not _has_forbidden_flag(args, long_names=("--pre", "--pre-glob"))
-    if cmd == "fd":
-        return not _has_forbidden_flag(args, short_chars="xX", long_names=("--exec", "--exec-batch"))
-    if cmd == "git":
-        return _is_readonly_git(args)
-    return False
-
-
-def _is_readonly_shell_command(command) -> bool:
-    """Return True only when a /bin/sh command is provably read-only.
-
-    Used by WorkspaceRunner to let parallel agents inspect git state and
-    workspace files without stalling behind the exclusive checkout writer lock.
-    Anything ambiguous, redirected, variable-expanded, subshell-expanded, or
-    unrecognized returns False and falls back to the exclusive writer gate.
-    """
-    if not isinstance(command, str) or not command.strip():
-        return False
-    if any(needle in command for needle in ("\n", "\r", "`", "$(")):
-        return False
-    if _has_unquoted_dollar(command):
-        return False
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return False
-    if not tokens:
-        return False
-    segments: list[list[str]] = []
-    current: list[str] = []
-    for tok in tokens:
-        if tok in {"|", "&&", "||"}:
-            if not current:
-                return False
-            segments.append(current)
-            current = []
-        elif tok in _FORBIDDEN_SHELL_TOKENS or (len(tok) > 1 and tok[0] in "><&;()|"):
-            return False
-        else:
-            current.append(tok)
-    if not current:
-        return False
-    segments.append(current)
-    return all(_is_readonly_segment(seg) for seg in segments)
-
-
 class WorkspaceRunner:
     def __init__(self, host, workspace, cancel_event, roots=()):
         self.host, self.cancel = host, cancel_event
@@ -442,9 +216,7 @@ class WorkspaceRunner:
         # approved view_image's outside_image, passed through unchanged.
         self.refresh_roots()
         if name not in {"apply_patch", "run_shell"}: return self.runner.execute(name, args, **options)
-        if (name == "run_shell" and isinstance(args, dict)
-                and not args.get("background")
-                and _is_readonly_shell_command(args.get("command"))):
+        if name == "run_shell" and readonly_shell(args):
             if self.cancel.is_set() or self.host.closing: raise InterruptedError("Stopped")
             if self.host.workspace_busy(self.workspace, branch_only=True, project=self.project):
                 raise ValueError("Wait for this checkout's branch operation to finish.")
@@ -458,11 +230,19 @@ class WorkspaceRunner:
             locks = [self.host._writers.setdefault(key, ResourceGate(1)) for key in keys]
         # Never hold the checkout while waiting for a user's approval. The
         # service calls execute only after approval; Stop can release a waiter.
-        acquired = []
+        acquired, guard, lease, running = [], threading.Lock(), None, None
+        def release():
+            # The lease and the end of the command both call this; each lock goes back once.
+            with guard:
+                held = acquired[::-1]
+                acquired.clear()
+            for lock in held: lock.release()
         try:
             for lock in locks:
                 lock.take(self.cancel, lambda: self.host.closing)
                 acquired.append(lock)
+            running = keys
+            with self.host._metadata: self.host._mutating.append(running)
             if self.cancel.is_set() or self.host.closing: raise InterruptedError("Stopped")
             if self.host.workspace_busy(self.workspace, branch_only=True, project=self.project):
                 raise ValueError("Wait for this checkout's branch operation to finish.")
@@ -473,9 +253,17 @@ class WorkspaceRunner:
                 # become usable on the next call after taking their gates.
                 self.runner.roots = tuple(root for root in self.runner.roots if self.host.workspace_key(root) in keys)
                 self.runner.extra_roots = self.runner.roots[1:]
+            seconds = shell_lease(args) if name == "run_shell" else None
+            if seconds is not None:
+                lease = threading.Timer(seconds, release)
+                lease.daemon = True
+                lease.start()
             return self.runner.execute(name, args)
         finally:
-            for lock in reversed(acquired): lock.release()
+            if lease: lease.cancel()
+            if running is not None:
+                with self.host._metadata: self.host._mutating.remove(running)
+            release()
 
 
 class ChatHost:
@@ -501,6 +289,8 @@ class ChatHost:
         self._remote_browser_pending = set()
         self._requests = ResourceGate(MAX_ACTIVE_REQUESTS)
         self._writers = {}
+        # The checkouts of commands still running, which outlast a leased writer gate.
+        self._mutating = []
         self.processes = ProcessRegistry(self.publish_processes)
         # Saved metadata rows carry each chat's scheduled-message clock, so the
         # scheduler knows every due time without loading a transcript. The
@@ -1043,13 +833,15 @@ the same publication `initialize` and `select` perform, ending with `ready`.
         sides = [side for side in list(self.sides.values()) if side.busy] if not branch_only else []
         if not candidates and not sides:
             with self._metadata:
-                if branch_only or not any(gate.active for gate in self._writers.values()): return False
+                if branch_only or not self._mutating and not any(gate.active for gate in self._writers.values()): return False
         keys = self.workspace_keys(workspace, project=project)
-        # An in-flight mutation may finish after detach. Keep its checkout
-        # protected until execution releases the already-acquired writer gate.
+        # An in-flight mutation may finish after detach, and a long command
+        # gives up its writer gate before it ends. Keep its checkout protected
+        # until execution is over.
         if not branch_only:
             with self._metadata:
                 if any(self._writers.get(key) and self._writers[key].active for key in keys): return True
+                if any(key in keys for running in self._mutating for key in running): return True
         for service in candidates:
             if self.workspace_keys(service.chat["workspace"], chat_tasks.folders(service.chat), project=service.chat.get("projectID")) & keys: return True
         for side in sides:

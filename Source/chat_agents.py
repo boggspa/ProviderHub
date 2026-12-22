@@ -7,6 +7,7 @@ import uuid
 
 import chat_subagents
 from chat_history import portable_history
+from chat_tools import blank
 
 # Shelved helpers are kept in a root-owned registry, apart from the foreground
 # child and lanes, so one survives the turn that started it.
@@ -126,11 +127,25 @@ def background_requested(args):
     return False
 
 
+def delegate_arguments(args):
+    """A delegate call as every step below reads it: options left empty are
+    dropped, and a choice or effort given beside `tasks` is every lane's that
+    does not set its own."""
+    if not isinstance(args, dict): return args
+    def filled(values): return {key: value for key, value in values.items() if not blank(value)}
+    args = filled(args)
+    if not isinstance(args.get("tasks"), list): return args
+    shared = {key: args.pop(key) for key in ("choice", "effort") if key in args}
+    args["tasks"] = [{**shared, **filled(task)} if isinstance(task, dict) else task for task in args["tasks"]]
+    return args
+
+
 def validate_delegate(parent, args):
     """The model and effort each helper of a delegate call starts on, or a refusal.
 
     One (choice, effort) pair for a single helper; a list of them for lanes.
     """
+    args = delegate_arguments(args)
     plans = plan_delegate(parent, args)
     return [plan[0] for plan in plans] if isinstance(args, dict) and "tasks" in args else plans[0][0]
 
@@ -144,13 +159,18 @@ def plan_delegate(parent, args):
     """
     if parent.role not in {"parent", "team"}:
         raise ValueError("Helpers cannot delegate.")
+    args = delegate_arguments(args)
     owner = root_owner(parent) or parent
     settings = chat_subagents.config(owner)
     offset = getattr(owner, "subagent_spread", 0)
     if isinstance(args, dict) and "tasks" in args:
         tasks = args["tasks"]
-        if set(args) - {"tasks", "background"} or not isinstance(tasks, list) or not 2 <= len(tasks) <= 3:
-            raise ValueError("Use tasks with two or three self-contained read-only lanes; do not mix serial arguments.")
+        extra = sorted(set(args) - {"tasks", "background"})
+        if extra:
+            raise ValueError("tasks starts parallel lanes and cannot be combined with " + ", ".join(extra) + ". Send tasks "
+                             "without " + ("it" if len(extra) == 1 else "them") + ", or one helper without tasks.")
+        if not isinstance(tasks, list) or not 2 <= len(tasks) <= 3:
+            raise ValueError("Use tasks with two or three self-contained read-only lanes, or task for a single helper.")
         if parent._delegations + len(tasks) > 4:
             raise ValueError("This turn has insufficient helper slots for every lane. No lane was launched.")
         if any(not isinstance(task, dict) or "tasks" in task for task in tasks):
@@ -496,6 +516,7 @@ def _helper(parent, args, choice, effort, call_id, *, parallel, owner=None, resu
 
 
 def delegate_summary(args):
+    args = delegate_arguments(args)
     suffix = " in background" if background_requested(args) else ""
     if isinstance(args, dict) and "tasks" in args:
         return f"Delegate: {len(args['tasks'])} parallel read-only tasks{suffix}"
@@ -705,6 +726,7 @@ def _background_result(ids, parallel, summary="Background helper started"):
 
 def delegate(parent, args, call_id):
     from chat_runtime import entry
+    args = delegate_arguments(args)
     plans = plan_delegate(parent, args)
     parallel = "tasks" in args
     background = background_requested(args)

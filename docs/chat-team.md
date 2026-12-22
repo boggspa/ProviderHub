@@ -77,19 +77,52 @@ expansion. Solo Chat turns
 also reserve a closing reply instead of reporting the round limit as an error.
 In One contribution mode, closing is bounded even if the model ignores the
 tool restriction. Output limits still require explicit continuation. Three
-identical consecutive contributions pause the Team for review. In Task mode,
-three checkpoints without new successful tool evidence also pause for review;
-new read/search findings count as progress, as do edits. This bounded comparison
-does not judge the meaning of prose or detect every unproductive workflow.
+identical consecutive contributions pause the Team for review. This bounded
+comparison does not judge the meaning of prose or detect every unproductive
+workflow.
+
+A call the host refuses is answered with the reason, and sending it again
+unchanged cannot help. The third identical refusal in a row (same tool, same
+arguments, same reason) tells the model to change the call or do something else.
+The eighth ends that member's contribution: it parks as failed with the refused
+call as its reason, its peers keep working, and you can resume it or change its
+model. Any other call, or one that succeeds, starts the count again. An action
+that ran and failed is not a refusal, so a repeated test or poll is never cut
+off. The same guard ends a solo turn or a helper with an error.
+
+Optional tool arguments a model leaves empty count as not given. An outcome
+whose findings, objective or next step is too long is still recorded, with that
+text clipped to its limit; the tool result says what was clipped.
 
 Parallel execution is the default for existing and new Teams, with the same
 twelve-member cap. Model requests, file/search reads and transcript recall can
-overlap. Patches and shell commands take a cancellable FIFO gate for the chosen
-workspace, including their approval wait. Workspace gates are shared with other
-Chat turns in the same worker using that folder. Reads may observe another
-member's edits; models are instructed to re-read current files before changing
-them. Background commands release the gate after launch, so their later writes
-still require the members' normal path coordination.
+overlap. Patches and shell commands that may write take a cancellable FIFO gate
+for the chosen workspace, including their approval wait. Workspace gates are
+shared with other Chat turns in the same worker using that folder. Reads may
+observe another member's edits; models are instructed to re-read current files
+before changing them.
+
+- A foreground command that can only read, such as `git status`, `rg` or
+  `cd DIR && sed -n '1,40p' file`, does not queue. Anything Chat cannot prove
+  read-only does.
+- Any other foreground command stops holding the gate about ten seconds after it
+  starts. It keeps running and its member still waits for the result; the others
+  go on. Approval time does not count.
+- Patches, and commands that name git, hold the gate until they finish.
+- Background commands release the gate after launch.
+
+Writes that a command makes after it gives up the gate still require the
+members' normal path coordination, and two long commands in one folder can then
+run at once: a build tool with its own lock, such as SwiftPM, queues itself;
+another may not. `GATE_LEASE_SECONDS` in `chat_tools.py` sets the ten seconds,
+and `None` keeps every command exclusive for its whole run.
+
+A call queued for more than a second shows "Queued for the workspace · behind
+Sol: swift build" as the live status and in the member's details. The holder is
+named with its program and subcommand only, never the rest of the command, since
+members of other chats in the folder read it. Finished tool rows record the time
+spent queued (`gateWaitMs`, for calls that used the gate) and running
+(`durationMs`).
 
 ## Addressing members
 
@@ -190,6 +223,58 @@ Authentication and invalid requests fail immediately. After exhaustion, that
 member is parked while peers continue. One red warning line names the member;
 expand it for error codes, raw errors and attempt timings. The inspector shows
 the short reason. A new user message or Resume unfinished work can resume it.
+
+A plan or usage limit is not transient, so it is not retried. The member makes
+one request and is parked with the limit, its model and account, and the reset
+time when the provider states one (`failureKind` and `retryAt` in the Team
+record). Throttling, such as a bare HTTP 429 or an overloaded server, still
+gets the five attempts. With a known reset time the Team also holds that exact
+route and account, never the whole provider, since some limits cover one model:
+
+- A queued member on it is parked without a request, and a working one stops
+  before its next request. Their reasons name the member that met the limit.
+  The first member's warning line is the only one.
+- A teammate or Panel lead waiting for a parked member is told the limit and
+  the reset time. A call or dispatch to a member the hold covers is refused
+  with the same facts.
+- A new untagged message leaves those members parked, and one quiet line says
+  who and until when. Tagging a member, starting it or resuming it lifts the
+  hold and tries it once. Resume unfinished work does this for every parked
+  member.
+
+Without a stated reset time there is no hold, and each member finds out with
+one request of its own. The Team never moves a member to another model or
+account by itself.
+
+The run setting `resumeAtReset` (on by default) tries parked members again by
+itself. On the Mac it is the checkbox **Resume members when a usage limit
+resets**, on the page the roster picker's **…** button opens; the phone and
+Remote Mac neither show nor change it, and a Team keeps the choice it has
+saved. About 30 seconds after the stated reset the hold is lifted, every member
+parked behind it is queued on the same model and account, and one quiet line
+names them. A reset less than a minute away is waited for once inside the
+request instead of parking the member. With the setting off, a parked member
+waits for a tag, Resume or a new message.
+
+A parked member does not keep a run going. When the run has already ended, the
+Chat Host starts one for the parked members alone at the reset
+([chat_schedule.py](../Source/chat_schedule.py), `Scheduler._resume`). The time
+is saved with the chat, so this survives a Host restart, and a reset the Mac
+slept through is acted on at the first chance for up to a day. The Host waits,
+as a scheduled message does, while sixteen chats are running or the checkout
+has a branch operation in progress.
+
+Nothing resumes by itself:
+
+- after Stop, or while a member waits for the user's answer or the run is at
+  its own limit;
+- after a Host restart interrupted the run, since reopening Chat never restarts
+  a Team;
+- without a stated reset time;
+- for a Panel task a lead has since given to someone else;
+- more than three times in a row without a reply from the model. A reply, or
+  the user starting the Team, clears that count.
+
 Shell timeout accepts seconds; clearly millisecond values (1000–600000) are
 converted and capped at five minutes. Invalid tool arguments remain ordinary
 tool errors that the model can correct.
@@ -469,8 +554,9 @@ All members have workspace tools, background process tools, recall/notebook tool
 `team_status`. They inherit Manual, Accept Edits or YOLO from the chat. Approvals
 are queued one at a time and identify the requesting member and approval ID.
 Allow or Deny resolves only that request; denial is returned to that member as
-a denied tool result. Waiting for an approval holds the workspace write gate,
-while other members can continue model work and reads.
+a denied tool result. Waiting for an approval of a patch or of a command that may
+write holds the workspace write gate, while other members can continue model
+work, reads and read-only commands.
 Team members cannot recursively delegate or add members.
 
 Background processes retain member attribution in the shared Processes tab.
@@ -496,7 +582,8 @@ receive an uncertainty result instructing the member to inspect the workspace
 before retrying; a host cannot prove whether an external side effect happened
 immediately before a crash. A provider failure, including HTTP 429, pauses only
 that member; healthy peers can finish their work and explicit continuations.
-There is no automatic rate-limit retry. When healthy work finishes, the Team
+HTTP 429 is retried first; a plan or usage limit is not (see
+[Failed requests](#failed-requests)). When healthy work finishes, the Team
 shows the failed member for review or Resume. Persistence failures stop all
 members because their shared journal can no longer be trusted to record work.
 For the Codex CLI route, a pending host call can outlive its native turn during

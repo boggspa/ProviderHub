@@ -62,7 +62,7 @@ class LiveEditTests(unittest.TestCase):
         self.send(parent)
         self.wait_for(lambda: kimi["status"] == "error")
         self.assertTrue(started.wait(2))
-        self.assertIn("HTTP 403", kimi["failureReason"])
+        self.assertEqual(kimi["failureReason"], "5-hour usage limit on ollama/test")
         event = self.edit(parent, [spec(kimi, choice=parent.models[1]["id"]), spec(sol)])
         self.assertNotIn("notice", event)
         # Sol is still mid-request; the replacement runs beside it at once.

@@ -245,7 +245,8 @@ final class ChatTasksModel: ObservableObject {
              "rank": seat.rank]
         }
         let execution = ChatTeamExecution(mode: run.mode, contextTokens: run.contextTokens, processes: run.processes,
-                                          minutes: run.minuteLimit, tokens: run.tokenLimit, structure: run.structure)
+                                          minutes: run.minuteLimit, tokens: run.tokenLimit, structure: run.structure,
+                                          resumeAtReset: run.resumeAtReset)
         return ["approvalMode": approvalMode, "members": members, "execution": execution.wire]
     }
     /// A board Team's own folders beyond its primary (idle only).

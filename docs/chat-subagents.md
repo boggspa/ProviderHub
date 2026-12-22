@@ -111,8 +111,10 @@ Git counts already cover the workspace and need no separate child view.
   re-entering the mutable parent `ChatService` is not sufficient.
 - Inherit the workspace and the parent's Manual / Accept Edits / YOLO ceiling.
   Delegation cannot raise permissions. Parent and background helper patches
-  and shell calls share the workspace's write gate. Keep normal repository claims and
-  patch validation. Do not classify shell commands as read-only by their label.
+  and shell calls share the workspace's write gate, under the rules in
+  [Team](chat-team.md): a command the host can prove read-only does not queue.
+  Keep normal repository claims and patch validation. Do not classify shell
+  commands as read-only by their label.
 - Enforce depth, launch and output limits in the host. Omit delegation
   from the child catalogue and reject attempts anyway; prompts are not limits.
 - Stop cancels the active request and foreground local command, including a

@@ -82,12 +82,12 @@ class ChatMemoryTests(unittest.TestCase):
         before = copy.deepcopy(self.chat["decisions"])
         cases = [dict(key="testing", text="new", source_ids=["foreign-chat-id"]),
                  dict(key="testing", text="new", source_ids=[self.source["id"]] * 2),
-                 dict(key="testing", text="é" * 401, source_ids=[self.source["id"]]),
+                 dict(key="testing", text=" " * 801, source_ids=[self.source["id"]]),
                  dict(key="../bad", text="new", source_ids=[self.source["id"]])]
         for args in cases:
             with self.assertRaises(ValueError): invoke(self.chat, "record_decision", **args)
             self.assertEqual(self.chat["decisions"], before)
-        for args in [dict(query=""), dict(query="x", offset=True), dict(query="x", limit=21)]:
+        for args in [dict(query=""), dict(query="x", offset=True), dict(query="x", limit="21")]:
             with self.assertRaises(ValueError): invoke(self.chat, "search_history", **args)
 
     def test_replace_forget_and_capacity_are_explicit(self):
@@ -109,7 +109,7 @@ class ChatMemoryTests(unittest.TestCase):
         self.chat["entries"].append(other)
         failures = [
             (dict(text="   "), "text must be nonempty text"),
-            (dict(text="é" * 500), "text is 1000 UTF-8 bytes; the limit is 800"),
+            (dict(key="é" * 40), "key is 80 UTF-8 bytes; the limit is 64"),
             (dict(source_ids=[self.source["id"], self.source["id"]]), "repeated: " + self.source["id"]),
             (dict(source_ids=[other["id"], "toolu_nope"]), "not a visible entry in this chat: toolu_nope"),
         ]

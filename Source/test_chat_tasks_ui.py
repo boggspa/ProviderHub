@@ -61,7 +61,7 @@ class TasksViewDesignTests(unittest.TestCase):
         self.assertIn("ChatTasksApprovalSwitch(mode: $approval)", team)
         # The app's roster for a new Team is a board Team, so one seat stays one.
         part = between(self.board, "struct ChatTasksPart: View {", "\n}\n")
-        self.assertIn("ChatRosterState(seats: [seat], board: true)", part)
+        self.assertIn("ChatRosterState(seats: [seat], board: true, resumeAvailable: true)", part)
         self.assertIn("], board: true)", between(read("ChatTasksFixtures.swift"), "static func roster()", "\n    }\n"))
 
     def test_yolo_is_acknowledged_once_per_folder_before_team_create(self):
@@ -391,6 +391,7 @@ struct ChatApproval: Decodable, Identifiable {
 }
 struct ChatTeamExecution {
     var mode = "task"; var contextTokens = 200_000; var processes = 16; var minutes: Int?; var tokens: Int?; var structure: String?
+    var resumeAtReset: Bool?
     var wire: [String: Any] { ["mode": mode] }
 }
 @MainActor final class ChatModel {

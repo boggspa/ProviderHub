@@ -10,7 +10,7 @@ from collections.abc import KeysView
 from concurrent.futures import Future
 import codecs
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import http.client
@@ -31,14 +31,16 @@ import threading
 import time
 import uuid
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from bridge_core import gateway_token, load_settings, private_directory, state_root
-from chat_tools import ChatToolRunner, TOOL_DEFINITIONS
+from chat_tools import ChatToolRunner, RefusalGuard, TOOL_DEFINITIONS, given, shell_lease
 from chat_peers import NAMES as PEER_TOOLS
 from chat_attachments import (MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, prepare_attachments,
                               prepare_tool_content, bound_image_history)
 from cli_images import normalize_image
 from chat_history import attachment_content, portable_history
+import chat_agents
 import chat_archives
 import chat_blackboard
 import chat_memory
@@ -396,6 +398,90 @@ def corrected_payload(payload, code, error):
     return {**payload, "messages": messages}
 
 
+#: A plan's own allowance running out, in the words the providers use (the
+#: phrases in test_chat_usage_limits.py come from saved chats). Only a named
+#: plan window, a quota or a budget counts: "rate limit" is throttling.
+_USAGE_LIMIT = re.compile(
+    r"\b(?:hit|reached) your (?!(?:[\w.-]+ ){0,3}(?:rate|request|token|context|input|output|size|length|time)\b)"
+    r"(?:[\w.-]+ ){0,4}limit\b"
+    r"|\b(?:usage|hourly|daily|weekly|monthly|\d+[- ]?hour) (?:[\w-]+ ){0,2}(?:limit|quota|allowance)\b"
+    r"(?= (?:has been |is |was )?(?:reached|hit|exceeded|exhausted|used up)\b)"
+    r"|\b(?:reached|hit|exceeded|exhausted|used up) (?:your|its|the) (?:[\w-]+ ){0,2}"
+    r"(?:usage|hourly|daily|weekly|monthly|\d+[- ]?hour) (?:[\w-]+ ){0,2}(?:limit|quota|allowance)\b"
+    r"|\b(?:quota|budget) (?:has been |is |was )?(?:reached|exhausted|used up)\b"
+    r"|(?<!rate )\blimit reached\W{1,4}resets\b|\bout of (?:extra )?usage\b"
+    r"|\binsufficient_quota\b|\bfree-models-per-day\b", re.I)
+#: A burst limit can borrow the same words; these mark it as one that clears itself.
+_BURST_LIMIT = re.compile(r"\bper[- ](?:second|minute)\b|\b[rt]pm\b|\bconcurren|\bretry(?:ing)? (?:in|after) [\d.]+ ?(?:ms|s|sec\w*)\b", re.I)
+_LIMIT_WINDOW = re.compile(r"\b(\d+[- ]hour|hourly|daily|weekly|monthly)\b", re.I)
+_RESET_AT = re.compile(r"\b(?:resets?|try again|refresh(?:es|ed)?|available again)(?: (?:at|on|in|after))? (?=[\da-z])", re.I)
+_RESET_IN = re.compile(r"(?:(\d+) ?d(?:ays?)?)?[ ,]*(?:(\d+) ?h(?:(?:ou)?rs?)?)?[ ,]*(?:and )?(?:(\d+) ?m(?:in(?:ute)?s?)?)?"
+                       r"[ ,]*(?:and )?(?:(\d+)(?:\.\d+)? ?s(?:ec(?:ond)?s?)?)?(?![a-z0-9])", re.I)
+_RESET_ISO = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)")
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_RESET_CLOCK = re.compile(
+    r"(?i:(?P<month>" + "|".join(_MONTHS) + r")[a-z]* (?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,? (?P<year>\d{4}))?,?(?: at)? )?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d\d))?(?: ?(?P<half>[AaPp])\.?[Mm])?(?![\w:])"
+    r"(?: ?\((?P<zone>[\w+/-]+)\)| (?P<short>[A-Z]{2,5})\b)?")
+#: A clock time this far behind is the reset the message meant, not tomorrow's.
+RESET_GRACE = 600
+MAX_RESET = 40 * 86400
+#: A reset this close is waited for inside the round, once, when the Team
+#: resumes at resets; the slack covers the provider's rounding.
+SHORT_RESET, SHORT_RESET_SLACK = 60, 2
+
+
+def _reset_time(text, now):
+    """The reset a limit message states, as epoch seconds, or None.
+
+    A date without a zone is the CLI's own local time. A zone that cannot be
+    read gives no time at all: a wrong one would hold a member for hours."""
+    for found in _RESET_AT.finditer(text):
+        rest = text[found.end():found.end() + 80]
+        span = _RESET_IN.match(rest)
+        if span and any(span.groups()):
+            days, hours, minutes, seconds = (int(part or 0) for part in span.groups())
+            return now + days * 86400 + hours * 3600 + minutes * 60 + seconds
+        try:
+            stamp = _RESET_ISO.match(rest)
+            if stamp: return datetime.fromisoformat(stamp[0]).timestamp()
+            clock = _RESET_CLOCK.match(rest)
+            if not clock or not (clock["half"] or clock["minute"]): continue
+            name = clock["zone"] or clock["short"]
+            zone = None if not name else timezone.utc if name.upper() in {"UTC", "GMT", "Z"} else ZoneInfo(name)
+            hour = int(clock["hour"])
+            if clock["half"]:
+                if not 1 <= hour <= 12: continue
+                hour = hour % 12 + (12 if clock["half"].lower() == "p" else 0)
+            base = datetime.fromtimestamp(now, zone)
+            target = base.replace(hour=hour, minute=int(clock["minute"] or 0), second=0, microsecond=0)
+            if clock["month"]:
+                target = target.replace(year=int(clock["year"] or base.year), day=int(clock["day"]),
+                                        month=_MONTHS.index(clock["month"].lower()) + 1)
+                if not clock["year"] and (base - target).days > 180: target = target.replace(year=base.year + 1)
+            elif target.timestamp() < now - RESET_GRACE:
+                target += timedelta(days=1)
+            return target.timestamp()
+        except (ValueError, KeyError, OSError, OverflowError):
+            continue
+    return None
+
+
+def usage_limit(exc, now=None):
+    """A plan or usage limit, which waits for its reset, a purchase or another
+    model: `{"kind", "resetAt", "text"}`. None for anything a retry may clear."""
+    code = str(getattr(exc, "code", "") or "").lower()
+    text = " ".join(str(exc).split())
+    # These quote the model's own words, which may be about usage limits.
+    if code in CORRECTIONS or code == "invalid_cli_tool_call" or cli_deadline_error(exc): return None
+    if code != "insufficient_quota" and (not _USAGE_LIMIT.search(text) or _BURST_LIMIT.search(text)): return None
+    now = time.time() if now is None else now
+    at = _reset_time(text, now)
+    window = _LIMIT_WINDOW.search(text)
+    return {"kind": "usage_limit", "resetAt": at if at is not None and at < now + MAX_RESET else None,
+            "text": (window[1].lower().replace(" ", "-") + " " if window else "") + "usage limit"}
+
+
 def retryable_request(exc):
     status, code = getattr(exc, "status", None), str(getattr(exc, "code", "") or "").lower()
     text = str(exc).lower()
@@ -404,6 +490,7 @@ def retryable_request(exc):
         # its host calls was released - the signal its own correction re-runs
         # on - so the round can be asked again although the gateway sent 400.
         return True
+    if usage_limit(exc): return False
     if (status is not None and 400 <= status < 500 and status not in {408, 429}
             or code in {"invalid_request_error", "authentication_error", "permission_error", "not_found_error", "-32600", "-32602"}
             or any(word in text for word in ("authentication", "unauthorized", "forbidden", "invalid api key",
@@ -581,6 +668,16 @@ SOLO_NOT_STARTED = (
     "Not executed: the user changed this chat's model before this action started. "
     "Nothing ran; inspect current files before repeating it."
 )
+STUCK_NOT_STARTED = (
+    "Not executed: this turn ended after the same refused call was sent too many times. Nothing ran."
+)
+# The host's own coordination and memory tools. An optional argument one of
+# their calls leaves empty was not given (chat_tools.given); workspace, plugin
+# and peer-messaging tools read their arguments exactly as sent.
+COORDINATION_TOOLS = {tool["name"]: tool for tool in (
+    *chat_memory.TOOL_DEFINITIONS, *chat_todos.TEAM_TOOLS, *chat_blackboard.TOOL_DEFINITIONS, *chat_reactions.TOOL_DEFINITIONS,
+    *chat_questions.TOOL_DEFINITIONS, chat_team.STATUS_TOOL, chat_team.CALL_TOOL, chat_team.DISPATCH_TOOL, chat_team.ASSIGN_TOOL,
+    chat_team.AWAIT_TOOL, chat_agents.delegate_definition(), chat_agents.delegate_status_definition())}
 UPDATE_DENIED = (
     "Not executed: the user sent an update instead of approving this action. "
     "Read their update before deciding whether to repeat it."
@@ -690,6 +787,8 @@ history stays in the transcript until something reads it (`LazyMember`).
         # Scheduled messages are rows of their own; the first line keeps only
         # their count and next due time, which is all a starting Host reads.
         metadata.update(chat_schedule.header(chat))
+        # When an ended Team's usage limit resets, for the same reader.
+        metadata.update(chat_team.resume_header(chat))
         # A Team's seats for the Tasks board, likewise read without the transcript.
         metadata.update(chat_tasks.header(chat))
         raw_messages = chat._raw_messages if isinstance(chat, _LazyChat) else None
@@ -880,7 +979,7 @@ history stays in the transcript until something reads it (`LazyMember`).
             base["team"] = {**rows["team"][-1], "members": rows["team_member"]}
         if rows["pending_update"]: base["pending_update"] = rows["pending_update"][-1]
         # A live chat derives the list's clock from its rows; never keep a stale copy.
-        for key in chat_schedule.HEADER: base.pop(key, None)
+        for key in (*chat_schedule.HEADER, chat_team.RESUME_HEADER): base.pop(key, None)
         base.pop("board", None)
         base.pop("_transcriptToken", None)
         if rows["scheduled"]: base["scheduled"] = rows["scheduled"]
@@ -2278,16 +2377,19 @@ class ChatService:
             self.chat["pending_update"] = merge_updates(queued, pending)
             self.chat["entries"].append(pending["entry"])
             team = self.chat.get("team") if chat_team.enabled(self.chat) else None
-            previous_team = None
+            previous_team = still_held = None
             if team:
                 previous_team = (list(team["queue"]), team["status"], [(m, m.copy()) for m in team["members"]])
-                chat_team.queue_update(team, chat_team.addressees(pending["entry"]))
+                previous_limits = team.get("limits")
+                still_held = chat_team.held_notice(self.chat, chat_team.queue_update(
+                    team, chat_team.addressees(pending["entry"]), tagged=bool(pending["entry"].get("mentions"))))
             try: self.save()
             except Exception:
                 if queued: self.chat["pending_update"] = queued
                 else: self.chat.pop("pending_update", None)
-                self.chat["entries"] = [row for row in self.chat["entries"] if row["id"] != pending["entry"]["id"]]
+                self.chat["entries"] = [row for row in self.chat["entries"] if row is not still_held and row["id"] != pending["entry"]["id"]]
                 if previous_team:
+                    if previous_limits is not None: team["limits"] = previous_limits
                     team["queue"], team["status"], saved = previous_team
                     for member, fields in saved:
                         for key in set(member) - set(fields): del member[key]
@@ -2302,6 +2404,7 @@ class ChatService:
                     # closing step starts the next one for these members.
                     self.team_update_after_close = True
                 self.emit({"event": "entry", "chat": self.chat["id"], "entry": pending["entry"]})
+                if still_held: self.emit({"event": "entry", "chat": self.chat["id"], "entry": still_held})
                 chat_team.publish(self)
                 self.team_wake.set()
                 self.emit({"event": "state", "busy": True, "interrupting": False, "status": "Update sent · Team continuing"})
@@ -2867,6 +2970,7 @@ class ChatService:
         route = current.get("route") or payload.get("model") or ""
         who = f"{self.team_member['name']} · " if self.role == "team" and self.team_member else ""
         round_notice = None
+        limit_waited = False
 
         def notice(text):
             """One notice row per round, updated in place: drawn and saved, unlike state statuses."""
@@ -2964,11 +3068,18 @@ class ChatService:
                     deadline = cli_deadline_error(exc)
                     if deadline:
                         attempts[-1]["deadline"] = True
-                    if ordinary + 1 >= limit or not retryable_request(exc) or deadline and any(
+                    asked = time.time()
+                    limited = usage_limit(exc, asked) if self.role == "team" and not limit_waited else None
+                    if limited and chat_team.resumes_at_reset(self.team_parent.chat["team"], {}, limited["resetAt"]) and (
+                            -RESET_GRACE <= limited["resetAt"] - asked < SHORT_RESET):
+                        limit_waited = attempts[-1]["limitWait"] = True
+                        delay = max(0, limited["resetAt"] - asked) + SHORT_RESET_SLACK
+                        notice(f"{limited['text']} resets in under a minute; trying once more in {round(delay)} s.")
+                    elif ordinary + 1 >= limit or not retryable_request(exc) or deadline and any(
                             prior.get("deadline") for prior in attempts[:-1]):
                         raise failure from exc
-                    delay = REQUEST_BACKOFF[ordinary] + random.uniform(0, .3)
-                    if self.role == "team":
+                    else: delay = REQUEST_BACKOFF[ordinary] + random.uniform(0, .3)
+                    if self.role == "team" and not attempts[-1].get("limitWait"):
                         reason = " ".join(str(exc).split())[:160]
                         notice(f"request failed ({reason}); retrying in {round(delay)} s "
                                f"({ordinary + 2}/{2 if deadline else limit}).")
@@ -2980,6 +3091,7 @@ class ChatService:
                     current.pop("presentationRole", None)
                     self.emit({"event": "entry", "chat": self.chat["id"], "entry": current})
                 self.emit({"event": "state", "busy": True, "status": "Retrying with a correction…" if attempts[-1].get("correction")
+                           else "Waiting for a usage limit to reset…" if attempts[-1].get("limitWait")
                            else f"Retrying ({index - corrections + 2}/{limit})…"})
                 if self.role == "parent":
                     with self._live_lock:
@@ -3032,6 +3144,7 @@ class ChatService:
             runner = self.runner_type(chat["workspace"], cancel_event=self.cancel, **({"roots": roots} if roots else {}))
             import itertools
             reused_entry = None
+            refusals = RefusalGuard()
             for round_index in itertools.count():
                 if self.cancel.is_set(): raise InterruptedError("Stopped")
                 # Before a model switch rebuilds history from the transcript,
@@ -3053,6 +3166,11 @@ class ChatService:
                             chat["status"] = "limit_reached"
                             break
                 if self.role == "team": chat_team.boundary(self)
+                if self.role == "team":
+                    held = chat_team.held_failure(self)
+                    if held:
+                        chat.update(held, status="error")
+                        break
                 if self.role == "team": chat_team.consume_update(self, choice)
                 self.emit({"event": "state", "busy": True, "interrupting": False, "status": "Thinking…"})
                 if reused_entry is not None:
@@ -3190,8 +3308,10 @@ class ChatService:
                     # repeat after switching routes. Visible row identity is local.
                     display_id = uuid.uuid4().hex
                     superseded = False
+                    hold = ran = None
                     try:
                         if not isinstance(arguments, dict): raise ValueError("Tool arguments must be an object.")
+                        if name in COORDINATION_TOOLS: arguments = given(arguments, COORDINATION_TOOLS[name])
                         if self.role == "team" and name != "team_status":
                             with self.team_parent._mutex:
                                 reason = chat_execution.limit(self.team_parent.chat["team"])
@@ -3199,7 +3319,7 @@ class ChatService:
                                     self.team_parent.chat["team"]["limitReason"] = reason
                                     raise ValueError(reason + ". This action was not executed.")
                         chat_team.check_round_tool(self, name, round_index)
-                        with chat_team.tool_gate(self, name):
+                        with chat_team.tool_gate(self, name, arguments) as hold:
                             if name != "team_status": chat_execution.guard(self)
                             if name == "delegate":
                                 from chat_agents import validate_delegate, delegate_summary
@@ -3273,6 +3393,7 @@ class ChatService:
                                 if self.role == "parent":
                                     with self._live_lock:
                                         self._live_phase = "tool"
+                                began = time.monotonic()
                                 try:
                                     if name == "delegate":
                                         from chat_agents import delegate
@@ -3314,20 +3435,23 @@ class ChatService:
                                     elif name == "view_image" and description.get("outside_image"):
                                         result = runner.execute(name, arguments, outside_image=description["outside_image"])
                                     else:
+                                        if name == "run_shell": hold.lease(shell_lease(arguments))
                                         result = runner.execute(name, arguments)
                                 finally:
+                                    ran = time.monotonic() - began
                                     if self.role == "parent":
                                         with self._live_lock:
                                             self._live_phase = None
                             else:
                                 result = {"content": [{"type": "text", "text": UPDATE_DENIED if superseded else
                                                        "The user denied this action. It was not executed."}],
-                                          "is_error": True, "summary": description["summary"], "changed_files": []}
+                                          "is_error": True, "refused": not superseded, "summary": description["summary"], "changed_files": []}
                     except InterruptedError:
                         raise
                     except (ValueError, OSError, TypeError, KeyError) as exc:
-                        result = {"content": [{"type": "text", "text": str(exc)}], "is_error": True,
+                        result = {"content": [{"type": "text", "text": str(exc)}], "is_error": True, "refused": True,
                                   "summary": str(name or "Invalid tool"), "changed_files": []}
+                    stuck = refusals.check(name, arguments, result)
                     # Pixel-free record of a view_image source (chat_blackboard.inspected).
                     inspected = result.pop("inspected", None) if isinstance(result, dict) else None
                     tool_attachments = []
@@ -3342,6 +3466,8 @@ class ChatService:
                     chat_execution.evidence(self, name, arguments, result)
                     visible = entry("tool", route=chat["route"], tool=name, id=display_id, summary=result["summary"], detail=detail,
                                     isError=result["is_error"], changedFiles=result.get("changed_files") or [], workspace=chat["workspace"], recorded=True)
+                    if hold is not None and hold.waited is not None: visible["gateWaitMs"] = round(hold.waited * 1000)
+                    if ran is not None: visible["durationMs"] = round(ran * 1000)
                     if inspected and not result["is_error"]:
                         visible["inspected"] = inspected
                     provider_content = result["content"]
@@ -3375,6 +3501,9 @@ class ChatService:
                                                   for later in calls[position + 1:] if later["id"] not in done)
                     self.save()
                     chat_team.end_tool(self)
+                    if stuck:
+                        chat_team.record_unstarted(results, calls, STUCK_NOT_STARTED)
+                        raise stuck
                     if superseded: break
                 current = None
                 if self.role == "team" and chat["teamDecision"]["state"] == "waiting":
@@ -3414,14 +3543,28 @@ class ChatService:
             elif self.role == "team" and not stopped:
                 attempts = getattr(exc, "attempts", [])
                 count = len(attempts) or 1
-                reason = " ".join(text.split())[:120] or "Request failed"
-                chat["failureReason"] = reason
+                limited = usage_limit(exc) if attempts else None
+                if limited:
+                    failed = chat_team.limit_failure(self.team_member, limited)
+                    chat.update(failed, limitText=limited["text"])
+                    reason = failed["failureReason"] + (
+                        ". Tried once more after a short wait." if any(a.get("limitWait") for a in attempts) else ". Not retried.") + (
+                        " Others on this model and account are not started until then."
+                        if (failed["retryAt"] or 0) > time.time() else "") + (
+                        " It is tried again after the reset."
+                        if chat_team.resumes_at_reset(self.team_parent.chat["team"], self.team_member, failed["retryAt"]) else "")
+                else:
+                    reason = chat["failureReason"] = " ".join(text.split())[:120] or "Request failed"
                 detail = "\n".join(f"Attempt {a['attempt']} · {a['at']} · {a['elapsed']:g}s · "
                     f"{a['code'] or 'request error'}" + (f" · HTTP {a['status']}" if a['status'] else "") +
                     f"\n{a['error']}" + (f"\nWaited {a['wait']:g}s before retrying" + (
                         " with a correction sent to the model." if a.get("correction") else ".") if 'wait' in a else "")
                     for a in attempts) or text
-                chat["failureEntry"] = entry("notice", f"Team member stopped after {count} attempt{'s' if count != 1 else ''} · {reason}",
+                # The clients draw this row by its first words (ChatTranscriptLayout.failurePrefix).
+                repeats = getattr(exc, "repeats", 0)
+                ended = (f"{repeats} identical refused calls · " + " ".join(exc.refusal.split())[:160] if repeats else
+                         f"{count} attempt{'s' if count != 1 else ''} · {reason}")
+                chat["failureEntry"] = entry("notice", "Team member stopped after " + ended,
                     chat["route"], noticeKind="team_failure", detail=detail, isError=True, recorded=True)
             else:
                 self.add(entry("notice" if stopped else "error", text, chat["route"], isError=not stopped))

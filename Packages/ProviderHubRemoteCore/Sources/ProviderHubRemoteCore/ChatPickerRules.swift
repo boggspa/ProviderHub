@@ -357,11 +357,15 @@ public struct ChatRosterRun: Equatable {
     /// "team": every member takes an untagged message. "panel": the Boss and
     /// Captains take it and dispatch tasks to the members.
     public var structure: String
+    /// A member parked at a usage limit is tried again, on the same model and
+    /// account, when the limit resets (docs/chat-team.md, "Failed requests").
+    /// On unless the user switches it off.
+    public var resumeAtReset: Bool
 
     public init(mode: String = "task", minutes: String = "", tokens: String = "", contextTokens: Int = 200_000,
-                processes: Int = ChatRosterRun.processRange.upperBound, structure: String = "team") {
+                processes: Int = ChatRosterRun.processRange.upperBound, structure: String = "team", resumeAtReset: Bool = true) {
         self.mode = mode; self.minutes = minutes; self.tokens = tokens; self.contextTokens = contextTokens; self.processes = processes
-        self.structure = structure
+        self.structure = structure; self.resumeAtReset = resumeAtReset
     }
 
     public var panel: Bool { structure == "panel" }
@@ -402,11 +406,14 @@ public struct ChatRosterState {
     /// The Host runs Panels, so the picker offers Team or Panel and seat ranks.
     /// A companion says so only for a Host new enough to take them.
     public var panelAvailable: Bool
+    /// The client reads and sends `resumeAtReset`, so the picker offers it.
+    /// Where it is false the Host keeps the choice it has saved.
+    public var resumeAvailable: Bool
 
     public init(seats: [ChatRosterSeat], stored: [ChatRosterSeat] = [], teamOn: Bool = false, working: Bool = false, run: ChatRosterRun = ChatRosterRun(),
-                board: Bool = false, panelAvailable: Bool = false) {
+                board: Bool = false, panelAvailable: Bool = false, resumeAvailable: Bool = false) {
         self.seats = seats; self.stored = stored; self.teamOn = teamOn; self.working = working; self.run = run; self.board = board
-        self.panelAvailable = panelAvailable
+        self.panelAvailable = panelAvailable; self.resumeAvailable = resumeAvailable
     }
 }
 
@@ -597,6 +604,8 @@ public struct ChatTeamPreset: Codable, Identifiable {
         public var contextTokens: Int
         public var processes: Int
         public var structure: String?
+        /// Absent in presets saved before the setting, which means on.
+        public var resumeAtReset: Bool?
     }
     public var id: String
     public var name: String
@@ -613,7 +622,7 @@ public struct ChatTeamPreset: Codable, Identifiable {
         members = seats.map { Member(name: $0.name, choice: $0.choice, effort: $0.effort, speed: $0.speed.isEmpty ? nil : $0.speed,
                                      responsibility: $0.responsibility, rank: $0.rank) }
         execution = RunSettings(mode: run.mode, minutes: run.minuteLimit, tokens: run.tokenLimit, contextTokens: run.contextTokens,
-                                processes: run.processes, structure: run.structure)
+                                processes: run.processes, structure: run.structure, resumeAtReset: run.resumeAtReset)
     }
 
     /// The preset as seats to draft. A name that is still its model's own
@@ -628,7 +637,8 @@ public struct ChatTeamPreset: Codable, Identifiable {
 
     public var run: ChatRosterRun {
         ChatRosterRun(mode: execution.mode, minutes: execution.minutes.map(String.init) ?? "", tokens: execution.tokens.map(String.init) ?? "",
-                      contextTokens: execution.contextTokens, processes: execution.processes, structure: execution.structure ?? "team")
+                      contextTokens: execution.contextTokens, processes: execution.processes, structure: execution.structure ?? "team",
+                      resumeAtReset: execution.resumeAtReset ?? true)
     }
 }
 

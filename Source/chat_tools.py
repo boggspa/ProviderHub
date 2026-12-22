@@ -11,11 +11,13 @@ import contextlib
 import fnmatch
 import difflib
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import signal
 import stat
 import subprocess
@@ -66,6 +68,58 @@ def _tool(name, description, properties, required):
     return {"name": name, "description": description, "input_schema": {
         "type": "object", "properties": properties, "required": required,
         "additionalProperties": False}}
+
+
+def blank(value):
+    return value is None or value in ("", [], {}) or isinstance(value, str) and not value.strip()
+
+
+def given(args, tool):
+    """The arguments a call really gives: its optional ones left empty are dropped.
+
+    Some routes fill every optional property of a schema ("" for text, [] for a
+    list), and a tool that read a key's presence as intent would refuse the
+    call. A required argument stays as sent, since there an empty value can
+    mean something: todo_write's [] clears the list, panel_assign's "" unassigns."""
+    required = tool["input_schema"].get("required", ())
+    return {key: value for key, value in args.items() if key in required or not blank(value)}
+
+
+# A model can answer a refusal by sending the same call again, and every
+# repeat costs a model round that reads its whole context.
+REFUSALS_BEFORE_WARNING, REFUSALS_BEFORE_STOP = 3, 8
+
+
+class RepeatedRefusal(Exception):
+    """An agent kept sending one refused call, so its turn ends. Asking again would only repeat it."""
+    retryable = False
+
+
+class RefusalGuard:
+    """Counts identical refused calls in a row within one turn or contribution.
+
+    Only a call the host refused (`refused` on its result) counts: an action
+    that ran and failed may be a deliberate poll or a second try."""
+    def __init__(self):
+        self.last, self.count = None, 0
+
+    def check(self, name, args, result):
+        """Note one settled call. From the third identical refusal its result warns
+        the model; the eighth returns the error that ends the turn."""
+        if not result.get("refused"):
+            self.last, self.count = None, 0
+            return None
+        text = "\n".join(part.get("text", "") for part in result["content"])
+        same = json.dumps([name, args, text], sort_keys=True, default=str)
+        self.last, self.count = same, self.count + 1 if same == self.last else 1
+        if self.count < REFUSALS_BEFORE_WARNING: return None
+        result["content"] = [*result["content"], {"type": "text", "text":
+            f"This exact call has now been refused {self.count} times. Do not send it again: change the arguments as the "
+            "message above says, or take a different action."}]
+        if self.count < REFUSALS_BEFORE_STOP: return None
+        stop = RepeatedRefusal(f"Stopped after sending the same refused call {self.count} times: {name}: {text}")
+        stop.repeats, stop.refusal = self.count, f"{name}: {text}"
+        return stop
 
 
 TOOL_DEFINITIONS = [
@@ -746,3 +800,308 @@ class ChatToolRunner:
                       "disown did not keep running. Use run_shell with background: true for servers and long jobs.]")
         body = decoded[-(MAX_OUTPUT - len(prefix) - len(notes)):] if MAX_OUTPUT - len(prefix) - len(notes) > 0 else ""
         return prefix + body + notes, reason is not None or code != 0
+
+
+_SAFE_ENV_VARS = frozenset({"LC_ALL", "LANG", "PAGER", "GIT_PAGER", "NO_COLOR", "CLICOLOR", "COLUMNS", "TERM"})
+_SAFE_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"})
+_READONLY_SIMPLE_COMMANDS = frozenset({
+    "ls", "cat", "head", "tail", "wc", "stat", "pwd", "which", "dirname",
+    "basename", "realpath", "readlink", "uname", "id", "whoami", "true", "false",
+    "echo", "printf", "grep", "egrep", "fgrep", "diff", "cmp",
+    "comm", "cut", "tr", "nl", "md5", "shasum", "sha256sum", "cksum",
+    "du", "df", "jq",
+    # test and [ only compare, ps and pgrep only list processes (pkill signals them).
+    "test", "[", "ps", "pgrep",
+})
+_READONLY_GIT_SUBCOMMANDS = frozenset({
+    "status", "diff", "log", "show", "ls-files", "ls-tree", "rev-parse", "rev-list",
+    "describe", "shortlog", "blame", "annotate", "grep", "cat-file", "merge-base",
+    "name-rev", "check-ignore", "count-objects", "for-each-ref", "show-ref",
+    "diff-index", "diff-files", "diff-tree", "verify-commit", "verify-tag",
+})
+_SHELL_SEPARATORS = frozenset({"|", "&&", "||", ";"})
+# Redirections that cannot write a file: output to /dev/null, and one of the
+# shell's own streams onto the other. A digit is the stream only at a word's start.
+_HARMLESS_REDIRECT = re.compile(r"(?:(?<![^\s;|&])\d+)?(?:(?:&>|>>?)[ \t]*/dev/null|>&[12])(?=[\s;|&]|$)")
+_SLEEP_TIME = re.compile(r"\d+(?:\.\d+)?[smhd]?")
+# A sed script that can only print: [address[,address]] and p, = or q, joined
+# by ';'. A slash inside a bracket expression is refused, because sed and this
+# pattern could then disagree about where the regular expression ends.
+_SED_ADDRESS = r"(?:\d+|\$|/(?:[^/\\\[\n]|\\.|\[\^?\]?[^\]/\n]*\])+/)"
+_SED_PRINT = rf"(?:{_SED_ADDRESS}(?: *, *(?:\+\d+|{_SED_ADDRESS}))?)? *[p=q]"
+_SED_PRINT_SCRIPT = re.compile(rf" *{_SED_PRINT}(?: *; *{_SED_PRINT})* *;? *")
+_FIND_MUTATING_FLAGS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"})
+_GIT_BRANCH_MUTATING = frozenset({
+    "-d", "-D", "-m", "-M", "-c", "-C", "-f", "-u", "--delete", "--move", "--copy",
+    "--force", "--set-upstream", "--set-upstream-to", "--unset-upstream",
+    "--edit-description", "--create-reflog", "--track", "--no-track",
+})
+_GIT_BRANCH_LIST_FLAGS = frozenset({
+    "-l", "--list", "-a", "--all", "-r", "--remotes", "--show-current",
+    "--contains", "--no-contains", "--merged", "--no-merged",
+})
+_GIT_TAG_MUTATING = frozenset({"-a", "-s", "-u", "-d", "-f", "-m", "-F", "--annotate", "--sign", "--delete", "--force", "--message", "--file"})
+_GIT_CONFIG_MUTATING = frozenset({"--add", "--replace-all", "--unset", "--unset-all", "--remove-section", "--rename-section", "-e", "--edit"})
+
+
+# Characters /bin/sh acts on when they are not quoted, and the private-use
+# stand-ins that mark a quoted one as plain text while the command is split.
+_SHELL_ACTIVE = "();<>|&${ \t"
+_INERT = {ord(ch): 0xE000 + ord(ch) for ch in _SHELL_ACTIVE}
+_ACTIVE = {value: key for key, value in _INERT.items()}
+
+
+def _mask_quoted(command: str) -> str:
+    """Swap every quoted or escaped shell character for its stand-in.
+
+    What is left unmasked is what the shell itself acts on, so `rg 'a|b'` stays
+    one argument, `sort '|' true -o out` does not look like a pipeline, and a
+    live '$' (outside single quotes) can be told from a regex anchor.
+    """
+    result = []
+    quote = ""
+    escaped = False
+    for ch in command:
+        inert = escaped or quote == "'" or quote == '"' and ch != "$"
+        if escaped:
+            escaped = False
+        elif quote:
+            if ch == quote:
+                quote = ""
+            elif quote == '"' and ch == "\\":
+                escaped = True
+        elif ch == "\\":
+            escaped = True
+        elif ch in "'\"":
+            quote = ch
+        result.append(ch.translate(_INERT) if inert else ch)
+    return "".join(result)
+
+
+def _has_forbidden_flag(args: list[str], *, short_chars: str = "", long_names: tuple[str, ...] = ()) -> bool:
+    """Check flags before `--`, including clustered short options like `-ao`
+    and shortened long ones: getopt and git both read `--outp=x` as `--output=x`."""
+    for tok in args:
+        if tok == "--":
+            break
+        if tok.startswith("--"):
+            if any(name.startswith(tok.split("=", 1)[0]) for name in long_names):
+                return True
+        elif tok.startswith("-") and len(tok) > 1:
+            if short_chars and any(ch in tok[1:] for ch in short_chars):
+                return True
+    return False
+
+
+def _is_readonly_uniq(args: list[str]) -> bool:
+    """`uniq [opts] [input [output]]` writes its second positional argument.
+
+    Allow only when at most one non-option token (including `-` for stdin and
+    any token after `--`) is present; option arguments like `-f 1 in` count
+    conservatively as extra non-option tokens and fall back to the writer lock.
+    The macOS uniq takes everything after its input as the output, even `-i`,
+    and a glob can expand to both names.
+    """
+    positional = 0
+    after_double_dash = False
+    for tok in args:
+        if any(ch in tok for ch in "*?["):
+            return False
+        if after_double_dash or positional:
+            positional += 1
+        elif tok == "--":
+            after_double_dash = True
+        elif tok == "-" or not tok.startswith("-"):
+            positional += 1
+        if positional > 1:
+            return False
+    return True
+
+
+def _is_readonly_git(args: list[str]) -> bool:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in {"-P", "--no-pager", "--literal-pathspecs", "--no-optional-locks"}:
+            idx += 1
+        elif tok in {"-C", "--git-dir", "--work-tree"}:
+            idx += 2
+        elif tok.startswith(("--git-dir=", "--work-tree=")):
+            idx += 1
+        elif tok.startswith("-"):
+            # Reject -c / --config-env or any unknown global flag.
+            return False
+        else:
+            break
+    if idx >= len(args):
+        return False
+    sub = args[idx]
+    rest = args[idx + 1:]
+    if _has_forbidden_flag(rest, long_names=("--output", "--ext-diff", "--open-files-in-pager")):
+        return False
+    if sub == "grep" and _has_forbidden_flag(rest, short_chars="O"):
+        return False
+    if sub in _READONLY_GIT_SUBCOMMANDS:
+        return True
+    if sub == "branch":
+        if (any(tok in _GIT_BRANCH_MUTATING or tok.startswith("--set-upstream-to=") for tok in rest)
+                or _has_forbidden_flag(rest, short_chars="dDmMcCfu")):
+            return False
+        return (not rest
+                or any(tok in _GIT_BRANCH_LIST_FLAGS for tok in rest)
+                or all(tok.startswith("-") for tok in rest))
+    if sub == "tag":
+        if any(tok in _GIT_TAG_MUTATING for tok in rest):
+            return False
+        return not rest or any(tok in {"-l", "--list"} for tok in rest)
+    if sub == "stash":
+        return bool(rest) and rest[0] in {"list", "show"}
+    if sub == "worktree":
+        return rest[:1] == ["list"]
+    if sub == "remote":
+        # `git remote -v add x url` adds a remote: -v is safe only on its own.
+        return not rest or rest in (["-v"], ["--verbose"]) or rest[0] in {"show", "get-url"}
+    if sub == "config":
+        if any(tok in _GIT_CONFIG_MUTATING for tok in rest):
+            return False
+        return any(tok in {"--get", "--get-all", "--get-regexp", "--list", "-l"} for tok in rest)
+    return False
+
+
+def _is_readonly_sed(args: list[str]) -> bool:
+    """`sed -n` with print-only scripts. sed also reads flags after its files,
+    so anything else that starts with '-' (such as -i) is refused anywhere."""
+    quiet, scripts, words = False, [], []
+    rest = iter(args)
+    for tok in rest:
+        if tok in {"-n", "-nE", "-En", "-nr", "-ne", "--quiet", "--silent"}:
+            quiet = True
+        elif tok.startswith("-") and tok not in {"-e", "-E", "-r"}:
+            return False
+        elif not tok.startswith("-"):
+            words.append(tok)
+        if tok in {"-e", "-ne"}:
+            scripts.append(next(rest, ""))
+    if not scripts:
+        scripts = words[:1]
+    return quiet and bool(scripts) and all(_SED_PRINT_SCRIPT.fullmatch(script) for script in scripts)
+
+
+def _is_readonly_date(args: list[str]) -> bool:
+    """`date` prints the time, but a bare number, -s or -f sets the clock.
+    Allow only +FORMAT, -u, -R, -I and `-r FILE`; -j (macOS) never sets it."""
+    if args[:1] == ["-j"]:
+        return True
+    rest = iter(args)
+    return all(tok.startswith(("+", "-I")) or tok in {"-u", "-R"} or tok == "-r" and next(rest, None) for tok in rest)
+
+
+def _is_readonly_segment(tokens: list[str]) -> bool:
+    idx = 0
+    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+        name, _ = tokens[idx].split("=", 1)
+        if name not in _SAFE_ENV_VARS:
+            return False
+        idx += 1
+    if idx >= len(tokens):
+        return False
+    raw_cmd = tokens[idx]
+    args = tokens[idx + 1:]
+    if "/" in raw_cmd:
+        if str(Path(raw_cmd).parent) not in _SAFE_BIN_DIRS:
+            return False
+        cmd = Path(raw_cmd).name
+    else:
+        cmd = raw_cmd
+    if cmd in _READONLY_SIMPLE_COMMANDS:
+        return True
+    if cmd == "uniq":
+        return _is_readonly_uniq(args)
+    if cmd == "cd":
+        # The other segments are read-only wherever they run.
+        return len(args) == 1 and not args[0].startswith("-")
+    if cmd == "sleep":
+        return bool(args) and all(_SLEEP_TIME.fullmatch(tok) for tok in args)
+    if cmd == "sed":
+        return _is_readonly_sed(args)
+    if cmd == "date":
+        return _is_readonly_date(args)
+    if cmd == "command":
+        # -v only says where a command is; without it `command` runs one.
+        return args[:1] == ["-v"]
+    if cmd == "ag":
+        return not _has_forbidden_flag(args, long_names=("--pager",))
+    if cmd == "tree":
+        # -R writes a 00Tree.html in every folder it reaches.
+        return not _has_forbidden_flag(args, short_chars="oR", long_names=("--output",))
+    if cmd == "file":
+        return not _has_forbidden_flag(args, short_chars="C", long_names=("--compile",))
+    if cmd == "sort":
+        return not _has_forbidden_flag(args, short_chars="o", long_names=("--output", "--compress-program"))
+    if cmd == "find":
+        return not any(tok in _FIND_MUTATING_FLAGS for tok in args)
+    if cmd == "rg":
+        return not _has_forbidden_flag(args, long_names=("--pre", "--pre-glob", "--hostname-bin"))
+    if cmd == "fd":
+        return not _has_forbidden_flag(args, short_chars="xX", long_names=("--exec", "--exec-batch"))
+    if cmd == "git":
+        return _is_readonly_git(args)
+    return False
+
+
+def _is_readonly_shell_command(command) -> bool:
+    """Return True only when a /bin/sh command is provably read-only.
+
+    Such a command takes neither the Team's workspace gate nor the checkout's
+    writer lock, so parallel agents can inspect git state and files while a
+    build runs. Every segment of a `|`, `&&`, `||` or `;` chain must itself be
+    read-only. Anything ambiguous, redirected to a file, variable-expanded,
+    subshell-expanded, or unrecognized returns False and stays exclusive.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if any(needle in command for needle in ("\n", "\r", "`", "$(")):
+        return False
+    masked = _mask_quoted(command)
+    # {a,b} and {1..3} become several words, any of which could be a flag.
+    if "$" in masked or any("{" in word and ("," in word or ".." in word) for word in masked.split()):
+        return False
+    try:
+        lexer = shlex.shlex(_HARMLESS_REDIRECT.sub(" ", masked), posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        # shlex would drop the rest of `ls a#b && rm c`; the shell runs it.
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    segments: list[list[str]] = [[]]
+    for tok in tokens:
+        if tok in _SHELL_SEPARATORS:
+            segments.append([])
+        elif tok[:1] in tuple("();<>|&"):
+            return False
+        else:
+            segments[-1].append(tok.translate(_ACTIVE))
+    return all(_is_readonly_segment(seg) for seg in segments)
+
+
+def readonly_shell(arguments) -> bool:
+    """True for a foreground run_shell call that needs no exclusive access."""
+    return (isinstance(arguments, dict) and not arguments.get("background")
+            and _is_readonly_shell_command(arguments.get("command")))
+
+
+# How long a foreground command keeps its folder to itself. After this it runs
+# on beside its peers, as a background command does after launch. None: for its
+# whole run.
+GATE_LEASE_SECONDS = 10
+# git, gh and scripts named for them (git_sync.sh, commit_paths.sh).
+_GIT_COMMAND = re.compile(r"(?<![a-z])(?:git|gh)(?![a-z])|commit", re.I)
+
+
+def shell_lease(arguments):
+    """Seconds a foreground command stays exclusive, or None for its whole run.
+    Commands that name git never share: two of them can corrupt each other's work."""
+    command = arguments.get("command") if isinstance(arguments, dict) else None
+    if not isinstance(command, str) or arguments.get("background") or _GIT_COMMAND.search(command): return None
+    return GATE_LEASE_SECONDS

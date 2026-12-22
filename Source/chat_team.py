@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
 import unicodedata
@@ -19,7 +20,7 @@ import chat_execution
 import chat_team_mentions
 import chat_todos
 from chat_history import portable_history
-from chat_tools import _tool
+from chat_tools import _tool, given, readonly_shell
 
 MAX_MEMBERS = 12
 # Automatic peer delivery is a discovery digest, not a copy of the transcript.
@@ -356,12 +357,258 @@ def _join(names):
     return " and ".join(names) if len(names) < 3 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
+# A usage limit belongs to one exact route and account, so the Team keeps one
+# hold per pair in team["limits"]: never per provider, since some limits cover
+# a single model. Only a user's tag, Resume or Start lifts it early.
+FAILURE_FIELDS = ("failureReason", "failureKind", "retryAt")
+# With `execution.resumeAtReset`, a parked member is tried again on the same
+# route and account once its limit has reset. Stated times are rounded, hence
+# the slack. The cap counts tries in a row that got no reply: a reply clears it
+# (chat_execution.record), and so does the user starting the Team.
+RESUME_SLACK, MAX_LIMIT_RESUMES = 30, 3
+# The chat list's clock for a Team whose run ended with members parked at a
+# limit. A saved metadata row carries it, as it does a scheduled message's due
+# time, so a starting Host learns it without loading a transcript.
+RESUME_HEADER = "limitResumeAt"
+# A reset the Mac slept through is acted on at the first chance for this long.
+# After that the Team waits for the user: the work may have moved on.
+RESUME_WINDOW = 24 * 60 * 60
+
+
+def _limit_key(member):
+    return f"{member.get('route')}|{member.get('account') or ''}"
+
+
+def usage_hold(team, member):
+    """The usage limit still in force on this member's route and account, or None."""
+    hold = (team.get("limits") or {}).get(_limit_key(member))
+    return hold if isinstance(hold, dict) and hold.get("until", 0) > time.time() else None
+
+
+def _release_hold(team, member):
+    if team.get("limits"):
+        team["limits"] = {key: hold for key, hold in team["limits"].items() if key != _limit_key(member)}
+
+
+def _reset_text(at):
+    return time.strftime("%H:%M" if abs(at - time.time()) < 86400 else "%-d %b %H:%M", time.localtime(at))
+
+
+def limit_failure(member, limited):
+    """What a member records when its own request met the limit."""
+    at, text = limited["resetAt"], limited["text"]
+    where = member["route"] + (" · " + member["account"] if member.get("account") else "")
+    return {"failureKind": limited["kind"], "retryAt": at, "failureReason": text[0].upper() + text[1:] + " on " + where + (
+        "" if at is None else ("; resets " if at > time.time() else "; reset ") + _reset_text(at))}
+
+
+def _shared_failure(member, hold, start):
+    """What it records when the limit was met before it asked."""
+    failure = limit_failure(member, {"kind": "usage_limit", "resetAt": hold["until"], "text": hold["text"]})
+    if hold["member"] != member["id"]:
+        failure["failureReason"] = f"{start}: same usage limit as {hold['name']}; resets {_reset_text(hold['until'])}"
+    return failure
+
+
+def held_failure(service):
+    """A working member's stop at the top of a round, before its request."""
+    with service.team_parent._mutex:
+        hold = usage_hold(service.team_parent.chat["team"], service.team_member)
+        return _shared_failure(service.team_member, hold, "Stopped") if hold else None
+
+
+def _park_held(team, member, hold):
+    """Park a member that would only meet a known limit. No request is sent."""
+    if member["status"] != "error" or member.get("retryAt") != hold["until"]:
+        member.update(_shared_failure(member, hold, "Not started"), status="error")
+        for key in ("waitFor", "waitReason"): member.pop(key, None)
+        _mark_lane(team, member, "error")
+    # Still unfinished, so Resume can reach it.
+    if member["id"] not in team["queue"]: team["queue"].append(member["id"])
+
+
+def _record_limit(team, member, chat):
+    """Hold the route and account a failed request found at its limit.
+
+    True when a teammate's hold already covers it: that one had the notice."""
+    if chat["status"] != "error" or chat.get("failureKind") != "usage_limit": return False
+    hold, at = usage_hold(team, member), chat.get("retryAt")
+    # A relative reset ("in 2h13m") lands a little apart in each reply.
+    if hold and hold["member"] != member["id"] and (at is None or at <= hold["until"] + 120):
+        member.update(_shared_failure(member, hold, "Stopped"))
+        return True
+    if at and at > time.time() and chat.get("limitText"):  # Its own request, not a hold it stopped at.
+        live = {key: item for key, item in (team.get("limits") or {}).items() if item["until"] > time.time()}
+        team["limits"] = {**live, _limit_key(member): {"until": at, "text": chat["limitText"],
+                                                       "member": member["id"], "name": member["name"]}}
+    return False
+
+
+def _limit_cause(member):
+    """Why a parked member failed, for a teammate that waits for it or calls it."""
+    if member.get("status") != "error" or member.get("failureKind") != "usage_limit": return None
+    at = member.get("retryAt")
+    return "usage limit" + ("" if not at else f" until {_reset_text(at)}" if at > time.time() else f", which reset at {_reset_text(at)}")
+
+
+def resumes_at_reset(team, member, at):
+    """Whether a member at a limit that resets `at` is due an automatic try.
+
+    Not when a Panel lead has since given its task to someone else."""
+    if not at or not chat_execution.policy(team)["resumeAtReset"] or member.get("limitResumes", 0) >= MAX_LIMIT_RESUMES: return False
+    task = (member.get("dispatch") or {}).get("task")
+    last = task and next((row for row in reversed(team.get("dispatches", [])) if row.get("task") == task), None)
+    return not last or last.get("to") == member["id"]
+
+
+def _limit_advice(team, member):
+    if resumes_at_reset(team, member, member.get("retryAt")):
+        return "It is tried again after the reset. Only the user can resume it sooner or change its model."
+    return "Only the user can resume it or change its model."
+
+
+def _outcome(team, member):
+    cause = _limit_cause(member)
+    return (f"Member {member['name']} failed: {cause}. {_limit_advice(team, member)} " if cause else
+            f"Member {member['name']} finished with status {member['status']}. ")
+
+
+def _behind(team, key):
+    """The parked members one limit covers that may still be resumed for it."""
+    return [member for member in team["members"] if member["status"] == "error" and member.get("failureKind") == "usage_limit"
+            and _limit_key(member) == key and resumes_at_reset(team, member, member.get("retryAt"))]
+
+
+def _limit_times(team):
+    """When each limit with members parked behind it is tried again, by key.
+
+    The members' own times count too: a hold can be lifted or replaced early."""
+    times = {}
+    for key in dict.fromkeys(_limit_key(member) for member in team["members"] if member.get("retryAt")):
+        parked, hold = _behind(team, key), (team.get("limits") or {}).get(key) or {}
+        if parked: times[key] = max(hold.get("until", 0), *(member["retryAt"] for member in parked)) + RESUME_SLACK
+    return times
+
+
+def due_limits(team, now=None):
+    """Keys of the limits that have reset with members still parked behind them."""
+    now = time.time() if now is None else now
+    return [key for key, at in _limit_times(team).items() if now >= at]
+
+
+def _blocked(team):
+    """Work that waits for the user holds back the whole Team."""
+    return any(m["status"] in {"needs_input", "limit_reached"} or
+               m["status"] == "stopped" and not m.get("memberStoppedByUser") for m in team["members"])
+
+
+def _resumes_unasked(chat):
+    """Whether a Team with no run going may be started again by the Host.
+
+    Never one the user stopped or one that waits for the user, and never one a
+    Host restart interrupted: reopening Chat does not restart a Team."""
+    team = chat["team"]
+    return (enabled(chat) and not _blocked(team) and "stopped" not in {team.get("status"), chat.get("status")}
+            and not any(member["status"] == "interrupted" for member in team["members"]))
+
+
+def resume_header(chat):
+    """When the Host next tries an ended Team's limited members, as a header field.
+
+    A saved metadata row carries the field; a live chat derives it."""
+    if not isinstance(chat.get("team"), dict):
+        at = chat.get(RESUME_HEADER)
+        return {RESUME_HEADER: at} if type(at) in (int, float) and at > 0 else {}
+    try:
+        at = min(_limit_times(chat["team"]).values(), default=None) if _resumes_unasked(chat) else None
+    except (ValueError, KeyError, TypeError):
+        return {}  # Every save writes this field: a damaged Team record must still save.
+    return {} if at is None else {RESUME_HEADER: at}
+
+
+def resume_ended(parent, now=None):
+    """The Host's call for a Team with no run going, at the time `resume_header`
+    gave: try the members whose limits have reset. A running Team does this
+    itself (`run`). Returns the members it started, and raises as Start does."""
+    with parent._mutex:
+        if parent.busy or not _resumes_unasked(parent.chat): return []
+        keys = due_limits(parent.chat["team"], now)
+    members = []
+    # The first starts the run; it takes the rest as a running Team would.
+    for key in keys: members += resume_limited(parent, key)
+    return members
+
+
+def resume_limited(parent, key):
+    """Lift one limit's hold and try the members parked behind it again.
+
+    The model, route and account stay as they are. In a working Team the
+    scheduler picks them up; for one that has ended this starts a run for them
+    alone, and raises as Start does when the roster no longer fits. The caller
+    decides when (`due_limits`). Returns the members, none for a Team that was
+    stopped or waits for the user."""
+    from chat_runtime import entry
+    with parent._mutex:
+        chat, team, live = parent.chat, parent.chat["team"], parent.busy
+        members = _behind(team, key)
+        if (not members or _blocked(team) or parent.cancel.is_set() or parent._branch_working or parent.closing or not enabled(chat)
+                or (getattr(parent, "team_closing", False) if live else "stopped" in {team["status"], chat["status"]})):
+            return []
+        if not live: validate_roster(parent)
+        at = max(member["retryAt"] for member in members)
+        first = members[0]
+        where = first["route"] + (" · " + first["account"] if first.get("account") else "")
+        item = entry("notice", f"{_join([member['name'] for member in members])} resumed: the usage limit on {where} "
+                     f"reset at {_reset_text(at)}.", chat["route"], recorded=True, workspace=chat["workspace"])
+        saved = {k: v for k, v in team.items() if k != "members"}, [(m, m.copy()) for m in members], chat["status"]
+        _release_hold(team, first)
+        team["queue"] = [*team["queue"], *(m["id"] for m in members if m["id"] not in team["queue"])]
+        for member in members:
+            for name in FAILURE_FIELDS: member.pop(name, None)
+            member.update(status="queued", limitResumes=member.get("limitResumes", 0) + 1)
+        if live:
+            parent.add(item)
+            refresh_status(chat); checkpoint(parent)
+        else:
+            chat["entries"].append(item)
+            team.update(runID=uuid.uuid4().hex, activeMemberID=None, activeMemberIDs=[], status="working")
+            chat_execution.begin(team)
+            chat["status"], parent.team_closing = "working", False
+            try: parent.save()
+            except Exception:
+                fields, before, chat["status"] = saved
+                team.update(fields)
+                for member, values in before: member.clear(); member.update(values)
+                chat["entries"] = [row for row in chat["entries"] if row is not item]
+                raise
+            parent.approval_event.clear(); parent._working = True
+            parent.thread = threading.Thread(target=parent.run, name="chat-team", daemon=True)
+            parent.emit({"event": "entry", "chat": chat["id"], "entry": item})
+        publish(parent)
+        if live: parent.team_wake.set()
+        else: parent.thread.start()
+    return members
+
+
+def held_notice(chat, held):
+    """One quiet row for a message that leaves limited members parked."""
+    if not held: return None
+    from chat_runtime import entry
+    names = {}
+    for member, hold in held: names.setdefault(_reset_text(hold["until"]), []).append(member["name"])
+    item = entry("notice", "Not started, still at a usage limit: " + "; ".join(
+        f"{_join(group)} (until {at})" for at, group in names.items()) + ". Tag or resume a member to try it now.",
+        chat["route"], recorded=True, workspace=chat["workspace"])
+    chat["entries"].append(item)
+    return item
+
+
 def _stand_by(team, member):
     """A member the latest message does not tag waits for one that does.
 
     A Panel lane it had not finished ends here: a lead can dispatch it again."""
     member["status"] = "ready"
-    for key in ("failureReason", "waitFor", "waitReason"): member.pop(key, None)
+    for key in (*FAILURE_FIELDS, "waitFor", "waitReason"): member.pop(key, None)
     team["queue"] = [identifier for identifier in team.get("queue", []) if identifier != member["id"]]
     lane = member.pop("dispatch", None)
     row = _ledger_row(team, lane.get("id")) if isinstance(lane, dict) else None
@@ -387,6 +634,26 @@ def _tagged(item, member):
     return {**item, "text": note + "\n" + item.get("text", "")}
 
 
+class GateHold:
+    """One place in a FifoGate. A lease can give it up before its call ends, so
+    release may run twice. Without a gate it is a call that never queued."""
+    def __init__(self, gate=None, label=""):
+        self.gate, self.label, self.waited, self.timer = gate, label, None, None
+
+    def lease(self, seconds):
+        if self.gate is None or seconds is None: return
+        self.timer = threading.Timer(seconds, self.release)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def release(self):
+        if self.timer: self.timer.cancel()
+        with self.gate.condition:
+            if self in self.gate.queue:
+                self.gate.queue.remove(self)
+                self.gate.condition.notify_all()
+
+
 class FifoGate:
     """Cancellable FIFO ownership, with no transcript lock held while waiting."""
     def __init__(self):
@@ -394,35 +661,101 @@ class FifoGate:
         self.queue = deque()
 
     @contextmanager
-    def enter(self, cancel):
-        ticket = object()
-        with self.condition: self.queue.append(ticket)
+    def enter(self, cancel, label="", notice=None):
+        hold = GateHold(self, label)
+        with self.condition: self.queue.append(hold)
         try:
-            with self.condition:
-                while self.queue[0] is not ticket:
-                    if cancel.is_set(): raise InterruptedError("Stopped while queued")
-                    self.condition.wait(.05)
-                if cancel.is_set(): raise InterruptedError("Stopped while queued")
-            yield
+            try: self._wait(hold, cancel, notice)
+            finally:
+                if notice: notice.clear()
+            yield hold
         finally:
+            hold.release()
+
+    def _wait(self, hold, cancel, notice):
+        started = time.monotonic()
+        while True:
             with self.condition:
-                self.queue.remove(ticket)
-                self.condition.notify_all()
+                if cancel.is_set(): raise InterruptedError("Stopped while queued")
+                holder = self.queue[0]
+                if holder is not hold: self.condition.wait(.05)
+            hold.waited = time.monotonic() - started
+            if holder is hold: return
+            # Outside the condition: showing the queue takes the transcript lock.
+            if notice and hold.waited >= QUEUE_NOTICE_SECONDS: notice.show(holder.label)
+
+
+# A call queued for longer than this says so, and then at most this often.
+QUEUE_NOTICE_SECONDS = 1
+
+
+class QueueNotice:
+    """What the user sees while a call is queued: the live status and, for a
+    Team member, its waitReason. Only its own text is ever replaced or cleared."""
+    def __init__(self, service):
+        self.service, self.text, self.shown = service, "", None
+
+    def show(self, holder):
+        text = "Queued for the workspace · behind " + (holder or "another chat")
+        if text == self.text or self.shown is not None and time.monotonic() - self.shown < QUEUE_NOTICE_SECONDS: return
+        self.shown = time.monotonic()
+        self._set(text)
+        self.service.emit({"event": "state", "busy": True, "status": text})
+
+    def clear(self):
+        if not self.text: return
+        self._set("")
+        if not self.service.cancel.is_set():
+            self.service.emit({"event": "state", "busy": True, "status": "Thinking…"})
+
+    def _set(self, text):
+        if self.service.role == "team":
+            parent, member = self.service.team_parent, self.service.team_member
+            with parent._mutex:
+                if (member.get("waitReason") or "") == self.text:
+                    if text: member["waitReason"] = text
+                    else: member.pop("waitReason", None)
+                    publish(parent)
+        self.text = text
+
+
+# Moving to a folder and setting variables say little about what a command does.
+_COMMAND_PREFIX = re.compile(r"""^(?:(?:cd (?:'[^']*'|"[^"]*"|[^\s'";&])+ ?(?:&&|;)|(?:export )?\w+=(?:'[^']*'|"[^"]*"|[^\s'";&])*(?:[ ;&]|$)) ?(?:&& ?)?)+""")
+
+
+# The program and a plain subcommand, nothing after: the label reaches other
+# chats and a Panel lead's model, and the rest can hold a path or a secret.
+_COMMAND_VERB = re.compile(r"(?:[\w.+-]*/)*([\w.+-]{1,24})(?: ([a-z][a-z-]{1,15})(?= |$))?")
+
+
+def gate_label(service, name, arguments):
+    """Who holds the gate and for what, as peers in any chat will read it."""
+    who = service.team_member["name"] if service.role == "team" else service.chat.get("title")
+    what = "patch"
+    if name == "run_shell":
+        verb = _COMMAND_VERB.match(_COMMAND_PREFIX.sub("", " ".join(str(arguments.get("command") or "").split())))
+        what = " ".join(part for part in verb.groups() if part) if verb else ""
+    return _clip(who or "another chat") + ": " + (what or "command")
+
+
+def _clip(text, limit=40):
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 _WORKSPACE_GATES = weakref.WeakValueDictionary()
 _GATES_MUTEX = threading.Lock()
 
 
-def tool_gate(service, name):
-    if name not in {"apply_patch", "run_shell"}: return nullcontext()
+def tool_gate(service, name, arguments):
+    if name not in {"apply_patch", "run_shell"} or name == "run_shell" and readonly_shell(arguments):
+        return nullcontext(GateHold())
     workspace = str(Path(service.chat["workspace"]).resolve())
     with _GATES_MUTEX:
         gate = _WORKSPACE_GATES.get(workspace)
         if gate is None:
             gate = FifoGate()
             _WORKSPACE_GATES[workspace] = gate
-    return gate.enter(service.cancel)
+    return gate.enter(service.cancel, gate_label(service, name, arguments), QueueNotice(service))
 
 
 def approve(parent, child, summary, detail=None):
@@ -468,7 +801,7 @@ def public(team):
     keys = ("id", "name", "label", "choice", "route", "account", "effort", "speed", "responsibility",
             "status", "nextStep", "contributions", "contributionID", "usage", "context", "failureReason",
             "modelContext", "waitReason", "checkpoints")
-    keys += ("pendingChange", "memberStoppedByUser", "rank")
+    keys += ("pendingChange", "memberStoppedByUser", "rank", "failureKind", "retryAt")
     result = {"enabled": team.get("enabled", False), "status": team.get("status", "ready"),
               "activeMemberID": team.get("activeMemberID"),
               "activeMemberIDs": list(team.get("activeMemberIDs", [])),
@@ -553,7 +886,7 @@ def _configured_execution(command, previous):
     if requested is None:
         return previous
     execution = chat_execution.settings(requested)
-    for key in ("processes", "structure"):
+    for key in ("processes", "structure", "resumeAtReset"):
         if key not in requested:
             execution[key] = previous[key]
     return execution
@@ -585,6 +918,7 @@ def configure(parent, command):
     candidate["team"] = {"enabled": command["enabled"], "members": members, "queue": [],
                          "execution": execution,
                          "runID": None, "activeMemberID": None, "activeMemberIDs": [], "status": "ready"}
+    if (previous.get("team") or {}).get("limits"): candidate["team"]["limits"] = previous["team"]["limits"]
     if command["enabled"] and enabled(previous):
         _carry_replaced(parent, candidate, previous["team"])
     # Provider histories are private to seats. Solo mode resumes from visible
@@ -668,11 +1002,22 @@ def start_run(parent, *, new_input=False, member_id=None, contribute=False):
         raise ValueError("Team has no incomplete work. Send a new request to start another contribution.")
     team.update(queue=queue, runID=uuid.uuid4().hex, activeMemberID=None, activeMemberIDs=[], status="working")
     chat_execution.begin(team)
+    # A tag, Resume or Start is the user's decision to try those members. The
+    # rest are not sent back into a limit they are known to be at.
+    chosen = [] if new_input and not request.get("mentions") else [member_id] if member_id is not None else queue
+    held = [(member, hold) for member in team["members"] if member["id"] in queue and member["id"] not in chosen
+            and (hold := usage_hold(team, member))]
     for member in team["members"]:
+        if member["id"] in chosen: _release_hold(team, member)
+    for member, hold in held: _park_held(team, member, hold)
+    parked = {member["id"] for member, _ in held}
+    for member in team["members"]:
+        member.pop("limitResumes", None)
+        if member["id"] in parked: continue
         if member["id"] in queue:
             member["status"] = "queued"
             member.pop("memberStoppedByUser", None)
-            member.pop("failureReason", None)
+            for key in FAILURE_FIELDS: member.pop(key, None)
             member.pop("waitFor", None)
             member.pop("waitReason", None)
             if new_input:
@@ -684,6 +1029,7 @@ def start_run(parent, *, new_input=False, member_id=None, contribute=False):
                                       "owned_paths": previous.get("owned_paths", []), "next_step": "", "waiting_for": None}
         elif targets:
             _stand_by(team, member)
+    if new_input: held_notice(parent.chat, held)
 
 
 def member_control(parent, command):
@@ -741,8 +1087,9 @@ def _member_control_locked(parent, command):
     try:
         member["explicitContribution"] = True
         if parent.busy:
+            _release_hold(team, member)
             member.update(status="queued", nextStep="")
-            for key in ("memberStoppedByUser", "failureReason", "waitFor", "waitReason"):
+            for key in ("memberStoppedByUser", *FAILURE_FIELDS, "waitFor", "waitReason"):
                 member.pop(key, None)
             if member["id"] not in team["queue"]: team["queue"].append(member["id"])
             refresh_status(parent.chat)
@@ -803,20 +1150,40 @@ def handle(parent, command):
     return True
 
 
+def _clipped(value, label, maximum, notes, *, empty=True):
+    """Text cut to its limit, with a note for the model: refusing it would lose
+    the outcome the same call records."""
+    if isinstance(value, str) and len(value.strip()) > maximum:
+        value = value.strip()[:maximum]
+        notes.append(f"{label} to {maximum} characters")
+    return _text(value, label, maximum, empty=empty)
+
+
+def _record_decision(child, decision):
+    """Set this contribution's outcome; the caller holds the Team lock.
+
+    Peers' wait checks read the member's own copy, so a wait declared here
+    counts at once and not from the member's next save."""
+    child.chat["teamDecision"] = decision
+    child.team_member["decision"] = dict(decision)
+
+
 def decide(child, args):
     parent, member = child.team_parent, child.team_member
     in_panel = panel(parent.chat.get("team"))
     lead = in_panel and is_lead(member)
     keys = {"state", "next_step", "process_id", "member_id", "findings", "owned_paths", "objective"}
     if lead: keys |= {"member_ids", "wait_for"}
+    if isinstance(args, dict): args = given(args, STATUS_TOOL)
     if not isinstance(args, dict) or set(args) - keys or args.get("state") not in {"done", "continue", "needs_input", "waiting"}:
         raise ValueError("Use done, continue, waiting, or needs_input for your Team status.")
     if in_panel and not lead and args["state"] == "needs_input":
         raise ValueError("In a Panel, ask the Boss or a Captain with team_call (wait=true if you cannot go on without "
                          "the answer); the leads decide what to ask the user.")
-    next_step = _text(args.get("next_step", ""), "Next step or question", 1000, empty=args["state"] == "done")
-    findings = _text(args.get("findings", member.get("progress", {}).get("findings", "")), "Findings", 2000, empty=True)
-    objective = _text(args.get("objective", member.get("progress", {}).get("objective") or member.get("responsibility", "")[:1000]), "Objective", 1000, empty=True)
+    clips = []
+    next_step = _clipped(args.get("next_step", ""), "Next step or question", 1000, clips, empty=args["state"] == "done")
+    findings = _clipped(args.get("findings", member.get("progress", {}).get("findings", "")), "Findings", 2000, clips)
+    objective = _clipped(args.get("objective", member.get("progress", {}).get("objective") or member.get("responsibility", "")[:1000]), "Objective", 1000, clips)
     paths = args.get("owned_paths", member.get("progress", {}).get("owned_paths", []))
     if not isinstance(paths, list) or len(paths) > 16 or any(not isinstance(path, str) or not path.strip() or len(path) > 300 for path in paths):
         raise ValueError("Use at most 16 owned paths, each at most 300 characters.")
@@ -828,8 +1195,8 @@ def decide(child, args):
             if sum(key in args for key in ("process_id", "member_id", "member_ids")) != 1:
                 raise ValueError("Waiting needs exactly one process_id, member_id or member_ids." if lead else
                                  "Waiting needs exactly one process_id or member_id.")
-            if "wait_for" in args and "member_ids" not in args:
-                raise ValueError("wait_for goes with member_ids.")
+            # wait_for only qualifies member_ids. Alone it asks for nothing: a
+            # route that fills every property sends it with every outcome.
             if "member_ids" in args:
                 wait = _members_wait(parent, member, args)
             elif "process_id" in args:
@@ -849,14 +1216,15 @@ def decide(child, args):
                 if _wait_cycle(peers, member["id"], identifier):
                     raise ValueError("That member dependency would create a waiting cycle.")
                 wait = {"kind": "member", "id": identifier}
-        elif any(key in args for key in ("process_id", "member_id", "member_ids", "wait_for")):
+        elif any(key in args for key in ("process_id", "member_id", "member_ids")):
             raise ValueError("Process and member dependencies require waiting status.")
-        child.chat["teamDecision"] = {"state": args["state"], "next_step": next_step, "explicit": True, "waitFor": wait}
+        _record_decision(child, {"state": args["state"], "next_step": next_step, "explicit": True, "waitFor": wait})
         # Published as reference data; it cannot claim a path or confer authority.
         member["progress"] = {**member.get("progress", {}), "objective": objective, "findings": findings,
                               "owned_paths": paths, "next_step": next_step, "waiting_for": wait}
     return {"content": [{"type": "text", "text": "Outcome recorded for this contribution: " + args["state"] +
-             ". Finish your reply; the host will apply it after this contribution settles."}],
+             ". Finish your reply; the host will apply it after this contribution settles." +
+             (" Too long, so clipped: " + ", ".join(clips) + ". The rest was not saved." if clips else "")}],
             "is_error": False, "summary": "Team: " + args["state"].replace("_", " "), "changed_files": []}
 
 
@@ -916,23 +1284,29 @@ def _find_member(team, reference):
     return matches[0] if len(matches) == 1 else None
 
 
-def _uncallable(target):
+def _uncallable(target, team):
     """Why a member cannot be called, or None. Failed, stopped and
-    user-blocked members wait for the user, never for a peer."""
-    name, status = target["name"], target.get("status")
+    user-blocked members wait for the user, never for a peer; one on a
+    route and account at its usage limit could not start."""
+    name, status, hold = target["name"], target.get("status"), usage_hold(team, target)
     if status == "needs_input":
         return f"{name} is waiting for the user's answer, so only the user can resume it."
     if status == "stopped":
         return (f"The user stopped {name}." if target.get("memberStoppedByUser") else
                 f"{name} is paused for review; only the user can resume it.")
     if status == "error":
-        return f"{name} failed and needs the user to resume it."
+        cause = _limit_cause(target)
+        return (f"{name} failed: {cause}. {_limit_advice(team, target)}" if cause else
+                f"{name} failed and needs the user to resume it.")
     if status == "interrupted":
         return f"{name} was interrupted and needs the user to resume it."
     if status == "limit_reached":
         return f"{name} reached this run's allowance; only the user can start another."
     if status not in CALLABLE:
         return f"{name} cannot be called while it is {status}."
+    if hold and status != "working":
+        return (f"{name} cannot start: its model and account are at a usage limit until {_reset_text(hold['until'])}. "
+                "Only the user can start it sooner or change its model.")
     return None
 
 
@@ -1021,7 +1395,7 @@ def call(child, args):
         name = target["name"]
         if target["id"] == caller["id"]:
             raise ValueError("Call another member; use team_status(continue) for your own remaining work.")
-        refusal = _uncallable(target)
+        refusal = _uncallable(target, team)
         if refusal: raise ValueError(refusal)
         steering = False
         if panel(team):
@@ -1062,8 +1436,8 @@ def call(child, args):
             counts["pairs"][pair] = counts["pairs"].get(pair, 0) + 1
         if wait:
             next_step = f"Use {name}'s reply to my call ({label})"
-            child.chat["teamDecision"] = {"state": "waiting", "next_step": next_step, "explicit": True,
-                                          "waitFor": {"kind": "member", "id": target["id"], "since": record["time"]}}
+            _record_decision(child, {"state": "waiting", "next_step": next_step, "explicit": True,
+                                     "waitFor": {"kind": "member", "id": target["id"], "since": record["time"]}})
             caller["progress"] = {**caller.get("progress", {}), "next_step": next_step,
                                   "waiting_for": {"kind": "member", "id": target["id"]}}
         refresh_status(parent.chat)
@@ -1167,7 +1541,7 @@ def _members_result(chat, peers, wait):
         if peer["status"] == "ready":
             parts.append(f"Member {peer['name']} is standing by: nothing has started it, so it will not finish this work.")
             continue
-        text = f"Member {peer['name']} finished with status {peer['status']}. " + peer.get("nextStep", "")
+        text = _outcome(chat["team"], peer) + peer.get("nextStep", "")
         reply = _latest_reply(chat, identifier, since.get(identifier))
         if reply: text += f"\nTheir latest reply (source {reply['id']}):\n" + reply["text"][-budget:]
         parts.append(text)
@@ -1212,6 +1586,7 @@ def _dispatch(child, args):
     if (not isinstance(args, dict) or set(args) - {"member", "brief", "task_id", "task", "wait"}
             or not {"member", "brief"} <= set(args)):
         raise ValueError("Use member and brief, an existing task_id or a new task title, and optionally wait.")
+    args = given(args, DISPATCH_TOOL)
     _one_task(args)
     brief = _text(args["brief"], "Brief", 4000)
     reference = _text(args["member"], "Member", 200)
@@ -1232,7 +1607,7 @@ def _dispatch(child, args):
         if lane:
             raise ValueError(f"{name} is working on \"{lane.get('taskTitle')}\" for {lane.get('fromName')} (task "
                              f"{lane.get('task')}). Message it with team_call, wait for it, or dispatch another member.")
-        refusal = _uncallable(target)
+        refusal = _uncallable(target, team)
         if refusal: raise ValueError(refusal)
         if target["status"] not in {"done", "ready"}:
             raise ValueError(f"{name} is busy with work the user gave it. Message it with team_call or wait for it.")
@@ -1272,8 +1647,8 @@ def _dispatch(child, args):
         if target["id"] not in team["queue"]: team["queue"].append(target["id"])
         if wait:
             next_step = f"Use {name}'s result on {row['title']}"
-            child.chat["teamDecision"] = {"state": "waiting", "next_step": next_step, "explicit": True,
-                                          "waitFor": {"kind": "member", "id": target["id"], "since": at}}
+            _record_decision(child, {"state": "waiting", "next_step": next_step, "explicit": True,
+                                     "waitFor": {"kind": "member", "id": target["id"], "since": at}})
             caller["progress"] = {**caller.get("progress", {}), "next_step": next_step,
                                   "waiting_for": {"kind": "member", "id": target["id"]}}
         refresh_status(chat)
@@ -1295,6 +1670,7 @@ def _assign(child, args):
     parent, caller = child.team_parent, child.team_member
     if not isinstance(args, dict) or set(args) - {"member", "task_id", "task", "detail"} or "member" not in args:
         raise ValueError("Use member (\"\" unassigns) and an existing task_id or a new task title, with optional detail.")
+    args = given(args, ASSIGN_TOOL)
     _one_task(args)
     if "detail" in args and "task_id" in args:
         raise ValueError("detail describes a new task; an existing task keeps its own.")
@@ -1330,6 +1706,7 @@ def _await(child, args):
     parent, caller = child.team_parent, child.team_member
     if not isinstance(args, dict) or set(args) - {"members", "seconds"}:
         raise ValueError("Use members and seconds.")
+    args = given(args, AWAIT_TOOL)
     seconds = args.get("seconds", DEFAULT_AWAIT_SECONDS)
     if type(seconds) is not int or not 1 <= seconds <= MAX_AWAIT_SECONDS:
         raise ValueError(f"seconds is a whole number from 1 to {MAX_AWAIT_SECONDS}.")
@@ -1394,6 +1771,7 @@ def _lanes_report(chat, peers, watch, reasons):
         task = f" on \"{row['taskTitle']}\"" if row and row.get("taskTitle") else ""
         line = f"- {peer['name']} ({identifier}){task}: {peer['status']}"
         if peer.get("waitReason") and peer["status"] in LANE_ACTIVE: line += " · " + peer["waitReason"]
+        if _limit_cause(peer): line += f" · {_limit_cause(peer)}. {_limit_advice(team, peer)}"
         if peer["status"] not in LANE_ACTIVE:
             reply = _latest_reply(chat, identifier, row.get("time") if row and row.get("runID") == team.get("runID") else None)
             if reply: line += f"\n  Latest reply (source {reply['id']}):\n  " + reply["text"][-1500:]
@@ -1710,25 +2088,37 @@ def _checkpoint(parent, member=None, dirty=None, *, members=None):
         parent.save()
 
 
-def queue_update(team, targets=()):
+def queue_update(team, targets=(), *, tagged=None):
     """Keep active/continuing work in place; completed members follow it.
 
     An update that tags members queues only them, in tag order. Untagged
     members keep working, waiting or queued; a paused one stands by rather
-    than holding the tagged members back.
+    than holding the tagged members back. A tag lifts its member's usage-limit
+    hold (`tagged` is False for a Panel's leads, addressed without one); the
+    (member, hold) pairs an untagged update leaves parked are returned.
     """
+    tagged, held = bool(targets) if tagged is None else tagged, []
     members = {member["id"]: member for member in team["members"]}
     for member in team["members"]:
         if targets and member["id"] not in targets and member["status"] in {"needs_input", "stopped", "limit_reached"}:
             _stand_by(team, member)
     for identifier in targets or list(members):
         member = members.get(identifier)
+        if member is not None and tagged: _release_hold(team, member)
         if member is None or member["status"] == "working": continue
+        hold = usage_hold(team, member)
+        if hold:
+            # A wait costs no request, so it goes on.
+            if member["status"] != "waiting":
+                _park_held(team, member, hold); held.append((member, hold))
+            continue
         if identifier not in team["queue"]: team["queue"].append(identifier)
         member["status"] = "queued"
         member.pop("waitFor", None)
         member.pop("waitReason", None)
-    if team["queue"]: team["status"] = "working"
+    if held: refresh_status({"team": team})
+    elif team["queue"]: team["status"] = "working"
+    return held
 
 
 def has_update(chat, member):
@@ -1875,6 +2265,7 @@ def recover(chat, settle):
             if member["status"] == "working":
                 settle(member, "Team interrupted before a recorded outcome. Inspect workspace state; do not replay uncertain actions.")
                 member["status"] = "interrupted"
+                member.pop("waitReason", None)  # It may have been saved while queued.
                 interrupted.add(member["id"])
             changed = True
     for record in team.get("dispatches", []):
@@ -1893,6 +2284,13 @@ def recover(chat, settle):
     return changed
 
 
+def _copy_failure(member, chat):
+    member["failureReason"] = chat.get("failureReason", "")
+    for key in ("failureKind", "retryAt"):
+        if chat.get(key) is None: member.pop(key, None)
+        else: member[key] = chat[key]
+
+
 class MemberStore:
     def __init__(self, parent, member, dirty):
         self.parent, self.member, self.dirty = parent, member, dirty
@@ -1904,11 +2302,12 @@ class MemberStore:
             self.member["usage"] = chat.get("usage")
             self.member["decision"] = dict(chat.get("teamDecision", {"state": "done", "next_step": ""}))
             self.member["terminalStatus"] = chat["status"]
-            self.member["failureReason"] = chat.get("failureReason", "")
+            _copy_failure(self.member, chat)
+            shared = _record_limit(self.parent.chat["team"], self.member, chat)
             _apply_dirty_entries(self.parent.chat["entries"], self.dirty)
             # A terminal warning belongs to this durable boundary, even if
             # the child's streaming callback has already closed its lane.
-            failure = chat.get("failureEntry")
+            failure = None if shared else chat.get("failureEntry")
             if failure and not any(item["id"] == failure["id"] for item in self.parent.chat["entries"]):
                 item = self.parent.add({**failure, "memberID": self.member["id"], "memberName": self.member["name"],
                                         "contributionID": self.member["contributionID"]})
@@ -2030,10 +2429,10 @@ def skip_remaining(service, results, calls):
     raise MemberChanged()
 
 
-def record_unstarted(results, calls):
+def record_unstarted(results, calls, message=NOT_STARTED):
     recorded = {block.get("tool_use_id") for block in results["content"]}
     results["content"].extend({"type": "tool_result", "tool_use_id": call["id"], "is_error": True,
-                               "content": [{"type": "text", "text": NOT_STARTED}]}
+                               "content": [{"type": "text", "text": message}]}
                               for call in calls if call["id"] not in recorded)
 
 
@@ -2148,7 +2547,7 @@ def _land(parent, member, change, notes):
     if identity and member["status"] in {"error", "interrupted", "stopped"}:
         # The replacement picks up where the slot stopped.
         member["status"] = "continuing" if member.get("nextStep") else "queued"
-        for key in ("failureReason", "waitReason"): member.pop(key, None)
+        for key in (*FAILURE_FIELDS, "waitReason"): member.pop(key, None)
         if member["id"] not in team["queue"]: team["queue"].append(member["id"])
     _note(chat, notes, _change_text(before, change), member)
 
@@ -2312,7 +2711,7 @@ def _commit_wave(parent, wave):
         member["usage"] = chat.get("usage")
         member["decision"] = dict(chat.get("teamDecision", {"state": "done", "next_step": ""}))
         member["terminalStatus"] = chat["status"]
-        member["failureReason"] = chat.get("failureReason", "")
+        _copy_failure(member, chat)
         if child.store.dirty:
             dirty.update(child.store.dirty)
         members.append(member)
@@ -2499,7 +2898,7 @@ def wake_dependencies(parent):
                 result = (f"Member {peer['name']} is standing by: the latest message does not address it, "
                           "so it will not finish this work. " + peer.get("nextStep", ""))
             elif peer and peer["status"] in {"done", "error", "stopped", "interrupted", "needs_input", "limit_reached"}:
-                result = f"Member {peer['name']} finished with status {peer['status']}. " + peer.get("nextStep", "")
+                result = _outcome(team, peer) + peer.get("nextStep", "")
                 reply = _latest_reply(parent.chat, peer["id"], wait.get("since"))
                 if reply:
                     # A call's answer is what the waiting member asked for.
@@ -2557,11 +2956,18 @@ def run(parent):
                     waiting_notified = True
                 else:
                     waiting_notified = False
-                blocked = reason or any(m["status"] in {"needs_input", "limit_reached"} or
-                    m["status"] == "stopped" and not m.get("memberStoppedByUser") for m in team["members"])
+                blocked = reason or _blocked(team)
+                if not blocked:
+                    for key in due_limits(team): resume_limited(parent, key)
                 ready = [] if blocked else [next(m for m in team["members"] if m["id"] == identifier)
                         for identifier in team["queue"] if any(m["id"] == identifier and
                         m["status"] in {"queued", "continuing"} and identifier not in threads for m in team["members"])]
+                held = [(member, hold) for member in ready if (hold := usage_hold(team, member))]
+                if held:
+                    # Members waiting for these learn the cause on the next pass.
+                    for member, hold in held: _park_held(team, member, hold)
+                    refresh_status(chat); checkpoint(parent); publish(parent)
+                    continue
                 if not threads and not ready and (blocked or team["status"] != "waiting"):
                     parent.team_closing = True  # a later edit cannot reach this run
                     break

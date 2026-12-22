@@ -608,9 +608,11 @@ The ceiling counts running and stopping background process groups. The ten
 retained finished rows do not occupy running slots. Background commands keep
 using the Mac's CPU and memory while a chat moves on; more slots permit more
 commands to overlap, and actual build throughput depends on those resources.
-Model requests have their own sixteen-request budget. Foreground shells and
-patches still take the chosen checkout's write gate, including any attached
-workspace roots; raising the background ceiling does not loosen that ownership.
+Model requests have their own sixteen-request budget. Patches, and foreground
+shells that may write, still take the chosen checkout's write gate, including
+any attached workspace roots; raising the background ceiling does not loosen
+that ownership. [Team](chat-team.md) says which commands skip the gate and when
+a long one gives it up.
 
 Stopping a turn does not
 stop its background processes: stop them in the inspector, or they end when
@@ -684,8 +686,9 @@ or removal; it never silently evicts an older decision. Each `record_decision`
 and `forget_decision` result reports the capacity used (notes and bytes, across
 every workspace scope that counts toward the caps), and a full notebook's
 refusal names those counts and how many bytes the note would have added.
-Rejections distinguish an empty text from one over the byte limit, naming its
-UTF-8 size, and a repeated source ID from one that is not a visible entry,
+A note over the byte limit is clipped to it and saved; the result names its
+UTF-8 size and how much was kept. Rejections name an empty text, and
+distinguish a repeated source ID from one that is not a visible entry,
 since multi-byte characters and tool call IDs were the usual causes. Notes share the chat's
 atomic save, survive reopening and model/account changes, and are shown only
 in the workspace where they were recorded. Switching back restores that view.

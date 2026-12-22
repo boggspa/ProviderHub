@@ -280,7 +280,7 @@ struct ChatTasksPart: View {
         let route = chat.selectedRoute.flatMap { $0.supportsTools ? $0 : nil } ?? chat.models.first { $0.supportsTools }
         let seat = ChatRosterSeat(name: route?.label ?? "", choice: route?.id ?? "",
                                   effort: chat.selected?.effort ?? route?.efforts.last ?? "")
-        return ChatRosterState(seats: [seat], board: true)
+        return ChatRosterState(seats: [seat], board: true, resumeAvailable: true)
     }
 
     private var connection: String? {

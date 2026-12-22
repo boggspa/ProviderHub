@@ -301,6 +301,25 @@ is none) while the chat holds banked messages; both are absent otherwise.
 `scheduledAfter` counts the messages still waiting on work, and is absent when
 none do.
 
+### Usage-limit resumes
+
+The same thread starts a Team again when a usage limit has reset
+([chat-team.md](chat-team.md), "Failed requests"). A chat whose Team ended with
+members parked at a limit, and whose run settings resume at resets, saves
+`limitResumeAt` in its header: the wall-clock time those members are next tried.
+`chats` rows carry it while it applies. At that time the serial owner starts a
+run for those members alone, on the same models and accounts
+(`Scheduler._resume`, `chat_team.resume_ended`). No client command does this.
+
+- A Team that is running resumes its own members; the Host looks again every
+  30 seconds until that run ends.
+- The Host waits, without loading the transcript, while the model list is still
+  loading, sixteen chats are running, or the checkout has a branch operation in
+  progress.
+- A time more than a day past is ignored, and the Team waits for the user.
+- A Team that cannot start (a model that left the catalogue, a folder that is
+  not mounted) is not tried again for that reset; a `notice` event says why.
+
 ### Waiting on work
 
 Instead of `due`, `schedule` and `schedule_edit` can carry `after`, and the

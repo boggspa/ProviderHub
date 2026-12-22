@@ -35,8 +35,10 @@ extension ChatModel {
         var state = ChatRosterState(seats: on ? members : [solo], stored: on ? [] : members, teamOn: on,
                                     working: busy || (on && team?.status == "working"), run: ChatRosterRun(execution),
                                     board: isOnBoard(stateChatID))
-        // This Mac's own Host always runs a Panel (docs/chat-panel.md).
+        // This Mac's own Host always runs a Panel (docs/chat-panel.md), and
+        // takes the choice to resume members when a usage limit resets.
         state.panelAvailable = true
+        state.resumeAvailable = true
         return state
     }
 
@@ -58,7 +60,8 @@ extension ChatModel {
                 if let id = seat.member { member["id"] = id }
                 return member
             }, execution: ChatTeamExecution(mode: run.mode, contextTokens: run.contextTokens, processes: run.processes,
-                                            minutes: run.minuteLimit, tokens: run.tokenLimit, structure: run.structure))
+                                            minutes: run.minuteLimit, tokens: run.tokenLimit, structure: run.structure,
+                                            resumeAtReset: run.resumeAtReset))
         }
     }
 
@@ -70,7 +73,8 @@ extension ChatModel {
 extension ChatRosterRun {
     init(_ execution: ChatTeamExecution) {
         self.init(mode: execution.mode, minutes: execution.minutes.map(String.init) ?? "", tokens: execution.tokens.map(String.init) ?? "",
-                  contextTokens: execution.contextTokens, processes: execution.processes, structure: execution.structure ?? "team")
+                  contextTokens: execution.contextTokens, processes: execution.processes, structure: execution.structure ?? "team",
+                  resumeAtReset: execution.resumeAtReset ?? true)
     }
 }
 

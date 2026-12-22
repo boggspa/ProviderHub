@@ -152,7 +152,8 @@ Dispatching the same task to the same member with the same brief again, after
 that member's last turn on it recorded no tool results, is refused with the
 reason. Status, task, to-do, call and reaction tools do not count as tool
 results. Everything else is left to the leads and to the Team's own guards
-(three identical contributions, Task-mode checkpoints without new evidence).
+(three identical contributions pause the Team; eight identical refused calls in
+a row park that member as failed).
 
 ## Verification
 

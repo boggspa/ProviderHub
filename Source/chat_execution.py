@@ -14,7 +14,7 @@ import time
 MAX_PROCESSES = 16
 
 DEFAULTS = {"mode": "task", "contextTokens": 200000, "processes": MAX_PROCESSES,
-            "minutes": None, "tokens": None, "structure": "team"}
+            "minutes": None, "tokens": None, "structure": "team", "resumeAtReset": True}
 # Team: every member takes an untagged message. Panel: the Boss and Captains
 # take it and dispatch tasks to the other members (chat_team, docs/chat-panel.md).
 STRUCTURES = ("team", "panel")
@@ -45,6 +45,8 @@ def settings(value=None, *, legacy=False):
         raise ValueError("Choose Task or One contribution for Team execution.")
     if result["structure"] not in STRUCTURES:
         raise ValueError("Choose Team or Panel.")
+    if type(result["resumeAtReset"]) is not bool:
+        raise ValueError("Choose whether members resume when a usage limit resets.")
     for key, low, high in (("contextTokens", 16000, 2000000), ("processes", 1, MAX_PROCESSES),
                            ("minutes", 1, 10080), ("tokens", 1, 2000000000)):
         item = result[key]
@@ -77,6 +79,9 @@ def record(service, usage):
     if service.role != "team":
         return
     with service.team_parent._mutex:
+        # A reply came back, so the limit this member was parked at is over:
+        # the next one it meets gets its own automatic tries.
+        service.team_member.pop("limitResumes", None)
         run = service.team_parent.chat["team"].setdefault("runUsage", {})
         keys = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
         values = [usage.get(key, 0) for key in keys]

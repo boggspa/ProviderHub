@@ -14,6 +14,10 @@ chosen status. It is checked on the serial owner whenever the chat's state, Team
 or task list changes, and once its condition holds it is due at that moment and
 goes like any other.
 
+The same thread starts a Team again when a usage limit its members were parked
+at has reset (`Scheduler._resume`, chat_team.resume_ended), for a Team whose run
+has ended. A running Team resumes its own members.
+
 Due times are wall clock. A monotonic wait stands still while the Mac sleeps, so
 the thread never waits longer than TICK before comparing time.time() again, and
 a message that fell due during sleep, or while no Host ran, goes at the first
@@ -334,6 +338,10 @@ send to deliver.
         self.retry = {}
         # Chats whose conditional messages are to be checked on the next pass.
         self.watching = set()
+        # Team limit resumes. Chat -> wall time before which it is not looked
+        # at again, and chat -> the due time already acted on: a Team that
+        # could not start then waits for the user, never for the next poll.
+        self.resume_retry, self.resume_settled = {}, {}
         self.pending = False
         self._wake = threading.Event()
         self._lock = threading.Lock()
@@ -376,7 +384,22 @@ send to deliver.
             moments = [(identifier, row["scheduledNext"]) for identifier, row in self.host.headers.items()
                        if row.get("scheduledNext") is not None]
         with self._lock:
-            return min((max(moment, self.retry.get(identifier, moment)) for identifier, moment in moments), default=None)
+            due = [max(moment, self.retry.get(identifier, moment)) for identifier, moment in moments]
+        return min(due + [when for _, _, when in self._resumes(self.clock())], default=None)
+
+    def _resumes(self, now):
+        """(chat, due time, when to look) for each ended Team with members parked
+        at a usage limit, from the header cache. One that fell due longer ago
+        than chat_team.RESUME_WINDOW is left for the user."""
+        import chat_team
+        with self.host._metadata:
+            rows = {identifier: row[chat_team.RESUME_HEADER] for identifier, row in self.host.headers.items()
+                    if row.get(chat_team.RESUME_HEADER) is not None}
+        with self._lock:
+            for kept in (self.resume_retry, self.resume_settled):
+                for identifier in set(kept) - set(rows): del kept[identifier]
+            return [(identifier, moment, max(moment, self.resume_retry.get(identifier, moment))) for identifier, moment in rows.items()
+                    if now - moment < chat_team.RESUME_WINDOW and self.resume_settled.get(identifier) != moment]
 
     def _run(self):
         while not self.host.closing:
@@ -466,13 +489,45 @@ send to deliver.
         except Exception as exc:
             self._notice(None, exc)
         finally:
+            # Its own attempt: a pass that failed above must still mark each
+            # due resume as looked at, or the thread would ask again at once.
+            try:
+                if not self.host.closing: self._resume(self.clock())
+            except Exception as exc:
+                self._notice(None, exc, "Usage-limit resumes could not be checked: ")
             self.pending = False
             self._wake.set()
 
-    def _notice(self, identifier, error):
+    def _resume(self, now):
+        """Start again the ended Teams whose usage limits have reset.
+
+        What clears by itself (another run of the chat, the sixteen-chat ceiling,
+        a branch operation, a model list still loading) is checked from the
+        header, so a transcript is loaded only for a Team that can start."""
+        import chat_team
+        started = False
+        for identifier, moment, when in self._resumes(now):
+            if when > now: continue
+            with self._lock: self.resume_retry[identifier] = now + POLL
+            try:
+                with self.host._metadata: row = self.host.headers.get(identifier)
+                live = self.host.sessions.get(identifier)
+                if row is None or live is not None and live.busy: continue  # A running Team resumes its own members.
+                if (not self.host.models or sum(other.busy for other in list(self.host.sessions.values())) >= self.host.max_active
+                        or self.host.workspace_busy(row["workspace"], branch_only=True, project=row.get("projectID"))): continue
+                service = self.host.session(identifier)
+                service.workspaces.ensure_mounted(service.chat["workspace"])
+                started |= bool(chat_team.resume_ended(service, now))
+            except Exception as exc:
+                self._notice(identifier, exc, "A Team could not resume after its usage limit reset: ")
+            with self._lock:
+                self.resume_settled[identifier] = moment
+                self.resume_retry.pop(identifier, None)
+        if started: self.host.publish_summaries()
+
+    def _notice(self, identifier, error, what="Scheduled messages could not be checked: "):
         try:
-            self.host.emit({"event": "notice", **({"chat": identifier} if identifier else {}),
-                            "message": "Scheduled messages could not be checked: " + str(error)[:300]})
+            self.host.emit({"event": "notice", **({"chat": identifier} if identifier else {}), "message": what + str(error)[:300]})
         except Exception:
             pass  # A closed client cannot stop the next pass.
 
