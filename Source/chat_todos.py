@@ -659,6 +659,17 @@ def _summary(record, shared, owner=None):
             ("\n" + working["content"] if working else ""))
 
 
+def _persist_tasks(owner):
+    """Save a member's change to the Team's tasks; the caller holds the lock.
+
+    A running Team appends a checkpoint, which carries the whole task list, as
+    the Blackboard does. A full save here rewrote the entire chat file under
+    the Team's lock for every status a member set."""
+    import chat_team
+    if owner.busy and chat_team.enabled(owner.chat): chat_team.checkpoint(owner)
+    else: owner.save()
+
+
 def execute(service, name, args):
     """Mutate under the owning chat's lock; the run loop saves the tool result with it."""
     from chat_runtime import now
@@ -687,7 +698,7 @@ def execute(service, name, args):
                                   title=args.get("title"), status=args.get("status"),
                                   pin=args.get("pin"), unpin=args.get("unpin"), now=now())
                 try:
-                    owner.save()
+                    _persist_tasks(owner)
                 except Exception:
                     if previous is None: owner.chat.pop("teamTasks", None)
                     else: owner.chat["teamTasks"] = previous

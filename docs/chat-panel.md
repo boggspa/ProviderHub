@@ -110,6 +110,9 @@ published only for a Panel; the newest 64 plus any still running). Each row
 has the lead, the member, the task, the brief, its time and a status:
 `queued`, `working`, `done`, `error`, `stopped`, `limit_reached`,
 `superseded`, `removed` or `interrupted` (Chat closed while it ran).
+Editing the roster while the Team is idle keeps the ledger, so earlier lane
+and Fleet cards keep their task and status. A lane that was still open then
+ends as `superseded`, and its member can be dispatched again.
 
 ## Scheduling and authority
 

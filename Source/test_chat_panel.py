@@ -6,6 +6,7 @@ whose structure is "team" must behave exactly as before.
 import json
 import time
 import unittest
+import unittest.mock
 
 import chat_team
 import chat_todos
@@ -225,6 +226,42 @@ class PanelTests(unittest.TestCase):
         task = chat_todos.tasks(parent.chat)[0]
         self.assertEqual((task["owner"], task["status"], task["detail"]), (second["id"], "pending", "Write the README"))
         self.assertEqual(second["status"], "ready")
+
+    def test_an_idle_roster_edit_keeps_the_ledger_and_closes_leftover_lanes(self):
+        parent = self.service([[dispatch("Member 2"), response("Dispatched the parser tests")], [response("Parser tests written")],
+                               [dispatch("Docs", "Write the docs", "again", task="Docs"), response("Dispatched the docs")],
+                               [response("Docs written")]])
+        boss, second, third = self.configure(parent)
+        self.send(parent); self.finish(parent)
+        team = parent.chat["team"]
+        done, usage = dict(team["dispatches"][0]), dict(team["runUsage"])
+        # A lane left open, as Stop leaves one whose member was waiting.
+        team["dispatches"].append({**done, "id": "open", "to": third["id"], "toName": "Member 3", "status": "working"})
+        third["dispatch"] = {"id": "open", "task": done["task"], "taskTitle": "Parser tests", "fromName": "Member 1"}
+
+        def edit(request):
+            specs = [{"id": m["id"], "choice": m["choice"], "effort": "", "responsibility": m["responsibility"], "rank": m["rank"],
+                      "name": "Docs" if m["id"] == third["id"] else m["name"]} for m in parent.chat["team"]["members"]]
+            parent.handle({"command": "configure_team", "id": parent.chat["id"], "enabled": True, "members": specs, "request": request})
+            return self.notice(request)
+
+        with unittest.mock.patch.object(parent, "save", side_effect=OSError("disk full")):
+            self.assertIn("disk full", edit("refused"))
+        self.assertEqual((parent.chat["team"]["dispatches"][-1]["status"], "dispatch" in parent.chat["team"]["members"][2]),
+                         ("working", True), "a save that fails leaves the lane as it was")
+        self.assertIsNone(edit("renamed"))
+        team = parent.chat["team"]
+        kept, closed = team["dispatches"]
+        self.assertEqual(kept, done)
+        self.assertEqual((closed["id"], closed["status"], "ended" in closed), ("open", "superseded", True))
+        self.assertEqual(team["runUsage"], usage)
+        self.assertEqual([row["id"] for row in chat_team.public(team)["dispatches"]], [done["id"], "open"])
+        self.assertFalse(any("dispatch" in member for member in team["members"]))
+        self.assertEqual(self.store.load(parent.chat["id"])["team"]["dispatches"], team["dispatches"])
+        # The member whose lane was closed can be dispatched again.
+        self.send(parent, "And the docs"); self.finish(parent)
+        self.assertEqual([(row["toName"], row["status"]) for row in parent.chat["team"]["dispatches"]],
+                         [("Member 2", "done"), ("Member 3", "superseded"), ("Docs", "done")])
 
     def test_ranks_one_boss_at_most_three_captains_and_kept_when_a_client_omits_them(self):
         parent = self.service([])

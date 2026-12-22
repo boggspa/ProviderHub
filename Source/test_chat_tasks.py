@@ -703,6 +703,38 @@ class ProjectionTests(Fixture):
         again.handle({"command": "board_add", "chat": chat})
         self.assertEqual(self.board()["activity"], [], "a pinned Team has its own card")
 
+    def test_a_members_checkpointed_task_change_reaches_the_board_without_a_full_save(self):
+        chat = self.team(members=("Sol", "Vex"))
+        owner = self.members(chat)[1]["id"]
+        self.host.handle({"command": "team_task_user", "chat": chat, "title": "Check the meters", "owner": owner})
+        self.assertEqual(self.team_view(chat)["tasks"][0]["status"], "pending")
+        # What a member's team_task_update leaves mid-run: the live list changed
+        # and a checkpoint written, the chat file not rewritten.
+        service = self.service(chat)
+        self.rows(chat)[0]["status"] = "in_progress"
+        with mock.patch.object(self.host, "record", side_effect=AssertionError("a full save")):
+            self.host.session_event(service, {"event": "team_tasks", "chat": chat, "tasks": []})
+        self.assertEqual(self.board()["teams"][0]["tasks"][0]["status"], "in_progress")
+
+    def test_completions_between_full_saves_are_archived_before_later_ones_prune_them(self):
+        chat = self.team(members=("Sol",))
+        sol, service = self.members(chat)[0], self.service(chat)
+        with mock.patch.object(self.host, "record", side_effect=AssertionError("a full save")):
+            for index in range(6):
+                # A member's update or a finished lane, as a running Team leaves it:
+                # checkpointed, announced, the chat file not rewritten.
+                with service._mutex:
+                    row = chat_todos.task_update(service.chat, member=sol, title=f"Job {index}")
+                    chat_todos.task_update(service.chat, member=sol, task_id=row["id"], status="completed",
+                                           now=f"2026-12-22T10:0{index}:00Z")
+                    chat_todos.publish_tasks(service)
+                    chat_todos.publish_tasks(service)  # Sent again, as a republish does.
+        kept = [row["title"] for row in self.rows(chat) if row["status"] == "completed"]
+        self.assertEqual(len(kept), chat_todos.MAX_COMPLETED_PER_OWNER, "the list itself keeps only the newest")
+        self.assertEqual([item["title"] for item in self.host.board.archive], [f"Job {index}" for index in reversed(range(6))])
+        with service._mutex: service.save()
+        self.assertEqual(len(self.host.board.archive), 6, "the full save that follows adds nothing")
+
     def test_solo_checklist_changes_are_live_and_unrelated_chat_saves_do_not_revive_old_work(self):
         self.host.handle({"command": "create", "choice": self.host.models[0]["id"], "workspace": self.folder("solo")})
         chat = self.host.view_id

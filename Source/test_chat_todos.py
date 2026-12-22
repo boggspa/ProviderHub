@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import chat_team
 import chat_todos as todos
@@ -67,7 +68,7 @@ class TodoListTests(unittest.TestCase):
 
     def test_team_task_tools_publish_and_allow_only_owner_updates(self):
         events, saves = [], []
-        owner = SimpleNamespace(chat=self.chat, _mutex=threading.RLock(), emit=events.append, save=lambda: saves.append(True))
+        owner = SimpleNamespace(chat=self.chat, _mutex=threading.RLock(), emit=events.append, save=lambda: saves.append(True), busy=False)
         sol = SimpleNamespace(role="team", team_parent=owner, team_member=SOL)
         luna = SimpleNamespace(role="team", team_parent=owner, team_member=LUNA)
         todos.execute(sol, "team_task_update", {"title": "Review API"})
@@ -121,7 +122,7 @@ class TodoListTests(unittest.TestCase):
 
     def test_claims_are_serialized_and_failed_save_restores_pruned_tasks(self):
         events = []
-        owner = SimpleNamespace(chat=self.chat, _mutex=threading.RLock(), emit=events.append, save=lambda: None)
+        owner = SimpleNamespace(chat=self.chat, _mutex=threading.RLock(), emit=events.append, save=lambda: None, busy=False)
         task = todos.user_task(self.chat, {"title": "Shared work"})
         barrier = threading.Barrier(2)
         results = []
@@ -272,7 +273,7 @@ class TodoListTests(unittest.TestCase):
         reference = todos.reference(self.chat, SOL["id"], team=True)["content"][0]["text"]
         self.assertIn("a" * 400 + "…", reference)
         self.assertNotIn("a" * 401, reference)
-        owner = SimpleNamespace(chat=self.chat, _mutex=threading.RLock(), emit=lambda event: None, save=lambda: None)
+        owner = SimpleNamespace(chat=self.chat, _mutex=threading.RLock(), emit=lambda event: None, save=lambda: None, busy=False)
         read = todos.execute(SimpleNamespace(role="team", team_parent=owner, team_member=SOL), "team_tasks_read", {})
         self.assertIn("a" * 500, read["content"][0]["text"])
 
@@ -516,6 +517,30 @@ class TeamTodoTests(unittest.TestCase):
         chat_team.checkpoint(parent, member, {})
         loaded = self.store.load(parent.chat["id"])
         self.assertEqual(loaded["todos"][member["id"]]["items"][1]["content"], "Write the parser")
+
+    def test_a_members_task_update_rides_the_checkpoint_journal(self):
+        parent = self.team([[response("unused")]], count=1)
+        member = parent.chat["team"]["members"][0]
+        chat_team.start_run(parent, new_input=True)
+        parent.save()
+        child = SimpleNamespace(role="team", team_parent=parent, team_member=member)
+        journal = chat_team.journal_path(self.store, parent.chat["id"])
+        parent._working = True  # The tool is only ever called inside a run.
+        try:
+            with patch.object(parent.store, "save", side_effect=AssertionError("a task update rewrote the whole chat")):
+                result = todos.execute(child, "team_task_update", {"title": "Review API"})
+                self.assertFalse(result["is_error"])
+                self.assertTrue(journal.exists() and journal.stat().st_size)
+                self.assertEqual([row["title"] for row in self.store.load(parent.chat["id"])["teamTasks"]], ["Review API"])
+            # A checkpoint that cannot be written leaves the list as it was.
+            with patch.object(chat_team, "checkpoint", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                todos.execute(child, "team_task_update", {"title": "Never saved"})
+            self.assertEqual([row["title"] for row in parent.chat["teamTasks"]], ["Review API"])
+        finally:
+            parent._working = False
+        # With no run going the same call saves the chat, as before.
+        todos.execute(child, "team_task_update", {"title": "Idle task"})
+        self.assertEqual([row["title"] for row in self.store.load(parent.chat["id"])["teamTasks"]], ["Review API", "Idle task"])
 
     def test_a_replacement_model_resumes_from_the_members_list(self):
         parent = self.team([[call("todo_write", {"todos": PLAN}), response("Planned")], [response("Resumed")]], count=1)

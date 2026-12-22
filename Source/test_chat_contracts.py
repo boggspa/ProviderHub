@@ -201,6 +201,23 @@ class ValidatorTests(Contracts):
         with self.assertRaisesRegex(ValueError, "require waiting"):
             chat_team.decide(child, {"state": "done", "member_id": second["id"]})
 
+    def test_too_many_or_over_long_owned_paths_are_cut_and_the_outcome_is_kept(self):
+        parent, (first, second), (child, _) = self.children()
+        paths = [f"src/file{index}.py" for index in range(20)]
+        result = chat_team.decide(child, {"state": "continue", "next_step": "Go on", "owned_paths": [*paths[:3], "x" * 301, " ", *paths[3:]]})
+        self.assertFalse(result["is_error"])
+        self.assertEqual(child.chat["teamDecision"]["state"], "continue")
+        self.assertEqual(first["progress"]["owned_paths"], paths[:16])
+        self.assertIn("Too long, so clipped: owned paths over 300 characters (left out), owned paths to the first 16. "
+                      "The rest was not saved.", result["content"][0]["text"])
+        # Within the limits nothing is said, and the list is saved as given.
+        result = chat_team.decide(child, {"state": "done", "owned_paths": ["loader.py", "x" * 300]})
+        self.assertNotIn("clipped", result["content"][0]["text"])
+        self.assertEqual(first["progress"]["owned_paths"], ["loader.py", "x" * 300])
+        for wrong in ("loader.py", ["loader.py", 7], {"path": "loader.py"}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "list of path strings"):
+                chat_team.decide(child, {"state": "done", "owned_paths": wrong})
+
     def test_a_leads_wait_for_without_members_changes_nothing(self):
         # An enum has no empty value, so a route that fills everything always sends one.
         parent, (boss, member), (child,) = self.children(("boss", "member"))

@@ -161,6 +161,15 @@ class SessionTransport:
     def catalogue(self):
         return self.client.catalogue()
 
+    def subagent_settings(self):
+        """The saved helper model list (chat_subagents.config reads it here).
+
+        Every chat's transport is one of these. Without this method the list
+        in Settings reached no chat: each helper ran on its parent's model.
+        """
+        reader = getattr(self.client, "subagent_settings", None)
+        return reader() if callable(reader) else None
+
     def cancel(self):
         self.client.cancel()
         self.host.wake_waiters()

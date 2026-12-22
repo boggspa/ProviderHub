@@ -378,7 +378,7 @@ class Board:
     # Saves -------------------------------------------------------------------
 
     def record(self, chat):
-        """Every chat save: refresh this chat's projection and archive new completions."""
+        """Every chat save and Team task change: refresh this chat's projection and archive new completions."""
         slim = _slim(chat, saved=False)
         done = _completed(slim)
         identifier = chat["id"]
@@ -501,9 +501,14 @@ class Board:
             return str(exc)[:240] or "Waiting for Chat."
 
     def task_event(self, chat, kind):
-        # A checklist can change between full saves (especially during a Team checkpoint).
-        # Update the projection immediately. Only durable saves advance the completion archive.
-        if kind == "todos":
+        # A checklist or a Team task can change between full saves: a running Team
+        # checkpoints both. Update the projection immediately.
+        if kind == "team_tasks":
+            # Each such event follows its own durable write, a checkpoint or a
+            # save, so completions are archived here. Left to the next full
+            # save, one was lost whenever later completions pruned it first.
+            self.record(chat)
+        elif kind == "todos":
             slim = _slim(chat, saved=False)
             with self.lock:
                 if slim is None: self.cache.pop(chat["id"], None)

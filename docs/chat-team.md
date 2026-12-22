@@ -92,7 +92,9 @@ off. The same guard ends a solo turn or a helper with an error.
 
 Optional tool arguments a model leaves empty count as not given. An outcome
 whose findings, objective or next step is too long is still recorded, with that
-text clipped to its limit; the tool result says what was clipped.
+text clipped to its limit; the tool result says what was clipped. The same
+holds for its owned paths: more than 16 keeps the first 16, and a path over 300
+characters is left out, since a cut path would name another file.
 
 Parallel execution is the default for existing and new Teams, with the same
 twelve-member cap. Model requests, file/search reads and transcript recall can
@@ -477,7 +479,10 @@ and pin context. User reassignment wins over a stale member update, and a task
 whose member leaves the roster becomes unassigned. Task assignments are saved
 with the chat and projected as reference data to Team members; a member is
 shown the pins and hand-overs of its own tasks, and only a pin count for
-others'. They are separate from the lists below.
+others'. They are separate from the lists below. While the Team runs, a
+member's `team_task_update` is saved as a checkpoint in the Team's log (see
+[Persistence and verification](#persistence-and-verification)), not by rewriting the chat file, and
+the Tasks board is told of the change at once.
 
 Each member keeps its own to-do list with `todo_write`, modelled on Claude
 Code's TodoWrite: every call sends the whole list, items are `pending`,
@@ -660,7 +665,7 @@ share one checkpoint, with contribution IDs preventing duplicate settlement.
 New public rows, including peer rows still streaming, are checkpointed in their
 original append order so persisted index cursors retain their meaning after a
 crash. Unfinished rows remain unavailable to peer model context until recorded.
-The log folds into an atomic snapshot at 8 MiB and when the Team pauses/finishes.
+The log folds into an atomic snapshot at 64 MiB and when the Team pauses/finishes.
 The growing transcript and other members' private histories are not rewritten
 for every tool call. Saved attachments remain in the existing chat directory.
 

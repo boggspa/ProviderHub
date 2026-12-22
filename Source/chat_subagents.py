@@ -13,6 +13,10 @@ Every helper gets the rest of the list as fallbacks, and its parent's model
 last. chat_agents moves a helper to the next one only when its model failed
 before the helper ran any tool, so nothing it did can be repeated. With no
 list, a helper runs on its parent's model, as it always has.
+
+Accounts are the user's to choose. A helper's candidates hold one account per
+provider, the first in the order tried, so a failure (a usage limit above
+all) never carries it by itself to another account of the same provider.
 """
 from hub_config import CHAT_SUBAGENT_ROLES as ROLES
 
@@ -45,6 +49,25 @@ def config(owner):
     except Exception:  # noqa: BLE001 - an unreadable file leaves helpers on the parent model
         return None
     return value if isinstance(value, dict) and value.get("slots") else None
+
+
+def provider(row):
+    """The provider a Chat model row runs on: its route's first segment."""
+    return row["route"].partition("/")[0]
+
+
+def one_account(pairs):
+    """Keep one account per provider: the first in the order a helper tries.
+
+    Which account does the work, and whose limits it draws on, is decided by
+    the user: in the helper list, or by the model a chat or Team seat runs
+    on. Moving down the list is automatic, so it must not change that.
+    """
+    accounts, kept = {}, []
+    for row, level in pairs:
+        if accounts.setdefault(provider(row), row["account"]) == row["account"]:
+            kept.append((row, level))
+    return kept
 
 
 def implied_role(*, parallel, background):
@@ -83,7 +106,8 @@ def candidates(models, settings, role, parent_choice, parent_effort, *, offset=0
     `first` is a model the call named itself and starts the list. `effort`
     is the call's own reasoning level, used wherever the model supports it;
     otherwise each slot's saved level, or the model's default. The parent's
-    model closes the list, with the parent's level.
+    model closes the list, with the parent's level. A later model on another
+    account of a provider already in the list is left out (one_account).
     """
     slots = available(models, settings)
     tagged = [pair for pair in slots if role in pair[0]["roles"]]
@@ -107,7 +131,7 @@ def candidates(models, settings, role, parent_choice, parent_effort, *, offset=0
     if parent_choice.get("supportsTools") and all(row["id"] != parent_choice["id"] for row, _ in pairs):
         level = effort if effort and effort in parent_choice["efforts"] else parent_effort
         pairs.append((parent_choice, level if level in parent_choice["efforts"] else ""))
-    return pairs
+    return one_account(pairs)
 
 
 def guidance(models, settings):

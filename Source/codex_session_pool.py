@@ -38,9 +38,80 @@ class Lease:
 
 
 def digest(value):
-    """A stable fingerprint of JSON-shaped request state (pool keys, history prefixes)."""
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+    """A stable fingerprint of JSON-shaped request state (pool keys, history prefixes).
+
+    History fingerprints do not depend on whether an image still carries its
+    pixels: ``history_blocks`` pairs, alone or directly inside a key tuple,
+    are read with every image as its ``image_stub``. A waiting CLI therefore
+    still matches its record after the host replaces a delivered image with
+    that stub to keep later requests small.
+    """
+    return hashlib.sha256(json.dumps(_stable(value), sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=False).encode()).hexdigest()
+
+
+def image_stub(block):
+    """The text block that stands for an image once its pixels leave the wire.
+
+    It names the pixels by a short hash, so one image is never taken for
+    another, and reads as an honest note where a cold start replays it. None
+    when the block holds no embedded pixels to stand for.
+    """
+    source = block.get("source") if isinstance(block, dict) else None
+    data = source.get("data") if isinstance(source, dict) else None
+    if not isinstance(data, str) or not data:
+        return None
+    mark = hashlib.sha256((str(source.get("media_type")) + ":" + data).encode()).hexdigest()[:16]
+    return {"type": "text", "text": f"[The image returned here is no longer attached (image {mark}). "
+                                    "Inspect it again if its pixels are needed.]"}
+
+
+def stable_block(block):
+    """One history block as ``digest`` reads it: each embedded image as its stub."""
+    if not isinstance(block, dict):
+        return block
+    kind = block.get("type")
+    if kind == "image":
+        return image_stub(block) or block
+    if kind == "tool_result":
+        content = block.get("content")
+        if isinstance(content, list):
+            parts = None
+            for index, part in enumerate(content):
+                stub = image_stub(part) if isinstance(part, dict) and part.get("type") == "image" else None
+                if stub is not None:
+                    if parts is None:
+                        parts = list(content)
+                    parts[index] = stub
+            if parts is not None:
+                return {**block, "content": parts}
+    return block
+
+
+def _block_pairs(value):
+    return type(value) is list and bool(value) and type(value[0]) is tuple and len(value[0]) == 2
+
+
+def _stable_pairs(pairs):
+    result = None
+    for index, pair in enumerate(pairs):
+        if type(pair) is not tuple or len(pair) != 2:
+            continue
+        block = stable_block(pair[1])
+        if block is not pair[1]:
+            if result is None:
+                result = list(pairs)
+            result[index] = (pair[0], block)
+    return pairs if result is None else result
+
+
+def _stable(value):
+    """Only the shapes history fingerprints take; anything else is hashed as given."""
+    if _block_pairs(value):
+        return _stable_pairs(value)
+    if type(value) in (list, tuple) and any(_block_pairs(item) for item in value):
+        return [_stable_pairs(item) if _block_pairs(item) else item for item in value]
+    return value
 
 
 def history_blocks(history):

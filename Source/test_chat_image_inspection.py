@@ -18,6 +18,7 @@ import zlib
 import chat_blackboard
 from chat_tools import ChatToolRunner
 from cli_images import image_bytes, image_dimensions
+from codex_session_pool import digest, history_blocks, image_stub
 from test_chat_agents import call
 import test_chat_runtime as fixtures
 import test_chat_solo_live_edit as live_fixtures
@@ -320,6 +321,13 @@ class InspectionDeliveryTests(unittest.TestCase):
         first = requests[1]["messages"]
         self.assertEqual(first, requests[2]["messages"][:len(first)])
         self.assertNotIn(self.pixels, json.dumps(requests[3]["messages"][:len(first)]))
+        # The first preview's pixels left the third request, but a CLI that was
+        # waiting on the second request's wire still finds it unchanged.
+        delivered = history_blocks(requests[2]["messages"])
+        self.assertEqual(digest(history_blocks(requests[3]["messages"])[:len(delivered)]), digest(delivered))
+        stub = image_stub({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": self.pixels}})
+        self.assertEqual(requests[3]["messages"][len(first) - 1]["content"][0]["content"],
+                         [{"type": "text", "text": "Source 10×6 px; preview 10×6 px."}, stub])
 
     def test_team_preview_reaches_only_the_requesting_member(self):
         fixture = team_fixtures.TeamTests()

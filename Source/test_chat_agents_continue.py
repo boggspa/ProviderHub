@@ -152,7 +152,7 @@ class HelperContinuationTests(unittest.TestCase):
         self.send(parent); self.finish(parent)
         result = self.result_text("continue")
         self.assertIn("(continued, error)", result)
-        self.assertIn("Helper produced no final answer.", result)
+        self.assertIn("Helper produced no final answer. Its model request failed: provider down", result)
         self.assertNotIn("Parser written", result)
         helper = parent.chat["agents"][0]
         self.assertEqual(helper["status"], "error")

@@ -1,10 +1,13 @@
+import base64
 import copy
+import json
 import unittest
 
+import claude_conversation
 from chat_context import ContextProjection, append_note
 from chat_context import _prefix_and_full_digest
 from cli_live_session import continuation
-from codex_session_pool import Lease, digest, history_blocks
+from codex_session_pool import Lease, digest, history_blocks, image_stub
 
 
 def reference(text):
@@ -23,6 +26,16 @@ def waiting(history, identifier="call-1"):
     blocks = history_blocks(history)
     return Lease(key="model", pending={"prefix": digest(blocks), "prefix_count": len(blocks),
                  "calls": {identifier: {"name": "read_file", "arguments": {"path": "file.py"}}}})
+
+
+def picture(number):
+    """A distinct image block that passes the CLI routes' PNG check."""
+    data = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes([number]) * 48).decode("ascii")
+    return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+
+def pixels(wire):
+    return json.dumps(wire).count('"type": "image"')
 
 
 class ContextTests(unittest.TestCase):
@@ -199,6 +212,91 @@ class ContextTests(unittest.TestCase):
                 self.assertLess(estimated_tokens(payload), 16000)
             self.assertNotIn("Snapshot 0:", str(payload["messages"]))
             self.assertNotIn("Snapshot", str(service.chat["messages"]))
+
+    def previews(self, count, *, native=True):
+        """The wire of each request in a run of image inspections, as the runtime sends it."""
+        projector, saved, wires = ContextProjection(), [reference("Compare the renders")], []
+        for number in range(1, count + 1):
+            saved = answer(saved, f"call-{number}")
+            wire = projector.apply(saved, None, key="claude")
+            wire = projector.with_preview(wire, (f"call-{number}", picture(number)), native=native)
+            wires.append(copy.deepcopy(wire))
+        return projector, saved, wires
+
+    def test_a_third_preview_leaves_the_waiting_cli_its_place(self):
+        projector, saved, wires = self.previews(4)
+        self.assertEqual([pixels(wire) for wire in wires], [1, 2, 2, 2], "at most a before/after pair of pixels")
+        for earlier, later, identifier in zip(wires, wires[1:], ("call-2", "call-3", "call-4")):
+            # What a CLI holding its next call recorded is still what it is shown.
+            results = continuation(waiting(earlier, identifier), later)
+            self.assertIsNotNone(results, identifier)
+            self.assertEqual([item["type"] for item in results[identifier]["content"]], ["text", "image"])
+            delivered = history_blocks(earlier)
+            self.assertEqual(digest(history_blocks(later)[:len(delivered)]), digest(delivered))
+        # The first result keeps its text and its position; only the pixels left.
+        first = wires[3][2]["content"][0]
+        self.assertEqual(first["content"], [{"type": "text", "text": "actual file contents"}, image_stub(picture(1))])
+        self.assertEqual(wires[3][4]["content"][0]["content"][1], image_stub(picture(2)))
+        self.assertEqual([part["type"] for part in wires[3][-1]["content"][0]["content"]], ["text", "image"])
+        self.assertNotIn("image", json.dumps(saved), "saved history never holds pixels or stubs")
+        # A turn that ended is matched the same way when the user writes again.
+        blocks = history_blocks(wires[1])
+        ended = Lease(key="model", pending={"completed": True, "prefix": digest(blocks), "prefix_count": len(blocks),
+                                            "reply": digest([{"type": "text", "text": "Both look right."}])})
+        followed = [*copy.deepcopy(wires[1]), {"role": "assistant", "content": [{"type": "text", "text": "Both look right."}]},
+                    {"role": "user", "content": [{"type": "text", "text": "And the third?"}]}]
+        self.assertEqual(claude_conversation.advance(ended, followed), ({}, [{"type": "text", "text": "And the third?"}]))
+        followed[2]["content"][0]["content"][1] = image_stub(picture(1))
+        self.assertEqual(claude_conversation.advance(ended, followed), ({}, [{"type": "text", "text": "And the third?"}]))
+        # Another image in that place is a changed history, pixels or stub.
+        for swapped in (picture(9), image_stub(picture(9))):
+            followed[2]["content"][0]["content"][1] = swapped
+            self.assertIsNone(claude_conversation.advance(ended, followed))
+
+    def test_other_transports_get_a_preview_for_one_request_only(self):
+        projector, saved, wires = self.previews(3, native=False)
+        self.assertEqual([pixels(wire) for wire in wires], [1, 1, 1])
+        self.assertEqual(projector.preview_results, [])
+        self.assertNotIn("no longer attached", json.dumps(wires))
+
+    def test_a_rebuilt_wire_starts_again_without_pixels_or_stubs(self):
+        projector, saved, wires = self.previews(3)
+        projector.reset()
+        rebuilt = projector.apply(saved, None, key="claude")
+        self.assertEqual((pixels(rebuilt), projector.preview_results), (0, []))
+        self.assertNotIn("no longer attached", json.dumps(rebuilt))
+
+    def test_fingerprints_read_an_image_and_its_stub_alike_and_nothing_else(self):
+        shown = [reference("Look"), {"role": "user", "content": [picture(1)]}, *answer([], "a")]
+        shown[-1]["content"][0]["content"].append(picture(2))
+        stubbed = copy.deepcopy(shown)
+        stubbed[1]["content"][0] = image_stub(picture(1))
+        stubbed[-1]["content"][0]["content"][1] = image_stub(picture(2))
+        before = copy.deepcopy(shown)
+        full, bare = history_blocks(shown), history_blocks(stubbed)
+        self.assertEqual(digest(full), digest(bare))
+        self.assertEqual(digest(("key", full)), digest(("key", bare)))
+        self.assertEqual(digest(["key", full]), digest(["key", bare]))
+        self.assertEqual(shown, before, "fingerprinting never edits the history it reads")
+        for split in range(len(full) + 1):
+            self.assertEqual(_prefix_and_full_digest(full, split), (digest(bare[:split]), digest(bare)))
+            self.assertEqual(_prefix_and_full_digest(bare, split), (digest(full[:split]), digest(full)))
+        # Still exact about everything else: which image, where, and the text beside it.
+        for change in (lambda h: h[-1]["content"][0]["content"].__setitem__(1, image_stub(picture(3))),
+                       lambda h: h[-1]["content"][0]["content"].pop(1),
+                       lambda h: h[-1]["content"][0]["content"].reverse(),
+                       lambda h: h[1]["content"].__setitem__(0, picture(2)),
+                       lambda h: h[-1]["content"][0]["content"][0].update(text="other contents")):
+            changed = copy.deepcopy(shown); change(changed)
+            self.assertNotEqual(digest(history_blocks(changed)), digest(full))
+        # Only history pairs are read this way; any other value is hashed as given.
+        self.assertNotEqual(digest(picture(1)), digest(image_stub(picture(1))))
+        self.assertNotEqual(digest([picture(1)]), digest([image_stub(picture(1))]))
+        self.assertNotEqual(digest({"content": [picture(1)]}), digest({"content": [image_stub(picture(1))]}))
+        # An image with no embedded pixels has nothing to stand for and stays as it is.
+        linked = {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}}
+        self.assertIsNone(image_stub(linked))
+        self.assertNotEqual(digest([("user", linked)]), digest([("user", {"type": "text", "text": "x"})]))
 
     def test_single_pass_prefix_digest_matches_independent_digests_and_keeps_isolation(self):
         raw = answer(answer([reference("initial task " + "x" * 500)], "call-1"), "call-2")

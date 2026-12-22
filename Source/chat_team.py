@@ -28,7 +28,12 @@ MAX_MEMBERS = 12
 MAX_SHARED_BYTES = 6000
 MAX_SHARED_REPLY = 240
 MAX_SHARED_TOOL = 160
-JOURNAL_CHECKPOINT_BYTES = 8 * 1024 * 1024
+# The journal folds into a full snapshot of the chat at this size. Each record
+# carries its member's whole history, so at 8 MiB a busy Team folded every few
+# records and rewrote the chat file each time; at 64 MiB it writes about a
+# third as much. The cost is a longer replay, of at most this much, after a
+# crash in the middle of a run.
+JOURNAL_CHECKPOINT_BYTES = 64 * 1024 * 1024
 RESUMABLE = {"queued", "continuing", "stopped", "interrupted", "error", "waiting", "limit_reached"}
 STATUS_TOOL = _tool("team_status", "Set contribution outcome (default: done). Use continue + next_step only for concrete remaining work; needs_input when the user must answer; waiting + process_id/member_id + next_step ends your contribution immediately and yields until exit/completion. Optionally save objective, findings, owned_paths (reference notes, not locks).", {
         "state": {"type": "string", "enum": ["done", "continue", "needs_input", "waiting"]},
@@ -610,6 +615,11 @@ def _stand_by(team, member):
     member["status"] = "ready"
     for key in (*FAILURE_FIELDS, "waitFor", "waitReason"): member.pop(key, None)
     team["queue"] = [identifier for identifier in team.get("queue", []) if identifier != member["id"]]
+    _end_lane(team, member)
+
+
+def _end_lane(team, member):
+    """Close a lane its member will not finish, so a lead can dispatch it again."""
     lane = member.pop("dispatch", None)
     row = _ledger_row(team, lane.get("id")) if isinstance(lane, dict) else None
     if row is not None and row.get("status") not in {"done", "removed"}:
@@ -918,7 +928,17 @@ def configure(parent, command):
     candidate["team"] = {"enabled": command["enabled"], "members": members, "queue": [],
                          "execution": execution,
                          "runID": None, "activeMemberID": None, "activeMemberIDs": [], "status": "ready"}
-    if (previous.get("team") or {}).get("limits"): candidate["team"]["limits"] = previous["team"]["limits"]
+    before = previous.get("team") or {}
+    if before.get("limits"): candidate["team"]["limits"] = before["limits"]
+    # The transcript's lane and Fleet cards read the ledger, and the last
+    # run's totals are still that run's. Copies, so a failed save undoes this.
+    for key in ("dispatches", "runUsage"):
+        if before.get(key): candidate["team"][key] = copy.deepcopy(before[key])
+    # Every member stands by after an edit, so no lane is still being worked:
+    # close each one, or its member could never be dispatched again.
+    for member in members: _end_lane(candidate["team"], member)
+    for row in candidate["team"].get("dispatches", []):
+        if row.get("status") in {"queued", "working"}: row.update(status="superseded", ended=time.time())
     if command["enabled"] and enabled(previous):
         _carry_replaced(parent, candidate, previous["team"])
     # Provider histories are private to seats. Solo mode resumes from visible
@@ -1168,6 +1188,21 @@ def _record_decision(child, decision):
     child.team_member["decision"] = dict(decision)
 
 
+def _clipped_paths(value, notes):
+    """Owned paths within their limits, with a note for the model. They are
+    reference notes: refusing the list would lose the outcome the same call records.
+    A path over the limit is left out, since a cut path names another file."""
+    if not isinstance(value, list) or any(not isinstance(path, str) for path in value):
+        raise ValueError("owned_paths is a list of path strings.")
+    paths = [path for path in value if path.strip() and len(path) <= 300]
+    if any(len(path) > 300 for path in value):
+        notes.append("owned paths over 300 characters (left out)")
+    if len(paths) > 16:
+        paths = paths[:16]
+        notes.append("owned paths to the first 16")
+    return paths
+
+
 def decide(child, args):
     parent, member = child.team_parent, child.team_member
     in_panel = panel(parent.chat.get("team"))
@@ -1184,9 +1219,7 @@ def decide(child, args):
     next_step = _clipped(args.get("next_step", ""), "Next step or question", 1000, clips, empty=args["state"] == "done")
     findings = _clipped(args.get("findings", member.get("progress", {}).get("findings", "")), "Findings", 2000, clips)
     objective = _clipped(args.get("objective", member.get("progress", {}).get("objective") or member.get("responsibility", "")[:1000]), "Objective", 1000, clips)
-    paths = args.get("owned_paths", member.get("progress", {}).get("owned_paths", []))
-    if not isinstance(paths, list) or len(paths) > 16 or any(not isinstance(path, str) or not path.strip() or len(path) > 300 for path in paths):
-        raise ValueError("Use at most 16 owned paths, each at most 300 characters.")
+    paths = _clipped_paths(args.get("owned_paths", member.get("progress", {}).get("owned_paths", [])), clips)
     with parent._mutex:
         if parent.chat["team"].get("runID") != child.team_run_id or parent.cancel.is_set():
             raise InterruptedError("This Team contribution is no longer active.")

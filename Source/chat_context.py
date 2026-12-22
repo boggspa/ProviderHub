@@ -8,7 +8,7 @@ from copy import deepcopy
 import hashlib
 import json
 
-from codex_session_pool import digest, history_blocks
+from codex_session_pool import digest, history_blocks, image_stub, stable_block
 
 
 def _prefix_and_full_digest(blocks, split):
@@ -23,6 +23,10 @@ def _prefix_and_full_digest(blocks, split):
             prefix_digest = snapshot.hexdigest()
         if index:
             hasher.update(b",")
+        # As digest reads a pair: an image counts the same with or without its pixels.
+        block = stable_block(item[1])
+        if block is not item[1]:
+            item = (item[0], block)
         hasher.update(dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
     if prefix_digest is None and split == len(blocks):
         snapshot = hasher.copy()
@@ -174,7 +178,10 @@ class ContextProjection:
         """Deliver pixels on the fresh result, never on the saved history.
 
         Live CLIs need an unchanged prefix to resume. Keep at most a before/after
-        pair in that in-memory projection. Other transports get one request only.
+        pair of pixels in that in-memory projection; an older image stays as the
+        stub a waiting CLI's record already counts it as (codex_session_pool.digest),
+        so dropping its pixels does not restart the CLI. Other transports get one
+        request only.
         """
         wire = self.projected if native else deepcopy(messages)
         identifier, image = pending
@@ -194,7 +201,11 @@ class ContextProjection:
                     self.preview_results.append(result)
                     if len(self.preview_results) > 2:
                         oldest = self.preview_results.pop(0)
-                        oldest["content"] = [part for part in oldest["content"] if part.get("type") != "image"]
+                        # In place, at the same position: removing the block instead
+                        # changed a delivered result, and every image after the
+                        # second started the member's CLI from a cold replay.
+                        kept = (image_stub(part) if part.get("type") == "image" else part for part in oldest["content"])
+                        oldest["content"] = [part for part in kept if part is not None]
                 return wire
         return messages
 

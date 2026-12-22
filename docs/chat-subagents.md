@@ -60,10 +60,12 @@ choices (route and account) in priority order. Each slot can carry an effort
 and any of six jobs: **explore**, **work**, **background**, **review**,
 **design** and **browser**. Saving the list needs no gateway refresh: the Code
 tab re-reads `chat_subagents` from the settings file when it changes
-(`GatewayClient.subagent_settings`), and `chat_subagents.py` does the routing.
+(`GatewayClient.subagent_settings`, which every chat reaches through its
+`SessionTransport`), and `chat_subagents.py` does the routing.
 
 - `delegate` takes an optional `role` from that fixed set, on a single helper
-  or on each lane, so the tool's schema never changes with the list. With no
+  or on each lane, so the tool's schema never changes with the list. A `role`
+  given beside `tasks` is the role of every lane that names none. With no
   role, the call's form implies one: lanes **explore**, a `background: true`
   helper uses **background**, and a single helper uses **work**. Lanes are
   read-only, so **work** and **browser** are refused there.
@@ -79,6 +81,15 @@ tab re-reads `chat_subagents` from the settings file when it changes
   error before it recorded any tool call or question, so nothing it did can
   run twice. It restarts from the task alone, keeps its helper ID, records a
   notice naming the failed model, and its result names both.
+- A helper keeps to one account per provider: the first in the order it would
+  try. A later slot on another account of that provider, and the parent's own
+  model when it is on another account, are left out of that helper's fallbacks.
+  A failed request, a usage limit above all, therefore never moves a helper by
+  itself from one login or key to another; it goes on to another provider, or
+  stops and reports. A list may still hold two accounts of one provider:
+  **Spread across slots** starts helpers on each, and no helper uses both.
+- A helper that fails with no answer reports why its model request failed, so
+  the parent can tell a usage limit from a task that went wrong.
 - Slots whose model is not offered now, or cannot use tools, are skipped. With
   no list, or none of its models offered, helpers run on the parent's model
   as before.
