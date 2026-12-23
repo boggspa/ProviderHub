@@ -145,7 +145,10 @@ class GlassPresentationWiringTests(unittest.TestCase):
         self.assertIn("CompanionTheme.pane(.sidebar, surfaceStyle: surfaceStyle)", view)
         self.assertIn("CompanionTheme.pane(.transcript, surfaceStyle: surfaceStyle).ignoresSafeArea(edges: .bottom)", view)
         self.assertEqual(view.count("CompanionTheme.pane(.transcript"), 1)
-        self.assertLess(view.index("composer(chat)"), view.index("CompanionTheme.pane(.transcript"))
+        # One sheet behind the whole column, and the composer is in that column.
+        self.assertLess(view.index("CompanionChatColumn(model: model"), view.index("CompanionTheme.pane(.transcript"))
+        column = view.split("struct CompanionChatColumn: View", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("CompanionComposer(model: model", column)
         inspector = (COMPANION / "CompanionInspector.swift").read_text()
         self.assertIn('@AppStorage("companionSurface") private var surfaceStyle = "solid"', inspector)
         self.assertIn("CompanionTheme.pane(.inspector, surfaceStyle: surfaceStyle)", inspector)

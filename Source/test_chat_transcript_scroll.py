@@ -408,15 +408,20 @@ class TranscriptStackTests(unittest.TestCase):
         self.assertIn("VStack(alignment: .leading, spacing: 0)", transcript)
         # A Panel lane's card holds its live rows, so it pages as they would,
         # and so does a Fleet holding such a card.
-        self.assertIn("let shown = window.visible(segments, liveEntryIDs: live.union(liveCards).union(ChatTranscriptFleets.holding(liveCards, in: segments)))", transcript)
+        outline = (self.ROOT / "Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/CompanionOutline.swift").read_text()
+        self.assertIn("let cards = ChatTranscriptLanes.liveCards(items, live: live)", outline)
+        self.assertIn("window.visible(segments, liveEntryIDs: live.union(cards).union(ChatTranscriptFleets.holding(cards, in: segments)))", outline)
         # One outline per update; rows never rebuild it.
-        self.assertEqual(transcript.count("outline(live: live)"), 1)
+        self.assertEqual(transcript.count("CompanionOutline(entries, "), 1)
+        self.assertNotIn("outline(live: live)", transcript)
         # In an eager stack the end spacer appears once and never disappears,
         # so following cannot be inferred from it; the viewport is observed.
         self.assertFalse(".onDisappear { followsLatest = false }" in transcript, "following is inferred from the end spacer again")
-        self.assertIn(".background(CompanionScrollProbe(following: followsLatest, marks: marks, earlier: earlier(segments, hasEarlier: shown.hasEarlier),", transcript)
-        self.assertIn("placed($0, proxy: proxy, atLatest: !shown.hasLater)", transcript)
-        self.assertIn("CompanionRowMark(marks: marks, holds: !shown.borrowed.contains(segment.id))", transcript)
+        self.assertIn(".background(CompanionScrollProbe(following: followsLatest, marks: marks, earlier: earlier(outlined.segments, hasEarlier: outlined.hasEarlier),", transcript)
+        self.assertIn("placed($0, proxy: proxy, atLatest: !outlined.hasLater)", transcript)
+        phone = (self.ROOT / "Packages/ProviderHubRemote/Sources/ProviderHubRemote/CompanionTranscript.swift").read_text()
+        self.assertIn("holds = !outline.borrowed.contains(segment.id)", phone)
+        self.assertIn("CompanionRowMark(marks: marks, holds: holds)", phone)
 
     def test_companion_history_pages_in_without_a_button(self):
         transcript = self.section("Packages/ProviderHubRemote/Sources/ProviderHubRemote/CompanionTranscript.swift",
@@ -428,7 +433,7 @@ class TranscriptStackTests(unittest.TestCase):
         # The Mac's page is asked for once, before the phone's rows run out,
         # and the top row waits for it, says why it cannot, or offers a retry.
         self.assertIn("if fetches, (grown ?? window).range(in: segments).lowerBound <= Self.prefetch { askOlder() }", transcript)
-        self.assertIn("if hasOlder && !shown.hasEarlier { olderRow }", transcript)
+        self.assertIn("if hasOlder && !outlined.hasEarlier { olderRow }", transcript)
         # Rows too few to scroll cannot be scrolled up: while following, the
         # page is asked for until the screen is full.
         self.assertIn("guard window.start != .tail else { return fetches && !hasEarlier ? { askOlder() } : nil }", transcript)

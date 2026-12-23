@@ -661,7 +661,7 @@ class SourceTests(unittest.TestCase):
 
     def test_companion_reads_the_panel_and_renders_todo_tool_entries(self):
         package = self.ROOT.parent / "Packages/ProviderHubRemote/Sources/ProviderHubRemote"
-        self.assertIn('CompanionTodoLists(model.store.controls["todos"])', (package / "CompanionInspector.swift").read_text())
+        self.assertIn('CompanionTodoLists(model.store.panel("todos"))', (package / "CompanionInspector.swift").read_text())
         self.assertIn('item.tool == "todo_write", let todos = ChatTodoChecklist.parse', (package / "CompanionTranscript.swift").read_text())
 
 
