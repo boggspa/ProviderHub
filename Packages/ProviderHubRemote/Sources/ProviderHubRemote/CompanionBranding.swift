@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 #if os(iOS)
 import UIKit
@@ -5,7 +6,7 @@ import UIKit
 import AppKit
 #endif
 
-struct CompanionPresentation {
+struct CompanionPresentation: Equatable {
     var provider: String
     var label: String
     var shortCode: String
@@ -34,8 +35,39 @@ enum CompanionBranding {
         return value
     }()
 
+    /// What has been looked up in one catalogue. The transcript asks for each
+    /// row it draws, and a catalogue can hold hundreds of models.
+    private struct Lookups {
+        var models: [RemoteValue] = []
+        var rows: [String: RemoteValue] = [:]
+        var found: [String: CompanionPresentation] = [:]
+    }
+    /// The Mac's catalogue, and the bundled one for a caller that has none.
+    /// Locked because the model asks too, from outside any view.
+    private static let lookups = OSAllocatedUnfairLock(uncheckedState: (sent: Lookups(), bundled: Lookups()))
+
     static func presentation(route: String, label: String = "Assistant", models: [RemoteValue] = []) -> CompanionPresentation {
-        if let row = models.first(where: { $0["route"].text == route }), row["presentation"] != .null {
+        lookups.withLockUnchecked { lookups in
+            if models.isEmpty { return find(route, label, in: &lookups.bundled) }
+            // The same array shares its storage, so this rarely compares any row.
+            if lookups.sent.models != models {
+                lookups.sent = Lookups(models: models, rows: Dictionary(models.map { ($0["route"].text, $0) }, uniquingKeysWith: { first, _ in first }))
+            }
+            return find(route, label, in: &lookups.sent)
+        }
+    }
+
+    private static func find(_ route: String, _ label: String, in lookups: inout Lookups) -> CompanionPresentation {
+        let key = route + "\u{1F}" + label
+        if let found = lookups.found[key] { return found }
+        let made = make(route, label, row: lookups.rows[route])
+        if lookups.found.count >= 512 { lookups.found.removeAll() }
+        lookups.found[key] = made
+        return made
+    }
+
+    private static func make(_ route: String, _ label: String, row: RemoteValue?) -> CompanionPresentation {
+        if let row, row["presentation"] != .null {
             return CompanionPresentation(row["presentation"], fallback: row["label"].text)
         }
         let provider = String(route.split(separator: "/").first ?? "")
@@ -52,6 +84,31 @@ enum CompanionBranding {
         value["accent"] = catalogue["accents"][canonical.isEmpty ? hue : canonical]
         value["modelLabel"] = .string(label)
         return CompanionPresentation(.object(value), fallback: label)
+    }
+
+    /// A provider's picture and its width over its height.
+    typealias Artwork = (image: Image, ratio: CGFloat)
+    /// The app's own files, each read and decoded once. A picture read again
+    /// for every row that shows it is also decoded and kept again for each.
+    @MainActor private static var pictures: [String: Artwork?] = [:]
+
+    @MainActor static func artwork(_ file: String) -> Artwork? {
+        if let known = pictures[file] { return known }
+        let picture = load(file)
+        pictures[file] = .some(picture)
+        return picture
+    }
+
+    private static func load(_ file: String) -> Artwork? {
+        guard file.hasPrefix("provider-logos/provider-logo-"), !file.contains(".."), file.hasSuffix(".png"),
+              let url = bundle.resourceURL?.appendingPathComponent(file) else { return nil }
+        #if os(iOS)
+        guard let image = UIImage(contentsOfFile: url.path) else { return nil }
+        return (Image(uiImage: image), image.size.width / max(1, image.size.height))
+        #else
+        guard let image = NSImage(contentsOf: url) else { return nil }
+        return (Image(nsImage: image), image.size.width / max(1, image.size.height))
+        #endif
     }
 }
 
@@ -87,18 +144,9 @@ struct CompanionProviderMark: View {
             }
         }.frame(width: size, height: size).accessibilityLabel(presentation.provider)
     }
-    private var artwork: (image: Image, ratio: CGFloat)? {
+    @MainActor private var artwork: CompanionBranding.Artwork? {
         let logo = presentation.logo
-        let file = colorScheme == .dark && !logo["dark"].text.isEmpty ? logo["dark"].text : logo["light"].text
-        guard file.hasPrefix("provider-logos/provider-logo-"), !file.contains(".."), file.hasSuffix(".png"),
-              let url = CompanionBranding.bundle.resourceURL?.appendingPathComponent(file) else { return nil }
-        #if os(iOS)
-        guard let image = UIImage(contentsOfFile: url.path) else { return nil }
-        return (Image(uiImage: image), image.size.width / max(1, image.size.height))
-        #else
-        guard let image = NSImage(contentsOf: url) else { return nil }
-        return (Image(nsImage: image), image.size.width / max(1, image.size.height))
-        #endif
+        return CompanionBranding.artwork(colorScheme == .dark && !logo["dark"].text.isEmpty ? logo["dark"].text : logo["light"].text)
     }
 }
 
