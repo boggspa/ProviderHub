@@ -71,8 +71,10 @@ struct ChatWindow: View {
             titleBar
             ChatConnectionNotice(model: model)
             GeometryReader { proxy in
+                // The inspector is about the chat on screen, and Home shows none.
+                let inspecting = model.inspectorVisible && !model.atHome
                 let panes = ChatPaneSizing.layout(window: proxy.size.width, railPreferred: railPreferred,
-                    inspectorVisible: model.inspectorVisible, rail: railWidth, inspector: inspectorWidth)
+                    inspectorVisible: inspecting, rail: railWidth, inspector: inspectorWidth)
                 ZStack {
                     HStack(spacing: 0) {
                         if panes.rail > 0 {
@@ -96,7 +98,7 @@ struct ChatWindow: View {
                                                  railVisible: panes.rail > 0, railAvailable: panes.railAvailable) { railPreferred.toggle() }
                                 .environment(\.chatPaneTitled, workspace.layout.panes.count > 1 || workspace.focusedOnly)
                         }
-                        if model.inspectorVisible {
+                        if inspecting {
                             ChatPaneDivider(label: "Inspector width", width: panes.inspector, direction: -1,
                                 resize: { inspectorWidth = Double(ChatPaneSizing.clamp($0, ChatPaneSizing.inspectorMinimum,
                                     ChatPaneSizing.inspectorMaximum(proxy.size.width))) },
@@ -111,7 +113,7 @@ struct ChatWindow: View {
                     .allowsHitTesting(!settingsOpen)
                     .accessibilityHidden(settingsOpen)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: railPreferred)
-                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: model.inspectorVisible)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: inspecting)
 
                     if settingsOpen {
                         HubSettingsWorkspace(
@@ -143,6 +145,8 @@ struct ChatWindow: View {
         .background {
             Button("Search all threads") { settingsOpen = false; railPreferred = true; railSearchRequest = UUID() }
                 .keyboardShortcut("f", modifiers: [.command, .shift]).frame(width: 0, height: 0).opacity(0)
+            Button("Home") { settingsOpen = false; model.goHome() }
+                .keyboardShortcut("h", modifiers: [.command, .shift]).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
         }
         .environment(\.hubSurfaceStyle, windowStyle)
         .modifier(ChatReadingStyle())
@@ -237,7 +241,8 @@ private extension ChatModel {
     /// attach to the draft at any time, as the + button does, so a dropped
     /// screenshot can ride along with an update mid-turn.
     func acceptChatDrop(_ urls: [URL]) -> Bool {
-        guard connected else { return false }
+        // Over Home there is no draft in sight to take them.
+        guard connected, !rootModel.atHome else { return false }
         var isDirectory: ObjCBool = false
         for url in urls where FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) {
             if isDirectory.boolValue {
@@ -376,7 +381,9 @@ struct ChatPane: View {
             // view keeps its text, its undo and the caret.
             let contentLayout = model.isNewThread ? AnyLayout(ChatNewThreadPaneLayout()) : AnyLayout(VStackLayout(spacing: 0))
             contentLayout {
-                if model.selectedID == nil {
+                if model.selectedID == nil, model.startingChat {
+                    ChatStartingNote().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.selectedID == nil {
                     ChatWelcome(model: model, open: { model.select($0) }, newChat: { model.newChat() })
                 } else if model.isNewThread {
                     ChatNewThreadWelcome(model: model)
@@ -550,6 +557,9 @@ private struct ChatHeader: View {
     var railVisible: Bool
     var railAvailable: Bool
     var toggleRail: () -> Void
+    /// Over Home, which has no chat to name or inspect.
+    var home = false
+    var lanes = false
     @State private var showingChats = false
     @Environment(\.chatSearchRequest) private var searchRequest
     @Environment(\.chatPaneTitled) private var paneTitled
@@ -558,11 +568,16 @@ private struct ChatHeader: View {
         HStack(spacing: HubTheme.Spacing.sm) {
             railButton
             if !railVisible { newChatButton }
-            if model.selectedID != nil, !paneTitled { title }
+            if home {
+                Text("Home").font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
+                    .opacity(model.startingChat ? 0 : 1).accessibilityAddTraits(.isHeader)
+            } else if model.selectedID != nil, !paneTitled { title }
             Spacer(minLength: 4)
             connection
-            ChatZoomControl()
-            inspectorButton
+            if !home {
+                ChatZoomControl()
+                inspectorButton
+            }
         }
         .padding(.horizontal, HubTheme.Spacing.md).padding(.vertical, 7)
         // ⌘N stays with the header whether or not its button shows.
@@ -603,9 +618,10 @@ private struct ChatHeader: View {
         .accessibilityLabel(railVisible ? "Hide saved chats" : "Show saved chats")
         .help(railVisible ? "Hide saved chats (⌃⌘S)" : "Show saved chats (⌃⌘S)")
         .popover(isPresented: $showingChats, arrowEdge: .bottom) {
-            ChatWorkspaceRail(model: model.rootModel).frame(width: 260, height: 420)
+            ChatWorkspaceRail(model: model.rootModel, lanes: lanes).frame(width: 260, height: 420)
         }
         .onChange(of: model.selectedID) { _, _ in showingChats = false }
+        .onChange(of: model.rootModel.atHome) { _, _ in showingChats = false }
         .onChange(of: searchRequest) { _, request in
             if request != nil && !railAvailable && model.hasPaneFocus { showingChats = true }
         }
@@ -694,6 +710,8 @@ struct ChatWelcome: View {
     var newChat: () -> Void
     /// Shows the selected chat's browser here, where the workspace offers one.
     var openBrowser: (() -> Void)? = nil
+    /// Home's page, rather than an empty pane a chat can be dragged to.
+    var home = false
 
     private var recents: [ChatSummary] {
         Array(model.chats.sorted(by: ChatSummary.newestFirst).prefix(5))
@@ -741,7 +759,7 @@ struct ChatWelcome: View {
         if !model.connected { return model.connectionError.isEmpty ? "Connecting to the chat runtime…" : "Chat is disconnected." }
         if model.models.isEmpty { return "Configure a provider and refresh its models in Provider Hub, then come back here." }
         return empty ? "A new chat uses the model and folder below. Both can be changed once it is open."
-                     : "Choose a chat or drag one from the sidebar."
+                     : home ? "Pick up where you left off, or start something new." : "Choose a chat or drag one from the sidebar."
     }
 
     private func row(_ chat: ChatSummary) -> some View {
@@ -760,6 +778,78 @@ struct ChatWelcome: View {
         }
         .buttonStyle(.plain).modifier(ChatHoverFill()).disabled(!model.connected)
         .accessibilityLabel(chat.title + ", " + folderName(chat.workspace) + (age.isEmpty ? "" : ", " + age))
+    }
+}
+
+/// Home: the newest chats and a way to start one, in front of whatever Code
+/// or Lanes has open. Opening or starting a chat leaves it.
+struct ChatHome: View {
+    @ObservedObject var model: ChatModel
+    var railVisible: Bool
+    var railAvailable: Bool
+    var toggleRail: () -> Void
+    var lanes = false
+    var open: (String) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ChatHeader(model: model, railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail, home: true, lanes: lanes)
+            Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
+            Group {
+                if model.startingChat { ChatStartingNote() }
+                else { ChatWelcome(model: model, open: open, newChat: { model.newChat() }, home: true) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { ChatSkyBackdrop(); ChatSeasonalBackdrop() }
+            .hubGlassPane(.transcript)
+        }
+        .background { ChatKeyboardRest() }
+        .modifier(ChatAnimationVisibility())
+    }
+}
+
+/// Takes the keyboard from the composer that Home covers as Home appears: it
+/// keeps its draft, but typing must not reach what nobody can see.
+private struct ChatKeyboardRest: NSViewRepresentable {
+    final class Rest: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window, window.firstResponder is NSTextView { window.makeFirstResponder(nil) }
+        }
+    }
+    func makeNSView(context: Context) -> Rest { Rest() }
+    func updateNSView(_ view: Rest, context: Context) {}
+}
+
+/// The pane a new chat is about to fill: the New Thread room's paper without
+/// its words, so the room arrives in place of nothing.
+struct ChatStartingPane: View {
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: 36)
+            Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
+            ChatStartingNote()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background { ChatSkyBackdrop(); ChatSeasonalBackdrop() }
+                .hubGlassPane(.transcript)
+        }
+        .modifier(ChatAnimationVisibility())
+    }
+}
+
+/// Says a chat is starting only once the wait is long enough to notice.
+struct ChatStartingNote: View {
+    @State private var slow = false
+    var body: some View {
+        HStack(spacing: 7) {
+            ProgressView().controlSize(.small)
+            Text("Starting a chat…").font(.system(size: 12.5)).foregroundStyle(Semantic.secondaryInk)
+        }
+        .opacity(slow ? 1 : 0).accessibilityHidden(!slow)
+        .task {
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled { slow = true }
+        }
     }
 }
 

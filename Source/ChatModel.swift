@@ -895,6 +895,23 @@ final class ChatModel: ObservableObject {
     var lanesInFront = false {
         didSet { if lanesInFront != oldValue { for pane in paneModels.values { pane.objectWillChange.send() } } }
     }
+    /// Home is in front of the chats, in Code and Lanes alike. The chat behind
+    /// it stays selected but is not on screen: its keys rest and it can become
+    /// unread. Kept on the window's own model, as the selection is.
+    @Published private(set) var atHome = false {
+        didSet { if atHome != oldValue { for pane in paneModels.values { pane.objectWillChange.send() } } }
+    }
+    /// A new chat has been asked for and the Host has not opened it yet. Its
+    /// pane waits quietly rather than offering the chats to open instead.
+    @Published private(set) var startingChat = false
+    func goHome() { if let paneOwner { paneOwner.goHome() } else if !atHome { atHome = true } }
+    /// Back to the chats: one was opened, here or on its way from the Host.
+    func leaveHome() {
+        if let paneOwner { paneOwner.leaveHome(); return }
+        guard atHome else { return }
+        atHome = false
+        markFrontChatRead()
+    }
     func setPaneFocus(_ chat: String?) {
         paneFocusManaged = true; focusedViewChatID = chat
         for pane in paneModels.values { pane.objectWillChange.send() }
@@ -913,7 +930,7 @@ final class ChatModel: ObservableObject {
     /// window being visible on the Code half.
     var isFrontmost: () -> Bool = { NSApp?.isActive ?? false }
 
-    private var focusedChatID: String? { paneFocusManaged && !lanesInFront ? focusedViewChatID : selectedID }
+    private var focusedChatID: String? { atHome ? nil : paneFocusManaged && !lanesInFront ? focusedViewChatID : selectedID }
     private func markRead(_ chat: String) { if unreadChats.contains(chat) { unreadChats.remove(chat) } }
     /// The user is back in front of Chat: the focused pane's chat is seen.
     func markFrontChatRead() {
@@ -923,7 +940,7 @@ final class ChatModel: ObservableObject {
         guard let chat = stateChatID else { return }
         storage.sessions[chat]?.lastMoment = kind
         let reach = ChatAttention.reach(chat: chat, front: isFrontmost(), focused: focusedChatID,
-                                        onScreen: lanesInFront ? chat == selectedID : isObserved(chat))
+                                        onScreen: !atHome && (lanesInFront ? chat == selectedID : isObserved(chat)))
         if reach.unread, !unreadChats.contains(chat) { unreadChats.insert(chat) }
         onAttention?(ChatAttention(kind: kind, chat: chat, title: chats.first { $0.id == chat }?.title ?? "",
                                    detail: ChatAttention.line(detail), notify: reach.notify))
@@ -1417,11 +1434,12 @@ final class ChatModel: ObservableObject {
         pendingSelectionRequest = nil
         let choice = selectedRoute ?? models.first
         guard let choice else { notice = "Configure a provider and refresh its models in Provider Hub."; return }
-        write(["command": "create", "choice": choice.id, "workspace": workspace])
+        startingChat = write(["command": "create", "choice": choice.id, "workspace": workspace])
     }
     func select(_ id: String) {
         if let paneOwner { paneOwner.select(id); return }
         if pendingSearchJump?.chat != id { pendingSearchJump = nil }
+        startingChat = false
         pendingSelection = id
         let request = UUID().uuidString
         pendingSelectionRequest = request
@@ -1473,6 +1491,7 @@ final class ChatModel: ObservableObject {
     func openSearchResult(_ result: ChatSearchResult) {
         guard !result.entry.isEmpty else { select(result.chat); return }
         if result.chat == selectedID {
+            leaveHome()
             let pane = paneModel(for: result.chat)
             pane.jumpRequest = ChatJumpRequest(id: result.entry, token: (pane.jumpRequest?.token ?? 0) + 1)
         } else {
@@ -1916,7 +1935,7 @@ final class ChatModel: ObservableObject {
         workerFailure = message
         // The remote listener ran inside the worker that just went away.
         remoteStatus = [:]
-        pendingSelection = nil; pendingSelectionRequest = nil
+        pendingSelection = nil; pendingSelectionRequest = nil; startingChat = false
         desktopSubscribed = []
         for task in nativeTasks.values { task.cancel() }
         nativeTasks.removeAll()
@@ -2146,8 +2165,12 @@ final class ChatModel: ObservableObject {
                 let id = event["id"] as? String
                 if let pendingSelection, id != pendingSelection { return }
                 let wasUnselected = selectedID == nil
+                // The Host also republishes the chat already open, which
+                // answers neither request and leaves Home where it is.
+                let opened = pendingSelection != nil || startingChat && id != nil && id != selectedID
                 pendingSelection = nil; pendingSelectionRequest = nil
                 selectedID = id; applySnapshot(event)
+                if opened { startingChat = false; leaveHome() }
                 // Preserve anything typed or attached during cold startup before
                 // the initial chat selection arrived from the worker.
                 if wasUnselected, let id {
@@ -2176,6 +2199,7 @@ final class ChatModel: ObservableObject {
                     // Transport/catalogue errors have no execution owner. They
                     // must not stop or restore another chat's submitted input.
                     notice = event["message"] as? String ?? "Chat failed."
+                    startingChat = false
                     if !connected && event["event"] as? String == "error" { workerFailure = notice }
                 }
             }

@@ -40,12 +40,17 @@ struct HubSidebarAction: View {
     var icon: String
     var title: String
     var hint: String
+    /// The row names the page now in front.
+    var selected = false
     var action: () -> Void
 
     var body: some View {
         Button(action: action) { HubSidebarActionLabel(icon: icon, title: title, hint: hint) }
             .buttonStyle(.plain).modifier(ChatHoverFill())
+            .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                .fill(selected ? Semantic.selection : .clear))
             .help("\(title) (\(hint))").accessibilityLabel(title)
+            .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

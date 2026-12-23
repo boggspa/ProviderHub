@@ -219,6 +219,8 @@ struct ChatWorkspaceRail: View {
                         }
                     }
                     .disabled(!model.connected)
+                HubSidebarAction(icon: "house", title: "Home", hint: "⇧⌘H",
+                                 selected: model.atHome && !model.startingChat && model.pendingSelection == nil) { model.goHome() }
                 // The search row turns into its own field, so the glass stays put.
                 if searching { searchField } else {
                     Button { searching = true } label: { HubSidebarActionLabel(icon: "magnifyingglass", title: "Search", hint: "⇧⌘F") }
@@ -478,7 +480,7 @@ private struct ChatRailRow: View {
     private static let insets = EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 6)
 
     var body: some View {
-        let selected = chat.id == (model.pendingSelection ?? model.selectedID)
+        let selected = chat.id == (model.pendingSelection ?? (model.atHome ? nil : model.selectedID))
         let route = model.models.first { $0.route == chat.route && $0.account == chat.account }
         HStack(alignment: .top, spacing: 4) {
             Group {

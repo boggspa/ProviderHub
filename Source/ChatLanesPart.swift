@@ -43,10 +43,15 @@ struct ChatLanesPart: View {
                     }
                     VStack(spacing: 0) {
                         if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
-                        ChatLanesHeader(model: chat, railVisible: panes.rail > 0, railAvailable: panes.railAvailable,
-                                        toggleRail: { railPreferred.toggle() }, openInCode: openInCode)
-                        Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
-                        ChatLanesPane(model: chat, memory: memory, openInCode: openInCode).id(chat.stateChatID)
+                        if model.atHome {
+                            ChatHome(model: model, railVisible: panes.rail > 0, railAvailable: panes.railAvailable,
+                                     toggleRail: { railPreferred.toggle() }, lanes: true) { model.select($0) }
+                        } else {
+                            ChatLanesHeader(model: chat, railVisible: panes.rail > 0, railAvailable: panes.railAvailable,
+                                            toggleRail: { railPreferred.toggle() }, openInCode: openInCode)
+                            Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
+                            ChatLanesPane(model: chat, memory: memory, openInCode: openInCode).id(chat.stateChatID)
+                        }
                     }
                 }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: railPreferred)
@@ -60,6 +65,8 @@ struct ChatLanesPart: View {
         .background {
             Button("Search all threads") { railPreferred = true; search = UUID() }
                 .keyboardShortcut("f", modifiers: [.command, .shift]).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+            Button("Home") { model.goHome() }
+                .keyboardShortcut("h", modifiers: [.command, .shift]).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
         }
         .environment(\.hubSurfaceStyle, windowStyle)
         .modifier(ChatReadingStyle())
@@ -128,6 +135,7 @@ private struct ChatLanesHeader: View {
                 .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
         }
         .onChange(of: model.selectedID) { _, _ in showingChats = false }
+        .onChange(of: model.rootModel.atHome) { _, _ in showingChats = false }
         .onChange(of: search) { _, request in if request != nil, !railAvailable { showingChats = true } }
     }
 
@@ -200,7 +208,9 @@ struct ChatLanesPane: View {
     // MARK: Above: what needs the user
 
     @ViewBuilder private func above(_ lanes: [ChatLane], width: CGFloat) -> some View {
-        if model.selectedID == nil {
+        if model.selectedID == nil, model.startingChat {
+            ChatStartingNote()
+        } else if model.selectedID == nil {
             ChatWelcome(model: model, open: { model.select($0) }, newChat: { model.newChat() })
         } else if !model.connected {
             // The roster went with the worker, so nothing about it is known.

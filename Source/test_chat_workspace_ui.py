@@ -21,6 +21,10 @@ struct ChatSummary { var id:String }
  func setPaneFocus(_ id:String?) { focused = id }
  func select(_ id:String) { requested.append(id) }
  func observe(chats:Set<String>) { observed = chats }
+ var atHome = false
+ var startingChat = false
+ var pendingSelection:String?
+ func leaveHome() { atHome = false }
 }
 @main struct Cases {
  @MainActor static func main() {
@@ -125,6 +129,22 @@ struct ChatSummary { var id:String }
   owner.models = ["route"]; narrow.layout = .initial()
   opener.beside()
   check(owner.creations == 1 && narrow.layout.panes.count == 1 && narrow.notice.isEmpty,"empty pane reused for new chat")
+  // Home covers the panes; a chat opened from it lands as it would without it.
+  let covered = ChatWorkspaceController()
+  let host = ChatModel()
+  covered.layout = .initial(chatID:"a")
+  covered.reconcile(host)
+  let only = covered.layout.focusedPaneID
+  host.atHome = true
+  covered.drop(chat:"b",pane:only,zone:.center,model:host)
+  check(!host.atHome && covered.layout.pane(showing:"b") == only,"a chat opened at Home takes the focused pane")
+  covered.close(only,model:host); host.selectedID = "a"
+  covered.leftHome(host)
+  check(covered.layout.pane(showing:"a") == only,"the chat selected all along fills an empty pane as Home goes")
+  check(covered.keyboardFocusRequest?.pane == only,"the pane Home covered gets the keyboard back")
+  covered.close(only,model:host); host.startingChat = true
+  covered.leftHome(host)
+  check(covered.layout.pane(showing:"a") == nil,"a pane waiting for its new chat is left for it")
   let resizing = ChatWorkspaceController()
   resizing.layout = .initial(chatID:"a")
   let target = resizing.layout.focusedPaneID
@@ -164,6 +184,11 @@ class WorkspaceControllerTests(unittest.TestCase):
         self.assertIn(".contextMenu", new_chat)
         self.assertIn("paneOpener.beside()", new_chat)
         self.assertIn("paneOpener.below()", new_chat)
+        self.assertIn('title: "Home"', rail.split('title: "New chat"', 1)[1].split("if searching", 1)[0])
+        content = (source / "ChatWorkspaceUI.swift").read_text().split("struct ChatWorkspaceContent:", 1)[1]
+        leaf = content.split("private func leaf(", 1)[1].split("private func headerState(", 1)[0]
+        self.assertLess(leaf.index("ChatStartingPane()"), leaf.index("picker(id)"))
+        self.assertIn("starting: isStarting(id, assignment)", content)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "Controller.swift").write_text(controller)

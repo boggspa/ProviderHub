@@ -62,7 +62,7 @@ struct ProviderMark: View { var presentation: ProviderPresentation; var size: CG
 struct ChatSharedSpinner: View { var accent: Color; var size: CGFloat = 12; var body: some View { Text("working") } }
 struct ChatHoverFill: ViewModifier { func body(content: Content) -> some View { content } }
 struct HubSidebarActions<Content: View>: View { @ViewBuilder var content: Content; var body: some View { VStack { content } } }
-struct HubSidebarAction: View { var icon: String; var title: String; var hint: String; var action: () -> Void; var body: some View { Button(title, action: action) } }
+struct HubSidebarAction: View { var icon: String; var title: String; var hint: String; var selected = false; var action: () -> Void; var body: some View { Button(title, action: action) } }
 struct HubSidebarActionLabel: View { var icon: String; var title: String; var hint: String; var body: some View { Text(title) } }
 struct HubSidebarSectionHeader: View { var title: String; var count: Int? = nil; var body: some View { Text(title) } }
 struct ChatSchedulePanel: View {
@@ -1823,6 +1823,42 @@ import Combine
         check(switchModel.pendingSelection == nil && switchModel.selectedID == "T1", "acknowledged selection clears pendingSelection")
         check(!switchCmds.contains { $0["command"] as? String == "subscribe" },
               "switching single-pane threads must not send a duplicate subscribe round-trip")
+        switchCmds.removeAll()
+        // Home stands in front of the open chat until a chat is opened.
+        let homePane = switchModel.paneModel(for: "T1")
+        switchModel.setPaneFocus("T1")
+        check(homePane.hasPaneFocus && !switchModel.atHome, "a focused chat has the keys before Home")
+        homePane.goHome()
+        check(switchModel.atHome && !homePane.hasPaneFocus && switchModel.selectedID == "T1",
+              "Home keeps the chat selected and takes its keys")
+        try feedSwitch(["event": "selected", "id": "T1", "transcriptToken": "tok-1", "entries": [[String: Any]]()])
+        check(switchModel.atHome, "the Host republishing the open chat must not leave Home")
+        switchModel.select("T1")
+        check(switchModel.atHome, "Home stays until the chat is there to show")
+        try feedSwitch(["event": "selected", "id": "T1", "transcriptToken": "tok-1",
+                        "entries": [["id": "e1", "kind": "assistant", "text": "One", "route": "ollama/test", "isError": false, "changedFiles": [String]()]]])
+        check(!switchModel.atHome && homePane.hasPaneFocus, "opening the chat behind Home leaves it")
+        // A new chat waits in its own state, which only its own arrival ends.
+        switchModel.models = []
+        switchModel.newChat(in: "/tmp")
+        check(!switchModel.startingChat, "without a model nothing is starting")
+        switchModel.models = [try JSONDecoder().decode(ChatRoute.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "ollama/test", "route": "ollama/test", "label": "Test", "provider": "Ollama", "account": "default", "accountLabel": "Default",
+            "scope": "s", "efforts": [String](), "context": 1000, "supportsTools": true]))]
+        switchModel.goHome(); switchModel.newChat(in: "/tmp")
+        check(switchModel.startingChat && switchModel.atHome && switchCmds.last?["command"] as? String == "create",
+              "a new chat asked for at Home is starting there")
+        try feedSwitch(["event": "selected", "id": "T1", "entriesUnchanged": true, "transcriptToken": "tok-1"])
+        check(switchModel.startingChat && switchModel.atHome, "the open chat republished is not the new one")
+        try feedSwitch(["event": "error", "message": "That folder is gone."])
+        check(!switchModel.startingChat && switchModel.atHome, "a refused chat stops starting")
+        switchModel.newChat(in: "/tmp")
+        try feedSwitch(["event": "selected", "id": "T2", "transcriptToken": "tok-2", "entries": [[String: Any]]()])
+        check(!switchModel.startingChat && !switchModel.atHome && switchModel.selectedID == "T2", "the new chat arrives and Home gives way")
+        switchModel.newChat(in: "/tmp"); switchModel.select("T1")
+        check(!switchModel.startingChat, "choosing another chat instead ends the wait")
+        try feedSwitch(["event": "selected", "id": "T1", "entriesUnchanged": true, "transcriptToken": "tok-1"])
+        switchModel.observe(chats: ["T1"])
         switchCmds.removeAll()
         switchModel.observe(chats: ["T0", "T1"])
         check(switchCmds.last?["command"] as? String == "subscribe" &&
