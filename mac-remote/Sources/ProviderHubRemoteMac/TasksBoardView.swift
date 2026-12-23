@@ -902,7 +902,7 @@ final class ChatActivityCard: NSView {
     var onExpand: (() -> Void)?
     var onOpen: (() -> Void)?
 
-    init(_ thread: RemoteChatActivity, expanded: Bool, width: CGFloat) {
+    init(_ thread: RemoteChatActivity, expanded: Bool, width: CGFloat, showsFolder: Bool = true) {
         self.thread = thread
         super.init(frame: .zero)
         let pad: CGFloat = 12, inner = max(1, width - 2 * pad)
@@ -920,7 +920,7 @@ final class ChatActivityCard: NSView {
         }
         let open = OpenInCodeButton(team: thread.title, target: self, action: #selector(openChat))
         column.add(Make.stack(.horizontal, spacing: 6, [title, Make.spacer(), open]))
-        let metadata = [thread.stateLabel, thread.folders.first?.name ?? "", Theme.relativeTime(thread.updated)].filter { !$0.isEmpty }
+        let metadata = [thread.stateLabel, showsFolder ? thread.folders.first?.name ?? "" : "", Theme.relativeTime(thread.updated)].filter { !$0.isEmpty }
         column.add(Make.label(metadata.joined(separator: " · "), Theme.font(11), Theme.secondaryInk))
         for lane in expanded ? thread.lanes : Array(thread.lanes.prefix(1)) {
             let summary = "\(lane.name) · \(lane.progress) · \(TaskStatus.label(lane.status))"
@@ -967,12 +967,23 @@ final class TasksBoardView: FillView {
     var onClearArchive: (() -> Void)?
     /// A Team's own folders after one is taken away (team_folders).
     var onTeamFolders: ((RemoteBoardTeam, [String]) -> Void)?
+    /// A project's to-do opened, or deleted from its menu.
+    var onOpenTask: ((RemoteTaskItem) -> Void)?
+    var onDeleteTask: ((RemoteTaskItem) -> Void)?
+    /// The project shown alone changed; nil shows them all.
+    var onChoose: ((String?) -> Void)?
     /// The Team opened out, if any.
     private(set) var expanded: String?
     /// The archive on show: nil while the board shows; empty rows while loading or empty.
     private(set) var archive: (rows: [RemoteArchivedTask], loading: Bool)?
-    /// The folder the board is narrowed to.
+    /// The project the board is narrowed to, or from a Mac that sends no projects the folder.
     private(set) var folder: String?
+    /// Projects folded to their headers, and those whose idle and finished
+    /// work is flipped from how it starts: folded on the whole board, open
+    /// where the project is shown alone. This Mac's own, never sent.
+    private(set) var foldedProjects = Set(UserDefaults.standard.stringArray(forKey: "tasksFoldedProjects") ?? [])
+    private var quietFlipped: Set<String> = []
+    private var showsAllCalls = false
 
     let header = TasksHeader()
     private let scroll = NSScrollView()
@@ -993,9 +1004,7 @@ final class TasksBoardView: FillView {
         header.onToggleRail = { [weak self] in self?.onToggleRail?() }
         header.onBack = { [weak self] in self?.expand(nil) }
         header.onFolder = { [weak self] folder in
-            guard let self else { return }
-            self.folder = folder
-            self.update(self.state)
+            self?.choose(folder)
         }
         header.onLimit = { [weak self] in self?.onLimit?($0) }
         header.onNewTask = { [weak self] in self?.onNewTask?(nil) }
@@ -1005,9 +1014,20 @@ final class TasksBoardView: FillView {
     func update(_ next: BoardState) {
         state = next
         if let expanded, next.board?.contains(chat: expanded) != true { self.expanded = nil }
-        if let folder, next.board?.folders.contains(where: { $0.path == folder }) != true { self.folder = nil }
+        if let folder, next.board?.filters.contains(where: { $0.path == folder }) != true { self.folder = nil; onChoose?(nil) }
         header.update(next, expanded: expanded, folder: folder, archive: archive != nil)
         rebuild()
+    }
+
+    /// Shows one project alone, or (nil) all of them, on the board.
+    func choose(_ id: String?) {
+        folder = id
+        expanded = nil
+        archive = nil
+        header.update(state, expanded: nil, folder: folder, archive: false)
+        scroll.contentView.scroll(to: .zero)
+        rebuild(force: true)
+        onChoose?(folder)
     }
 
     /// Opens one Team out, or (nil) goes back to the board; either leaves the archive.
@@ -1071,7 +1091,104 @@ final class TasksBoardView: FillView {
         return 240
     }
 
+    /// The board by project: what needs the user, then each project's cards,
+    /// its to-dos, and its idle and finished work in one line.
+    private func layoutProjects(_ board: RemoteTasksBoard, _ sections: [RemoteTasksBoard.Section], width: CGFloat) -> CGFloat {
+        let inner = width - 40
+        var y: CGFloat = 16
+        func line(_ kind: BoardLine.Kind, _ title: String, detail: String = "", trailing: String = "", inset: CGFloat = 0, _ press: @escaping () -> Void) {
+            let view = BoardLine(kind, title, detail: detail, trailing: trailing)
+            view.onPress = press
+            view.frame = NSRect(x: 20 + inset, y: y, width: inner - 2 * inset, height: BoardLine.height(kind))
+            document.addSubview(view)
+            y = view.frame.maxY
+        }
+        // Shown alone, a project's own cards say what needs the user; the
+        // strip then has only what the other projects would hide.
+        let own = Set(sections.first { $0.id == folder }?.calls.map(\.id) ?? [])
+        let calls = board.calls.filter { !own.contains($0.card.id) }
+        if !calls.isEmpty {
+            let plate = BoardCallPlate(), top = y
+            document.addSubview(plate)
+            y += 4
+            for call in showsAllCalls ? calls : Array(calls.prefix(3)) {
+                line(.call(symbol: call.card.callSymbol), call.card.title, detail: call.card.call ?? "", trailing: call.project, inset: 4) { [weak self] in
+                    self?.expand(call.card.id)
+                }
+            }
+            if calls.count > 3 {
+                line(.more, showsAllCalls ? "Show fewer" : "\(calls.count - 3) more", inset: 4) { [weak self] in
+                    self?.showsAllCalls.toggle()
+                    self?.rebuild(force: true)
+                }
+            }
+            y += 4
+            plate.frame = NSRect(x: 20, y: top, width: inner, height: y - top)
+            y += 16
+        }
+        let shown = sections.filter { folder == nil || $0.id == folder }
+        if shown.contains(where: { !$0.live.isEmpty }) {
+            document.addSubview(TasksKey(frame: NSRect(x: 20, y: y, width: inner, height: 16)))
+            y += 28
+        }
+        for section in shown {
+            let id = section.id, alone = folder != nil
+            let onlyQuiet = section.live.isEmpty && section.inbox.isEmpty
+            let quietOpen = quietFlipped.contains((alone ? "alone/" : "board/") + id) != alone
+            let open = alone || (onlyQuiet ? quietOpen : !foldedProjects.contains(id))
+            if !alone {
+                line(.project(open: open), section.project.name, detail: section.summary) { [weak self] in
+                    if onlyQuiet { self?.flipQuiet(id) } else { self?.fold(id, open) }
+                }
+                y += 12
+            }
+            guard open else { y += 6; continue }
+            if !section.live.isEmpty { y = layoutCards(section.live, from: y, width: width, showsFolder: false) }
+            if !section.inbox.isEmpty {
+                let caption = Make.label("To do  \(section.inbox.count)", Theme.font(11, .semibold), Theme.secondaryInk)
+                caption.translatesAutoresizingMaskIntoConstraints = true
+                caption.frame = NSRect(x: 30, y: y, width: inner - 20, height: 16)
+                document.addSubview(caption)
+                y += 20
+                for task in section.inbox {
+                    let row = InboxRow(task, width: inner, showsWorkspace: false)
+                    row.frame = NSRect(x: 20, y: y, width: inner, height: row.height)
+                    row.onOpen = { [weak self] in self?.onOpenTask?(task) }
+                    row.onDelete = { [weak self] in self?.onDeleteTask?(task) }
+                    document.addSubview(row)
+                    y += row.height + 2
+                }
+                y += 6
+            }
+            if !section.quiet.isEmpty {
+                let folds = alone || !onlyQuiet
+                if folds { line(.fold(open: quietOpen), section.quietSummary) { [weak self] in self?.flipQuiet(id) } }
+                if quietOpen || !folds {
+                    for card in section.quiet {
+                        line(.quiet(done: card.isDone), card.title, trailing: card.quietDetail) { [weak self] in self?.expand(card.id) }
+                    }
+                }
+            }
+            y += 18
+        }
+        if board.truncated || board.teams.contains(where: \.truncated) { y = addNote(Self.truncatedNote, y: y, width: width) }
+        return y
+    }
+
+    private func fold(_ id: String, _ on: Bool) {
+        if on { foldedProjects.insert(id) } else { foldedProjects.remove(id) }
+        UserDefaults.standard.set(foldedProjects.sorted(), forKey: "tasksFoldedProjects")
+        rebuild(force: true)
+    }
+    private func flipQuiet(_ id: String) {
+        let key = (folder != nil ? "alone/" : "board/") + id
+        if quietFlipped.remove(key) == nil { quietFlipped.insert(key) }
+        rebuild(force: true)
+    }
+
     private func layoutBoard(_ board: RemoteTasksBoard, width: CGFloat) -> CGFloat {
+        let sections = board.sections
+        if !sections.isEmpty { return layoutProjects(board, sections, width: width) }
         let cards = board.orderedCards.filter { card in folder == nil || card.folders.contains { $0.path == folder } }
         if cards.isEmpty {
             let label = Make.label(folder == nil ? "No Teams or recent chat activity. New Team (⇧⌘N) makes a Team." : "No Teams or recent chat activity in that folder.",
@@ -1084,14 +1201,25 @@ final class TasksBoardView: FillView {
         // The key: each status's glyph and its word, over the cards.
         let key = TasksKey(frame: NSRect(x: 20, y: 12, width: width - 40, height: 16))
         document.addSubview(key)
+        var bottom = layoutCards(cards, from: 40, width: width) - 12
+        // A board the Mac cut to fit says so, quietly, under the cards.
+        if board.truncated || board.teams.contains(where: \.truncated) {
+            bottom = addNote(Self.truncatedNote, y: bottom, width: width)
+        }
+        return bottom
+    }
+
+    /// Cards in even columns, each going to the shortest so far; returns the
+    /// bottom of the longest, with its gap.
+    private func layoutCards(_ cards: [RemoteTasksBoard.Card], from top: CGFloat, width: CGFloat, showsFolder: Bool = true) -> CGFloat {
         let columns = max(1, min(4, Int((width - 40 + 16) / (300 + 16))))
         let cardWidth = floor((width - 40 - CGFloat(columns - 1) * 16) / CGFloat(columns))
-        var heights = Array(repeating: CGFloat(40), count: columns)
+        var heights = Array(repeating: top, count: columns)
         for item in cards {
             let column = heights.indices.min { heights[$0] < heights[$1] } ?? 0
             let x = 20 + CGFloat(column) * (cardWidth + 16)
             if case .chat(let thread) = item {
-                let card = activityCard(thread, expanded: false, width: cardWidth)
+                let card = activityCard(thread, expanded: false, width: cardWidth, showsFolder: showsFolder)
                 card.frame.origin = NSPoint(x: x, y: heights[column])
                 document.addSubview(card)
                 heights[column] = card.frame.maxY + 16
@@ -1111,12 +1239,7 @@ final class TasksBoardView: FillView {
             document.addSubview(card)
             heights[column] += height + 16
         }
-        var bottom = (heights.max() ?? 0) + 4
-        // A board the Mac cut to fit says so, quietly, under the cards.
-        if board.truncated || board.teams.contains(where: \.truncated) {
-            bottom = addNote(Self.truncatedNote, y: bottom, width: width)
-        }
-        return bottom
+        return heights.max() ?? top
     }
 
     static let truncatedNote = "Some lists are shortened to fit. Provider Hub on your Mac shows them in full."
@@ -1128,8 +1251,8 @@ final class TasksBoardView: FillView {
         return card.frame.maxY + 12
     }
 
-    private func activityCard(_ thread: RemoteChatActivity, expanded: Bool, width: CGFloat) -> ChatActivityCard {
-        let card = ChatActivityCard(thread, expanded: expanded, width: width)
+    private func activityCard(_ thread: RemoteChatActivity, expanded: Bool, width: CGFloat, showsFolder: Bool = true) -> ChatActivityCard {
+        let card = ChatActivityCard(thread, expanded: expanded, width: width, showsFolder: showsFolder)
         card.onExpand = { [weak self] in self?.expand(thread.chat) }
         card.onOpen = { [weak self] in self?.onOpenInCode?(thread.chat) }
         return card
@@ -1169,11 +1292,22 @@ final class TasksBoardView: FillView {
         label.frame = NSRect(x: 20, y: y, width: labelWidth, height: 18)
         document.addSubview(label)
         y += 30
-        for row in rows {
-            let view = ArchiveRow(row, width: min(760, width - 40))
-            view.frame = NSRect(x: 20, y: y, width: min(760, width - 40), height: view.height)
-            document.addSubview(view)
-            y += view.height + 4
+        for (index, group) in RemoteArchivedTask.sections(rows).enumerated() {
+            if let name = group.name {
+                let caption = Make.label("\(name)  \(group.rows.count)", Theme.font(13, .semibold), Theme.ink)
+                caption.translatesAutoresizingMaskIntoConstraints = true
+                y += index == 0 ? 0 : 12
+                caption.frame = NSRect(x: 20, y: y, width: column, height: 18)
+                caption.setAccessibilityIdentifier("archive-project")
+                document.addSubview(caption)
+                y += 24
+            }
+            for row in group.rows {
+                let view = ArchiveRow(row, width: column)
+                view.frame = NSRect(x: 20, y: y, width: column, height: view.height)
+                document.addSubview(view)
+                y += view.height + 4
+            }
         }
         return y + 16
     }
@@ -1400,7 +1534,7 @@ final class TasksHeader: FillView {
     var onNewTask: (() -> Void)?
 
     private let backdrop = GlassBackdrop(.bar)
-    private lazy var railButton = GlyphButton("sidebar.left", size: 13, weight: .regular, side: 24, label: "Hide the Inbox", target: self, action: #selector(toggleRail(_:)))
+    private lazy var railButton = GlyphButton("sidebar.left", size: 13, weight: .regular, side: 24, label: "Hide the sidebar", target: self, action: #selector(toggleRail(_:)))
     private lazy var newTask = GlyphButton("square.and.pencil", size: 13, weight: .regular, side: 24, label: "New task (⌘N)", target: self, action: #selector(newTaskPressed(_:)))
     private lazy var back = TextButton("Teams", symbol: "chevron.left", inset: 6, target: self, action: #selector(backPressed(_:)))
     private let title = Make.label("Teams", Theme.font(13, .semibold), Theme.ink)
@@ -1409,6 +1543,7 @@ final class TasksHeader: FillView {
     private lazy var limit = TextButton("", inset: 6, target: self, action: #selector(showLimit(_:)))
     private var state = BoardState()
     private var folders: [RemoteFolder] = []
+    private var everything = "All workspaces"
 
     init() {
         super.init(Theme.pane)
@@ -1417,11 +1552,10 @@ final class TasksHeader: FillView {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
         }
-        filter.toolTip = "Filter Teams and chat activity by folder"
-        filter.setAccessibilityLabel("Filter Tasks by folder")
+        filter.setAccessibilityLabel("Filter Tasks")
         back.toolTip = "Back to the board"
         back.setAccessibilityLabel("Back to the board")
-        railButton.toolTip = "Inbox (⌃⌘S)"
+        railButton.toolTip = "Sidebar (⌃⌘S)"
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Tasks header")
@@ -1432,15 +1566,19 @@ final class TasksHeader: FillView {
 
     func update(_ next: BoardState, expanded: String?, folder: String?, archive: Bool = false) {
         state = next
-        folders = next.board?.folders ?? []
-        railButton.setAccessibilityLabel(next.railVisible ? "Hide the Inbox" : "Show the Inbox")
+        let projects = next.board?.projects.isEmpty == false
+        folders = next.board?.filters ?? []
+        railButton.setAccessibilityLabel(next.railVisible ? "Hide the sidebar" : "Show the sidebar")
         newTask.isHidden = next.railVisible
         back.isHidden = expanded == nil && !archive
         back.title = next.board?.activity.isEmpty == false ? "Tasks" : "Teams"
         title.stringValue = archive ? "Archive" : back.title
         title.isHidden = expanded != nil
-        filter.isHidden = expanded != nil || archive || next.board == nil
-        filter.title = folder.map(folderLabel) ?? "All workspaces"
+        // The sidebar picks the project; with it hidden the header does.
+        filter.isHidden = expanded != nil || archive || next.board == nil || (projects && next.railVisible)
+        everything = projects ? "All projects" : "All workspaces"
+        filter.title = folder.map { id in projects ? folders.first { $0.path == id }?.name ?? everything : folderLabel(id) } ?? everything
+        filter.toolTip = projects ? "Show one project or all of them" : "Filter Teams and chat activity by folder"
         summary.attributedStringValue = Self.summary(next.board)
         limit.isHidden = next.board == nil
         if let board = next.board { limit.title = board.limit.map { "Up to \($0) at once" } ?? "\(board.running + board.activity.filter(\.active).count) running" }
@@ -1463,7 +1601,7 @@ final class TasksHeader: FillView {
             out.append(NSAttributedString(attachment: attachment))
             out.append(NSAttributedString(string: " " + text + "   ", attributes: [.font: font, .foregroundColor: ink]))
         }
-        let needs = board.count(.needsApproval), failed = board.count(.failed), working = board.count(.working) + board.activity.filter(\.active).count, queued = board.count(.queued)
+        let needs = board.count(.needsApproval) + board.activity.filter(\.asksUser).count, failed = board.count(.failed), working = board.count(.working) + board.activity.filter(\.active).count, queued = board.count(.queued)
         if needs > 0 { mark("hand.raised.fill", Theme.approvalManual, needs == 1 ? "1 needs you" : "\(needs) need you") }
         if failed > 0 { mark("exclamationmark.triangle.fill", Theme.failure, "\(failed) failed") }
         let counts = [working > 0 && board.limit != nil ? "\(working) working" : nil, queued > 0 ? "\(queued) queued" : nil].compactMap { $0 }
@@ -1515,7 +1653,7 @@ final class TasksHeader: FillView {
 
     @objc private func showFilter(_ sender: NSView) {
         let menu = NSMenu(title: "Show Teams working in")
-        let all = NSMenuItem(title: "All workspaces", action: #selector(folderChosen(_:)), keyEquivalent: "")
+        let all = NSMenuItem(title: everything, action: #selector(folderChosen(_:)), keyEquivalent: "")
         all.target = self
         menu.addItem(all)
         menu.addItem(.separator())

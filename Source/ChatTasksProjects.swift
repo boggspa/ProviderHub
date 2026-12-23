@@ -40,9 +40,11 @@ struct ChatTasksPlaces {
     /// A path as Code compares it (ChatWorkspaceGroup.identity).
     var resolve: (String) -> String = { $0 }
 
-    /// The place a chat is in: its named project, the repository its worktree
-    /// was made from, then its folder.
-    fileprivate func place(chat: String, folder: String?, repository: String? = nil) -> String {
+    /// The place a chat is in: the one the Host names, which also knows a
+    /// worktree taken off the board. From a Host that names none, its named
+    /// project, the repository its worktree was made from, then its folder.
+    fileprivate func place(chat: String, host: String?, folder: String?, repository: String? = nil) -> String {
+        if let host, !host.isEmpty { return resolve(host) }
         let listed = chats[chat]
         if let listed, order.contains(where: { $0.id == listed && $0.named }) { return listed }
         if let repository, !repository.isEmpty { return resolve(repository) }
@@ -54,12 +56,19 @@ struct ChatTasksPlaces {
     /// The place a task is in: the named project it was put in, while there
     /// is one, or its folder's. A folder Code lists only as a named project's
     /// primary means that project.
-    func place(folder: String?, project: String? = nil) -> String {
+    func place(folder: String?, project: String? = nil, host: String? = nil) -> String {
+        if let host, !host.isEmpty { return resolve(host) }
         if let project, order.contains(where: { $0.id == project && $0.named }) { return project }
         guard let folder, !folder.isEmpty else { return Self.noFolder }
         let path = resolve(folder)
         if order.contains(where: { $0.id == path }) { return path }
         return order.first { $0.named && $0.folders.first.map(resolve) == path }?.id ?? path
+    }
+
+    /// Code's places, then these it does not list, with No Folder last.
+    func inOrder(_ unlisted: [String]) -> [Place] {
+        let extra = unlisted.filter { $0 != Self.noFolder } + unlisted.filter { $0 == Self.noFolder }
+        return order + extra.map(Self.unlisted)
     }
 
     fileprivate static func unlisted(_ id: String) -> Place {
@@ -215,17 +224,16 @@ struct ChatTasksProject: Identifiable {
         let given = Dictionary(grouping: snapshot.tasks, by: { $0.team ?? "" })
         for team in snapshot.teams {
             place(.team(team, tasks: given[team.id] ?? []),
-                  in: places.place(chat: team.id, folder: team.workspaces.first, repository: team.taskWorktree?.repository))
+                  in: places.place(chat: team.id, host: team.place, folder: team.workspaces.first, repository: team.taskWorktree?.repository))
         }
         // A chat the board already has as a Team draws once, as its Team.
         let teams = Set(snapshot.teams.map(\.id))
         for thread in snapshot.activity where !teams.contains(thread.id) {
-            place(.thread(thread, standing(thread.id)), in: places.place(chat: thread.id, folder: thread.folders.first))
+            place(.thread(thread, standing(thread.id)), in: places.place(chat: thread.id, host: thread.place, folder: thread.folders.first))
         }
-        for task in snapshot.inbox { add(places.place(folder: task.workspace, project: task.project)) { $0.inbox.append(task) } }
+        for task in snapshot.inbox { add(places.place(folder: task.workspace, project: task.project, host: task.place)) { $0.inbox.append(task) } }
 
-        unlisted.sort { a, b in (a == ChatTasksPlaces.noFolder ? 1 : 0) < (b == ChatTasksPlaces.noFolder ? 1 : 0) }
-        return (places.order.map(\.id) + unlisted).compactMap { found[$0] }.map { project in
+        return places.inOrder(unlisted).compactMap { found[$0.id] }.map { project in
             var project = project
             // Stable: cards that do the same thing keep the Host's order.
             project.live = project.live.enumerated().sorted {

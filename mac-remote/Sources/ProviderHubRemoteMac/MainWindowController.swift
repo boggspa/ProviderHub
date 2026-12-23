@@ -469,6 +469,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         rail.onOpen = { [weak self] in self?.openTask(TaskSheet.draft(editing: $0)) }
         rail.onDelete = { [weak self] task in self?.confirmDelete(task, team: nil) }
         rail.onConnection = { [weak self] in self?.showConnection(nil) }
+        rail.onProject = { [weak board] in board?.choose($0) }
+        board.onChoose = { [weak rail] in rail?.selected = $0 }
+        board.onOpenTask = { [weak self] in self?.openTask(TaskSheet.draft(editing: $0)) }
+        board.onDeleteTask = { [weak self] task in self?.confirmDelete(task, team: nil) }
         board.onToggleRail = { [weak self] in self?.toggleSidebar(nil) }
         board.onNewTask = { [weak self] team in
             var draft = TaskDraft()
@@ -720,7 +724,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSSplitV
         sidebar.update(chats: model.store.chats, selected: model.selectedChatID, models: model.models, connection: connection)
         if showsTasks {
             let board = model.board
-            tasks.rail.update(inbox: board?.inbox ?? [], connected: model.isConnected, connection: connection)
+            tasks.rail.update(inbox: board?.inbox ?? [], sections: board?.sections ?? [], connected: model.isConnected, connection: connection)
             tasks.board.update(BoardState(board: board, models: model.models, connected: model.isConnected, available: model.tasksAvailable,
                                           railVisible: !sidebarHidden,
                                           edits: model.isConnected && model.extensionVersion >= companionBoardEditsExtension))

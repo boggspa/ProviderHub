@@ -31,9 +31,10 @@ final class ModeSwitch: NSSegmentedControl {
     @objc private func changed(_ sender: Any?) { onChange?(tasks) }
 }
 
-/// The Inbox in Code's rail: New task and New Team as Code's New chat and
-/// Search rows, then the tasks no Team has yet. A click opens one; a right
-/// click deletes it.
+/// Tasks in Code's rail: New task and New Team as Code's New chat and Search
+/// rows, then the projects with work on the board; a click shows one alone.
+/// A Mac that sends no projects gets the Inbox here instead: a click opens a
+/// task, a right click deletes it.
 final class TasksRail: FillView {
     var onMode: ((Bool) -> Void)?
     var onNewTask: (() -> Void)?
@@ -42,6 +43,8 @@ final class TasksRail: FillView {
     var onOpen: ((RemoteTaskItem) -> Void)?
     var onDelete: ((RemoteTaskItem) -> Void)?
     var onConnection: (() -> Void)?
+    /// A project chosen; nil for all of them.
+    var onProject: ((String?) -> Void)?
 
     let modes = ModeSwitch()
     private let backdrop = GlassBackdrop(.pane)
@@ -54,6 +57,10 @@ final class TasksRail: FillView {
     private let footer = ConnectionButton()
     private var tasks: [RemoteTaskItem] = []
     private var drawn: ([RemoteTaskItem], CGFloat)?
+    private struct Entry: Equatable { var id: String?, name: String, count: Int, calls: Int }
+    private var projects: [Entry] = []
+    /// The project shown alone, nil for all.
+    var selected: String? { didSet { if selected != oldValue { relist() } } }
 
     init() {
         super.init(Theme.pane)
@@ -76,13 +83,17 @@ final class TasksRail: FillView {
 
     override var isFlipped: Bool { true }
 
-    func update(inbox: [RemoteTaskItem], connected: Bool, connection: ConnectionSummary) {
+    func update(inbox: [RemoteTaskItem], sections: [RemoteTasksBoard.Section] = [], connected: Bool, connection: ConnectionSummary) {
         newTask.isEnabled = connected
         newTeam.isEnabled = connected
         footer.summary = connection
-        note.isHidden = inbox.isEmpty
-        if tasks != inbox { tasks = inbox; drawn = nil; needsLayout = true; resizeSubviews(withOldSize: bounds.size) }
+        note.isHidden = inbox.isEmpty || !sections.isEmpty
+        let entries = sections.isEmpty ? [] : [Entry(id: nil, name: "All projects", count: sections.reduce(0) { $0 + $1.total }, calls: 0)]
+            + sections.map { Entry(id: $0.id, name: $0.project.name, count: $0.total, calls: $0.calls.count) }
+        if tasks != inbox || projects != entries { tasks = inbox; projects = entries; relist() }
     }
+
+    private func relist() { drawn = nil; needsLayout = true; resizeSubviews(withOldSize: bounds.size) }
 
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         backdrop.frame = bounds
@@ -110,12 +121,25 @@ final class TasksRail: FillView {
         drawn = (tasks, width)
         list.subviews.forEach { $0.removeFromSuperview() }
         var y: CGFloat = 6
-        let caption = Make.label(tasks.isEmpty ? "Inbox" : "Inbox  \(tasks.count)", Theme.font(11, .semibold), Theme.secondaryInk)
+        let caption = Make.label(!projects.isEmpty ? "Projects" : tasks.isEmpty ? "Inbox" : "Inbox  \(tasks.count)", Theme.font(11, .semibold), Theme.secondaryInk)
         caption.translatesAutoresizingMaskIntoConstraints = true
         caption.frame = NSRect(x: 18, y: y, width: width - 36, height: 16)
         caption.setAccessibilityRole(.staticText)
         list.addSubview(caption)
         y += 22
+        for project in projects {
+            let symbol = project.id == nil ? "square.stack" : project.id == "providerhub:no-folder" ? "tray" : "folder"
+            let row = BoardLine(.rail(symbol: symbol, selected: project.id == selected, calls: project.calls), project.name,
+                                trailing: project.count > 0 ? "\(project.count)" : "")
+            row.frame = NSRect(x: 6, y: y, width: width - 12, height: BoardLine.height(row.kind))
+            row.onPress = { [weak self] in self?.onProject?(project.id) }
+            list.addSubview(row)
+            y += row.frame.height + 2
+        }
+        if !projects.isEmpty {
+            list.frame = NSRect(x: 0, y: 0, width: width, height: max(y + 8, scroll.contentSize.height))
+            return
+        }
         if tasks.isEmpty {
             let empty = Make.label("Tasks you write wait here until you give them to a Team.", Theme.font(11), Theme.secondaryInk, lines: 0)
             empty.translatesAutoresizingMaskIntoConstraints = true
@@ -138,6 +162,7 @@ final class TasksRail: FillView {
 
     // MARK: Test access
     var listed: [String] { list.subviews.compactMap { ($0 as? InboxRow)?.task.title } }
+    var projectLines: [BoardLine] { list.subviews.compactMap { $0 as? BoardLine } }
 }
 
 /// One Inbox task: a circle, its title on up to two lines, then what goes
@@ -145,6 +170,7 @@ final class TasksRail: FillView {
 final class InboxRow: NSView, NSDraggingSource {
     let task: RemoteTaskItem
     let height: CGFloat
+    private let showsWorkspace: Bool
     var onOpen: (() -> Void)?
     var onDelete: (() -> Void)?
     private var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
@@ -152,8 +178,9 @@ final class InboxRow: NSView, NSDraggingSource {
     /// Where a press began; cleared once it becomes a drag, so it does not also open the task.
     private var pressed: NSPoint?
 
-    init(_ task: RemoteTaskItem, width: CGFloat) {
+    init(_ task: RemoteTaskItem, width: CGFloat, showsWorkspace: Bool = true) {
         self.task = task
+        self.showsWorkspace = showsWorkspace
         let title = TaskText.height(task.title, Theme.font(13, .medium), width: width - 36 - 8, lines: 2)
         height = ceil(6 + max(16, title) + 3 + 14 + 6)
         super.init(frame: .zero)
@@ -214,6 +241,6 @@ final class InboxRow: NSView, NSDraggingSource {
         let width = bounds.width - 36 - 8
         let titleHeight = max(16, TaskText.height(task.title, Theme.font(13, .medium), width: width, lines: 2))
         TaskText.draw(task.title, Theme.font(13, .medium), Theme.ink, in: NSRect(x: 36, y: 6, width: width, height: titleHeight), lines: 2)
-        TaskMeta.draw(task, at: NSPoint(x: 36, y: 6 + titleHeight + 3), width: width, showsWorkspace: true)
+        TaskMeta.draw(task, at: NSPoint(x: 36, y: 6 + titleHeight + 3), width: width, showsWorkspace: showsWorkspace)
     }
 }

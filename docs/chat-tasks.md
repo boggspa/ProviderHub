@@ -29,16 +29,19 @@ model and never reads a transcript to draw itself.
   live in that line, so a starting Host draws the whole board from
   `ChatStore.headers()`.
 
-## By project on the Mac
+## By project
 
 The Mac draws the board as one section per project
 ([ChatTasksProjects.swift](../Source/ChatTasksProjects.swift)). The projects are
-Code's: the same folders and named projects, names and order. The grouping is
-worked out in the app from `tasks_board` and Code's chat list. The Host stores one
-thing for it: an Inbox task's optional `project`, the id of a named project,
-because two projects can share a folder. `task_create` and `task_update` take it
-and set `workspace` to that project's primary; `task_update` with `project: null`
-or another `workspace` clears it. Rows without one omit the key.
+Code's: the same folders and named projects, names and order. The Host says which
+one each thing is in (`chat_tasks.Projects`): every Team, chat and Inbox task on
+`tasks_board`, and every row of `tasks_archive`, has a `place`, the id of one of
+the event's `projects` (`{id, name}`, only those in use, in Code's order). From a
+Host without them the Mac works the grouping out itself. The Host stores an Inbox
+task's optional `project`, the id of a named project, because two projects can
+share a folder. `task_create` and `task_update` take it and set `workspace` to
+that project's primary; `task_update` with `project: null` or another `workspace`
+clears it. Rows without one omit the key.
 
 - Each item is in one project, by the first of these that applies: the chat's
   named project, the repository its worktree was made from, its primary folder,
@@ -53,16 +56,25 @@ or another `workspace` clears it. Rows without one omit the key.
   be dropped on it. Sections never change order as work moves.
 - The strip at the top lists what waits on the user in any project: an approval
   or question first, then a failed run, then a blocked or paused item. For a chat that is not
-  a board Team this comes from Code (`ChatModel.standing`), because
-  `tasks_board.activity` does not carry it. With one project shown, the strip
+  a board Team the Mac takes this from Code (`ChatModel.standing`); a companion
+  has the row's `asks` (`approval` or `question`), and does not show such a chat's
+  failed run. With one project shown, the strip
   lists only the other projects' calls.
 - The sidebar lists the projects with work, then the rest under **No recent
   tasks**. A click shows one project. That choice (`tasksWorkspaceFilter`) and the
   folded sections (`tasksFoldedProjects`) are saved on this Mac only.
 
-The archive is not grouped: its rows do not record a folder. A worktree chat
-taken off the board goes by its checkout's folder, because activity rows do not
-carry `taskWorktree`.
+An archive row keeps the folder and named project it was done in, so it stays in
+its project when its chat is deleted. A row from before that goes by its chat,
+or No Folder once the chat is gone.
+
+A companion's `tasks` panel and its archive carry `projects` once, and each item's
+`place` as an index into it, to spare the frame; the list takes at most a sixth of
+it, and items past the cut go under **Other**. The iPhone and the Mac Remote draw
+the same sections, strip and folded lines (`RemoteTasksBoard.sections`), and the
+Mac Remote's rail lists the projects in place of the Inbox. With a Mac that sends
+no `projects`, both draw the one list they did. To-dos move between projects on
+the Mac only.
 
 ## Run an Inbox task in a worktree
 

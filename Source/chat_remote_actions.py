@@ -138,7 +138,7 @@ def _files(host):
 def tasks_action(host, command):
     """A Tasks board control that needs the host's state before its board command."""
     import chat_tasks
-    from chat_remote_controls import epoch, project_archive
+    from chat_remote_controls import ARCHIVE_BYTES, epoch, project_archive, project_list, size
     action, request = command["command"], command.get("request")
     files = _files(host)
     token = command.get("upload")
@@ -149,8 +149,9 @@ def tasks_action(host, command):
         files.drop(TASK_SCOPE, token)
         return {}
     if action == "remote_tasks_archive":
-        with host.board.lock: rows = copy.deepcopy(host.board.archive)
-        return {"rows": project_archive(rows)}
+        rows, projects = host.board.finished()
+        listed, indexes = project_list(projects, ARCHIVE_BYTES // 6)
+        return {"rows": project_archive(rows, indexes, ARCHIVE_BYTES - size(listed) - 16), "projects": listed}
     if action == "remote_team_create":
         known = known_folders(host)
         if any(item not in known for item in command["folders"]): raise ValueError(chat_tasks.FOLDERS)

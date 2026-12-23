@@ -174,8 +174,9 @@ struct CompanionBoardApproval: View {
     }
 }
 
-/// The Tasks board: the Inbox, then the Teams (needing approval first, then
-/// failed, working, queued and idle), with the board's limit in its header.
+/// The Tasks board: what waits on the user, then a section for each project,
+/// with the board's limit in its header. A Mac that sends no projects gets
+/// the Inbox, then one list of Teams and chats.
 public struct CompanionTasksView: View {
     @ObservedObject var model: CompanionModel
     /// Open a Team's chat in Code: the caller selects it and shows the chat.
@@ -187,6 +188,11 @@ public struct CompanionTasksView: View {
     @State private var archive = false
     @State private var editing: RemoteTaskItem?
     @State private var path: [String] = []
+    /// Projects folded to their headers, by id: this device's own.
+    @AppStorage("companionTasksFolded") private var folded = ""
+    /// Projects whose idle and finished work is open.
+    @State private var quietOpen: Set<String> = []
+    @State private var showsAllCalls = false
 
     public init(model: CompanionModel, initialChat: String? = nil, openInCode: @escaping (String) -> Void) {
         self.model = model; self.openInCode = openInCode
@@ -240,22 +246,28 @@ public struct CompanionTasksView: View {
     }
 
     private func content(_ board: RemoteTasksBoard) -> some View {
-        ScrollView {
+        let sections = board.sections
+        return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 summary(board)
                 if !notice.isEmpty { Text(notice).font(.caption).foregroundStyle(CompanionTheme.yolo).textSelection(.enabled) }
-                inbox(board)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Teams and chats").font(.subheadline.weight(.semibold))
-                    if board.orderedCards.isEmpty {
-                        Text("No Teams on the board yet. Make one from +, or put a chat on the board on your Mac.")
-                            .font(.footnote).foregroundStyle(CompanionTheme.secondary)
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], alignment: .leading, spacing: 12) {
-                        ForEach(board.orderedCards) { card in
-                            switch card {
-                            case .team(let team): teamCard(team)
-                            case .chat(let thread): activityCard(thread, expanded: false)
+                if !sections.isEmpty {
+                    calls(board.calls)
+                    ForEach(sections) { projectSection($0, board: board) }
+                } else {
+                    inbox(board)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Teams and chats").font(.subheadline.weight(.semibold))
+                        if board.orderedCards.isEmpty {
+                            Text("No Teams on the board yet. Make one from +, or put a chat on the board on your Mac.")
+                                .font(.footnote).foregroundStyle(CompanionTheme.secondary)
+                        }
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12)], alignment: .leading, spacing: 12) {
+                            ForEach(board.orderedCards) { card in
+                                switch card {
+                                case .team(let team): teamCard(team)
+                                case .chat(let thread): activityCard(thread, expanded: false)
+                                }
                             }
                         }
                     }
@@ -268,7 +280,127 @@ public struct CompanionTasksView: View {
         .refreshable { model.subscribeTasks() }
     }
 
-    private func activityCard(_ thread: RemoteChatActivity, expanded: Bool) -> some View {
+    // MARK: Projects
+
+    /// What waits on the user, whichever project it is in.
+    @ViewBuilder private func calls(_ calls: [(card: RemoteTasksBoard.Card, project: String)]) -> some View {
+        if !calls.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(showsAllCalls ? calls : Array(calls.prefix(3)), id: \.card.id) { call in
+                    Button { path.append(call.card.id) } label: {
+                        HStack(spacing: 10) {
+                            callMark(call.card)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(call.card.title).font(.subheadline.weight(.medium)).lineLimit(1)
+                                Text([call.card.call ?? "", call.project].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(CompanionTheme.secondary)
+                        }.padding(.horizontal, 12).frame(minHeight: 48).contentShape(Rectangle())
+                    }.buttonStyle(.plain).companionHover()
+                }
+                if calls.count > 3 {
+                    Button(showsAllCalls ? "Show fewer" : "\(calls.count - 3) more") { showsAllCalls.toggle() }
+                        .buttonStyle(.plain).font(.caption).foregroundStyle(CompanionTheme.secondary)
+                        .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                }
+            }
+            .companionCard(cornerRadius: CompanionTheme.panelRadius, accent: CompanionTheme.manual)
+            .accessibilityElement(children: .contain).accessibilityLabel("Needs you")
+        }
+    }
+
+    private func callMark(_ card: RemoteTasksBoard.Card) -> some View {
+        var icon = "hand.raised.fill", color = CompanionTheme.manual
+        switch card {
+        case .team(let team): if team.state == .failed { icon = "exclamationmark.triangle.fill"; color = CompanionTheme.yolo }
+        case .chat(let chat): if !chat.asksUser { icon = "exclamationmark.circle"; color = CompanionTheme.yolo }
+        }
+        return Image(systemName: icon).font(.footnote).foregroundStyle(color).frame(width: 20).accessibilityHidden(true)
+    }
+
+    private func projectSection(_ section: RemoteTasksBoard.Section, board: RemoteTasksBoard) -> some View {
+        // With nothing but idle and finished work the header folds that.
+        let onlyQuiet = section.live.isEmpty && section.inbox.isEmpty
+        let open = onlyQuiet ? quietOpen.contains(section.id) : !foldedIDs.contains(section.id)
+        return VStack(alignment: .leading, spacing: 10) {
+            Button { if onlyQuiet { flipQuiet(section.id) } else { fold(section.id, open) } } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(CompanionTheme.secondary)
+                        .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 12)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(section.project.name).font(.headline).lineLimit(1)
+                        Text(section.summary).font(.caption).foregroundStyle(CompanionTheme.secondary).monospacedDigit().lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }.frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(section.project.name + ", " + section.summary).accessibilityValue(open ? "Expanded" : "Collapsed")
+            .accessibilityAddTraits(.isHeader)
+            if open {
+                if !section.live.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 12, alignment: .top)], alignment: .leading, spacing: 12) {
+                        ForEach(section.live) { card in
+                            switch card {
+                            case .team(let team): teamCard(team)
+                            case .chat(let thread): activityCard(thread, expanded: false, inProject: true)
+                            }
+                        }
+                    }
+                }
+                if !section.inbox.isEmpty {
+                    Text("To do").font(.caption.weight(.semibold)).foregroundStyle(CompanionTheme.secondary)
+                    ForEach(section.inbox) { inboxRow($0, board: board, showsFolder: false) }
+                }
+                if !section.quiet.isEmpty { quiet(section, folds: !onlyQuiet) }
+            }
+        }
+    }
+
+    /// Idle chats and finished work, one line each.
+    private func quiet(_ section: RemoteTasksBoard.Section, folds: Bool) -> some View {
+        let open = !folds || quietOpen.contains(section.id)
+        return VStack(alignment: .leading, spacing: 0) {
+            if folds {
+                Button { flipQuiet(section.id) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(open ? 90 : 0)).frame(width: 12)
+                        Text(section.quietSummary).font(.footnote).monospacedDigit()
+                        Spacer(minLength: 0)
+                    }.foregroundStyle(CompanionTheme.secondary).frame(minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityValue(open ? "Expanded" : "Collapsed")
+            }
+            if open {
+                ForEach(section.quiet) { card in
+                    Button { path.append(card.id) } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: card.isDone ? "checkmark.circle.fill" : "circle").font(.caption)
+                                .foregroundStyle(card.isDone ? CompanionTheme.brand : CompanionTheme.secondary).frame(width: 14)
+                            Text(card.title).font(.footnote).foregroundStyle(card.isDone ? CompanionTheme.secondary : CompanionTheme.ink).lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text([card.progress, card.updated.map { ChatRailTime.short(Date(timeIntervalSince1970: $0)) } ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(CompanionTheme.secondary).monospacedDigit().fixedSize()
+                        }.frame(minHeight: 40).contentShape(Rectangle())
+                    }.buttonStyle(.plain).companionHover()
+                    .accessibilityLabel("\(card.title), \(card.isDone ? "finished" : "idle"), \(card.progress) done")
+                }
+            }
+        }
+    }
+
+    private var foldedIDs: Set<String> { Set(folded.split(separator: "\n").map(String.init)) }
+    private func fold(_ id: String, _ on: Bool) {
+        var ids = foldedIDs
+        if on { ids.insert(id) } else { ids.remove(id) }
+        folded = ids.sorted().joined(separator: "\n")
+    }
+    private func flipQuiet(_ id: String) { if quietOpen.remove(id) == nil { quietOpen.insert(id) } }
+
+    // MARK: Cards
+
+    private func activityCard(_ thread: RemoteChatActivity, expanded: Bool, inProject: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 if !expanded {
@@ -277,7 +409,7 @@ public struct CompanionTasksView: View {
                     }.font(.subheadline.weight(.semibold)).buttonStyle(.plain)
                 }
                 Spacer()
-                CompanionTaskChip(text: thread.stateLabel, color: thread.active ? CompanionTheme.brand : thread.needsAttention ? CompanionTheme.yolo : CompanionTheme.secondary)
+                CompanionTaskChip(text: thread.stateLabel, color: thread.asksUser ? CompanionTheme.manual : thread.active ? CompanionTheme.brand : thread.needsAttention ? CompanionTheme.yolo : CompanionTheme.secondary)
             }
             ForEach(expanded ? thread.lanes : Array(thread.lanes.prefix(1))) { lane in
                 VStack(alignment: .leading, spacing: 3) {
@@ -289,7 +421,7 @@ public struct CompanionTasksView: View {
                 }
             }
             HStack {
-                if let folder = thread.folders.first { Label(folder.name, systemImage: "folder").lineLimit(1) }
+                if !inProject, let folder = thread.folders.first { Label(folder.name, systemImage: "folder").lineLimit(1) }
                 if let updated = thread.updated { Text(Date(timeIntervalSince1970: updated), style: .relative) }
             }.font(.caption).foregroundStyle(CompanionTheme.secondary)
             Button { openInCode(thread.chat); dismiss() } label: { Label("Open in Code", systemImage: "bubble.left.and.text.bubble.right") }
@@ -340,21 +472,26 @@ public struct CompanionTasksView: View {
             if board.inbox.isEmpty {
                 Text("Tasks you write here wait until you give them to a Team.").font(.footnote).foregroundStyle(CompanionTheme.secondary)
             }
-            ForEach(board.inbox) { task in
-                Button { editing = task } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(task.title).font(.subheadline).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                        HStack(spacing: 8) {
-                            if let folder = task.workspace { Label(folder.name, systemImage: "folder") }
-                            if !task.references.isEmpty { Label("\(task.references.count)", systemImage: "paperclip") }
-                        }.font(.caption).foregroundStyle(CompanionTheme.secondary).labelStyle(.titleAndIcon)
-                    }.padding(10).companionCard(cornerRadius: CompanionTheme.rowRadius).contentShape(Rectangle())
-                }.buttonStyle(.plain).companionHover()
-                .contextMenu {
-                    Menu("Give to") { giveMenu(task, board: board) }
-                    Button("Delete", role: .destructive) { run(RemoteTasksCommand.delete(task: task.id)) }
+            ForEach(board.inbox) { inboxRow($0, board: board, showsFolder: true) }
+        }
+    }
+
+    private func inboxRow(_ task: RemoteTaskItem, board: RemoteTasksBoard, showsFolder: Bool) -> some View {
+        let folder = showsFolder ? task.workspace : nil
+        return Button { editing = task } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(task.title).font(.subheadline).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                if folder != nil || !task.references.isEmpty {
+                    HStack(spacing: 8) {
+                        if let folder { Label(folder.name, systemImage: "folder") }
+                        if !task.references.isEmpty { Label("\(task.references.count)", systemImage: "paperclip") }
+                    }.font(.caption).foregroundStyle(CompanionTheme.secondary).labelStyle(.titleAndIcon)
                 }
-            }
+            }.padding(10).companionCard(cornerRadius: CompanionTheme.rowRadius).contentShape(Rectangle())
+        }.buttonStyle(.plain).companionHover()
+        .contextMenu {
+            Menu("Give to") { giveMenu(task, board: board) }
+            Button("Delete", role: .destructive) { run(RemoteTasksCommand.delete(task: task.id)) }
         }
     }
 

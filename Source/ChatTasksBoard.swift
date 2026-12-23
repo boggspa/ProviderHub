@@ -39,6 +39,8 @@ struct ChatTaskItem: Identifiable, Equatable {
     var workspace: String?
     /// The named project it was put in, which may share its folder with others.
     var project: String?
+    /// The project the Host says it is in (ChatTasksPlaces); nil from an older one.
+    var place: String?
     var updated = Date()
     /// The member's name, as the Host resolved it.
     var ownerName = ""
@@ -124,6 +126,8 @@ struct ChatTasksTeam: Identifiable {
     /// The chat's Team is on (a board Team always should be).
     var enabled = true
     var taskWorktree: Worktree?
+    /// The project the Host says it is in.
+    var place: String?
 
     static func folderName(_ path: String) -> String {
         let name = (path as NSString).lastPathComponent
@@ -152,6 +156,8 @@ struct ChatTaskThread: Decodable, Identifiable {
     let active: Bool
     let folders: [String]
     let lanes: [Lane]
+    /// The project the Host says it is in.
+    var place: String?
     var id: String { chat }
     /// The card's one mark, as a Team card has one: running in Code, held up
     /// on a blocked or paused item, every lane finished, or idle.
@@ -449,7 +455,7 @@ struct ChatTasksWindow: View {
     /// A to-do put in another project; dropped on its own it stays as it is.
     private func move(_ id: String, to place: ChatTasksPlaces.Place) {
         guard let task = snapshot.inbox.first(where: { $0.id == id }),
-              places.place(folder: task.workspace, project: task.project) != place.id else { return }
+              places.place(folder: task.workspace, project: task.project, host: task.place) != place.id else { return }
         model?.move(task, folder: place.folders.first, project: place.named ? place.id : nil)
     }
     private func newTeam(in place: ChatTasksPlaces.Place?) {
@@ -508,12 +514,12 @@ struct ChatTasksWindow: View {
                 ChatTasksEmpty(text: "This chat no longer has work on the board.")
             }
         case .archive:
-            ChatTasksArchive(rows: archive, loading: model?.archiveLoading ?? false, routes: routes, clear: { model?.clearArchive() })
+            ChatTasksArchive(rows: archive, places: places, loading: model?.archiveLoading ?? false, routes: routes, clear: { model?.clearArchive() })
         }
     }
 
     private func placeName(_ task: ChatTaskItem) -> String? {
-        let id = places.place(folder: task.workspace, project: task.project)
+        let id = places.place(folder: task.workspace, project: task.project, host: task.place)
         return places.order.first { $0.id == id }?.name
     }
 
@@ -1775,10 +1781,22 @@ private struct ChatTasksTaskCard: View {
 /// Host after the chats themselves drop old completions.
 private struct ChatTasksArchive: View {
     var rows: [ChatArchivedTask]
+    var places: ChatTasksPlaces
     var loading: Bool
     var routes: [ChatRoute]
     var clear: () -> Void
     @State private var confirming = false
+
+    /// The rows by project, in the board's order; one unnamed group from a
+    /// Host that does not say where a task was done.
+    private var groups: [(name: String?, rows: [ChatArchivedTask])] {
+        guard rows.contains(where: { $0.place != nil }) else { return rows.isEmpty ? [] : [(nil, rows)] }
+        let found = Dictionary(grouping: rows) { $0.place.map(places.resolve) ?? ChatTasksPlaces.noFolder }
+        let listed = Set(places.order.map(\.id))
+        var seen = Set<String>()
+        let unlisted = rows.map { $0.place.map(places.resolve) ?? ChatTasksPlaces.noFolder }.filter { !listed.contains($0) && seen.insert($0).inserted }
+        return places.inOrder(unlisted).compactMap { place in found[place.id].map { (place.name, $0) } }
+    }
 
     var body: some View {
         ScrollView {
@@ -1793,25 +1811,35 @@ private struct ChatTasksArchive: View {
                             .help("Empty the archive. The Teams' own task boards keep what they have.")
                     }
                 }
-                ForEach(rows) { row in
-                    HStack(alignment: .top, spacing: 8) {
-                        ChatTasksTaskGlyph(status: "completed").padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(row.title).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Semantic.ink)
-                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                            if !row.detail.isEmpty {
-                                Text(row.detail).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
-                                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                            }
-                            Text([row.team, row.ownerName, row.completedAt.map { ChatRailTime.short($0) } ?? ""]
-                                    .filter { !$0.isEmpty }.joined(separator: " · "))
-                                .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+                ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+                    if let name = group.name {
+                        HStack(spacing: 8) {
+                            Text(name).font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
+                            Text("\(group.rows.count)").font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Semantic.secondaryInk)
                         }
-                        Spacer(minLength: 0)
+                        .lineLimit(1).padding(.top, index == 0 ? 2 : 12)
+                        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.cardFill))
-                    .accessibilityElement(children: .combine)
+                    ForEach(group.rows) { row in
+                        HStack(alignment: .top, spacing: 8) {
+                            ChatTasksTaskGlyph(status: "completed").padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(row.title).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Semantic.ink)
+                                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                                if !row.detail.isEmpty {
+                                    Text(row.detail).font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                                }
+                                Text([row.team, row.ownerName, row.completedAt.map { ChatRailTime.short($0) } ?? ""]
+                                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk).lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.cardFill))
+                        .accessibilityElement(children: .combine)
+                    }
                 }
             }
             .frame(maxWidth: 720, alignment: .leading)

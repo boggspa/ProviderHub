@@ -61,6 +61,8 @@ public struct RemoteTaskItem: Equatable, Identifiable {
     public var references: [RemoteTaskReference]
     /// Inbox only: the folder the task is about.
     public var workspace: RemoteFolder?
+    /// Inbox only: its project's index in the board's `projects`; nil from a Mac that sends none.
+    public var place: Int?
     /// Team rows: the member's ID, "" when unassigned.
     public var owner: String
     public var ownerName: String
@@ -82,7 +84,7 @@ public struct RemoteTaskItem: Equatable, Identifiable {
     public init(_ value: RemoteValue) {
         id = value["id"].text; title = value["title"].text; detail = value["detail"].text
         references = value["references"].rows.map(RemoteTaskReference.init)
-        workspace = RemoteFolder(value["workspace"])
+        workspace = RemoteFolder(value["workspace"]); place = value["place"].optionalInt
         owner = value["owner"].text; ownerName = value["ownerName"].text
         status = value["status"].text.isEmpty ? "pending" : value["status"].text
         source = value["source"].text.isEmpty ? nil : value["source"].text
@@ -186,6 +188,8 @@ public struct RemoteBoardTeam: Equatable, Identifiable {
     public var held: Int
     /// Primary first.
     public var folders: [RemoteFolder]
+    /// Its project's index in the board's `projects`.
+    public var place: Int?
     public var members: [RemoteBoardSeat]
     public var approval: RemoteBoardApproval?
     /// `pending`, `in_progress`, `blocked`, `paused`, `completed`, `unassigned`.
@@ -204,6 +208,7 @@ public struct RemoteBoardTeam: Equatable, Identifiable {
         mode = value["mode"].text.isEmpty ? "task" : value["mode"].text
         enabled = value["enabled"].flag; busy = value["busy"].flag; held = value["held"].int
         folders = value["folders"].rows.compactMap { RemoteFolder($0) }
+        place = value["place"].optionalInt
         members = value["members"].rows.map(RemoteBoardSeat.init)
         approval = RemoteBoardApproval(value["approval"])
         counts = value["counts"].object.mapValues(\.int)
@@ -253,11 +258,18 @@ public struct RemoteChatActivity: Equatable, Identifiable {
     public let updated: Double?
     public let folders: [RemoteFolder]
     public let lanes: [Lane]
+    /// Its project's index in the board's `projects`.
+    public let place: Int?
+    /// What the chat waits on its user for: `approval`, `question` or "".
+    /// It is answered in the chat, not on the board.
+    public let asks: String
     public var id: String { chat }
+    public var asksUser: Bool { !asks.isEmpty }
     public var needsAttention: Bool {
         lanes.contains { $0.done < $0.total && ["paused", "blocked"].contains($0.status) }
     }
     public var stateLabel: String {
+        if asksUser { return asks == "approval" ? "Needs your approval" : "Has a question" }
         if active { return "Running" }
         if needsAttention { return "Needs attention" }
         return !truncated && lanes.allSatisfy { $0.done >= $0.total } ? "Work complete" : "Idle"
@@ -270,6 +282,27 @@ public struct RemoteChatActivity: Equatable, Identifiable {
         title = value["title"].text; active = value["active"].flag; truncated = value["truncated"].flag
         updated = RemoteTaskItem.seconds(value["updated"])
         folders = value["folders"].rows.compactMap(RemoteFolder.init)
+        place = value["place"].optionalInt; asks = value["asks"].text
+    }
+}
+
+/// One of Code's projects, as the Mac names it on the board.
+public struct RemoteBoardProject: Equatable, Hashable, Identifiable {
+    /// A folder's path, a named project's id, or the Mac's word for no folder.
+    public var id: String
+    public var name: String
+    public init(id: String, name: String) { self.id = id; self.name = name }
+    init(_ value: RemoteValue) { id = value["id"].text; name = value["name"].text.isEmpty ? "Project" : value["name"].text }
+
+    /// Holds what the Mac did not place, where its list of projects was cut to fit.
+    static let other = RemoteBoardProject(id: "other", name: "Other")
+
+    /// The rows by project, in the Mac's order, each project's rows in theirs;
+    /// nil from a Mac that sends no projects, which draws as one list.
+    static func grouped<Row>(_ rows: [Row], by place: (Row) -> Int?, in projects: [RemoteBoardProject]) -> [(project: RemoteBoardProject, rows: [Row])]? {
+        guard !projects.isEmpty else { return nil }
+        let found = Dictionary(grouping: rows) { row in place(row).flatMap { projects.indices.contains($0) ? $0 : nil } ?? projects.count }
+        return (projects + [other]).enumerated().compactMap { index, project in found[index].map { (project, $0) } }
     }
 }
 
@@ -289,6 +322,9 @@ public struct RemoteTasksBoard: Equatable {
     /// The user's board order.
     public var teams: [RemoteBoardTeam]
     public var activity: [RemoteChatActivity]
+    /// The projects the items' `place` points into, in the order of the
+    /// Mac's sidebar; empty from a Mac before the board was grouped.
+    public var projects: [RemoteBoardProject]
     /// On a command's answer: its request ID and what it made.
     public var request: String?
     public var created: String?
@@ -303,6 +339,7 @@ public struct RemoteTasksBoard: Equatable {
         inbox = value["inbox"].rows.map(RemoteTaskItem.init)
         teams = value["teams"].rows.map(RemoteBoardTeam.init)
         activity = value["activity"].rows.compactMap(RemoteChatActivity.init)
+        projects = value["projects"].rows.map(RemoteBoardProject.init)
         request = value["request"].text.isEmpty ? nil : value["request"].text
         created = value["created"].text.isEmpty ? nil : value["created"].text
         truncated = value["truncated"].flag
@@ -322,6 +359,7 @@ public struct RemoteTasksBoard: Equatable {
             switch self {
             case .team(let team): return team.state.rank
             case .chat(let chat):
+                if chat.asksUser { return RemoteBoardState.needsApproval.rank }
                 if chat.active { return RemoteBoardState.working.rank }
                 if chat.needsAttention { return RemoteBoardState.failed.rank }
                 return chat.stateLabel == "Work complete" ? 5 : RemoteBoardState.idle.rank
@@ -330,6 +368,127 @@ public struct RemoteTasksBoard: Equatable {
         public var folders: [RemoteFolder] {
             switch self { case .team(let team): return team.folders; case .chat(let chat): return chat.folders }
         }
+        public var title: String {
+            switch self { case .team(let team): return team.title.isEmpty ? "Team" : team.title; case .chat(let chat): return chat.title }
+        }
+        public var updated: Double? {
+            switch self { case .team(let team): return team.updated; case .chat(let chat): return chat.updated }
+        }
+        fileprivate var place: Int? {
+            switch self { case .team(let team): return team.place; case .chat(let chat): return chat.place }
+        }
+        /// All its work is finished.
+        public var isDone: Bool {
+            switch self {
+            case .team(let team):
+                let open = ["pending", "in_progress", "blocked", "paused"].reduce(0) { $0 + (team.counts[$1] ?? 0) }
+                // Counts stay whole where the Mac cut the list; one that sends none has its rows.
+                let done = team.counts["completed"].map { $0 > 0 && open == 0 } ?? (!team.tasks.isEmpty && team.tasks.allSatisfy { !$0.isOpen })
+                return team.state == .idle && done
+            case .chat(let chat): return !chat.asksUser && chat.stateLabel == "Work complete"
+            }
+        }
+        /// Folded into one line. A Team that is only idle keeps its card: it
+        /// is on the board to be given tasks.
+        public var isQuiet: Bool {
+            if case .chat(let chat) = self, !chat.asksUser, !chat.active, !chat.needsAttention { return true }
+            return isDone
+        }
+        /// "4 of 7": how much of its work is finished.
+        public var progress: String {
+            switch self {
+            case .team(let team):
+                let done = team.counts["completed"] ?? team.tasks.filter { !$0.isOpen }.count
+                let open = ["pending", "in_progress", "blocked", "paused"].reduce(0) { $0 + (team.counts[$1] ?? 0) }
+                return "\(done) of \(team.counts.isEmpty ? team.tasks.count : done + open)"
+            case .chat(let chat): return "\(chat.lanes.reduce(0) { $0 + min($1.done, $1.total) }) of \(chat.lanes.reduce(0) { $0 + $1.total })"
+            }
+        }
+        /// Something to answer, then what failed, then what is held up.
+        fileprivate var urgency: Int {
+            switch self {
+            case .team(let team): return team.state == .failed ? 1 : 0
+            case .chat(let chat): return chat.asksUser ? 0 : 2
+            }
+        }
+        /// Why it waits on the user, in a few words; nil when it does not.
+        public var call: String? {
+            switch self {
+            case .team(let team):
+                switch team.state {
+                case .needsApproval: return team.approval == nil ? "Has a question" : "Needs your approval"
+                case .failed: return team.failure.isEmpty ? "Failed" : team.failure
+                default: return nil
+                }
+            case .chat(let chat):
+                if chat.asksUser { return chat.stateLabel }
+                guard !chat.active, let lane = chat.lanes.first(where: { $0.done < $0.total && ["blocked", "paused"].contains($0.status) }) else { return nil }
+                return (lane.status == "blocked" ? "Blocked: " : "Paused: ") + lane.title
+            }
+        }
+    }
+
+    /// One project's share of the board, as the Mac's board draws it.
+    public struct Section: Identifiable {
+        public var project: RemoteBoardProject
+        /// Drawn as cards, what needs the user first.
+        public var live: [Card] = []
+        /// Its Inbox tasks: to do, and no Team has them yet.
+        public var inbox: [RemoteTaskItem] = []
+        /// Idle chats and finished work, folded; the latest first.
+        public var quiet: [Card] = []
+        public var id: String { project.id }
+        public var calls: [Card] { live.filter { $0.call != nil } }
+
+        /// "1 needs you · 2 working · 3 to do", or what is folded when that is all there is.
+        public var summary: String {
+            let needs = calls.count
+            func count(_ state: RemoteBoardState) -> Int {
+                live.filter { card in
+                    switch card {
+                    case .team(let team): return team.state == state
+                    case .chat(let chat): return state == .working && chat.active && !chat.asksUser
+                    }
+                }.count
+            }
+            let parts = [needs == 1 ? "1 needs you" : needs > 1 ? "\(needs) need you" : nil] + [(count(.working), "working"), (count(.queued), "queued"),
+                         (count(.idle), "ready"), (inbox.count, "to do")].map { $0.0 > 0 ? "\($0.0) \($0.1)" : nil }
+            let said = parts.compactMap { $0 }
+            return said.isEmpty ? quietSummary : said.joined(separator: " · ")
+        }
+        /// "17 idle · 13 finished"
+        public var quietSummary: String {
+            let done = quiet.filter(\.isDone).count
+            return [(quiet.count - done, "idle"), (done, "finished")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
+        }
+    }
+
+    /// The board by project; empty from a Mac that does not send them, whose
+    /// board draws as `inbox` and `orderedCards`.
+    public var sections: [Section] {
+        enum Item { case card(Card), task(RemoteTaskItem) }
+        let items = orderedCards.map(Item.card) + inbox.map(Item.task)
+        let grouped = RemoteBoardProject.grouped(items, by: { item in
+            switch item { case .card(let card): return card.place; case .task(let task): return task.place }
+        }, in: projects) ?? []
+        return grouped.map { project, items in
+            var section = Section(project: project)
+            for item in items {
+                switch item {
+                case .card(let card): if card.isQuiet { section.quiet.append(card) } else { section.live.append(card) }
+                case .task(let task): section.inbox.append(task)
+                }
+            }
+            section.quiet.sort { ($0.updated ?? 0) > ($1.updated ?? 0) }
+            return section
+        }
+    }
+
+    /// What waits on the user anywhere on the board, something to answer
+    /// first, each with its project's name.
+    public var calls: [(card: Card, project: String)] {
+        sections.flatMap { section in section.calls.map { ($0, section.project.name) } }.enumerated()
+            .sorted { ($0.element.0.urgency, $0.offset) < ($1.element.0.urgency, $1.offset) }.map { ($0.element.0, $0.element.1) }
     }
 
     public var orderedCards: [Card] {
@@ -386,14 +545,32 @@ public struct RemoteArchivedTask: Equatable, Identifiable {
     public var ownerName: String
     public var source: String?
     public var completedAt: Double?
+    /// Its project's index in the answer's `projects`, and that project's name.
+    public var place: Int?
+    public var project: String?
     public init(_ value: RemoteValue) {
+        place = value["place"].optionalInt
         id = value["id"].text; chat = value["chat"].text; team = value["team"].text; title = value["title"].text
         detail = value["detail"].text; owner = value["owner"].text; ownerName = value["ownerName"].text
         source = value["source"].text.isEmpty ? nil : value["source"].text
         completedAt = RemoteTaskItem.seconds(value["completedAt"])
     }
     /// The rows of a `remote_tasks_archive` result.
-    public static func rows(_ result: RemoteValue) -> [RemoteArchivedTask] { result["rows"].rows.map(RemoteArchivedTask.init) }
+    public static func rows(_ result: RemoteValue) -> [RemoteArchivedTask] {
+        let projects = result["projects"].rows.map { RemoteBoardProject($0) }
+        return result["rows"].rows.map { value in
+            var row = RemoteArchivedTask(value)
+            if let place = row.place, projects.indices.contains(place) { row.project = projects[place].name }
+            return row
+        }
+    }
+    /// Rows by project, in the board's order and newest first in each; one
+    /// unnamed group from a Mac that does not say where a task was done.
+    public static func sections(_ rows: [RemoteArchivedTask]) -> [(name: String?, rows: [RemoteArchivedTask])] {
+        guard rows.contains(where: { $0.project != nil }) else { return rows.isEmpty ? [] : [(nil, rows)] }
+        return Dictionary(grouping: rows) { $0.project == nil ? Int.max : $0.place ?? Int.max }.sorted { $0.key < $1.key }
+            .map { ($0.value[0].project ?? RemoteBoardProject.other.name, $0.value) }
+    }
 }
 
 /// A link to attach to a new task.

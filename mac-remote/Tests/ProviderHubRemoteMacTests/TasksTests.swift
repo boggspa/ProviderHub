@@ -56,7 +56,7 @@ final class TasksTests: RemoteTestCase {
         let (model, _) = make("tasks")
         let view = boardView(model)
         let cards = view.cards
-        XCTAssertEqual(cards.count, 6)
+        XCTAssertEqual(cards.count, 5, "six Teams, the finished one folded into its project's line")
         let release = try XCTUnwrap(cards.first { $0.shown.first == "Release 0.5.72 · Needs approval" })
         XCTAssertEqual(Array(release.shown.dropFirst().dropLast()),
                        ["Opus: Notarise and staple the build", "Sol: Write the release notes", "Deny | Allow once"])
@@ -69,7 +69,7 @@ final class TasksTests: RemoteTestCase {
         let shown = view.header.shown
         XCTAssertEqual(shown.title, "Teams")
         XCTAssertEqual(shown.limit, "Up to 3 at once")
-        XCTAssertEqual(shown.filter, "All workspaces")
+        XCTAssertEqual(shown.filter, "", "the rail picks the project while it shows")
         XCTAssertTrue(shown.summary.contains("1 needs you") && shown.summary.contains("1 failed") && shown.summary.contains("2 working · 1 queued"),
                       shown.summary)
         // Four columns need room; a narrow window stacks one.
@@ -84,7 +84,7 @@ final class TasksTests: RemoteTestCase {
         defer { window.window?.close() }
         window.setTasksMode(true)
         XCTAssertTrue(window.tasksMode)
-        XCTAssertTrue(window.tasks.board.cards.count == 6)
+        XCTAssertEqual(window.tasks.board.cards.count, 5)
         let release = try XCTUnwrap(window.tasks.board.cards.first { $0.shown.first?.hasPrefix("Release") == true })
         release.onDecide?(true)
         let approve = try XCTUnwrap(control(transport, "board_approve"))
@@ -344,6 +344,53 @@ final class TasksTests: RemoteTestCase {
 
     // MARK: Part 3b
 
+    func testTheBoardAndItsRailAreByProject() throws {
+        let (model, transport) = make("tasks")
+        let window = controller(model)
+        defer { window.window?.close(); UserDefaults.standard.removeObject(forKey: "tasksFoldedProjects") }
+        window.setTasksMode(true)
+        let view = window.tasks.board, rail = window.tasks.rail
+        let before = transport.sent.count
+        func lines() -> [BoardLine] { views(BoardLine.self, in: view) }
+        func project(_ name: String) throws -> BoardLine {
+            try XCTUnwrap(lines().first { if case .project = $0.kind { return $0.title == name } else { return false } })
+        }
+        // The rail lists the projects in place of the Inbox; the board has each one's to-dos.
+        XCTAssertEqual(rail.projectLines.map(\.title), ["All projects", "BF2-Rework", "Provider Hub", "No Folder"])
+        XCTAssertEqual(rail.projectLines.map(\.trailing), ["10", "3", "6", "1"])
+        XCTAssertEqual(rail.listed, [])
+        XCTAssertEqual(views(InboxRow.self, in: view).count, 4)
+        XCTAssertEqual(views(TeamCard.self, in: view).count, 5, "the finished Team is folded")
+        let calls = lines().filter { if case .call = $0.kind { return true } else { return false } }
+        XCTAssertEqual(calls.map(\.title), ["Release 0.5.72", "Gateway keepalives"])
+        XCTAssertEqual(calls.map(\.trailing), ["Provider Hub", "Provider Hub"])
+        // Folding keeps the header, and is remembered.
+        try project("BF2-Rework").onPress?()
+        XCTAssertEqual(views(TeamCard.self, in: view).count, 3)
+        XCTAssertEqual(view.foldedProjects, [Fixtures.workspace])
+        try project("BF2-Rework").onPress?()
+        XCTAssertEqual(view.foldedProjects, [])
+        // Finished work opens under its line, and a line opens the Team.
+        try XCTUnwrap(lines().first { if case .fold = $0.kind { return true } else { return false } }).onPress?()
+        try XCTUnwrap(lines().first { $0.title == "Docs sweep" }).onPress?()
+        XCTAssertEqual(view.expanded, Fixtures.docs)
+        // One project alone: its own cards, and only the other projects' calls.
+        rail.projectLines[1].onPress?()
+        XCTAssertEqual(view.folder, Fixtures.workspace)
+        XCTAssertNil(view.expanded)
+        XCTAssertEqual(rail.selected, Fixtures.workspace)
+        XCTAssertEqual(Set(views(TeamCard.self, in: view).map(\.team.chat)), [Fixtures.kamino, Fixtures.water])
+        XCTAssertEqual(lines().filter { if case .call = $0.kind { return true } else { return false } }.count, 2)
+        rail.projectLines[2].onPress?()
+        XCTAssertTrue(lines().allSatisfy { if case .call = $0.kind { return false } else { return true } }, "its own cards say it")
+        rail.projectLines[0].onPress?()
+        XCTAssertNil(view.folder)
+        // With the rail hidden the header picks the project.
+        view.update(BoardState(board: model.board, connected: true, available: true, railVisible: false))
+        XCTAssertEqual(view.header.shown.filter, "All projects")
+        XCTAssertEqual(transport.sent.dropFirst(before).map { $0.action ?? $0.method }, [], "looking sends nothing")
+    }
+
     func testDraggingAnInboxTaskGivesItAndALaneTaskMoves() throws {
         let drag = TaskDrag(task: Fixtures.seamTask, team: nil, owner: "")
         XCTAssertEqual(TaskDrag(string: drag.string), drag)
@@ -385,13 +432,14 @@ final class TasksTests: RemoteTestCase {
         XCTAssertEqual(board.header.shown.title, "< Teams")
         let ask = try XCTUnwrap(control(transport, "remote_tasks_archive"))
         XCTAssertNil(ask.chat)
-        ack(model, ask, result: ["rows": Fixtures.archive()])
-        XCTAssertEqual(board.archived.first, "Check every link on providerhub.dev")
+        ack(model, ask, result: ["rows": Fixtures.archive(), "projects": Fixtures.projects])
+        XCTAssertEqual(Array(board.archived.prefix(2)), ["Convert quaternions to simd order", "Check every link on providerhub.dev"], "by project, newest first in each")
         XCTAssertEqual(board.archived.count, 5)
+        XCTAssertEqual(views(NSTextField.self, in: board).filter { $0.accessibilityIdentifier() == "archive-project" }.map(\.stringValue), ["BF2-Rework  1", "Provider Hub  4"])
         XCTAssertEqual(ArchiveRow.meta(Fixtures.archiveRows()[2], now: Date()), "Kamino renderer · Sol · 1d")
         board.expand(nil)
         XCTAssertNil(board.archive)
-        XCTAssertEqual(board.cards.count, 6)
+        XCTAssertEqual(board.cards.count, 5)
     }
 
     func testTheChatOnScreenGoesOnAndOffTheBoardFromCode() throws {

@@ -192,7 +192,25 @@ def _fill(row, extras, budget):
     return complete
 
 
-def _activity_rows(chats, budget):
+def project_list(rows, budget):
+    """The board's projects, in order, as far as `budget` bytes go, and each
+    one's index: an item names its project by index, so the paths go once."""
+    listed, indexes, used = [], {}, 2
+    for row in rows or []:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] in indexes: continue
+        item = {"id": row["id"][:512], "name": clip(row.get("name"), 100)}
+        if used + size(item) + 2 > budget: break
+        indexes[row["id"]] = len(listed)
+        listed.append(item); used += size(item) + 2
+    return listed, indexes
+
+
+def _placed(item, indexes):
+    index = (indexes or {}).get(item.get("place")) if isinstance(item.get("place"), str) else None
+    return {} if index is None else {"place": index}
+
+
+def _activity_rows(chats, budget, indexes=None):
     """Keep each chat's leading lane before spending space on its other lanes."""
     def lane_row(lane):
         return {"owner": clip(lane.get("owner"), 128), "name": clip(lane.get("name"), 120), "kind": lane["kind"],
@@ -206,7 +224,8 @@ def _activity_rows(chats, budget):
         lanes = [lane for lane in chat.get("lanes") or [] if isinstance(lane, dict) and lane.get("kind") in ("tasks", "todos")]
         if not lanes: continue
         row = {"chat": chat["chat"], "title": clip(chat.get("title"), 120), "active": chat.get("active") is True,
-               "updated": epoch(chat.get("updated")), "folders": [], "lanes": [lane_row(lanes[0])], "truncated": False}
+               "updated": epoch(chat.get("updated")), "folders": [], "lanes": [lane_row(lanes[0])], "truncated": False,
+               **_placed(chat, indexes), **({"asks": chat["asks"]} if chat.get("asks") in ("approval", "question") else {})}
         cost = size(row) + 2
         if used + cost > budget:
             truncated = True
@@ -241,6 +260,9 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
              "inbox": [], "teams": [], "activity": []}
     for key in ("request", "created"):
         if isinstance(event.get(key), str): value[key] = event[key][:128]
+    # Each item's project, by its place in this list; a Host without them sends none.
+    projects, indexes = project_list(event.get("projects"), budget // 6)
+    if projects: value["projects"] = projects
     budget -= 100  # Room for the truncation marks.
     cores, fulls = [], []
     for team in teams:
@@ -255,7 +277,7 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
                 "updated": epoch(team.get("updated")),
                 "approval": {"id": str(approval.get("id") or "")[:128], "member": clip(approval.get("member"), 120),
                              "summary": "", "detail": ""} if approval else None,
-                "waitReason": "", "failure": "", "folders": [], "members": [], "tasks": []}
+                "waitReason": "", "failure": "", "folders": [], "members": [], "tasks": [], **_placed(team, indexes)}
         # Extension 10: the start of each seat's responsibility, enough for the
         # card's writers and reviewers (ChatTasksRoles reads its first word),
         # and which folders are the Team's own, the ones a companion may take away.
@@ -282,13 +304,13 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
     # what their activity actually costs, and can reclaim unused room below.
     activity = event.get("activity") or []
     activity_budget = (budget - used) // (3 if teams or inbox else 1)
-    value["activity"], shortened = _activity_rows(activity, activity_budget)
+    value["activity"], shortened = _activity_rows(activity, activity_budget, indexes)
     used += size(value["activity"]) - 2
     # A long Inbox may take at most half of what the Teams' identities left.
     ceiling = used + (budget - used) // 2 if value["teams"] else budget
     for task in inbox:
         core = {"id": task["id"][:64], "title": clip(task.get("title"), 200), "workspace": folder(task.get("workspace")),
-                "updated": epoch(task.get("updated")), "references": [], "detail": ""}
+                "updated": epoch(task.get("updated")), "references": [], "detail": "", **_placed(task, indexes)}
         if used + size(core) + 2 > ceiling: value["truncated"] = True; break
         inbox_cores.append((core, task)); used += size(core) + 2
     value["inbox"] = [core for core, _ in inbox_cores]
@@ -317,7 +339,7 @@ def project_tasks_board(event, budget=TASKS_BYTES - 700):
         used += size(core) - start
     if shortened:
         room = budget - size(value) + size(value["activity"])
-        value["activity"], shortened = _activity_rows(activity, room)
+        value["activity"], shortened = _activity_rows(activity, room, indexes)
         if shortened: value["truncated"] = True
     return value
 
@@ -381,7 +403,7 @@ def team_tasks_panel(event, team=None, board=None):
     return projected
 
 
-def project_archive(rows):
+def project_archive(rows, indexes=None, budget=ARCHIVE_BYTES):
     """The archive for `remote_tasks_archive`: newest first, epoch seconds, at most 48,000 bytes."""
     result, used = [], 32
     for row in rows or []:
@@ -390,8 +412,8 @@ def project_archive(rows):
                 "title": clip(row.get("title"), 200), "detail": clip(row.get("detail"), 600),
                 "owner": str(row.get("owner") or "")[:128], "ownerName": clip(row.get("ownerName"), 120),
                 "source": row.get("source") if row.get("source") in ("user", "member") else None,
-                "completedAt": epoch(row.get("completedAt"))}
-        if used + size(item) + 2 > ARCHIVE_BYTES: break
+                "completedAt": epoch(row.get("completedAt")), **_placed(row, indexes)}
+        if used + size(item) + 2 > budget: break
         result.append(item); used += size(item) + 2
     return result
 

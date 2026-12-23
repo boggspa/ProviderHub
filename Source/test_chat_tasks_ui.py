@@ -225,7 +225,7 @@ class TasksWiringTests(unittest.TestCase):
         window = between(self.board, "struct ChatTasksWindow: View {", "\n/// What the board says")
         # A Team's own task can be dragged only while the Team is open; it stays with the Team.
         self.assertIn("drop: focus == .board ? { id, place in move(id, to: place) } : nil)", window)
-        self.assertIn("places.place(folder: task.workspace, project: task.project) != place.id else { return }", window)
+        self.assertIn("places.place(folder: task.workspace, project: task.project, host: task.place) != place.id else { return }", window)
         self.assertIn("ChatTasksProjectDrop(place: project.place, over: $dropTarget, drop: move, inset: 8)", self.board)
         self.assertIn('Menu("Move to") {', self.board)
 
@@ -323,16 +323,16 @@ import SwiftUI
         // A board as chat_tasks.Board.snapshot publishes it.
         let board: [String: Any] = [
             "event": "tasks_board", "version": 1, "limit": NSNull(), "ceiling": 16, "running": 1, "archived": 3,
-            "activity": [["chat": "unlisted", "title": "Meter", "active": false, "updated": "2026-12-01T10:00:00Z",
+            "activity": [["chat": "unlisted", "place": "/work", "title": "Meter", "active": false, "updated": "2026-12-01T10:00:00Z",
                           "folders": ["/work"], "lanes": [["owner": "vex", "name": "Vex", "kind": "tasks", "title": "Read meter",
                           "status": "completed", "done": 1, "total": 1]]], ["chat": 42]],
-            "inbox": [["id": "a" + String(repeating: "0", count: 31), "title": "Fix the seam", "detail": "Match the original.",
+            "inbox": [["id": "a" + String(repeating: "0", count: 31), "title": "Fix the seam", "detail": "Match the original.", "place": "/work",
                        "workspace": "/Users/x/Developer/BF2", "created": "2026-12-01T10:00:00.123456+00:00",
                        "updated": "2026-12-01T10:00:00.123456+00:00",
                        "references": [["id": "r1", "kind": "image", "name": "a.png", "path": "/Users/x/a.png", "size": 10],
                                       ["id": "r2", "kind": "link", "name": "github.com", "url": "https://github.com/x"]]]],
             "teams": [
-                ["chat": "c1", "title": "Kamino", "updated": "2026-12-01T11:00:00+00:00", "workspace": "/Users/x/Developer/BF2",
+                ["chat": "c1", "place": "/work", "title": "Kamino", "updated": "2026-12-01T11:00:00+00:00", "workspace": "/Users/x/Developer/BF2",
                  "folders": ["/Users/x/Developer/BF2", "/Users/x/Developer/msh"], "approvalMode": "accept_edits", "mode": "task",
                  "enabled": true, "state": "needsApproval", "waitReason": "", "failure": "", "busy": true, "active": true,
                  "members": [["id": "m1", "name": "Sol", "choice": "sol", "route": "codex/sol", "effort": "high", "status": "working",
@@ -431,8 +431,10 @@ import SwiftUI
         model.consume(accepted)
         check(model.requestedChat == "worktree-chat" && !model.sheetPending, "worktree launch did not focus its Team")
         model.consume(["event": "tasks_archive", "rows": [["id": "x", "chat": "c1", "team": "Kamino", "title": "Done",
-                                                         "completedAt": "2026-12-01T12:00:00+00:00"]]])
+                                                         "place": "/work", "completedAt": "2026-12-01T12:00:00+00:00"]]])
         check(model.archive.count == 1 && model.archive[0].completedAt != nil, "archive rows did not decode")
+        check(model.archive[0].place == "/work" && snapshot.teams[0].place == "/work" && snapshot.inbox[0].place == "/work"
+              && snapshot.activity[0].place == "/work", "the Host's place was lost")
         print("TASKS_MODEL_OK")
     }
 }
@@ -509,6 +511,13 @@ enum ChatStanding: Equatable { case asks(String), working(String), failed(String
         check(work.summary == "3 need you · 1 working · 1 ready · 1 to do", work.summary)
         check(projects[0].cards.map(\.chat) == ["named"] && projects[0].inbox.map(\.id) == ["i3", "i4"], "a named project keeps its chats, its folder's to-dos and those put in it")
         check(projects[2].inbox.map(\.id) == ["i5"], "a to-do whose project is gone goes by its folder")
+        var told = board
+        told.teams[2].place = "/empty"; told.tasks[1].place = "providerhub:project:p"; told.activity[4].place = "/link"
+        let hosted = ChatTasksProject.group(told, places: places)
+        check(hosted.first { $0.id == "/empty" }?.cards.map(\.chat) == ["over"], "a Team goes where the Host says")
+        check(hosted[0].inbox.map(\.id) == ["i1", "i3", "i4"], "a to-do goes where the Host says: \(hosted[0].inbox.map(\.id))")
+        check(hosted.first { $0.id == "/work" }?.cards.contains { $0.chat == "run" } == true, "the Host's path is compared as Code's are")
+        check(places.inOrder([ChatTasksPlaces.noFolder, "/x"]).map(\.id).suffix(2) == ["/x", ChatTasksPlaces.noFolder], "No Folder is last")
         check(projects[0].place.teamFolders == ["/suite", "/shared"] && work.place.teamFolders == ["/work"], "a new Team's folders")
         check(projects[4].place.name == "No Folder" && projects[4].quietSummary == "1 finished", "no folder: \(projects[4].quietSummary)")
         print("TASKS_GROUPING_OK")

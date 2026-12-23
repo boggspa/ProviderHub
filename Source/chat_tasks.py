@@ -42,6 +42,7 @@ import chat_schedule
 import chat_team
 import chat_todos
 from chat_attachments import MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES, prepare_attachments
+from chat_workspaces import NO_FOLDER, workspace_identity
 
 VERSION = 1
 COMMANDS = {"tasks_subscribe", "task_create", "task_update", "task_give", "task_take_back", "task_delete",
@@ -125,6 +126,78 @@ without folders exactly as before this feature.
         if isinstance(item, str) and item and len(item) <= 4096 and os.path.isabs(item) and item != primary and item not in result:
             result.append(item)
     return result
+
+
+class Projects:
+    """Code's projects, for saying which one each thing on the board is in.
+
+    The rules and the order are the Mac app's (ChatTasksProjects.swift and
+    ChatWorkspaceGroup.rail): projects of several folders first, then the
+    saved folders, then what Code does not list, and No Folder last.
+
+    The board is worked out on every change, so `paths` keeps what each
+    folder Code does not list resolved to; it outlives this object.
+    """
+    def __init__(self, workspaces, paths):
+        saved = workspaces.catalogue()
+        self.workspaces, self.paths = workspaces, paths
+        self.named = {row["id"]: row for row in saved["namedProjects"]}
+        self.folders = set(saved["folders"])
+        self.primaries = {}
+        for identifier, row in self.named.items(): self.primaries.setdefault(row["folders"][0], identifier)
+        order = [*saved["folders"], *self.named]
+        order.sort(key=lambda key: len(self.named[key]["folders"]) < 2 if key in self.named else not saved["projects"].get(key))
+        self.rank = {key: index for index, key in enumerate(order)}
+        self.used = {}
+
+    def place(self, workspace, project=None, repository=None, *, task=False):
+        """The project's id: a chat's named project, the repository its
+        worktree was made from, or its folder. A task's folder that Code lists
+        only as a named project's primary means that project."""
+        if isinstance(project, str) and project in self.named:
+            key = project
+        else:
+            path = repository or workspace
+            if not isinstance(path, str) or not path: key = NO_FOLDER
+            elif path in self.folders: key = path
+            else: key = self._resolved(path)
+            if task and key not in self.folders: key = self.primaries.get(key, key)
+        self.used[key] = True
+        return key
+
+    def _resolved(self, path):
+        key = self.paths.get(path)
+        if key is None:
+            key = self.workspaces.display_path(path)
+            if key != NO_FOLDER:
+                try: key = workspace_identity(key)
+                except (OSError, ValueError, RuntimeError): pass
+            if len(self.paths) >= 1000: self.paths.clear()
+            self.paths[path] = key
+        return key
+
+    def _name(self, key):
+        if key in self.named: return self.named[key]["name"]
+        if key == NO_FOLDER: return "No Folder"
+        return "Home" if key == os.path.expanduser("~") else os.path.basename(key.rstrip("/")) or key
+
+    def listed(self):
+        """Every project something was placed in, in Code's order."""
+        keys = sorted(self.used, key=lambda key: (key == NO_FOLDER, self.rank.get(key, len(self.rank))))
+        return [{"id": key, "name": self._name(key)} for key in keys]
+
+
+def _asking(service):
+    """What a chat waits on its user for: its pending approval, and whether a question is open."""
+    if service is None: return None, False
+    approval, question = getattr(service, "approval", None), False
+    if service.chat:
+        try:
+            question = any(isinstance(row, dict) and (row.get("question") or {}).get("status") == "pending"
+                           for row in list(service.chat["entries"][-200:]))
+        except (TypeError, KeyError, AttributeError):
+            question = False
+    return approval, question
 
 
 def _seat(member):
@@ -300,6 +373,8 @@ class Board:
         self.path = self.root / "tasks.json"
         self.lock = threading.RLock()
         self.limit, self.teams, self.inbox, self.archive = None, [], [], []
+        # What folders outside Code's list resolved to (Projects).
+        self.paths = {}
         # Chat id -> the slim projection of its last save; replaced whole, never edited.
         self.cache = {}
         # Chat id -> completions already seen, so the archive takes each once.
@@ -395,7 +470,10 @@ class Board:
                 self.archive.insert(0, {"id": row["id"], "chat": identifier, "team": chat.get("title") or "",
                                         "title": row["title"], "detail": _clip(row.get("detail"), BOARD_DETAIL),
                                         "owner": row.get("owner", ""), "ownerName": names.get(row.get("owner"), "") or "",
-                                        "source": row.get("source"), "completedAt": row.get("completedAt") or row.get("updated") or ""})
+                                        "source": row.get("source"), "completedAt": row.get("completedAt") or row.get("updated") or "",
+                                        # Where it was done, kept because the chat may be deleted.
+                                        "workspace": ((slim or {}).get("taskWorktree") or {}).get("repository") or chat.get("workspace"),
+                                        **({"project": chat["projectID"]} if isinstance(chat.get("projectID"), str) else {})})
             del self.archive[MAX_ARCHIVE:]
             try: self._save()
             except OSError: pass  # The next save writes the archive again.
@@ -442,14 +520,7 @@ class Board:
         service = host.sessions.get(identifier)
         busy = bool(service and service.busy)
         active = bool(service and host.active(service))
-        approval = getattr(service, "approval", None) if service else None
-        question = False
-        if service is not None and service.chat:
-            try:
-                question = any(isinstance(row, dict) and (row.get("question") or {}).get("status") == "pending"
-                               for row in list(service.chat["entries"][-200:]))
-            except (TypeError, KeyError, AttributeError):
-                question = False
+        approval, question = _asking(service)
         board = slim.get("board") or {}
         seats = board.get("seats") if isinstance(board.get("seats"), list) else []
         if service is not None and service.chat:
@@ -480,7 +551,7 @@ class Board:
                         "detail": _clip(approval.get("detail"), 2000), "member": member}
         return {"chat": identifier, "service": service, "title": header_row.get("title") or "",
                 "updated": header_row.get("updated") or "", "workspace": workspace,
-                "taskWorktree": slim.get("taskWorktree"),
+                "taskWorktree": slim.get("taskWorktree"), "project": header_row.get("projectID"),
                 "folders": list(dict.fromkeys([workspace, *own, *attached])),
                 # The Team's own folders past its primary, as the Mac's board
                 # lets them be taken away: not the primary's attached project folders.
@@ -515,7 +586,7 @@ class Board:
                 else: self.cache[chat["id"]] = slim
         self.publish()
 
-    def _chat_activity(self, pinned):
+    def _chat_activity(self, pinned, projects):
         with self.host._metadata:
             headers = dict(self.host.headers)
         with self.lock:
@@ -537,7 +608,10 @@ class Board:
             attached = self.host.workspaces.secondaries(workspace) if workspace else []
             result.append({"chat": chat, "title": row.get("title") or "Untitled chat", "active": active,
                            "updated": updated, "folders": list(dict.fromkeys([workspace, *slim["folders"], *attached])),
+                           "place": projects.place(workspace, row.get("projectID"), (slim.get("taskWorktree") or {}).get("repository")),
                            "lanes": slim["activity"]})
+            approval, question = _asking(service)
+            if approval or question: result[-1]["asks"] = "approval" if approval else "question"
         return sorted(result, key=lambda row: (row["active"], row["updated"], row["chat"]), reverse=True)
 
     def snapshot(self):
@@ -545,12 +619,14 @@ class Board:
         with self.lock:
             inbox = copy.deepcopy(self.inbox)
             archived = len(self.archive)
+        projects = Projects(self.host.workspaces, self.paths)
         teams = []
         for view in views:
             state = ("needsApproval" if view["approval"] or view["question"] else "failed" if view["failed"]
                      else "working" if view["active"] else "queued" if view["queued"] else "idle")
             names = view["names"]
             teams.append({"chat": view["chat"], "title": view["title"], "updated": view["updated"],
+                          "place": projects.place(view["workspace"], view["project"], (view["taskWorktree"] or {}).get("repository")),
                           "workspace": view["workspace"], "folders": view["folders"], "own": view["own"],
                           "approvalMode": view["approvalMode"],
                           "mode": view["mode"], "enabled": view["enabled"], "state": state,
@@ -561,10 +637,26 @@ class Board:
                           "tasks": [_task_out(row, names) for row in view["rows"]]})
             if view["taskWorktree"]:
                 teams[-1]["taskWorktree"] = view["taskWorktree"]
+        waiting = [{**_inbox_out(task), "place": projects.place(task.get("workspace"), task.get("project"), task=True)} for task in inbox]
+        activity = self._chat_activity({view["chat"] for view in views}, projects)
         return {"event": "tasks_board", "version": VERSION, "limit": limit, "ceiling": self.host.max_active,
                 "running": sum(view["active"] for view in views), "archived": archived,
-                "inbox": [_inbox_out(task) for task in inbox], "teams": teams,
-                "activity": self._chat_activity({view["chat"] for view in views})}
+                "inbox": waiting, "teams": teams, "activity": activity, "projects": projects.listed()}
+
+    def finished(self):
+        """The archive's rows, each with its project, and those projects. A row
+        from before rows kept their folder goes by its chat's, while there is one."""
+        with self.lock:
+            rows = copy.deepcopy(self.archive)
+            trees = {chat: (slim.get("taskWorktree") or {}).get("repository") for chat, slim in self.cache.items()}
+        with self.host._metadata: headers = dict(self.host.headers)
+        projects = Projects(self.host.workspaces, self.paths)
+        for row in rows:
+            source = row if "workspace" in row else {}
+            header_row = headers.get(row.get("chat")) or {}
+            row["place"] = projects.place(source.get("workspace") or trees.get(row.get("chat")) or header_row.get("workspace"),
+                                          row.get("project") if source else header_row.get("projectID"))
+        return rows, projects.listed()
 
     def publish(self, *, request=None, created=None, notice=None, force=False):
         """Send `tasks_board` when it changed, or always as a command's answer."""
@@ -681,8 +773,8 @@ before its entry exists, the marks are put back.
         self.subscribed = True
 
     def _tasks_archive(self, command):
-        with self.lock: rows = copy.deepcopy(self.archive)
-        event = {"event": "tasks_archive", "rows": rows}
+        rows, projects = self.finished()
+        event = {"event": "tasks_archive", "rows": rows, "projects": projects}
         if command.get("request") is not None: event["request"] = command["request"]
         with self.host._output: self.host.emit(event)
 

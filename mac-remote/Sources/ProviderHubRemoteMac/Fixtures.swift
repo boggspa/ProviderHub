@@ -391,7 +391,7 @@ enum Fixtures {
             ["chat": chat, "title": title, "state": state, "waitReason": wait, "failure": failure, "approvalMode": mode, "mode": "task",
              "enabled": true, "busy": state == "working", "held": tasks.filter { $0["delivery"] as? String == "held" }.count,
              "folders": folders.map { own.contains($0) ? ownFolder($0) : folder($0) }, "members": members, "approval": approval,
-             "counts": [String: Any](), "tasks": tasks, "updated": updated]
+             "counts": [String: Any](), "tasks": tasks, "updated": updated, "place": folders.first == workspace ? 0 : 1]
         }
         let release = team(Self.release, "Release 0.5.72", "needsApproval", folders: [hubWorkspace],
             members: [seat("r1", "Opus", opus, "needs_input", responsibility: "Build, notarise and ship"),
@@ -442,7 +442,8 @@ enum Fixtures {
                     row(hex("f2"), "Check every link on providerhub.dev", owner: "s2", ownerName: "Sol", status: "completed", updated: t - 7000)],
             updated: t - 7000)
         func inbox(_ id: String, _ title: String, _ detail: String, _ path: String?, _ references: [[String: Any]], _ age: Double) -> [String: Any] {
-            ["id": id, "title": title, "detail": detail, "workspace": path.map(folder) ?? NSNull(), "references": references, "updated": t - age]
+            ["id": id, "title": title, "detail": detail, "workspace": path.map(folder) ?? NSNull(), "references": references, "updated": t - age,
+             "place": path == nil ? 2 : path == workspace ? 0 : 1]
         }
         return ["version": 1, "limit": 3, "ceiling": 16, "running": 3, "archived": 37,
                 "inbox": [inbox(seamTask, "Fix the seam where the sky dome meets the horizon",
@@ -454,15 +455,20 @@ enum Fixtures {
                                 [["id": hex("04"), "kind": "link", "name": "Instruments trace", "url": "https://example.com/trace"]], 3 * 3600),
                           inbox(hex("e5"), "Add Kimi K3 to the Claude CLI catalogue", "", hubWorkspace, [], 26 * 3600),
                           inbox(hex("e6"), "Write the Tasks tab announcement", "", nil, [], 2 * 86400 + 600)],
-                "teams": [release, gateway, kamino, parity, water, docs], "request": NSNull(), "created": NSNull()]
+                "teams": [release, gateway, kamino, parity, water, docs], "projects": projects, "request": NSNull(), "created": NSNull()]
     }
+
+    /// The projects the board's and the archive's rows point into.
+    static let projects: [[String: Any]] = [["id": workspace, "name": (workspace as NSString).lastPathComponent],
+                                            ["id": hubWorkspace, "name": (hubWorkspace as NSString).lastPathComponent],
+                                            ["id": "providerhub:no-folder", "name": "No Folder"]]
 
     /// The archive as `remote_tasks_archive` answers: finished tasks, newest first.
     static func archive(now: Date = Date()) -> [[String: Any]] {
         let t = now.timeIntervalSince1970
         func row(_ id: String, _ chat: String, _ team: String, _ title: String, _ owner: String, _ ago: Double, detail: String = "") -> [String: Any] {
             ["id": hex(id), "chat": chat, "team": team, "title": title, "detail": detail, "owner": "", "ownerName": owner, "source": "user",
-             "completedAt": t - ago]
+             "completedAt": t - ago, "place": chat == kamino ? 0 : 1]
         }
         return [row("f2", docs, "Docs sweep", "Check every link on providerhub.dev", "Sol", 2 * 3600),
                 row("f1", docs, "Docs sweep", "Refresh the quick-start screenshots", "Medium", 2 * 3600 + 400,
@@ -474,7 +480,7 @@ enum Fixtures {
 
     /// The archive's rows as Core reads them.
     static func archiveRows(now: Date = Date()) -> [RemoteArchivedTask] {
-        let data = (try? JSONSerialization.data(withJSONObject: ["rows": archive(now: now)])) ?? Data()
+        let data = (try? JSONSerialization.data(withJSONObject: ["rows": archive(now: now), "projects": projects])) ?? Data()
         return RemoteArchivedTask.rows((try? JSONDecoder().decode(RemoteValue.self, from: data)) ?? .null)
     }
 

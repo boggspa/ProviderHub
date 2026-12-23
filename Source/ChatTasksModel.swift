@@ -24,6 +24,8 @@ struct ChatArchivedTask: Identifiable, Equatable {
     var ownerName = ""
     var source: String?
     var completedAt: Date?
+    /// The project it was done in, as the Host says.
+    var place: String?
     /// Completed rows keep their task ids; one task can finish more than once.
     var id: String { chat + "\n" + task + "\n" + (completedAt.map { String($0.timeIntervalSince1970) } ?? "") }
 }
@@ -353,7 +355,7 @@ final class ChatTasksModel: ObservableObject {
     private struct WireReference: Decodable { var id: String; var kind: String; var name: String; var path: String?; var size: Int?; var url: String? }
     private struct WireDelivery: Decodable { var state: String }
     private struct WireTask: Decodable {
-        var id: String; var title: String; var detail: String?; var references: [WireReference]?; var workspace: String?; var project: String?
+        var id: String; var title: String; var detail: String?; var references: [WireReference]?; var workspace: String?; var project: String?; var place: String?
         var owner: String?; var ownerName: String?; var status: String?; var source: String?; var delivery: WireDelivery?
         var created: String?; var updated: String?; var completedAt: String?
     }
@@ -368,6 +370,7 @@ final class ChatTasksModel: ObservableObject {
         var failure: String?; var busy: Bool?; var active: Bool?; var members: [WireSeat]?; var approval: WireApproval?
         var held: Int?
         var taskWorktree: ChatTasksTeam.Worktree?
+        var place: String?
     }
 
     private static func decode<T: Decodable>(_ type: T.Type, _ raw: Any?) -> T? {
@@ -390,7 +393,7 @@ final class ChatTasksModel: ObservableObject {
 
     private static func task(_ wire: WireTask, team: String?) -> ChatTaskItem {
         ChatTaskItem(id: wire.id, title: wire.title, detail: wire.detail ?? "", references: (wire.references ?? []).map(reference),
-                     team: team, owner: wire.owner ?? "", status: wire.status ?? "pending", workspace: wire.workspace, project: wire.project,
+                     team: team, owner: wire.owner ?? "", status: wire.status ?? "pending", workspace: wire.workspace, project: wire.project, place: wire.place,
                      updated: date(wire.updated) ?? date(wire.created) ?? Date(), ownerName: wire.ownerName ?? "",
                      source: wire.source, delivery: wire.delivery?.state, stamp: wire.updated ?? "", created: date(wire.created),
                      completedAt: date(wire.completedAt))
@@ -428,7 +431,7 @@ final class ChatTasksModel: ObservableObject {
                                        approval: approval, approvalSeat: asker, mode: wire.mode ?? "task",
                                        updated: date(wire.updated) ?? Date(), waitReason: wire.waitReason ?? "",
                                        failure: wire.failure ?? "", held: wire.held ?? 0, busy: wire.busy ?? false,
-                                       enabled: wire.enabled ?? true, taskWorktree: wire.taskWorktree))
+                                       enabled: wire.enabled ?? true, taskWorktree: wire.taskWorktree, place: wire.place))
             let rows = ((raw as? [String: Any])?["tasks"] as? [Any] ?? []).compactMap { decode(WireTask.self, $0) }
             tasks += rows.map { task($0, team: wire.chat) }
         }
@@ -444,6 +447,6 @@ final class ChatTasksModel: ObservableObject {
         return ChatArchivedTask(task: task, chat: chat, team: row["team"] as? String ?? "", title: title,
                                 detail: row["detail"] as? String ?? "", owner: row["owner"] as? String ?? "",
                                 ownerName: row["ownerName"] as? String ?? "", source: row["source"] as? String,
-                                completedAt: date(row["completedAt"] as? String))
+                                completedAt: date(row["completedAt"] as? String), place: row["place"] as? String)
     }
 }

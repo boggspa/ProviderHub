@@ -500,6 +500,9 @@ class ChatHost:
     def publish_workspaces(self):
         event = {"event": "catalogue", "models": self.models, **self.workspaces.catalogue()}
         with self._output: self.emit(event)
+        # The Tasks board names its projects, so a new or renamed one goes out too.
+        board = getattr(self, "board", None)
+        if board is not None: board.publish()
 
     def workspace_keys(self, workspace, folders=(), *, project=None):
         with self.workspaces._lock:

@@ -157,7 +157,7 @@ class InboxTests(Fixture):
         self.assertEqual(event["created"], second)
         self.assertEqual([task["id"] for task in event["inbox"]], [second, first], "newest first")
         task = event["inbox"][1]
-        self.assertEqual(set(task), {"id", "title", "detail", "workspace", "references", "created", "updated"})
+        self.assertEqual(set(task), {"id", "title", "detail", "workspace", "references", "created", "updated", "place"})
         self.assertEqual(task["detail"], "A thin line shows.")
         self.assertEqual(task["references"][0]["kind"], "link")
         self.assertEqual(task["references"][0]["name"], "example.com")
@@ -492,12 +492,14 @@ class FeederTests(Fixture):
         task = self.create("Held")
         self.host.handle({"command": "task_give", "task": task, "team": other})
         self.assertEqual(self.team_view(other)["state"], "queued")
-        # The user types into the queued Team in Code: it starts at once.
+        # The user types into the queued Team in Code: it starts at once. Its
+        # reply is held, or on a busy machine it could finish before the check.
+        _, finish = self.hold()
         self.host.handle({"command": "send", "chat": other, "id": other, "request": "typed", "text": "Do this too"})
         self.assertTrue(self.service(other).busy)
         self.assertNotIn("tasks", self.users(other)[-1])
         self.assertEqual(self.rows(other)[-1]["delivery"], {"state": "held"}, "the board's task still waits for its own turn")
-        release.set(); self.idle(running); self.idle(other)
+        finish.set(); release.set(); self.idle(running); self.idle(other)
 
     def test_member_and_inspector_rows_are_never_posted(self):
         chat = self.team(members=("Sol", "Vex"))
@@ -794,12 +796,13 @@ class ProjectionTests(Fixture):
         self.idle(chat)
         self.create("Inbox one")
         event = self.fresh()
-        self.assertEqual(set(event), {"event", "version", "limit", "ceiling", "running", "archived", "inbox", "teams", "activity"})
+        self.assertEqual(set(event), {"event", "version", "limit", "ceiling", "running", "archived", "inbox", "teams", "activity",
+                                      "projects"})
         self.assertNotIn("chat", event)
         team = event["teams"][0]
         self.assertEqual(set(team), {"chat", "title", "updated", "workspace", "folders", "own", "approvalMode", "mode", "enabled",
                                      "state", "waitReason", "failure", "busy", "active", "members", "approval", "held",
-                                     "counts", "tasks"})
+                                     "counts", "tasks", "place"})
         self.assertEqual(set(team["counts"]), {"pending", "in_progress", "blocked", "paused", "completed", "unassigned"})
         row = team["tasks"][0]
         self.assertEqual(set(row), {"id", "title", "detail", "references", "owner", "ownerName", "status", "source",
@@ -870,7 +873,8 @@ class ArchiveTests(Fixture):
         self.host.handle({"command": "tasks_archive", "request": "arch"})
         event = next(event for event in reversed(self.events) if event["event"] == "tasks_archive")
         self.assertEqual(event["request"], "arch")
-        self.assertEqual(set(event["rows"][0]), {"id", "chat", "team", "title", "detail", "owner", "ownerName", "source", "completedAt"})
+        self.assertEqual(set(event["rows"][0]), {"id", "chat", "team", "title", "detail", "owner", "ownerName", "source", "completedAt",
+                                                  "workspace", "place"})
         self.host.handle({"command": "archive_clear"})
         self.assertEqual(self.board()["archived"], 0)
         with service._mutex: service.save()

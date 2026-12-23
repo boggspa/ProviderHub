@@ -400,16 +400,8 @@ struct CompanionTasksArchive: View {
             List {
                 if loading { ProgressView().frame(maxWidth: .infinity) }
                 else if rows.isEmpty { Text(notice.isEmpty ? "Nothing finished yet." : notice).foregroundStyle(CompanionTheme.secondary) }
-                ForEach(rows) { row in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row.title).font(.subheadline)
-                        HStack(spacing: 0) {
-                            Text(row.team.isEmpty ? "Team" : row.team)
-                            if !row.ownerName.isEmpty { Text(" · " + row.ownerName) }
-                            if let done = row.completedAt { Text(" · " + ChatRailTime.short(Date(timeIntervalSince1970: done))) }
-                        }.font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
-                        if !row.detail.isEmpty { Text(row.detail).font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(3) }
-                    }.padding(.vertical, 2)
+                ForEach(Array(RemoteArchivedTask.sections(rows).enumerated()), id: \.offset) { _, group in
+                    if let name = group.name { Section(name) { finished(group.rows) } } else { finished(group.rows) }
                 }
             }
             .navigationTitle("Archive").companionInlineTitle()
@@ -419,6 +411,20 @@ struct CompanionTasksArchive: View {
             do { rows = RemoteArchivedTask.rows(try await model.performTasks(RemoteTasksCommand.archive())) }
             catch { notice = error.localizedDescription }
             loading = false
+        }
+    }
+
+    private func finished(_ rows: [RemoteArchivedTask]) -> some View {
+        ForEach(rows) { row in
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.title).font(.subheadline)
+                HStack(spacing: 0) {
+                    Text(row.team.isEmpty ? "Team" : row.team)
+                    if !row.ownerName.isEmpty { Text(" · " + row.ownerName) }
+                    if let done = row.completedAt { Text(" · " + ChatRailTime.short(Date(timeIntervalSince1970: done))) }
+                }.font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
+                if !row.detail.isEmpty { Text(row.detail).font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(3) }
+            }.padding(.vertical, 2)
         }
     }
 }

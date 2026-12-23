@@ -112,6 +112,60 @@ final class TasksTests: XCTestCase {
         XCTAssertEqual(cards.filter { $0.id == team }.count, 1)
     }
 
+    private func value(_ json: [String: Any]) throws -> RemoteValue {
+        try JSONDecoder().decode(RemoteValue.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    func testTheBoardIsReadByTheMacsProjects() throws {
+        func chat(_ id: String, _ place: Int?, _ status: String = "completed", _ done: Int = 1, active: Bool = false, asks: String? = nil, updated: Int = 1) -> [String: Any] {
+            var row: [String: Any] = ["chat": id, "title": id, "active": active, "updated": updated, "folders": [],
+                                      "lanes": [["kind": "todos", "owner": "", "name": "This chat", "title": "Item", "status": status, "done": done, "total": 1]]]
+            if let place { row["place"] = place }
+            if let asks { row["asks"] = asks }
+            return row
+        }
+        func crew(_ id: String, _ place: Int, _ state: String, counts: [String: Int]) -> [String: Any] {
+            ["chat": id, "title": id, "state": state, "failure": state == "failed" ? "No balance" : "", "place": place, "counts": counts]
+        }
+        let panel: [String: Any] = [
+            "version": 1, "projects": [["id": "/a", "name": "A"], ["id": "/b", "name": "B"], ["id": "/empty", "name": "Empty"]],
+            "inbox": [["id": task, "title": "To do", "place": 1], ["id": "x", "title": "Unplaced"]],
+            "teams": [crew("ready", 0, "idle", counts: ["pending": 1, "completed": 1]), crew("over", 0, "idle", counts: ["pending": 0, "completed": 3]),
+                      crew("broke", 1, "failed", counts: ["pending": 1])],
+            "activity": [chat("old", 0), chat("new", 0, updated: 9), chat("rest", 0, "pending", 0, updated: 5), chat("asks", 0, "in_progress", 0, active: true, asks: "approval"),
+                         chat("held", 0, "blocked", 0), chat("run", 1, "in_progress", 0, active: true), chat("far", 99)]]
+        let board = try XCTUnwrap(RemoteTasksBoard(value(panel)))
+        let sections = board.sections
+        XCTAssertEqual(sections.map(\.project.name), ["A", "B", "Other"], "the Mac's order; an empty one is left out; what the Mac did not place is last")
+        XCTAssertEqual(sections[0].live.map(\.id), ["asks", "held", "ready"], "an idle Team keeps its card")
+        XCTAssertEqual(sections[0].quiet.map(\.id), ["new", "rest", "old", "over"], "latest first; a finished Team folds")
+        XCTAssertEqual(sections[0].summary, "2 need you · 1 ready")
+        XCTAssertEqual(sections[0].quietSummary, "1 idle · 3 finished")
+        XCTAssertEqual(sections[1].summary, "1 needs you · 1 working · 1 to do")
+        XCTAssertEqual(sections[1].inbox.map(\.id), [task])
+        XCTAssertEqual(sections[2].summary, "1 to do"); XCTAssertEqual(sections[2].quiet.map(\.id), ["far"])
+        XCTAssertEqual(sections.flatMap { $0.live + $0.quiet }.count, board.orderedCards.count, "every card is in one project")
+        XCTAssertEqual(board.calls.map(\.card.id), ["asks", "broke", "held"], "something to answer, then what failed or is held up")
+        XCTAssertEqual(board.calls.map { $0.card.call }, ["Needs your approval", "No balance", "Blocked: Item"])
+        XCTAssertEqual(board.calls.map(\.project), ["A", "B", "A"])
+        XCTAssertEqual(sections[0].quiet.last?.progress, "3 of 3")
+        XCTAssertEqual(board.thread("asks")?.stateLabel, "Needs your approval")
+        // A Mac from before the board was grouped.
+        XCTAssertEqual(try XCTUnwrap(self.store().tasksBoard).sections.count, 0)
+    }
+
+    func testFinishedTasksAreGroupedWhereTheMacSaysTheirProject() throws {
+        let result: [String: Any] = ["projects": [["id": "/a", "name": "A"], ["id": "/b", "name": "B"]],
+                                     "rows": [["id": "1", "title": "one", "place": 1], ["id": "2", "title": "two", "place": 0],
+                                              ["id": "3", "title": "three", "place": 1], ["id": "4", "title": "four"]]]
+        let groups = RemoteArchivedTask.sections(RemoteArchivedTask.rows(try value(result)))
+        XCTAssertEqual(groups.map(\.name), ["A", "B", "Other"])
+        XCTAssertEqual(groups.map { $0.rows.map(\.id) }, [["2"], ["1", "3"], ["4"]])
+        let old = RemoteArchivedTask.sections(RemoteArchivedTask.rows(try value(["rows": [["id": "1", "title": "one"]]])))
+        XCTAssertEqual(old.count, 1); XCTAssertNil(old[0].name)
+        XCTAssertTrue(RemoteArchivedTask.sections([]).isEmpty)
+    }
+
     func testTheBoardSurvivesSelectionAndTeamTasksDoNot() throws {
         var store = try store()
         try store.receive(["method": "session.delta", "params": ["cursor": 2, "event": ["event": "control", "chat": "a", "panel": "teamTasks", "value": [
