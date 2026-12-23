@@ -202,14 +202,21 @@ public struct CompanionStore: Equatable {
     /// The request the latest acknowledgement answered. A control's
     /// completion runs as its ack is received, so there it names that control.
     public private(set) var lastAcknowledged: String?
-    /// Every row held, oldest first: the pages the user scrolled back to and
-    /// rows that have left the newest page, then that page.
+    /// Every row held, oldest first: questions still open from before the
+    /// others (`ahead`), the pages the user scrolled back to and rows that have
+    /// left the newest page, then that page.
     public private(set) var visibleEntries: [RemoteEntry] = [] { didSet { rowChanges &+= 1 } }
     /// Moves on with every change to the rows, for a reader that would
     /// otherwise compare them all to find out.
     public private(set) var rowChanges = 0
     /// How many of them are the newest page, the part a snapshot sends whole.
     private var newest = 0
+    /// How many at the front the Mac sent ahead of their page: a question that
+    /// still waits for its answer comes however old it is, and rows can be
+    /// missing between it and the next.
+    private var ahead = 0
+    /// The first row of those held without a gap: older pages come before it.
+    public var firstInOrder: RemoteEntry? { ahead < visibleEntries.count ? visibleEntries[ahead] : visibleEntries.first }
     static let page = 30
     /// The newest page.
     public var entries: [RemoteEntry] { Array(visibleEntries.suffix(newest)) }
@@ -252,7 +259,7 @@ public struct CompanionStore: Equatable {
             if selectedID != selected?["id"] as? String { leaveChat() }
             selectedID = selected?["id"] as? String
             applySelectedRun(selected)
-            if older == 0 { hasOlder = selected?["hasMore"] as? Bool ?? false }
+            if older == ahead { hasOlder = selected?["hasMore"] as? Bool ?? false }
             controls = RemoteValue(json: params["controls"] ?? [String: Any]()).object
             setEntries(selected?["entries"])
             if let live = selected?["live"] as? String, !live.isEmpty {
@@ -275,11 +282,13 @@ public struct CompanionStore: Equatable {
                     applySelectedRun(event)
                 }
             case "history":
-                if event["chat"] as? String == selectedID,
-                   event["before"] as? String == visibleEntries.first?.id {
+                if event["chat"] as? String == selectedID, let first = firstInOrder, event["before"] as? String == first.id {
                     let incoming = (event["entries"] as? [[String: Any]] ?? []).enumerated().map { RemoteEntry.decode($0.element, fallback: "history-\($0.offset)") }
-                    let known = Set(visibleEntries.map(\.id))
-                    visibleEntries.insert(contentsOf: incoming.filter { !known.contains($0.id) }, at: 0)
+                    // A question that came ahead takes its place in its page.
+                    let page = Set(incoming.map(\.id)), held = Set(visibleEntries[ahead...].map(\.id))
+                    let waiting = visibleEntries[..<ahead].filter { !page.contains($0.id) }
+                    visibleEntries.replaceSubrange(..<ahead, with: waiting + incoming.filter { !held.contains($0.id) })
+                    ahead = waiting.count
                     hasOlder = event["hasMore"] as? Bool ?? false
                 }
             case "side_delta":
@@ -347,7 +356,7 @@ public struct CompanionStore: Equatable {
                 }
                 selectedID = next
                 applySelectedRun(event)
-                if older == 0 { hasOlder = event["hasMore"] as? Bool ?? false }
+                if older == ahead { hasOlder = event["hasMore"] as? Bool ?? false }
                 setEntries(event["entries"])
             // "older_delta" is a piece of a row that has left the newest page,
             // which clients before it could only answer with a request.
@@ -392,27 +401,41 @@ public struct CompanionStore: Equatable {
     }
 
     private mutating func leaveChat() {
-        visibleEntries = []; newest = 0
+        visibleEntries = []; newest = 0; ahead = 0
         turnSummaries = []; controlRequests = [:]; controlNotices = [:]
     }
 
     private mutating func setEntries(_ value: Any?) {
         var incoming = (value as? [[String: Any]] ?? []).enumerated().map { RemoteEntry.decode($0.element, fallback: "snapshot-\($0.offset)") }
         for index in incoming.indices { incoming[index].text = Self.bounded(incoming[index].text) }
+        // Questions from before the page come first. One that opens the page
+        // itself counts as such too, which only asks for a row held already.
+        let open = incoming.prefix { $0.question?.status == "pending" }.count
+        let page = incoming.dropFirst(open < incoming.count ? open : 0)
         // A fresh tail snapshot can advance while the user reads history.
         // Retain the overlapping prefix, but never bridge an unknown gap.
-        if let first = incoming.first, let overlap = visibleEntries[older...].firstIndex(where: { $0.id == first.id }) {
-            visibleEntries.removeSubrange(overlap...)
-        } else if !incoming.isEmpty && newest > 0 && older > 0 {
-            visibleEntries = []
+        var history = visibleEntries[ahead..<older]
+        if let first = page.first, let overlap = visibleEntries[older...].firstIndex(where: { $0.id == first.id }) {
+            history = visibleEntries[ahead..<overlap]
+        } else if !page.isEmpty && newest > 0 && !history.isEmpty {
+            history = []
             hasOlder = true
-        } else { visibleEntries.removeLast(newest) }
-        if !visibleEntries.isEmpty {
-            let fresh = Set(incoming.map(\.id))
-            visibleEntries.removeAll { fresh.contains($0.id) }
         }
-        visibleEntries += incoming
-        newest = min(incoming.count, Self.page)
+        // Nor keep a question that was settled while this device was away: the
+        // copy names every one still open.
+        let named = Set(incoming.map(\.id))
+        if history.contains(where: { $0.question?.status == "pending" && !named.contains($0.id) }) {
+            history = []
+            hasOlder = true
+        }
+        let fresh = Set(page.map(\.id))
+        var kept = history.filter { !fresh.contains($0.id) }, waiting: [RemoteEntry] = []
+        for question in incoming.prefix(incoming.count - page.count) {
+            if let index = kept.firstIndex(where: { $0.id == question.id }) { kept[index] = question } else { waiting.append(question) }
+        }
+        visibleEntries = waiting + kept + page
+        ahead = waiting.count
+        newest = min(page.count, Self.page)
     }
 
     /// A row by id, wherever it is held; the newest are the likeliest.
@@ -454,7 +477,7 @@ public struct CompanionStore: Equatable {
         if let index = row(incoming.id) ?? (incoming.role == "assistant" ? row("live") : nil) {
             visibleEntries[index] = incoming
             visibleEntries[index].text = Self.bounded(incoming.text)
-        } else if hasOlder, let time = incoming.time, let first = visibleEntries.first(where: { $0.question == nil })?.time, time < first {
+        } else if hasOlder, let time = incoming.time, let first = firstInOrder?.time, time < first {
             return
         } else { append(incoming) }
     }

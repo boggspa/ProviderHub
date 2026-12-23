@@ -405,7 +405,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     /// What the document shows now: rows beyond either end of the window,
     /// and rows drawn above where they belong.
     private var shown = TranscriptLayout()
-    /// The first row the remote held when it last asked the Mac for the page before it.
+    /// The snapshot's `firstInOrder` when the remote last asked the Mac for the page before it.
     private var requestedBefore: String?
     /// A scroll the reader is making (a drag, a wheel or its glide).
     private var scrolling = false
@@ -524,11 +524,11 @@ final class TranscriptView: NSView, NSTextViewDelegate {
             // The request ended and the first row is still the one it asked
             // before: the Mac did not answer, or refused. Only Try again asks again.
             if previous.loadingOlder, !next.loadingOlder, next.hasOlder, let requestedBefore,
-               next.entries.first?.id == requestedBefore { page.failed = true }
+               next.firstInOrder == requestedBefore { page.failed = true }
             // The Mac's page before lands above the window, which holds
             // still. When the quiet row at its top was waiting for it, a
             // chunk comes in with it, so that place never shows empty.
-            if previous.entries.first?.id != next.entries.first?.id, page.window.start != .tail,
+            if previous.firstInOrder != next.firstInOrder, page.window.start != .tail,
                page.window.range(in: outline.segments).lowerBound == 0, let grown = page.window.earlier(in: fresh.segments) {
                 page.window = grown
             }
@@ -762,7 +762,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
     private func earlier() -> (() -> Void)? {
         guard let snapshot else { return nil }
         let fetches = snapshot.hasOlder && snapshot.connected && !snapshot.loadingOlder && !page.failed
-            && requestedBefore != snapshot.entries.first?.id
+            && requestedBefore != snapshot.firstInOrder
         // The latest page grows only once held. All the remote holds and too
         // short to scroll, it still asks the Mac for the page before it,
         // until the view is full.
@@ -784,7 +784,7 @@ final class TranscriptView: NSView, NSTextViewDelegate {
 
     /// The Mac's page before the first row the remote holds.
     private func askOlder() {
-        guard let first = snapshot?.entries.first?.id else { return }
+        guard let first = snapshot?.firstInOrder else { return }
         requestedBefore = first
         if page.failed { page.failed = false; refresh() }
         onLoadOlder?()

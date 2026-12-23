@@ -363,10 +363,11 @@ final class TranscriptTests: XCTestCase {
         return true
     }
 
-    private func snapshot(_ entries: [RemoteEntry], hasOlder: Bool, loading: Bool = false, connected: Bool = true) -> TranscriptSnapshot {
+    private func snapshot(_ entries: [RemoteEntry], hasOlder: Bool, from first: String? = nil, loading: Bool = false, connected: Bool = true) -> TranscriptSnapshot {
         var snapshot = TranscriptSnapshot(chat: RemoteChat(id: Fixtures.solo, title: "Long", status: "Ready", busy: false, pendingApproval: false))
         snapshot.entries = entries
         snapshot.hasOlder = hasOlder
+        snapshot.firstInOrder = first ?? entries.first?.id
         snapshot.loadingOlder = loading
         snapshot.connected = connected
         return snapshot
@@ -521,6 +522,31 @@ final class TranscriptTests: XCTestCase {
         XCTAssertTrue(wait { asked == 2 })
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         XCTAssertEqual(asked, 2)
+    }
+
+    /// A question that still waits comes however old it is and stays the
+    /// first row: a page that lands behind it has come all the same.
+    func testAPageThatLandsBehindAnOpenQuestionHasCome() {
+        let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.animationBehavior = .none
+        defer { window.close() }
+        let view = TranscriptView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        var asked = 0
+        view.onLoadOlder = { asked += 1 }
+        let question = entries(1)
+        view.show(snapshot(question + entries(2, from: 500), hasOlder: true, from: "h500"))
+        XCTAssertTrue(wait { asked == 1 })
+        view.show(snapshot(question + entries(2, from: 500), hasOlder: true, from: "h500", loading: true))
+        view.show(snapshot(question + entries(4, from: 498), hasOlder: true, from: "h498"))
+        XCTAssertEqual(view.document.keys.first?.flags, [], "the page came, though the first row is still the question")
+        XCTAssertTrue(wait { asked == 2 }, "so the next one is asked for")
+        // This one ends with nothing new.
+        view.show(snapshot(question + entries(4, from: 498), hasOlder: true, from: "h498", loading: true))
+        view.show(snapshot(question + entries(4, from: 498), hasOlder: true, from: "h498"))
+        XCTAssertEqual(view.document.keys.first?.flags, ["failed"])
     }
 
     func testAJumpToARowOutsideTheWindowBringsTheRowsAroundIt() {

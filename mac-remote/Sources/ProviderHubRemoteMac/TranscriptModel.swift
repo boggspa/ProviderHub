@@ -11,6 +11,9 @@ struct TranscriptSnapshot {
     var members: [RemoteValue] = []
     var fallbackRoute = ""
     var hasOlder = false
+    /// The first row held without a gap, which the page before it ends at. An
+    /// open question from before that stays on top until its own page comes.
+    var firstInOrder: String?
     var loadingOlder = false
     var turnSummaries: [RemoteValue] = []
     var runIsOpen = false
@@ -37,6 +40,7 @@ extension RemoteModel {
         snapshot.members = members
         snapshot.fallbackRoute = Branding.route(ofChoice: configuration["choice"].text)
         snapshot.hasOlder = store.hasOlder && extendedControlsAvailable
+        snapshot.firstInOrder = store.firstInOrder?.id
         snapshot.loadingOlder = historyLoading
         snapshot.turnSummaries = store.turnSummaries
         snapshot.runIsOpen = runIsOpen

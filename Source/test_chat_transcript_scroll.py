@@ -442,10 +442,10 @@ class TranscriptStackTests(unittest.TestCase):
         for text in ["Earlier messages load when your Mac is connected.", "Earlier messages did not load.", "Button(\"Try Again\") { askOlder() }",
                      "ProgressView().controlSize(.small).accessibilityLabel(\"Loading earlier messages\")"]:
             self.assertIn(text, transcript)
-        self.assertIn("if !loading, hasOlder, let requestedBefore, entries.first?.id == requestedBefore { olderFailed = true }", transcript)
+        self.assertIn("if !loading, hasOlder, let requestedBefore, firstInOrder == requestedBefore { olderFailed = true }", transcript)
         # The ack comes before the page: loading lasts until the rows land.
         compose = (self.ROOT / "Packages/ProviderHubRemote/Sources/ProviderHubRemote/CompanionCompose.swift").read_text()
-        self.assertIn("while isConnected, store.hasOlder, store.visibleEntries.first?.id == first.id, Date() < deadline {", compose)
+        self.assertIn("while isConnected, store.hasOlder, store.firstInOrder?.id == first.id, Date() < deadline {", compose)
 
     def test_both_probes_hold_the_row_being_read_and_grow_ahead(self):
         mac = (self.ROOT / "Source/ChatTranscriptScroll.swift").read_text()

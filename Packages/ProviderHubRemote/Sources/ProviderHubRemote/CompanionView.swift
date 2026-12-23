@@ -734,7 +734,7 @@ private struct CompanionChatTranscript: View {
     var body: some View {
         CompanionTranscript(model: model, entries: model.store.visibleEntries, chat: chat, connected: model.isConnected,
             models: model.models, members: model.members, fallbackRoute: String(model.configuration["choice"].text.split(separator: "|").first ?? ""),
-            hasOlder: model.store.hasOlder && model.extendedControlsAvailable, loadingOlder: model.historyLoading,
+            hasOlder: model.store.hasOlder && model.extendedControlsAvailable, firstInOrder: model.store.firstInOrder?.id, loadingOlder: model.historyLoading,
             loadOlder: { Task { @MainActor in await model.loadOlder() } }, turnSummaries: model.store.turnSummaries,
             runIsOpen: model.runIsOpen, activities: model.liveActivities, jumpEntryID: model.activityJumpID,
             jumpToken: model.activityJumpToken, workspace: model.configuration["workspace"].text,

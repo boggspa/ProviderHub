@@ -49,6 +49,8 @@ import Observation
     /// These two change with nearly every message, and no view shows them.
     public var cursor: Int { current.cursor }
     public var lastAcknowledged: String? { current.lastAcknowledged }
+    /// Where the next older page goes (CompanionStore).
+    var firstInOrder: RemoteEntry? { current.firstInOrder }
 
     @Observable final class Panel {
         fileprivate(set) var value: RemoteValue

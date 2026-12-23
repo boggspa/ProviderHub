@@ -29,6 +29,9 @@ struct CompanionTranscript: View {
     var fallbackRoute = ""
     /// The Mac holds rows older than the first the phone has.
     var hasOlder = false
+    /// The first row held without a gap, which the page before it ends at. An
+    /// open question from before that stays on top until its own page comes.
+    var firstInOrder: String?
     var loadingOlder = false
     var loadOlder: () -> Void = {}
     var turnSummaries: [RemoteValue] = []
@@ -52,8 +55,8 @@ struct CompanionTranscript: View {
     /// (ChatTranscriptWindow): the latest page while following, held still
     /// and grown a chunk at a time as the reader nears either end.
     @State private var window = ChatTranscriptWindow()
-    /// The phone's first row when it last asked the Mac for the page before
-    /// it, so each page is asked for once.
+    /// The phone's `firstInOrder` when it last asked the Mac for the page
+    /// before it, so each page is asked for once.
     @State private var requestedBefore: String?
     /// That request ended without its page; the top row offers another try.
     @State private var olderFailed = false
@@ -156,7 +159,7 @@ struct CompanionTranscript: View {
             .onChange(of: loadingOlder) { _, loading in
                 // The request ended and the phone's first row is still the one
                 // it asked before: the Mac did not answer, or refused.
-                if !loading, hasOlder, let requestedBefore, entries.first?.id == requestedBefore { olderFailed = true }
+                if !loading, hasOlder, let requestedBefore, firstInOrder == requestedBefore { olderFailed = true }
             }
             .onChange(of: connected) { _, _ in olderFailed = false; requestedBefore = nil }
             .onChange(of: jumpToken) { _, _ in
@@ -227,7 +230,7 @@ struct CompanionTranscript: View {
     /// before those run out, the Mac's page before its first. A page is asked
     /// for once; after a failure only the top row's Try Again asks again.
     private func earlier(_ segments: [Segment], hasEarlier: Bool) -> (() -> Void)? {
-        let fetches = hasOlder && connected && !loadingOlder && !olderFailed && requestedBefore != entries.first?.id
+        let fetches = hasOlder && connected && !loadingOlder && !olderFailed && requestedBefore != firstInOrder
         // The latest page grows only once held. All the phone holds and too
         // short to scroll, it still asks the Mac for the page before it (the
         // probe asks while following only then), until the screen is full.
@@ -245,8 +248,8 @@ struct CompanionTranscript: View {
     private static let prefetch = ChatTranscriptWindow.page / 2
 
     private func askOlder() {
-        guard let first = entries.first?.id else { return }
-        requestedBefore = first; olderFailed = false
+        guard let firstInOrder else { return }
+        requestedBefore = firstInOrder; olderFailed = false
         loadOlder()
     }
 

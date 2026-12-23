@@ -835,16 +835,30 @@ public final class RemoteModel {
         }
     }
 
+    /// Asks for the page before the first row held without a gap. The Mac's
+    /// acknowledgement can come before the page, so loading lasts until the
+    /// rows land: a page on its way never reads as one that failed.
     public func loadOlder() {
-        guard !historyLoading, store.hasOlder, let first = store.visibleEntries.first else { return }
+        guard !historyLoading, store.hasOlder, let first = store.firstInOrder else { return }
         historyLoading = true
         changed()
         performControl("remote_history", ["before": .string(first.id)]) { [weak self] result in
             guard let self else { return }
+            guard case .failure(let error) = result else { return self.waitForPage(before: first.id, until: Date().addingTimeInterval(5)) }
+            self.composeNotice = error.message
             self.historyLoading = false
-            if case .failure(let error) = result { self.composeNotice = error.message }
             self.changed()
         }
+    }
+
+    private func waitForPage(before id: String, until deadline: Date) {
+        guard historyLoading else { return }
+        if isConnected, store.hasOlder, store.firstInOrder?.id == id, Date() < deadline {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.waitForPage(before: id, until: deadline) }
+            return
+        }
+        historyLoading = false
+        changed()
     }
 
     // MARK: Attachments

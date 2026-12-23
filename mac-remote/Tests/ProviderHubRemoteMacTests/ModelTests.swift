@@ -180,6 +180,25 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(transport.sent.last?.requestId, history?.requestId)
     }
 
+    /// The Mac's acknowledgement can come before the page it is for.
+    func testLoadingLastsUntilThePageLands() {
+        let (model, transport) = make("chat")
+        let first = model.store.visibleEntries.first!.id
+        func spin(_ time: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(time)) }
+        model.loadOlder()
+        ack(model, transport.sent.last)
+        spin(0.15)
+        XCTAssertTrue(model.historyLoading, "acknowledged, and the page is still on its way")
+        deliver(model, ["event": "history", "chat": Fixtures.solo, "before": first, "entries": Fixtures.older(Fixtures.solo), "hasMore": true])
+        spin(0.15)
+        XCTAssertFalse(model.historyLoading)
+        XCTAssertNotEqual(model.store.visibleEntries.first?.id, first)
+        // Refused, there is nothing to wait for.
+        model.loadOlder()
+        ack(model, transport.sent.last, ok: false, error: "History changed; reconnect to refresh this chat")
+        XCTAssertFalse(model.historyLoading)
+    }
+
     func testAGapInTheEventsAsksForAFreshSnapshot() {
         let (model, transport) = make("chat")
         XCTAssertEqual(transport.snapshots, 0)

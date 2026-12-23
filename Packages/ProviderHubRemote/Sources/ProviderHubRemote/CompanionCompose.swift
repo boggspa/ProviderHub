@@ -76,12 +76,12 @@ extension CompanionModel {
     /// try again, so the composer says nothing of it.
     @MainActor
     public func loadOlder() async {
-        guard !historyLoading, store.hasOlder, let first = store.visibleEntries.first else { return }
+        guard !historyLoading, store.hasOlder, let first = store.firstInOrder else { return }
         historyLoading = true
         defer { historyLoading = false }
         guard (try? await performControl("remote_history", ["before": .string(first.id)])) != nil else { return }
         let deadline = Date().addingTimeInterval(5)
-        while isConnected, store.hasOlder, store.visibleEntries.first?.id == first.id, Date() < deadline {
+        while isConnected, store.hasOlder, store.firstInOrder?.id == first.id, Date() < deadline {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
