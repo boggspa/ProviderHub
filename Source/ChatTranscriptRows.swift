@@ -592,7 +592,7 @@ struct ToolRow: View {
             }
             if running { ProgressView().controlSize(.mini).tint(accent).accessibilityHidden(true) }
             if entry.isError {
-                Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(10)).foregroundStyle(Color(nsColor: .systemRed))
+                Image(systemName: "exclamationmark.triangle.fill").font(textStyle.system(10)).foregroundStyle(Color.red)
             }
             Image(systemName: "chevron.right").font(textStyle.system(8.5, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
                 .rotationEffect(.degrees(expanded ? 90 : 0)).opacity(hovering || expanded ? 1 : 0.6)

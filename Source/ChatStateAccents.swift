@@ -291,7 +291,7 @@ private struct ChatDockedCard: ViewModifier {
     }
     /// What the transcript pane is painted with (HubGlass.swift).
     private var paper: Color {
-        hues.transcriptFill ?? (style == .glass ? HubTheme.Glass.transcript : Color(nsColor: .windowBackgroundColor))
+        hues.transcriptFill ?? (style == .glass ? HubTheme.Glass.transcript : HubTheme.Semantic.window)
     }
 }
 

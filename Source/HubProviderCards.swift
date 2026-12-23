@@ -12,16 +12,16 @@ import SwiftUI
 // before, so unsaved edits, Save and launches behave as they always did.
 
 enum Chroma {
-    static let one = Color(red: 0x5a / 255, green: 0x8c / 255, blue: 0xff / 255)
-    static let two = Color(red: 0xbf / 255, green: 0x7c / 255, blue: 0xff / 255)
-    static let three = Color(red: 0x41 / 255, green: 0xc7 / 255, blue: 0xe5 / 255)
-    static let claude = Color(red: 0xd9 / 255, green: 0x7b / 255, blue: 0x3a / 255)
-    static let codex = Color(red: 0x70 / 255, green: 0x5a / 255, blue: 0xff / 255)
-    static let vibe = Color(red: 0xf7 / 255, green: 0x6a / 255, blue: 0x2c / 255)
-    static let antigravity = Color(red: 0x4f / 255, green: 0x7c / 255, blue: 0xf6 / 255)
-    static let ok = Color(red: 0x3e / 255, green: 0xcf / 255, blue: 0x8e / 255)
-    static let warn = Color(red: 0xf5 / 255, green: 0xb6 / 255, blue: 0x42 / 255)
-    static let bad = Color(red: 1, green: 0x5d / 255, blue: 0x5d / 255)
+    static let one = HubTheme.Semantic.mark(Color(red: 0x5a / 255, green: 0x8c / 255, blue: 0xff / 255))
+    static let two = HubTheme.Semantic.mark(Color(red: 0xbf / 255, green: 0x7c / 255, blue: 0xff / 255))
+    static let three = HubTheme.Semantic.mark(Color(red: 0x41 / 255, green: 0xc7 / 255, blue: 0xe5 / 255))
+    static let claude = HubTheme.Semantic.mark(Color(red: 0xd9 / 255, green: 0x7b / 255, blue: 0x3a / 255))
+    static let codex = HubTheme.Semantic.mark(Color(red: 0x70 / 255, green: 0x5a / 255, blue: 0xff / 255))
+    static let vibe = HubTheme.Semantic.mark(Color(red: 0xf7 / 255, green: 0x6a / 255, blue: 0x2c / 255))
+    static let antigravity = HubTheme.Semantic.mark(Color(red: 0x4f / 255, green: 0x7c / 255, blue: 0xf6 / 255))
+    static let ok = HubTheme.Semantic.mark(Color(red: 0x3e / 255, green: 0xcf / 255, blue: 0x8e / 255))
+    static let warn = HubTheme.Semantic.mark(Color(red: 0xf5 / 255, green: 0xb6 / 255, blue: 0x42 / 255))
+    static let bad = HubTheme.Semantic.mark(Color(red: 1, green: 0x5d / 255, blue: 0x5d / 255))
     static let tiers: [String: Color] = ["fable": two, "opus": HubTheme.Accent.brand, "sonnet": one, "haiku": three]
 }
 

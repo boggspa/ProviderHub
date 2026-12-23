@@ -127,6 +127,81 @@ import SwiftUI
         check(HubTheme.Appearance.Mode.light.appearanceName(sunIsUp: false) == .aqua, "Manual light survives night")
         check(HubTheme.Appearance.Mode.system.appearanceName(sunIsUp: true) == nil, "System follows macOS")
 
+        // --- Dynamic's hour: thirty minutes either side of the turn ---
+        func clock(_ hour: Int, _ minute: Int, _ second: Int = 0) -> Date {
+            at(Date.UTC(2026, 6, 21, hour, minute) + Double(second) * 1000)
+        }
+        func reading(_ hour: Int, _ minute: Int, _ second: Int = 0) -> Double? {
+            HubDaylight.reading(at: clock(hour, minute, second), calendar: utc)
+        }
+        for (hour, minute) in [(0, 0), (5, 57), (6, 57), (12, 0), (18, 4), (19, 4), (23, 59)] {
+            check(reading(hour, minute) == nil, "\(hour):\(minute) is outside the hour")
+        }
+        approx(reading(6, 27)!, 0.5, 1e-9, "Dawn's middle is the turn")
+        approx(reading(18, 34)!, 0.5, 1e-9, "Dusk's middle is the turn")
+        check(reading(5, 58)! < 0.01 && reading(6, 56)! > 0.99, "Dawn runs from night to day")
+        check(reading(18, 5)! > 0.99 && reading(19, 3)! < 0.01, "Dusk runs from day to night")
+        var steepest = 0.0
+        for second in stride(from: 15, to: 3600, by: 15) {
+            let dawn = HubDaylight.reading(at: clock(5, 57, second), calendar: utc)!
+            let before = second == 15 ? 0 : HubDaylight.reading(at: clock(5, 57, second - 15), calendar: utc)!
+            check(dawn > before, "Dawn only brightens")
+            steepest = max(steepest, dawn - before)
+            // The text changes at the same moment as the middle of the fade.
+            check((dawn >= 0.5) == ChatSkyScene.compute(at: clock(5, 57, second), calendar: utc).isSunUp, "The turn is halfway")
+        }
+        check(steepest * 255 < 1.7, "A step moves a surface by under two of 255 levels")
+
+        // --- Every surface reads through the whole hour ---
+        let day2 = NSAppearance(named: .aqua)!, night2 = NSAppearance(named: .darkAqua)!
+        func shown(_ color: NSColor, _ dark: Bool) -> NSColor {
+            var own = color
+            (dark ? night2 : day2).performAsCurrentDrawingAppearance { own = color.usingColorSpace(.sRGB)! }
+            return own
+        }
+        func over(_ top: NSColor, _ bottom: NSColor) -> NSColor {
+            HubDaylight.mix(bottom, top.withAlphaComponent(1), Double(top.alphaComponent))
+        }
+        let papers: [(String, HubSurface)] = [
+            ("paper", HubTheme.Glass.paper), ("composer", HubTheme.Semantic.composer),
+            ("window", HubSurface(light: .windowBackgroundColor, dark: .windowBackgroundColor))]
+        let secondary = HubTheme.Semantic.firming(HubTheme.Semantic.stillInk.withAlphaComponent(0.6))
+        let orange = NSColor(HubTheme.Semantic.accentOnSurface)
+        for step in 0...240 {
+            let t = Double(step) / 240, daylight = t * t * (3 - 2 * t), dark = daylight < 0.5
+            _ = HubDaylight.shared.set(daylight)
+            for (name, surface) in papers {
+                let paper = HubDaylight.surface(light: surface.light, dark: surface.dark, daylight: daylight)
+                let ink = HubDaylight.contrast(shown(HubTheme.Semantic.nsInk, dark), paper)
+                let quiet = HubDaylight.contrast(over(shown(secondary, dark), paper), paper)
+                check(ink >= 4.5, "Text on \(name) falls to \(ink) at \(daylight)")
+                check(quiet >= 3.8, "Quiet text on \(name) falls to \(quiet) at \(daylight)")
+                check(quiet < ink, "Quiet text stays quieter on \(name)")
+            }
+            let paper = HubDaylight.surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper, daylight: daylight)
+            let accent = HubDaylight.contrast(shown(orange, dark), paper)
+            check(accent >= 3, "The accent falls to \(accent) at \(daylight)")
+        }
+        // Status colours have to stand out at the turn itself, from both sides.
+        for (daylight, dark) in [(0.4999, true), (0.5, false)] {
+            _ = HubDaylight.shared.set(daylight)
+            let paper = HubDaylight.surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper, daylight: daylight)
+            for (name, colour) in [("green", Color.green), ("red", .red), ("orange", .orange), ("blue", .blue)] {
+                let ratio = HubDaylight.contrast(shown(NSColor(colour), dark), paper)
+                check(ratio >= 2.95, "\(name) falls to \(ratio) at the turn")
+            }
+        }
+        // Outside the hour nothing is different from the tokens themselves.
+        _ = HubDaylight.shared.set(nil)
+        check(HubDaylight.shared.level == 0 && !HubDaylight.shared.firming, "The hour ends")
+        for dark in [false, true] {
+            check(shown(HubTheme.Semantic.nsInk, dark) == shown(HubTheme.Semantic.stillInk, dark), "Text returns to its own ink")
+            check(shown(NSColor(HubTheme.Glass.transcript), dark) == shown(dark ? HubTheme.Glass.darkPaper : HubTheme.Glass.lightPaper, dark), "Paper returns")
+            let own = shown(dark ? HubTheme.Glass.darkPaper : HubTheme.Glass.lightPaper, dark)
+            let ends = HubDaylight.surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper, daylight: dark ? 0 : 1)
+            check(HubDaylight.contrast(own, ends) < 1.001, "The fade starts and ends on the tokens")
+        }
+
         // --- Moon lit path ---
         check(ChatSkyMoon.litPath(phase: 0) == nil, "New moon has no lit path")
         let full = ChatSkyMoon.litPath(phase: 0.5)
@@ -227,6 +302,23 @@ class ChatSkyWiringTests(unittest.TestCase):
         self.assertRegex(pane, r"\.background \{\s*ChatSkyBackdrop\(\)\s*\.opacity\(model.isNewThread \? 1 : 0\.24\)")
         # The sky sits behind the seasonal particles in the pane background.
         self.assertLess(pane.index("ChatSkyBackdrop()"), pane.index("ChatSeasonalBackdrop()"))
+
+    def test_only_the_clocks_own_turn_sweeps(self):
+        sky = (SOURCE / "ChatSky.swift").read_text()
+        apply = sky.split("@MainActor static func apply(", 1)[1].split("@MainActor private static func repaint", 1)[0]
+        self.assertIn("ticking ? HubDaylightSweep.capture() : []", apply)
+        self.assertEqual(sky.count("apply(ticking: true)"), 1)
+        for name in ("MistralBridge.swift", "ChatSettings.swift"):
+            self.assertNotIn("ticking", (SOURCE / name).read_text())
+        sweep = sky.split("final class HubDaylightSweep", 1)[1].split("ChatSkyEnabledKey", 1)[0]
+        self.assertIn("accessibilityDisplayShouldReduceMotion", sweep)
+        self.assertIn("hitTest(_ point: NSPoint) -> NSView? { nil }", sweep)
+
+    def test_every_window_part_stands_on_the_fading_backdrop(self):
+        for name in ("ChatWindow.swift", "ChatLanesPart.swift", "HubWindow.swift", "ChatTasksBoard.swift"):
+            text = (SOURCE / name).read_text()
+            self.assertEqual(text.count(".hubWindowBackdrop(windowStyle)"), 1, name)
+            self.assertNotIn("windowBackgroundColor", text, name)
 
     def test_sky_backdrop_has_its_own_toggle_and_pauses(self):
         sky = (SOURCE / "ChatSky.swift").read_text()

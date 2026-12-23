@@ -84,7 +84,9 @@ struct ProviderPresentation: Decodable, Hashable {
     var shortCode: String
     var modelLabel: String?
     var logo: BrandLogo?
-    var color: Color { Color(hex: accent) }
+    var color: Color { Self.mark?(Color(hex: accent)) ?? Color(hex: accent) }
+    /// Set at launch (HubTheme.Semantic.mark): this file compiles without the theme.
+    nonisolated(unsafe) static var mark: ((Color) -> Color)?
 }
 struct ProviderDefinition: Decodable, Identifiable {
     var id: String

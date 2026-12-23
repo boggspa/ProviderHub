@@ -1890,6 +1890,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         ChatSkySettings.migrateDefaults()
+        ChatHueSurface.followDaylight()
+        ProviderPresentation.mark = HubTheme.Semantic.mark
         HubTheme.Appearance.apply()
         let mainMenu = NSMenu()
         let appItem = NSMenuItem()

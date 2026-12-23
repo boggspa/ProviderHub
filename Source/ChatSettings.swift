@@ -56,7 +56,7 @@ struct ChatAppearanceSettingsView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Theme").font(.system(size: 12.5, weight: .medium))
-                        Text("Dynamic follows the sky, or macOS when Sky effects are off.").font(.caption).foregroundStyle(.secondary)
+                        Text("Dynamic follows the sky, fading over an hour at dawn and dusk, or macOS when Sky effects are off.").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Picker("Theme", selection: Binding(
@@ -317,12 +317,12 @@ struct ChatGitIndicator: View {
                 Text("Stats unavailable").foregroundStyle(.secondary)
             } else if git.added > 0 || git.deleted > 0 {
                 separator
-                Text("+\(git.added)").foregroundStyle(Color(nsColor: .systemGreen))
-                Text("−\(git.deleted)").foregroundStyle(Color(nsColor: .systemRed))
+                Text("+\(git.added)").foregroundStyle(Color.green)
+                Text("−\(git.deleted)").foregroundStyle(Color.red)
             }
             if git.ahead > 0 || (git.behind ?? 0) > 0 { separator }
             if git.ahead > 0 { Text("↑\(git.ahead)").foregroundStyle(aheadGold) }
-            if let behind = git.behind, behind > 0 { Text("↓\(behind)").foregroundStyle(Color(nsColor: .systemBlue)) }
+            if let behind = git.behind, behind > 0 { Text("↓\(behind)").foregroundStyle(Color.blue) }
         }.font(.system(size: 11)).fixedSize()
             .help(explanation(git)).accessibilityElement(children: .combine)
     }

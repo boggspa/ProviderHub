@@ -62,6 +62,43 @@ private struct HubGlassPaneModifier: ViewModifier {
     }
 }
 
+extension View {
+    /// What a window's part stands on: glass under its veil, or the Solid
+    /// window. Also firms the text styles the system picks near Dynamic's turn.
+    func hubWindowBackdrop(_ style: HubTheme.WindowStyle.Mode) -> some View {
+        modifier(HubSystemInk()).background { HubWindowBackdrop(style: style).ignoresSafeArea() }
+    }
+}
+
+extension ChatHueSurface {
+    /// Colours the user chose for Chat fade and firm with the app's own.
+    static func followDaylight() {
+        fadedFill = { light, dark in
+            HubDaylight.shared.daylight.map { Color(nsColor: HubDaylight.surface(light: light, dark: dark, daylight: $0)) }
+        }
+        firmedText = { HubDaylight.tint($0, dark: $1, level: HubDaylight.shared.level) }
+    }
+}
+
+/// Its own view, so the fade at dawn and dusk redraws this and not the window.
+private struct HubWindowBackdrop: View {
+    let style: HubTheme.WindowStyle.Mode
+    var body: some View {
+        if style == .glass { VibrancyBackground().overlay(HubTheme.Semantic.glassScrim) }
+        else { HubTheme.Semantic.window }
+    }
+}
+
+/// `.primary` and its quieter steps are the system's own and know nothing of
+/// the hour. Near the turn they are asked for as Increase Contrast shows them;
+/// the rest of the day this leaves the environment as it found it.
+private struct HubSystemInk: ViewModifier {
+    func body(content: Content) -> some View {
+        let firming = HubDaylight.shared.firming
+        content.transformEnvironment(\._colorSchemeContrast) { if firming { $0 = .increased } }
+    }
+}
+
 /// Window vibrancy behind the shell: the desktop shows through the glass.
 /// The material follows the effective appearance (HubTheme.Appearance): HUD
 /// glass on dark, popover glass on light, so the window re-tints on a change

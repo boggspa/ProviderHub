@@ -436,10 +436,7 @@ struct ChatTasksWindow: View {
         }
         .environment(\.hubSurfaceStyle, windowStyle)
         .chatHues()
-        .background {
-            if windowStyle == .glass { VibrancyBackground().overlay(Semantic.glassScrim).ignoresSafeArea() }
-            else { Color(nsColor: .windowBackgroundColor).ignoresSafeArea() }
-        }
+        .hubWindowBackdrop(windowStyle)
         .ignoresSafeArea()
     }
 

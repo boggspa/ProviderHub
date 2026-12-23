@@ -84,10 +84,7 @@ struct ChatLanesPart: View {
         .modifier(ChatReadingStyle())
         .chatHues()
         .chatSeasonal()
-        .background {
-            if windowStyle == .glass { VibrancyBackground().overlay(Semantic.glassScrim).ignoresSafeArea() }
-            else { Color(nsColor: .windowBackgroundColor).ignoresSafeArea() }
-        }
+        .hubWindowBackdrop(windowStyle)
         .ignoresSafeArea()
         .modifier(ChatFileDrop(model: chat))
     }

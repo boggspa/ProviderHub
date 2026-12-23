@@ -1,4 +1,6 @@
 import AppKit
+import Observation
+import os
 import SwiftUI
 
 /// Short, selectable explanations shared by the inspector and Settings.
@@ -23,6 +25,135 @@ struct HubInfoButton: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(14).frame(width: 300, alignment: .leading)
         }
+    }
+}
+
+/// Dynamic's hour at dawn and at dusk. The surfaces fade the whole way; the
+/// text cannot, because light text darkening on dark paper turning light meets
+/// it halfway, at 1:1. So the text changes once, at the turn, and until then
+/// firms up toward plain black or white, which keeps it readable on the grey.
+@Observable final class HubDaylight {
+    static let shared = HubDaylight()
+
+    /// 0 paints night's surfaces and 1 day's; nil outside the hour. Only the
+    /// views that paint a surface read it, so a step redraws those alone.
+    private(set) var daylight: Double?
+    /// Whether the greys are close enough that system text needs firming too.
+    private(set) var firming = false
+    /// How firm, from 0 to 3. A colour is asked for it wherever it resolves,
+    /// which need not be the main thread.
+    @ObservationIgnored private let firmness = OSAllocatedUnfairLock(initialState: 0)
+    var level: Int { firmness.withLock { $0 } }
+
+    /// Moves to a moment of the hour. True when the text's firmness changed,
+    /// which every colour already on screen has to be resolved again for.
+    func set(_ value: Double?) -> Bool {
+        if daylight != value { daylight = value }
+        let next = value.map(Self.level(for:)) ?? 0
+        guard next != level else { return false }
+        firmness.withLock { $0 = next }
+        if firming != (next > 1) { firming = next > 1 }
+        return true
+    }
+
+    /// How near the turn each level starts, where 0 is the hour's ends.
+    private static let starts = [0.1, 0.35, 0.65]
+    static func level(for daylight: Double) -> Int {
+        let nearness = 1 - abs(2 * daylight - 1)
+        return starts.filter { nearness >= $0 }.count
+    }
+
+    /// The luminance black and white text read equally well on, 4.58:1 each.
+    /// Every opaque surface passes through it at the turn.
+    static let turnLuminance = 0.179
+
+    static func surface(light: NSColor, dark: NSColor, daylight: Double) -> NSColor {
+        let night = resolved(dark, dark: true), day = resolved(light, dark: false)
+        var low = 0.0, high = 1.0
+        for _ in 0..<14 {
+            let middle = (low + high) / 2
+            if luminance(mix(night, day, middle)) < turnLuminance { low = middle } else { high = middle }
+        }
+        let turn = mix(night, day, low)
+        return daylight < 0.5 ? mix(night, turn, daylight * 2) : mix(turn, day, daylight * 2 - 1)
+    }
+
+    /// Plain text at a level: toward black or white, and a quieter ink toward
+    /// 85%, so the two still differ at the turn.
+    static func ink(_ color: NSColor, dark: Bool, level: Int) -> NSColor {
+        guard level > 0 else { return color }
+        let share = Double(level) / Double(starts.count)
+        let own = resolved(color, dark: dark), alpha = own.alphaComponent
+        let firm = mix(own.withAlphaComponent(1), dark ? .white : .black, share)
+        return firm.withAlphaComponent(alpha + max(0, 0.85 - alpha) * share * (alpha < 1 ? 1 : 0))
+    }
+
+    /// Coloured text keeps its hue and gives up only what it must to stay
+    /// apart from the paper at this level's darkest or lightest.
+    static func tint(_ color: NSColor, dark: Bool, level: Int) -> NSColor {
+        guard level > 0 else { return color }
+        let own = resolved(color, dark: dark)
+        let nearness = level < starts.count ? starts[level] : 1
+        let paper = surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper,
+                            daylight: dark ? nearness / 2 : 1 - nearness / 2)
+        let steady = contrast(own, dark ? HubTheme.Glass.darkPaper : HubTheme.Glass.lightPaper)
+        // A colour already faint on its own paper, as green is on white, is
+        // brought up to 3:1 by the turn.
+        let wanted = steady < 3 ? steady + (3 - steady) * Double(level) / Double(starts.count) : min(steady, 3.5)
+        var low = 0.0, high = 1.0
+        for _ in 0..<10 {
+            let middle = (low + high) / 2
+            if contrast(mix(own, dark ? .white : .black, middle), paper) < wanted { low = middle } else { high = middle }
+        }
+        return mix(own, dark ? .white : .black, contrast(own, paper) >= wanted ? 0 : high)
+    }
+
+    static func contrast(_ a: NSColor, _ b: NSColor) -> Double {
+        let x = luminance(a), y = luminance(b)
+        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+    }
+
+    static func luminance(_ color: NSColor) -> Double {
+        let rgb = color.usingColorSpace(.sRGB) ?? .gray
+        func linear(_ c: CGFloat) -> Double { c <= 0.04045 ? Double(c) / 12.92 : pow((Double(c) + 0.055) / 1.055, 2.4) }
+        return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
+    }
+
+    static func mix(_ a: NSColor, _ b: NSColor, _ share: Double) -> NSColor {
+        guard let a = a.usingColorSpace(.sRGB), let b = b.usingColorSpace(.sRGB) else { return a }
+        func at(_ x: CGFloat, _ y: CGFloat) -> CGFloat { x + (y - x) * CGFloat(share) }
+        return NSColor(srgbRed: at(a.redComponent, b.redComponent), green: at(a.greenComponent, b.greenComponent),
+                       blue: at(a.blueComponent, b.blueComponent), alpha: at(a.alphaComponent, b.alphaComponent))
+    }
+
+    /// A system colour as one appearance shows it.
+    static func resolved(_ color: NSColor, dark: Bool) -> NSColor {
+        var own = color
+        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+            own = color.usingColorSpace(.sRGB) ?? color
+        }
+        return own
+    }
+}
+
+/// An opaque surface: its light and dark colours, and the fade between them.
+struct HubSurface {
+    let light: NSColor
+    let dark: NSColor
+    /// One appearance's own colour whatever the hour, for previews and for
+    /// measuring contrast.
+    let still: NSColor
+
+    init(light: NSColor, dark: NSColor) {
+        self.light = light; self.dark = dark
+        still = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light }
+    }
+
+    /// What to paint now. Read it from a view's body, which then follows the
+    /// hour's steps.
+    var color: Color {
+        guard let daylight = HubDaylight.shared.daylight else { return Color(nsColor: still) }
+        return Color(nsColor: HubDaylight.surface(light: light, dark: dark, daylight: daylight))
     }
 }
 
@@ -98,18 +229,25 @@ enum HubTheme {
         /// The transcript stops being glass and becomes paper: solid #121212 on
         /// dark, its light counterpart #F4F4F6 on light. Text keeps its
         /// contrast either way because both are opaque.
-        static let transcript = Semantic.dynamic(light: NSColor(red: 244 / 255, green: 244 / 255, blue: 246 / 255, alpha: 1),
-                                                 dark: NSColor(red: 18 / 255, green: 18 / 255, blue: 18 / 255, alpha: 1))
+        static let lightPaper = NSColor(red: 244 / 255, green: 244 / 255, blue: 246 / 255, alpha: 1)
+        static let darkPaper = NSColor(red: 18 / 255, green: 18 / 255, blue: 18 / 255, alpha: 1)
+        static let paper = HubSurface(light: lightPaper, dark: darkPaper)
+        static var transcript: Color { paper.color }
     }
 
     /// Colours that resolve per appearance. Each is a dynamic NSColor, so a
     /// SwiftUI view that uses it re-renders when the appearance changes
     /// without any state of its own. The dark values are today's constants;
-    /// the light values are their counterparts on a light window.
+    /// the light values are their counterparts on a light window. The opaque
+    /// surfaces are read afresh instead: Dynamic fades them (HubDaylight).
     enum Semantic {
         /// The window or page background.
-        static let surface = dynamic(light: NSColor(red: 0.965, green: 0.965, blue: 0.97, alpha: 1),
-                                     dark: NSColor(red: 0.095, green: 0.098, blue: 0.102, alpha: 1))
+        static var surface: Color { page.color }
+        private static let page = HubSurface(light: NSColor(red: 0.965, green: 0.965, blue: 0.97, alpha: 1),
+                                             dark: NSColor(red: 0.095, green: 0.098, blue: 0.102, alpha: 1))
+        /// The Solid window, as macOS paints it.
+        static var window: Color { solid.color }
+        private static let solid = HubSurface(light: .windowBackgroundColor, dark: .windowBackgroundColor)
         /// A card, row or panel lifted off the surface.
         static let raisedSurface = dynamic(light: NSColor.black.withAlphaComponent(0.045),
                                            dark: NSColor.white.withAlphaComponent(0.045))
@@ -119,13 +257,14 @@ enum HubTheme {
                                       dark: NSColor.black.withAlphaComponent(0.12))
         /// An opaque card on the paper: a lane, and what waits on the user
         /// above it. It stands on the sky, so nothing may show through.
-        static let laneFill = dynamic(light: NSColor(red: 252 / 255, green: 252 / 255, blue: 253 / 255, alpha: 1),
-                                      dark: NSColor(red: 27 / 255, green: 27 / 255, blue: 29 / 255, alpha: 1))
+        static var laneFill: Color { lane.color }
+        private static let lane = HubSurface(light: NSColor(red: 252 / 255, green: 252 / 255, blue: 253 / 255, alpha: 1),
+                                             dark: NSColor(red: 27 / 255, green: 27 / 255, blue: 29 / 255, alpha: 1))
         /// A restrained brand fallback for containers without a provider.
         static let cardRim = accentOnSurface.opacity(0.20)
         /// An opaque writing surface, lifted above the surrounding window.
-        static let composerFill = dynamic(light: .white,
-                                          dark: NSColor(red: 37 / 255, green: 38 / 255, blue: 41 / 255, alpha: 1))
+        static var composerFill: Color { composer.color }
+        static let composer = HubSurface(light: .white, dark: NSColor(red: 37 / 255, green: 38 / 255, blue: 41 / 255, alpha: 1))
         /// A neutral edge that stays consistent when the selected model changes.
         static let composerRim = dynamic(light: NSColor.black.withAlphaComponent(0.12),
                                          dark: NSColor.white.withAlphaComponent(0.14))
@@ -142,9 +281,13 @@ enum HubTheme {
         /// Primary text.
         static let ink = Color(nsColor: nsInk)
         /// Primary text for AppKit text views, such as Chat's selectable transcript.
-        static let nsInk = dynamicNS(light: NSColor(white: 0.11, alpha: 1), dark: NSColor(white: 0.93, alpha: 1))
+        static let nsInk = firming(stillInk)
+        /// The same text whatever the hour, for previews and contrast.
+        static let stillInk = NSColor(name: nil) {
+            NSColor(white: $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0.93 : 0.11, alpha: 1)
+        }
         /// Secondary text and glyphs.
-        static let secondaryInk = dynamic(light: NSColor(white: 0.11, alpha: 0.6), dark: NSColor(white: 0.93, alpha: 0.6))
+        static let secondaryInk = Color(nsColor: firming(stillInk.withAlphaComponent(0.6)))
         /// The brand accent as it should sit on the surface of each appearance.
         static let accentOnSurface = dynamic(light: NSColor(red: 0.87, green: 0.34, blue: 0.1, alpha: 1),
                                              dark: NSColor(red: 1.0, green: 0.43, blue: 0.18, alpha: 1))
@@ -167,16 +310,46 @@ enum HubTheme {
         static let contextCritical = approvalYolo
         /// A veil over Glass so text holds on a busy wallpaper: black on
         /// dark, white on light, at 75%. Solid is opaque and needs none.
-        static let glassScrim = dynamic(light: NSColor.white.withAlphaComponent(0.75),
-                                        dark: NSColor.black.withAlphaComponent(0.75))
+        static var glassScrim: Color { scrim.color }
+        private static let scrim = HubSurface(light: NSColor.white.withAlphaComponent(0.75),
+                                              dark: NSColor.black.withAlphaComponent(0.75))
 
         static func dynamic(light: NSColor, dark: NSColor) -> Color {
             Color(nsColor: dynamicNS(light: light, dark: dark))
         }
 
+        /// An opaque colour here is a mark on a surface, so it firms with the
+        /// text near Dynamic's turn; a wash changes with the appearance.
         static func dynamicNS(light: NSColor, dark: NSColor) -> NSColor {
             NSColor(name: nil) { appearance in
-                appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let own = isDark ? dark : light
+                let level = HubDaylight.shared.level
+                return level == 0 || own.alphaComponent < 1 ? own : HubDaylight.tint(own, dark: isDark, level: level)
+            }
+        }
+
+        /// A provider's or a status's own colour, the same in either appearance,
+        /// firmed near Dynamic's turn. Kept per colour: views compare the
+        /// colours they are given, and a new instance never equals the last.
+        static func mark(_ color: Color) -> Color {
+            marks.withLock { known in
+                if let mark = known[color] { return mark }
+                if known.count > 256 { known.removeAll() }
+                let own = NSColor(color)
+                let mark = Color(nsColor: dynamicNS(light: own, dark: own))
+                known[color] = mark
+                return mark
+            }
+        }
+        private static let marks = OSAllocatedUnfairLock<[Color: Color]>(initialState: [:])
+
+        /// Plain text in `color`, firmed near Dynamic's turn.
+        static func firming(_ color: NSColor) -> NSColor {
+            NSColor(name: nil) { appearance in
+                let level = HubDaylight.shared.level
+                guard level > 0 else { return color }
+                return HubDaylight.ink(color, dark: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua, level: level)
             }
         }
     }
@@ -268,4 +441,21 @@ enum HubTheme {
         /// Label color for a filled prominent button on `Accent.brand`.
         static let ink = Color.white
     }
+}
+
+// The status colours, everywhere in the app: these take the place of SwiftUI's
+// own `.green`, `.red`, `.orange` and `.blue`, which would sink into the grey
+// at Dynamic's turn. Away from it each is exactly the system's.
+extension Color {
+    static let green = HubTheme.Semantic.mark(Color(nsColor: .systemGreen))
+    static let red = HubTheme.Semantic.mark(Color(nsColor: .systemRed))
+    static let orange = HubTheme.Semantic.mark(Color(nsColor: .systemOrange))
+    static let blue = HubTheme.Semantic.mark(Color(nsColor: .systemBlue))
+}
+
+extension ShapeStyle where Self == Color {
+    static var green: Color { Color.green }
+    static var red: Color { Color.red }
+    static var orange: Color { Color.orange }
+    static var blue: Color { Color.blue }
 }

@@ -512,10 +512,7 @@ struct HubSettingsPart: View {
         .frame(minWidth: 760, minHeight: 500)
         .environment(\.hubSurfaceStyle, windowStyle)
         .chatHues()
-        .background {
-            if windowStyle == .glass { VibrancyBackground().overlay(Semantic.glassScrim).ignoresSafeArea() }
-            else { Color(nsColor: .windowBackgroundColor).ignoresSafeArea() }
-        }
+        .hubWindowBackdrop(windowStyle)
         .ignoresSafeArea()
         .sheet(isPresented: $showAudit) { HubAuditSheet(model: hub) { showAudit = false } }
         .onChange(of: windowStyle) { _, _ in (NSApp.delegate as? AppDelegate)?.applyWindowStyle() }

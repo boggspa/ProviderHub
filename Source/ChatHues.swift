@@ -137,11 +137,26 @@ enum ChatHueSurface: String, CaseIterable, Identifiable {
         if let cached = Self.cache[key] { return cached }
         if Self.cache.count > 256 { Self.cache.removeAll() }
         let light = color(hue, dark: false), dark = color(hue, dark: true)
-        let made = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light }
+        let made = NSColor(name: nil) {
+            let isDark = $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let own = isDark ? dark : light
+            return self == .text ? Self.firmedText?(own, isDark) ?? own : own
+        }
         Self.cache[key] = made
         return made
     }
     private static var cache: [String: NSColor] = [:]
+
+    /// The surface's fill now: Light, Dark, or between them while Dynamic
+    /// fades from one to the other.
+    func fill(_ hue: ChatHue) -> Color {
+        Self.fadedFill?(color(hue, dark: false), color(hue, dark: true)) ?? Color(nsColor: dynamicColor(hue))
+    }
+
+    /// Set at launch (followDaylight, HubGlass.swift): this file compiles
+    /// without the theme, which knows the hour.
+    static var fadedFill: ((_ light: NSColor, _ dark: NSColor) -> Color?)?
+    static var firmedText: ((_ color: NSColor, _ dark: Bool) -> NSColor)?
 }
 
 /// Every surface's choice; nil is Default, today's colour.
@@ -194,11 +209,11 @@ struct ChatHues: Equatable {
     /// Prose ink for the selectable transcript text views.
     var textColor: NSColor? { text.map(ChatHueSurface.text.dynamicColor) }
     var textInk: Color? { textColor.map { Color(nsColor: $0) } }
-    var bubbleFill: Color? { bubble.map { Color(nsColor: ChatHueSurface.bubble.dynamicColor($0)) } }
-    var composerFill: Color? { composer.map { Color(nsColor: ChatHueSurface.composer.dynamicColor($0)) } }
+    var bubbleFill: Color? { bubble.map(ChatHueSurface.bubble.fill) }
+    var composerFill: Color? { composer.map(ChatHueSurface.composer.fill) }
     /// Opaque in both window styles: in Glass it replaces the transcript's
     /// paper, and the sidebar and chrome around it stay glass.
-    var transcriptFill: Color? { transcript.map { Color(nsColor: ChatHueSurface.transcript.dynamicColor($0)) } }
+    var transcriptFill: Color? { transcript.map(ChatHueSurface.transcript.fill) }
 }
 
 // MARK: - Contrast

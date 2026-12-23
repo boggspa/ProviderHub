@@ -464,30 +464,173 @@ enum ChatSkySettings {
     }
 }
 
+extension HubDaylight {
+    /// Half of the hour, in minutes: the fade starts this long before the turn.
+    static let halfHour = 30.0
+
+    /// The first minute the scene's sun is up, and the first it is down.
+    static let turns: (rise: Double, set: Double) = {
+        let offset = asin(-ChatSkyAstronomy.sunsetElevationDeg / 55) * 24 / (2 * .pi)
+        return (((6.5 - offset) * 60).rounded(.up), ((18.5 + offset) * 60).rounded(.up))
+    }()
+
+    /// Where the fade stands at `date`, or nil outside the two hours. It eases
+    /// in and out, so the greys in the middle are the quickest part.
+    static func reading(at date: Date, calendar: Calendar = .autoupdatingCurrent) -> Double? {
+        let now = calendar.dateComponents([.hour, .minute, .second], from: date)
+        let minutes = Double(now.hour ?? 0) * 60 + Double(now.minute ?? 0) + Double(now.second ?? 0) / 60
+        func eased(_ turn: Double) -> Double? {
+            let t = (minutes - turn + halfHour) / (2 * halfHour)
+            return t > 0 && t < 1 ? t * t * (3 - 2 * t) : nil
+        }
+        return eased(turns.rise) ?? eased(turns.set).map { 1 - $0 }
+    }
+}
+
 extension HubTheme.Appearance {
     @MainActor private static var skyTimer: Timer?
 
-    /// Match the scene's minute-resolution clock even when no chat pane is open.
-    @MainActor static func apply() {
+    /// Match the scene's minute-resolution clock even when no chat pane is
+    /// open, and step the surfaces every few seconds through the two hours
+    /// they fade in. `ticking` is the clock's own call: only a turn that the
+    /// clock brings sweeps across the windows, never the user's choice.
+    @MainActor static func apply(at now: Date = Date(), ticking: Bool = false) {
         let followsSky = mode == .dynamic && UserDefaults.standard.bool(forKey: ChatSkySettings.enabledKey)
-        let now = Date()
         let sunIsUp = followsSky ? ChatSkyScene.compute(at: now).isSunUp : nil
+        let daylight = followsSky ? HubDaylight.reading(at: now) : nil
         let name = mode.appearanceName(sunIsUp: sunIsUp)
         if NSApp.appearance?.name != name {
+            let leaving = ticking ? HubDaylightSweep.capture() : []
+            _ = HubDaylight.shared.set(daylight)
             NSApp.appearance = name.flatMap { NSAppearance(named: $0) }
+            for sweep in leaving { sweep.run(toDay: sunIsUp == true) }
+        } else if HubDaylight.shared.set(daylight) {
+            repaint()
         }
-        if followsSky, skyTimer == nil {
-            let minute = floor(now.timeIntervalSinceReferenceDate / 60)
-            let nextMinute = Date(timeIntervalSinceReferenceDate: (minute + 1) * 60)
-            let timer = Timer(fire: nextMinute, interval: 60, repeats: true) { _ in
-                MainActor.assumeIsolated { apply() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            skyTimer = timer
-        } else if !followsSky {
-            skyTimer?.invalidate()
-            skyTimer = nil
+
+        skyTimer?.invalidate()
+        skyTimer = nil
+        guard followsSky else { return }
+        let step = daylight == nil ? 60.0 : 15.0
+        let next = (floor(now.timeIntervalSinceReferenceDate / step) + 1) * step
+        let timer = Timer(fire: Date(timeIntervalSinceReferenceDate: next), interval: 0, repeats: false) { _ in
+            MainActor.assumeIsolated { apply(ticking: true) }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        skyTimer = timer
+    }
+
+    /// Resolve every colour on screen again without changing the appearance.
+    /// SwiftUI keeps a resolved colour until the appearance's name changes, so
+    /// this steps to a sibling and back inside one transaction, laying out
+    /// each hosting view between: nothing is drawn in the sibling, and no view
+    /// body runs. A few times in each hour, not on every step.
+    @MainActor private static func repaint() {
+        let base = NSApp.appearance
+        let dark = isDark
+        let hosts = NSApp.windows.flatMap { window in window.contentView.map(hostingViews) ?? [] }
+        func settle() { for host in hosts { host.needsLayout = true; host.layoutSubtreeIfNeeded() } }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        NSApp.appearance = NSAppearance(named: dark ? .vibrantDark : .vibrantLight)
+        settle()
+        NSApp.appearance = base
+        settle()
+        CATransaction.commit()
+    }
+
+    /// Hidden halves too: each keeps its views, and shows them again as is.
+    @MainActor private static func hostingViews(_ view: NSView) -> [NSView] {
+        (view is HubHostingView ? [view] : []) + view.subviews.flatMap(hostingViews)
+    }
+}
+
+private protocol HubHostingView {}
+extension NSHostingView: HubHostingView {}
+
+/// The turn itself: the window as it was, wiped away left to right, the way
+/// the sun crosses, behind a soft band of light. A picture, so the window
+/// under it is already in its new colours and takes every click.
+@MainActor final class HubDaylightSweep {
+    nonisolated static let duration = 1.8
+    /// The soft edge's width, as a share of the window's.
+    private static let edge = 0.28
+
+    private final class Veil: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    private let veil: Veil
+
+    /// A picture of each window the user can see.
+    static func capture() -> [HubDaylightSweep] {
+        NSApp.windows.compactMap { window in
+            guard window.isVisible, window.occlusionState.contains(.visible), let content = window.contentView,
+                  let frame = content.superview, content.bounds.width > 200, content.bounds.height > 100,
+                  let picture = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { return nil }
+            content.cacheDisplay(in: content.bounds, to: picture)
+            guard let image = picture.cgImage else { return nil }
+            return HubDaylightSweep(image, over: content, in: frame)
+        }
+    }
+
+    private init(_ image: CGImage, over content: NSView, in frame: NSView) {
+        veil = Veil(frame: content.frame)
+        veil.wantsLayer = true
+        veil.autoresizingMask = [.width, .height]
+        veil.setAccessibilityElement(false)
+        let picture = CALayer()
+        picture.frame = veil.bounds
+        picture.contents = image
+        veil.layer?.addSublayer(picture)
+        veil.layer?.masksToBounds = true
+        frame.addSubview(veil, positioned: .above, relativeTo: content)
+    }
+
+    func run(toDay: Bool) {
+        guard let layer = veil.layer, let picture = layer.sublayers?.first else { return }
+        let size = veil.bounds.size
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { [veil] in MainActor.assumeIsolated { veil.removeFromSuperview() } }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            picture.opacity = 0
+            picture.add(Self.move("opacity", from: 1, to: 0, over: 0.6), forKey: "turn")
+        } else {
+            // Clear on the left, whole on the right; it starts just off the
+            // left edge and ends just off the right one.
+            let width = size.width * Self.edge
+            let mask = CAGradientLayer()
+            mask.startPoint = CGPoint(x: 0, y: 0.5); mask.endPoint = CGPoint(x: 1, y: 0.5)
+            mask.colors = [0, 0, 1, 1].map { CGColor(gray: 0, alpha: $0) }
+            let span = size.width * 2 + width
+            mask.locations = [0, NSNumber(value: size.width / span), NSNumber(value: (size.width + width) / span), 1]
+            mask.frame = CGRect(x: 0, y: 0, width: span, height: size.height)
+            picture.mask = mask
+            let start = span / 2 - size.width - width, end = span / 2
+            mask.position.x = end
+            mask.add(Self.move("position.x", from: start, to: end), forKey: "turn")
+
+            // Sunlight at dawn, moonlight at dusk, brightest on the edge.
+            let light = toDay ? NSColor(srgbRed: 1, green: 0.86, blue: 0.62, alpha: 1) : NSColor(srgbRed: 0.72, green: 0.82, blue: 1, alpha: 1)
+            let shimmer = CAGradientLayer()
+            shimmer.startPoint = mask.startPoint; shimmer.endPoint = mask.endPoint
+            shimmer.colors = [0, 0.12, 0.42, 0.12, 0].map { light.withAlphaComponent($0).cgColor }
+            shimmer.locations = [0, 0.3, 0.5, 0.7, 1]
+            shimmer.frame = CGRect(x: 0, y: 0, width: width * 1.5, height: size.height)
+            layer.addSublayer(shimmer)
+            shimmer.position.x = size.width + width
+            shimmer.add(Self.move("position.x", from: -width / 2, to: size.width + width / 2), forKey: "turn")
+        }
+        CATransaction.commit()
+    }
+
+    private static func move(_ key: String, from: CGFloat, to: CGFloat, over seconds: Double = duration) -> CABasicAnimation {
+        let animation = CABasicAnimation(keyPath: key)
+        animation.fromValue = from; animation.toValue = to
+        animation.duration = seconds
+        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        return animation
     }
 }
 

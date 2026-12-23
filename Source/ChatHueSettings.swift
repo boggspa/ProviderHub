@@ -195,10 +195,10 @@ struct ChatHueSettings: View {
         NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
             func srgb(_ color: NSColor) -> NSColor { color.usingColorSpace(.sRGB) ?? color }
             let solid = onThisMac ? srgb(.windowBackgroundColor) : dark ? solidWindow.dark : solidWindow.light
-            base = ChatHueBase(transcript: glass ? srgb(NSColor(HubTheme.Glass.transcript)) : solid,
-                               text: srgb(Semantic.nsInk),
+            base = ChatHueBase(transcript: glass ? srgb(HubTheme.Glass.paper.still) : solid,
+                               text: srgb(Semantic.stillInk),
                                bubble: srgb(NSColor(Semantic.selection)),
-                               composer: srgb(NSColor(Semantic.composerFill)))
+                               composer: srgb(Semantic.composer.still))
         }
         return base
     }

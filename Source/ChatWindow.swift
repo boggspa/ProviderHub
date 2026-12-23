@@ -159,10 +159,7 @@ struct ChatWindow: View {
         .modifier(ChatReadingStyle())
         .chatHues()
         .chatSeasonal()
-        .background {
-            if windowStyle == .glass { VibrancyBackground().overlay(Semantic.glassScrim).ignoresSafeArea() }
-            else { Color(nsColor: .windowBackgroundColor).ignoresSafeArea() }
-        }
+        .hubWindowBackdrop(windowStyle)
         // Own the hidden title-bar band, as CompactShell does, so the masthead
         // shares the traffic-light row rather than sitting beneath it.
         .ignoresSafeArea()
