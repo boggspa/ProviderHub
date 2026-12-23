@@ -30,6 +30,8 @@ FIELDS = {
     "member": ("id", "name", "label", "choice", "route", "effort", "speed", "responsibility", "status", "nextStep", "contributions", "contributionID", "usage", "context", "failureReason", "waitReason", "pendingChange", "memberStoppedByUser", "rank"),
     "model": ("id", "route", "label", "provider", "accountLabel", "source", "efforts", "speeds", "context", "supportsTools", "presentation", "connectionPresentation"),
     "side": ("id", "label", "route", "effort", "status", "busy", "notice", "entries", "truncated"),
+    # A helper: who it works for and on what come before its rows, which are cut first.
+    "agent": ("id", "label", "route", "effort", "status", "memberID", "task", "entries", "truncated"),
     "process": ("id", "pid", "command", "status", "code", "output", "started", "ended", "memberID", "route", "truncated"),
     "file": ("path", "oldPath", "status", "added", "deleted", "binary", "diff"),
     "commit": ("hash", "subject", "author", "time", "files", "truncated"),
@@ -516,19 +518,25 @@ def project(event, entry_projector):
             # text, so long responsibilities cannot hide later members.
             # Editable configuration must round-trip losslessly.
             for member in value["members"]:
-                limits = {"id": 128, "name": 120, "choice": 512, "effort": 40, "speed": 40, "responsibility": 2000}
+                limits = {"id": 128, "name": 120, "choice": 512, "effort": 40, "speed": 40, "responsibility": 2000, "status": 40, "rank": 20}
                 exact = {key: str(member[key])[:limit] for key, limit in limits.items() if key in member and member[key] is not None}
                 display = bounded(member, 1400)
                 member.clear(); member.update(display); member.update(exact)
             return {"event": "control", "chat": event.get("chat"), "panel": "team", "value": value,
                     "notice": str(event.get("notice") or "")[:500], **answered(event)}
     elif kind in {"side", "agents"}:
-        def discussion(row):
-            result = pick(row, FIELDS["side"])
+        def discussion(row, fields="side"):
+            result = pick(row, FIELDS[fields])
             result["entries"] = [entry_projector(e) for e in row.get("entries", [])[-12:] if isinstance(e, dict)]
             return result
         value = discussion(event["side"]) if kind == "side" and isinstance(event.get("side"), dict) else None
-        if kind == "agents": value = [discussion(row) for row in event.get("agents", [])[-8:]]
+        if kind == "agents":
+            value = [discussion(row, "agent") for row in event.get("agents", [])[-8:]]
+            for row in value:
+                if isinstance(row.get("task"), str): row["task"] = row["task"][:200]
+                row.update(bounded({key: item for key, item in row.items() if key != "entries"}, 1100))
+                # Every helper has its share, so a long one cannot hide the newest.
+                row["entries"] = bounded(row["entries"], max(256, 9000 // len(value) - size({**row, "entries": []})))
     elif kind == "processes":
         value = [pick(row, FIELDS["process"]) for row in event.get("processes", [])[:32]]
     elif kind == "git_status":
@@ -632,6 +640,8 @@ COMMANDS = {
     "team_task_user": ("title", "detail", "task", "expectedOwner", "owner", "status", "pin", "unpin"),
     # Extension 9: the rail's menu renames or deletes any chat, not only the selected one.
     "rename": ("title",), "delete": (),
+    # Extension 11: a solo chat's failed turn, tried again as the Mac's button does.
+    "retry": (),
 }
 CHAT_LIST_ACTIONS = frozenset({"rename", "delete"})
 

@@ -165,6 +165,33 @@ class ControlTests(unittest.TestCase):
         mac._emit("session.snapshot", snapshot)
         exchange(mac, phone)
 
+    def test_every_helper_keeps_who_it_works_for_and_on_what(self):
+        huge = "\\\"😀" * 4000
+        agents = [{"id": f"{i:032x}", "label": "Sonnet", "route": "claude/sonnet", "status": "working", "memberID": f"m{i}", "task": "Look it up " + huge,
+                   "account": "secret", "entries": [{"id": f"e{n}", "kind": "assistant", "text": huge} for n in range(12)]} for i in range(8)]
+        event = project_event({"event": "agents", "chat": CHAT, "agents": agents})
+        self.assertLess(len(json.dumps(event, ensure_ascii=False).encode()), 11000)
+        self.assertEqual([(row["id"], row["status"], row["memberID"]) for row in event["value"]], [(a["id"], "working", a["memberID"]) for a in agents])
+        self.assertTrue(all(row["task"].startswith("Look it up") and "account" not in row for row in event["value"]))
+        solo = project_event({"event": "agents", "chat": CHAT, "agents": [{"id": CHAT, "label": "Sonnet", "status": "done", "memberID": None, "task": "Look it up", "entries": [{"id": "e", "text": "Found."}]}]})
+        self.assertEqual((solo["value"][0]["task"], solo["value"][0]["entries"][0]["text"]), ("Look it up", "Found."))
+
+    def test_a_verbose_member_keeps_its_rank_and_status(self):
+        huge = "\\\"😀" * 4000
+        members = [{"id": str(i), "name": "Sol", "responsibility": huge, "nextStep": huge, "waitReason": huge, "failureReason": huge,
+                    "status": "needs_input", "rank": "boss" if i == 0 else "member"} for i in range(12)]
+        team = project_event({"event": "team", "chat": CHAT, "team": {"enabled": True, "members": members}})["value"]
+        self.assertEqual([(m["rank"], m["status"]) for m in team["members"]], [("boss", "needs_input")] + [("member", "needs_input")] * 11)
+
+    def test_a_failed_turn_is_tried_again_in_the_selected_chat_only(self):
+        host, mac, phone = pair()
+        phone.select(CHAT, "select"); exchange(mac, phone)
+        phone._send("chat.control", {"chat": CHAT, "action": "retry", "arguments": {}, "requestId": "retry"}); exchange(mac, phone)
+        self.assertEqual(host.commands[-1], {"command": "retry", "id": CHAT, "chat": CHAT, "request": "retry"})
+        for chat, arguments in (("cd" * 16, {}), (CHAT, {"text": "something else"})):
+            phone._send("chat.control", {"chat": chat, "action": "retry", "arguments": arguments, "requestId": "no-" + chat[:2]}); exchange(mac, phone)
+            self.assertFalse(phone.acks["no-" + chat[:2]]["ok"])
+
     def test_team_panels_name_the_request_they_answer(self):
         # A companion waits for the panel that answers its own change; every
         # other Team update arrives without a request, as before.

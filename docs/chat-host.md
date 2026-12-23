@@ -402,6 +402,17 @@ ties keep the Host's order. Older
 companions keep working: they store an unknown panel without showing it and
 ignore unknown row and entry fields.
 
+Extension 11 adds `retry`, which sends a solo chat's failed message again, and
+says more about what waits on the user. An approval carries its member
+(`memberID`, `memberName`) and up to 4,000 characters of the action, with
+`truncated: true` when its words were cut, so nobody allows a command from a
+phone without knowing they have not read it all. It also follows the
+`selected` or `snapshot` event of a chat that is already waiting: before, a
+device that opened the chat after the approval was raised never saw it. A
+device that leaves such a chat is told that its approval is gone. Rows of
+the `agents` panel name the member a helper works for (`memberID`) and its
+`task`.
+
 ## Native browser surface
 
 A browser action needs an attached desktop. With none attached it fails before

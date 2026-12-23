@@ -485,7 +485,7 @@ class BridgeTests(unittest.TestCase):
                     "detail":character*2000} for i in range(30)]})
                 mac.publish({"event":"delta", "chat":CHAT, "id":"a29", "offset":0, "text":character*8000})
                 mac.publish({"event":"approval", "chat":CHAT, "approval":{
-                    "id":APPROVAL, "summary":character*500, "detail":character*2000}})
+                    "id":APPROVAL, "summary":character*4000, "detail":character*2000}})
                 for frame in mac.take():
                     self.assertLess(len(frame["ct"]), 200000)
                     self.assertLess(len(encode_line(frame)), 262144)
@@ -499,6 +499,38 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(phone.selected["live"], character*8000)
                 self.assertTrue(0 < len(phone.chats) < 256)
                 self.assertEqual(phone.chats[0]["id"], "0"*32)
+
+    def test_a_chat_opened_after_its_approval_was_raised_still_shows_it(self):
+        host, mac, phone = pair()
+        def open_chat(chat, approval, request):
+            phone.select(chat, request); exchange(mac, phone)
+            mac.publish({"event": "snapshot", "chat": chat, "id": chat, "entries": [], "busy": approval is not None, "approval": approval})
+            exchange(mac, phone)
+        waiting = {"id": APPROVAL, "summary": "Team · Sol: Run in /work:\npytest", "workspace": "/work", "memberID": "m1", "memberName": "Sol"}
+        open_chat(CHAT, waiting, "open")
+        self.assertEqual((phone.approval["id"], phone.approval["chat"], phone.approval["memberID"], phone.approval["memberName"]), (APPROVAL, CHAT, "m1", "Sol"))
+        self.assertNotIn("truncated", phone.approval)
+        # The same one again says nothing new, and it can be answered.
+        cursor = mac.cursor
+        open_chat(CHAT, waiting, "again")
+        self.assertEqual(mac.cursor, cursor + 1)
+        phone.approve(CHAT, APPROVAL, True, "allow"); exchange(mac, phone)
+        self.assertTrue(phone.acks["allow"]["ok"])
+        self.assertEqual(host.commands[-1], {"command": "approve", "chat": CHAT, "id": APPROVAL, "allow": True})
+        # A chat that waits on nothing takes the last one's card away with it.
+        open_chat(OTHER, None, "other")
+        self.assertIsNone(phone.approval)
+
+    def test_a_long_command_is_whole_or_says_that_it_was_cut(self):
+        def shown(summary, detail=""):
+            return project_event({"event": "approval", "chat": CHAT, "approval": {"id": APPROVAL, "summary": summary, "detail": detail}})["approval"]
+        whole = shown("Run in /work:\n" + "x" * 3000)
+        self.assertEqual(len(whole["summary"]), 3014); self.assertNotIn("truncated", whole)
+        cut = shown("y" * 5000)
+        self.assertEqual((cut["summary"], cut["truncated"]), ("y" * 4000, True))
+        self.assertTrue(shown("ls", "d" * 2001)["truncated"])
+        for character in ("😀", "\u0000"):
+            self.assertLessEqual(len(json.dumps(shown(character * 4000)["summary"], ensure_ascii=False).encode()), 5000)
 
     def test_pair_snapshot_send_stop_select_and_exact_approval(self):
         host, mac, phone = pair()

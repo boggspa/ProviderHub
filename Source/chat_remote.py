@@ -73,10 +73,13 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_HOSTS = 8
 # Panels that belong to no chat and survive a change of selection.
 KEPT_CONTROLS = frozenset({"version", "extensionVersion", "models", "browserEnabled", "options", "tasks"})
-REMOTE_EXTENSION_VERSION = 10  # 9: rename and delete from the rail's menu, for any chat.
+REMOTE_EXTENSION_VERSION = 11  # 9: rename and delete from the rail's menu, for any chat.
 # 10: remote_create takes the sent chat's setup (approval mode, speed, Team) for
 # Send and Start Fresh; the board clears its archive and takes a Team's own
 # folders away; board seats carry their responsibility, folders their owner.
+# 11: retry sends a solo chat's failed message again; an approval names its
+# member, says when its words were cut and reaches a device that opens its chat
+# after it was raised; a helper names the member it works for and its task.
 MAX_REMOTE_PANES = 3  # Additional chat panes per authenticated connection.
 
 
@@ -554,6 +557,14 @@ def project_entry(entry, fallback="legacy"):
     return row
 
 
+def shown(text, limit, room):
+    """Text within ``limit`` characters and ``room`` bytes of the frame."""
+    kept = text[:limit]
+    while len(json.dumps(kept, ensure_ascii=False).encode("utf8")) > room:
+        kept = kept[:len(kept) * 3 // 4]
+    return kept
+
+
 def recent_entries(entries):
     """Any older question the user has yet to answer, which a device cannot page back to, and the newest rows."""
     return [row for row in entries[:-30] if isinstance(row, dict) and (row.get("question") or {}).get("status") == "pending"], entries[-30:]
@@ -619,11 +630,13 @@ def project_event(event):
             return {"event": "approval", "approval": None, "chat": event.get("chat")}
         if not isinstance(approval, dict) or not isinstance(approval.get("id"), str):
             return None
-        return {"event": "approval", "chat": event.get("chat"), "approval": {
-            "id": approval["id"],
-            "summary": str(approval.get("summary") or "")[:500],
-            "detail": str(approval.get("detail") or "")[:2000],
-        }}
+        # Whoever allows a command from a phone reads it there first, so a long
+        # one is sent whole where it fits and says so where it was cut.
+        summary, detail = str(approval.get("summary") or ""), str(approval.get("detail") or "")
+        row = {"id": approval["id"], "summary": shown(summary, 4000, 5000), "detail": shown(detail, 2000, 12500)}
+        if row["summary"] != summary or row["detail"] != detail: row["truncated"] = True
+        row.update({key: approval[key][:120] for key in ("memberID", "memberName") if isinstance(approval.get(key), str)})
+        return {"event": "approval", "chat": event.get("chat"), "approval": row}
     if kind == "delta" and isinstance(event.get("text"), str):
         # Offsets address the bounded prefix shown on the phone. Continuing a
         # long reply must not create a permanent gap or a snapshot request loop.
@@ -747,6 +760,12 @@ class MacBridge:
         if projected is None:
             return None
         self._record(projected, transmit)
+        if self.selected_chat and projected["event"] in {"selected", "snapshot"} and "approval" in event:
+            # An approval is sent as it is raised, so a device that opens the
+            # chat later learns here that it is waiting.
+            waiting = project_event({"event": "approval", "chat": projected["chat"], "approval": event["approval"]})
+            if waiting and (waiting["approval"] or {}).get("id") != (self.view["approval"] or {}).get("id"):
+                self._record(waiting, transmit)
         if projected["event"] == "control" and projected["panel"] in {"team", "tasks"}:
             # The roster or the board changed: the teamTasks panel's names,
             # members and board membership follow.
@@ -992,7 +1011,7 @@ class MacBridge:
                 self.selected_chat = created
                 self._team_tasks = None
                 self.view["controls"] = {key: value for key, value in self.view["controls"].items() if key in KEPT_CONTROLS}
-                self.view["approval"] = None
+                self._retire_approval(created)
                 self._execute({"command": "subscribe", "client": self.client_id, "chats": [created]})
             return {"requestId": request_id, "ok": True, "result": result}
         if method == "chat.approve":
@@ -1026,13 +1045,19 @@ class MacBridge:
             if self.selected_chat != chat:
                 self._team_tasks = None
                 self.view["controls"] = {key: value for key, value in self.view["controls"].items() if key in KEPT_CONTROLS}
-                if self.view["approval"] and self.view["approval"].get("chat") != chat:
-                    self.view["approval"] = None
+                self._retire_approval(chat)
             self.selected_chat = chat
             self._execute({"command": "subscribe", "client": self.client_id, "chats": [chat]})
         else:
             raise RemoteError("unsupported command")
         return {"requestId": request_id, "ok": True}
+
+    def _retire_approval(self, chat):
+        """A device answers the approvals of the chat it has open. Leaving one
+        that waits takes its card away, which could only be refused from here."""
+        shown = self.view["approval"]
+        if shown and shown.get("chat") != chat:
+            self._record({"event": "approval", "chat": shown.get("chat"), "approval": None}, True)
 
     def _execute(self, command):
         try:
