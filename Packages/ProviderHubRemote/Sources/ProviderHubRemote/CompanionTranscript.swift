@@ -60,14 +60,16 @@ struct CompanionTranscript: View {
     /// The tops of the rows on screen, for the probe that holds the one
     /// being read where it is.
     @State private var marks = CompanionRowMarks()
+    @State private var cast = CompanionCast()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var textSize: CGFloat = 13
 
+    private typealias Item = CompanionOutline.Item
+    private typealias Segment = CompanionOutline.Segment
     private static let bottomID = "transcript-bottom"
     private var scale: CGFloat { textSize / 13 }
-    private var items: [RemoteTranscriptItem] { entries.map(RemoteTranscriptItem.init) }
-    private func outline(live: Set<String>) -> [ChatTranscriptSegment<RemoteTranscriptItem>] {
-        Self.outline(items, open: runIsOpen, live: live, leads: Self.leads(dispatches))
+    private func outline(live: Set<String>) -> [Segment] {
+        Self.outline(entries.map(Item.init), open: runIsOpen, live: live, leads: Self.leads(dispatches))
     }
     /// Each Panel lane's lead, from the dispatch ledger: a Fleet of lanes is
     /// one lead's (docs/chat-fleet.md).
@@ -77,20 +79,9 @@ struct CompanionTranscript: View {
             return lane.isEmpty || lead.isEmpty ? nil : (lane, lead)
         }, uniquingKeysWith: { first, _ in first })
     }
-    /// The outline as drawn: each Panel lane's rows gathered into one card
-    /// where the lane began (ChatTranscriptLanes), and more than one lane
-    /// one lead dispatched in a turn into one Fleet (ChatTranscriptFleets), as
-    /// on the Mac. Helpers stay delegate rows: the wire does not link a
-    /// parallel delegate row to its helpers.
     static func outline(_ items: [RemoteTranscriptItem], open: Bool, live: Set<String>,
                         leads: [String: String]) -> [ChatTranscriptSegment<RemoteTranscriptItem>] {
-        let lanes = ChatTranscriptLanes.gather(ChatTranscriptSegment.outline(items, open: open, isLive: { live.contains($0.id) })) { lane, first in
-            RemoteTranscriptItem(entry: .laneCard(lane, first: first.entry))
-        }
-        return ChatTranscriptFleets.gather(lanes, lead: { leads[$0] }, helpers: false) { id, first, members in
-            RemoteTranscriptItem(entry: .fleet(id, first: first.entry, members: members.map(\.encoded),
-                                               lead: first.dispatchID.flatMap { leads[$0] }))
-        }
+        CompanionOutline.segments(items, open: open, live: live, leads: leads)
     }
     private var liveEntryIDs: Set<String> {
         CompanionTranscriptState.liveEntryIDs(entries: entries, runIsOpen: runIsOpen, activities: activities)
@@ -99,33 +90,14 @@ struct CompanionTranscript: View {
     /// was once read as the previous member's. Only there does the user's
     /// bubble carry its speaker label.
     private var interleaved: Bool { teamEnabled || entries.contains { !$0.memberName.isEmpty } }
-    private static func liveSpeakerIDs(_ outline: [ChatTranscriptSegment<RemoteTranscriptItem>], live: Set<String>) -> Set<String> {
-        var result = Set<String>()
-        var speaker: String?
-        for segment in outline {
-            switch segment.content {
-            case .speaker: speaker = segment.id
-            case .entry(let item):
-                if live.contains(item.id), let speaker { result.insert(speaker) }
-            case .fold(let items):
-                if items.contains(where: { live.contains($0.id) }), let speaker { result.insert(speaker) }
-            case .changes: speaker = nil
-            }
-        }
-        return result
-    }
 
     var body: some View {
         // One outline per update: every row reads these instead of rebuilding them.
         let live = liveEntryIDs
-        let segments = outline(live: live)
-        // A Panel lane's card holds its live rows, so it pages as they would,
-        // and so does a Fleet holding such a card.
-        let liveCards = ChatTranscriptLanes.liveCards(items, live: live)
-        let shown = window.visible(segments, liveEntryIDs: live.union(liveCards).union(ChatTranscriptFleets.holding(liveCards, in: segments)))
-        let lanes = ChatTranscriptLanes.rows(items, shown: shown.segments)
-        let repeatedModels = ChatTranscriptSegment.repeatedModels(in: shown.segments)
-        let liveSpeakers = Self.liveSpeakerIDs(segments, live: live)
+        let outlined = CompanionOutline(entries, open: runIsOpen, live: live, leads: Self.leads(dispatches), window: window)
+        let page = Page(textSize: textSize, still: reduceMotion, downloads: model.extendedControlsAvailable,
+                        cast: cast.follow(members, chat: chat, fallbackRoute: fallbackRoute, models: models),
+                        day: Calendar.current.startOfDay(for: Date()))
         let labelled = interleaved
         return ScrollViewReader { proxy in
             ScrollView {
@@ -138,22 +110,9 @@ struct CompanionTranscript: View {
                     if entries.isEmpty && !hasOlder && !runIsOpen { invitation }
                     // Every row the phone holds is laid out and the Mac has
                     // more: the next page is on its way, or why it is not.
-                    if hasOlder && !shown.hasEarlier { olderRow }
-                    ForEach(shown.segments) { segment in
-                        Group {
-                            switch segment.content {
-                            case .speaker(let item): speaker(item, live: liveSpeakers.contains(segment.id), repeatsModel: repeatedModels.contains(segment.id))
-                            case .entry(let item) where item.kind == ChatTranscriptLanes.kind:
-                                laneCard(item, rows: lanes[item.dispatchID ?? ""] ?? [], live: live)
-                            case .entry(let item) where item.kind == ChatTranscriptFleets.kind:
-                                fleetCard(item, lanes: lanes, live: live)
-                            case .entry(let item): row(item, live: live, labelled: labelled)
-                            case .fold(let items): fold(items, live: live)
-                            case .changes(let items): changes(items)
-                            }
-                        }.padding(.top, gap(segment.spacing))
-                            .background(alignment: .top) { CompanionRowMark(marks: marks, holds: !shown.borrowed.contains(segment.id)) }
-                            .id(segment.id)
+                    if hasOlder && !outlined.hasEarlier { olderRow }
+                    ForEach(outlined.shown) { segment in
+                        drawn(segment, in: outlined, live: live, page: page, labelled: labelled).id(segment.id)
                     }
                     if runIsOpen && activities.isEmpty && live.isEmpty {
                         HStack(spacing: 8) {
@@ -165,9 +124,9 @@ struct CompanionTranscript: View {
                 }
                 .modifier(CompanionColumn())
                 .padding(.top, 16)
-                .background(CompanionScrollProbe(following: followsLatest, marks: marks, earlier: earlier(segments, hasEarlier: shown.hasEarlier),
-                                                 later: shown.hasLater ? { if let grown = window.later(in: segments) { window = grown } } : nil) {
-                    placed($0, proxy: proxy, atLatest: !shown.hasLater)
+                .background(CompanionScrollProbe(following: followsLatest, marks: marks, earlier: earlier(outlined.segments, hasEarlier: outlined.hasEarlier),
+                                                 later: outlined.hasLater ? { if let grown = window.later(in: outlined.segments) { window = grown } } : nil) {
+                    placed($0, proxy: proxy, atLatest: !outlined.hasLater)
                 })
             }
             .modifier(CompanionKeyboardDismissal())
@@ -181,7 +140,7 @@ struct CompanionTranscript: View {
                 // place never shows empty for a frame.
                 guard old.first?.id != new.first?.id, window.start != .tail else { return }
                 let current = liveEntryIDs
-                let before = Self.outline(old.map(RemoteTranscriptItem.init), open: runIsOpen, live: current, leads: Self.leads(dispatches))
+                let before = Self.outline(old.map(Item.init), open: runIsOpen, live: current, leads: Self.leads(dispatches))
                 guard window.range(in: before).lowerBound == 0, let grown = window.earlier(in: outline(live: current)) else { return }
                 window = grown
             }
@@ -205,7 +164,7 @@ struct CompanionTranscript: View {
                 let segments = outline(live: liveEntryIDs)
                 // A Panel lane's row lands on its card, opened to every row,
                 // or on the Fleet holding that card, opened on its lane.
-                let jumped = entries.first { $0.id == jumpEntryID }.map(RemoteTranscriptItem.init)
+                let jumped = entries.first { $0.id == jumpEntryID }.map(Item.init)
                 let card = jumped.flatMap { ChatTranscriptLanes.card($0) }
                 let fleet = jumped.flatMap { ChatTranscriptFleets.fleet(holding: $0, in: segments) }
                 guard let index = segments.firstIndex(where: { segment in
@@ -267,7 +226,7 @@ struct CompanionTranscript: View {
     /// Near the window's top: a chunk more of the rows the phone holds and,
     /// before those run out, the Mac's page before its first. A page is asked
     /// for once; after a failure only the top row's Try Again asks again.
-    private func earlier(_ segments: [ChatTranscriptSegment<RemoteTranscriptItem>], hasEarlier: Bool) -> (() -> Void)? {
+    private func earlier(_ segments: [Segment], hasEarlier: Bool) -> (() -> Void)? {
         let fetches = hasOlder && connected && !loadingOlder && !olderFailed && requestedBefore != entries.first?.id
         // The latest page grows only once held. All the phone holds and too
         // short to scroll, it still asks the Mac for the page before it (the
@@ -322,22 +281,147 @@ struct CompanionTranscript: View {
         }.multilineTextAlignment(.center).frame(maxWidth: 460).frame(maxWidth: .infinity).padding(.top, 60)
     }
 
-    private func presentation(_ item: RemoteTranscriptItem) -> CompanionPresentation {
-        let member = members.first { $0["id"].text == item.memberID || $0["name"].text == item.memberName }
-        let memberRoute = member?["route"].text ?? ""
-        let chosenRoute = String((member?["choice"].text ?? "").split(separator: "|").first ?? "")
-        let fallback = !memberRoute.isEmpty ? memberRoute : !chosenRoute.isEmpty ? chosenRoute : chat.route ?? fallbackRoute
-        let route = item.route.isEmpty ? fallback : item.route
-        return CompanionBranding.presentation(route: route, label: member?["label"].text ?? chat.displayModel, models: models)
+    // MARK: Rows
+
+    /// What every row on the page is drawn from besides its own records.
+    private struct Page: Equatable {
+        var textSize: CGFloat
+        /// Motion is reduced.
+        var still: Bool
+        /// The Mac can send an attachment's picture.
+        var downloads: Bool
+        /// Who the members are (CompanionCast.version).
+        var cast: Int
+        /// Today, which decides whether a header's time names its day.
+        var day: Date
     }
-    private func speaker(_ item: RemoteTranscriptItem, live: Bool, repeatsModel: Bool) -> some View {
+
+    /// All that one row is drawn from. The stack is eager, so every update of
+    /// the transcript passes every row on the page; a row whose key has not
+    /// changed is left as it is. Whatever else a row comes to read belongs here.
+    private struct RowKey: Equatable {
+        var page: Page
+        /// The space above it, and whether the reader can be held by it (CompanionRowMark).
+        var space: CGFloat = 0
+        var holds = true
+        /// The records it draws, a card's own first.
+        var records: [[Item]]
+        /// Those still being written, and what the reader has opened or closed.
+        var live: Set<String> = []
+        var opened: [String: Bool] = [:]
+        /// The lane a Fleet was asked to show.
+        var lane: String?
+        /// What it takes from the Mac's panels: a turn's summary, a lane's dispatch and member.
+        var panels: [RemoteValue] = []
+        var labelled = false
+        /// For what can be answered or stopped: the Mac is there to take it, and the run and Team are on.
+        var connected = false
+        var running = false
+        var team = false
+    }
+
+    /// A header shows none of its record's text, which may still be growing.
+    private struct SpeakerKey: Equatable {
+        var page: Page
+        var space: CGFloat
+        var holds: Bool
+        var member: String?
+        var name: String?
+        var route: String
+        var time: Double?
+        var live: Bool
+        var repeatsModel: Bool
+    }
+
+    private func drawn(_ segment: Segment, in outline: CompanionOutline, live: Set<String>, page: Page, labelled: Bool) -> some View {
+        let space = gap(segment.spacing), holds = !outline.borrowed.contains(segment.id)
+        return Group {
+            switch segment.content {
+            case .speaker(let item):
+                let live = outline.liveSpeakers.contains(segment.id), repeats = outline.repeatedModels.contains(segment.id)
+                CompanionKept(key: SpeakerKey(page: page, space: space, holds: holds, member: item.memberID, name: item.memberName,
+                                              route: item.route, time: item.time, live: live, repeatsModel: repeats)) {
+                    speaker(item, live: live, repeatsModel: repeats).modifier(CompanionRowPlace(marks: marks, space: space, holds: holds))
+                }.equatable()
+            case .entry(let item) where item.kind == ChatTranscriptLanes.kind:
+                let rows = outline.lanes[item.dispatchID ?? ""] ?? [], ledger = ledger(card: item)
+                kept(RowKey(page: page, space: space, holds: holds, records: [[item], rows], live: written(rows, live), opened: opened(rows, [item.id]),
+                            panels: [ledger.record ?? .null, ledger.member ?? .null], connected: connected, running: runIsOpen, team: teamEnabled)) {
+                    laneCard(item, rows: rows, ledger: ledger, live: live, page: page)
+                }
+            case .entry(let item) where item.kind == ChatTranscriptFleets.kind:
+                let lanes = ChatTranscriptFleets.members(of: item).filter { $0.kind == .lane }.map { lane in
+                    let rows = outline.lanes[lane.ref] ?? []
+                    return FleetLane(member: lane, rows: rows, ledger: ledger(lane: lane.ref, member: rows.first?.entry.memberID ?? ""))
+                }
+                let lead = ledger(lead: item.entry.memberID), rows = lanes.map(\.rows)
+                kept(RowKey(page: page, space: space, holds: holds, records: [[item]] + rows, live: written(rows.joined(), live),
+                            opened: opened(rows.joined(), [item.id, item.id + "/all"]), lane: fleetSelections[item.id],
+                            panels: [lead.record ?? .null, lead.member ?? .null] + lanes.flatMap { [$0.ledger.record ?? .null, $0.ledger.member ?? .null] },
+                            connected: connected, running: runIsOpen, team: teamEnabled)) {
+                    fleetCard(item, lanes: lanes, lead: lead, live: live, page: page)
+                }
+            case .entry(let item):
+                kept(key(item, live: live, page: page, space: space, holds: holds, labelled: labelled)) { row(item, live: live, labelled: labelled) }
+            case .fold(let items):
+                kept(key(items, live: live, page: page, space: space, holds: holds)) { fold(items, live: live, page: page) }
+            case .changes(let items):
+                let summary = summary(of: items)
+                kept(RowKey(page: page, space: space, holds: holds, records: [items], panels: [summary ?? .null])) { changes(items, summary: summary) }
+            }
+        }
+    }
+
+    private func kept<Content: View>(_ key: RowKey, @ViewBuilder content: @escaping () -> Content) -> some View {
+        CompanionKept(key: key) { content().modifier(CompanionRowPlace(marks: marks, space: key.space, holds: key.holds)) }.equatable()
+    }
+    private func key(_ item: Item, live: Set<String>, page: Page, space: CGFloat = 0, holds: Bool = true, labelled: Bool = false) -> RowKey {
+        RowKey(page: page, space: space, holds: holds, records: [[item]], live: live.contains(item.id) ? [item.id] : [],
+               opened: expanded.contains(item.id) ? [item.id: true] : [:], labelled: labelled, connected: connected && item.kind == "question")
+    }
+    private func key(_ items: [Item], live: Set<String>, page: Page, space: CGFloat = 0, holds: Bool = true) -> RowKey {
+        RowKey(page: page, space: space, holds: holds, records: [items], live: written(items, live), opened: opened(items),
+               connected: connected && items.contains { $0.kind == "question" })
+    }
+    private func written(_ items: some Sequence<Item>, _ live: Set<String>) -> Set<String> {
+        live.isEmpty ? [] : Set(items.lazy.map(\.id).filter(live.contains))
+    }
+    /// The rows and cards among these the reader opened, and the folds they opened or closed.
+    private func opened(_ items: some Sequence<Item>, _ cards: [String] = []) -> [String: Bool] {
+        guard !expanded.isEmpty || !foldChoice.isEmpty else { return [:] }
+        var result: [String: Bool] = [:]
+        for id in cards where expanded.contains(id) { result[id] = true }
+        for item in items {
+            if expanded.contains(item.id) { result[item.id] = true }
+            let fold = "fold-" + item.id
+            if let choice = foldChoice[fold] { result[fold] = choice }
+        }
+        return result
+    }
+
+    /// A lane's dispatch in the Panel's ledger, and the member it went to.
+    private struct Ledger { var record: RemoteValue?; var member: RemoteValue?; var memberID = "" }
+    private struct FleetLane { var member: ChatTranscriptFleets.Member; var rows: [Item]; var ledger: Ledger }
+    private func ledger(card: Item) -> Ledger { ledger(lane: card.dispatchID ?? "", member: card.entry.memberID) }
+    private func ledger(lane: String, member fallback: String) -> Ledger {
+        let record = dispatches.first { $0["id"].text == lane }
+        let memberID = record.map { $0["to"].text }.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+        return Ledger(record: record, member: members.first { $0["id"].text == memberID }, memberID: memberID)
+    }
+    /// A Fleet's caller, and any dispatch of theirs for the name it gives them.
+    private func ledger(lead: String) -> Ledger {
+        Ledger(record: dispatches.first { $0["from"].text == lead }, member: members.first { $0["id"].text == lead }, memberID: lead)
+    }
+
+    private func presentation(_ item: Item) -> CompanionPresentation { cast.presentation(of: item) }
+    private func speaker(_ item: Item, live: Bool, repeatsModel: Bool) -> some View {
         let brand = presentation(item)
         return ChatSharedSpeakerHeader(member: item.memberName, label: repeatsModel ? "" : brand.label, timestamp: ChatSectionTime.label(item.time),
             accent: brand.accent, ink: CompanionTheme.ink, secondary: CompanionTheme.secondary, live: live, scale: scale) {
                 CompanionProviderMark(presentation: brand, size: 15 * scale)
             }.accessibilityValue(repeatsModel ? brand.label : "")
     }
-    @ViewBuilder private func row(_ item: RemoteTranscriptItem, live: Set<String>, labelled: Bool = false) -> some View {
+    @ViewBuilder private func row(_ item: Item, live: Set<String>, labelled: Bool = false) -> some View {
         let entry = item.entry
         let brand = presentation(item)
         switch entry.role {
@@ -377,7 +461,7 @@ struct CompanionTranscript: View {
             Text(entry.text).font(.system(size: 11.5 * scale)).foregroundStyle(entry.isError ? CompanionTheme.yolo : CompanionTheme.secondary).textSelection(.enabled)
         }
     }
-    private func tool(_ item: RemoteTranscriptItem, brand: CompanionPresentation, live liveIDs: Set<String>) -> some View {
+    private func tool(_ item: Item, brand: CompanionPresentation, live liveIDs: Set<String>) -> some View {
         let live = liveIDs.contains(item.id) && item.detail == "Running…"
         let display = ChatToolDisplay.describe(tool: item.tool, summary: item.summary ?? item.text, live: live)
         // Output nearly always ends in a newline, which a Text draws as an empty last line.
@@ -432,10 +516,14 @@ struct CompanionTranscript: View {
             }
         }
     }
-    private func changes(_ items: [RemoteTranscriptItem]) -> some View {
-        var changes = ChatTurnChanges.collect(items)
+    private func summary(of items: [Item]) -> RemoteValue? {
+        guard !turnSummaries.isEmpty else { return nil }
         let entryIDs = Set(items.map(\.id))
-        if let summary = turnSummaries.last(where: { !$0["files"].rows.isEmpty && $0["entryIDs"].rows.contains { entryIDs.contains($0.text) } }) {
+        return turnSummaries.last { !$0["files"].rows.isEmpty && $0["entryIDs"].rows.contains { entryIDs.contains($0.text) } }
+    }
+    private func changes(_ items: [Item], summary: RemoteValue?) -> some View {
+        var changes = ChatTurnChanges.collect(items)
+        if let summary {
             changes.files = summary["files"].rows.map { row in
                 ChatTurnChanges.File(path: row["path"].text, members: row["members"].rows.map(\.text), added: row["added"].int, removed: row["removed"].int, diff: row["diff"].text)
             }
@@ -466,18 +554,15 @@ struct CompanionTranscript: View {
             }
         }
     }
-    private func gap(_ spacing: ChatTranscriptSegment<RemoteTranscriptItem>.Spacing) -> CGFloat {
+    private func gap(_ spacing: Segment.Spacing) -> CGFloat {
         switch spacing { case .none: return 0; case .speaker: return 26 * scale; case .header, .item: return 6 * scale }
     }
     private func toggle(_ id: String) { if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) } }
 
     /// A Panel lane (docs/chat-panel.md): the member's rows for one dispatched
     /// task, in a card in its provider's accent where the lane began.
-    private func laneCard(_ card: RemoteTranscriptItem, rows: [RemoteTranscriptItem], live: Set<String>) -> some View {
-        let lane = card.dispatchID ?? ""
-        let record = dispatches.first { $0["id"].text == lane }
-        let memberID = record.map { $0["to"].text }.flatMap { $0.isEmpty ? nil : $0 } ?? card.entry.memberID
-        let member = members.first { $0["id"].text == memberID }
+    private func laneCard(_ card: Item, rows: [Item], ledger: Ledger, live: Set<String>, page: Page) -> some View {
+        let record = ledger.record, member = ledger.member, memberID = ledger.memberID
         let brand = presentation(card)
         let dispatchStatus = record.map { $0["status"].text }
         let streaming = rows.contains { live.contains($0.id) }
@@ -494,20 +579,20 @@ struct CompanionTranscript: View {
                                  scale: scale) {
             CompanionProviderMark(presentation: brand, size: 16 * scale)
         } content: {
-            laneRows(rows, live: live)
+            laneRows(rows, live: live, page: page)
         }
     }
     /// A lane's rows inside its card or a Fleet.
-    private func laneRows(_ rows: [RemoteTranscriptItem], live: Set<String>) -> some View {
-        let segments = ChatTranscriptSegment.outline(rows, open: true) { live.contains($0.id) }
+    private func laneRows(_ rows: [Item], live: Set<String>, page: Page) -> some View {
+        let segments = CompanionOutline.lane(rows, live: live)
         return VStack(alignment: .leading, spacing: 6 * scale) {
             ForEach(segments) { segment in
                 switch segment.content {
                 case .speaker:
                     // A later contribution on the same task.
                     if segment.spacing != .none { CompanionTheme.hairline.frame(height: 1).padding(.vertical, 2) }
-                case .entry(let item): row(item, live: live).id(item.id)
-                case .fold(let items): fold(items, live: live)
+                case .entry(let item): within(key(item, live: live, page: page)) { row(item, live: live) }.id(item.id)
+                case .fold(let items): within(key(items, live: live, page: page)) { fold(items, live: live, page: page) }
                 case .changes: EmptyView()
                 }
             }
@@ -516,22 +601,18 @@ struct CompanionTranscript: View {
 
     /// A Fleet (docs/chat-fleet.md): more than one lane one lead
     /// dispatched in a turn, in one card where the first of them stood.
-    private func fleetCard(_ fleet: RemoteTranscriptItem, lanes: [String: [RemoteTranscriptItem]], live: Set<String>) -> some View {
+    private func fleetCard(_ fleet: Item, lanes: [FleetLane], lead: Ledger, live: Set<String>, page: Page) -> some View {
         let id = fleet.id
-        let shown = ChatTranscriptFleets.members(of: fleet).filter { $0.kind == .lane }.map { member in
-            fleetMember(member, fleet: fleet, rows: lanes[member.ref] ?? [], live: live)
-        }
-        let lead = fleet.entry.memberID
+        let shown = lanes.map { fleetMember($0, fleet: fleet, live: live) }
         var caller = fleet.entry
         caller.route = ""
-        let callerBrand = presentation(RemoteTranscriptItem(entry: caller))
-        let callerName = [members.first { $0["id"].text == lead }?["name"].text ?? "",
-                          dispatches.first { $0["from"].text == lead }?["fromName"].text ?? "", fleet.entry.memberName]
+        let callerBrand = presentation(Item(entry: caller))
+        let callerName = [lead.member?["name"].text ?? "", lead.record?["fromName"].text ?? "", fleet.entry.memberName]
             .first { !$0.isEmpty } ?? callerBrand.label
         return CompanionFleetCard(caller: callerName, callerAccent: callerBrand.accent, members: shown,
                                   selection: Binding(get: { fleetSelections[id] }, set: { fleetSelections[id] = $0 }),
                                   open: disclosure(id), showsAll: disclosure(id + "/all"), scale: scale) { member in
-            laneRows(lanes[ChatTranscriptFleets.Member(encoded: member.id)?.ref ?? ""] ?? [], live: live)
+            laneRows(lanes.first { $0.member.encoded == member.id }?.rows ?? [], live: live, page: page)
         }
     }
 
@@ -540,21 +621,17 @@ struct CompanionTranscript: View {
     }
 
     /// One lane as its Fleet draws it, from the Panel's ledger as its card would.
-    private func fleetMember(_ member: ChatTranscriptFleets.Member, fleet: RemoteTranscriptItem, rows: [RemoteTranscriptItem],
-                             live: Set<String>) -> CompanionFleetMember {
-        let record = dispatches.first { $0["id"].text == member.ref }
-        let to = record?["to"].text ?? ""
-        let memberID = to.isEmpty ? rows.first?.entry.memberID ?? "" : to
-        let teammate = members.first { $0["id"].text == memberID }
+    private func fleetMember(_ lane: FleetLane, fleet: Item, live: Set<String>) -> CompanionFleetMember {
+        let rows = lane.rows, record = lane.ledger.record, teammate = lane.ledger.member, memberID = lane.ledger.memberID
         let title = [teammate?["name"].text ?? "", rows.first?.entry.memberName ?? "", record?["toName"].text ?? ""].first { !$0.isEmpty } ?? "Member"
         var stand = fleet.entry
         stand.memberID = memberID; stand.memberName = title; stand.route = rows.first?.route ?? ""
-        let brand = presentation(RemoteTranscriptItem(entry: stand))
+        let brand = presentation(Item(entry: stand))
         let dispatchStatus = record.map { $0["status"].text }
         let streaming = rows.contains { live.contains($0.id) }
         let running = runIsOpen && (dispatchStatus.map(ChatTranscriptLanes.running) ?? (streaming || teammate?["status"].text == "working"))
         let canStop = running && connected && teamEnabled && !memberID.isEmpty
-        return CompanionFleetMember(id: member.encoded, name: title, model: brand.label, brand: brand, task: record?["taskTitle"].text ?? "",
+        return CompanionFleetMember(id: lane.member.encoded, name: title, model: brand.label, brand: brand, task: record?["taskTitle"].text ?? "",
                                     lead: record?["fromName"].text ?? "",
                                     status: ChatTranscriptLanes.status(dispatch: dispatchStatus, member: teammate?["status"].text, running: running),
                                     running: running, failed: !running && dispatchStatus == "error",
@@ -562,8 +639,13 @@ struct CompanionTranscript: View {
                                     stop: canStop ? { model.control("team_member_stop", ["member": .string(memberID)]) } : nil)
     }
 
-    private func fold(_ items: [RemoteTranscriptItem], live liveIDs: Set<String>) -> some View {
-        let id = ChatTranscriptSegment<RemoteTranscriptItem>.foldID(items)
+    /// A row inside a fold or a card, which places it and holds the reader itself.
+    private func within<Content: View>(_ key: RowKey, @ViewBuilder content: @escaping () -> Content) -> some View {
+        CompanionKept(key: key, content: content).equatable()
+    }
+
+    private func fold(_ items: [Item], live liveIDs: Set<String>, page: Page) -> some View {
+        let id = Segment.foldID(items)
         let open = foldChoice[id] ?? items.contains { expanded.contains($0.id) || foldChoice["fold-" + $0.id] == true }
         let live = items.contains { liveIDs.contains($0.id) }
         let summary = ChatToolFoldSummary.collect(items)
@@ -581,13 +663,70 @@ struct CompanionTranscript: View {
                 .accessibilityValue(open ? "Expanded" : "Collapsed")
             if open {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(items, id: \.id) { row($0, live: liveIDs).id($0.id) }
+                    ForEach(items, id: \.id) { item in
+                        within(key(item, live: liveIDs, page: page)) { row(item, live: liveIDs) }.id(item.id)
+                    }
                 }.padding(.leading, 18 * scale)
                     .overlay(alignment: .leading) {
                         CompanionTheme.hairline.frame(width: 1).padding(.leading, 7 * scale).padding(.vertical, 2)
                     }
             }
         }
+    }
+}
+
+/// A part of the transcript that is built again only when its key changes.
+private struct CompanionKept<Key: Equatable, Content: View>: View, Equatable {
+    /// Never written after the view is made, so SwiftUI may compare it on any thread.
+    nonisolated(unsafe) let key: Key
+    @ViewBuilder let content: () -> Content
+    nonisolated static func == (old: Self, new: Self) -> Bool { old.key == new.key }
+    var body: some View { content() }
+}
+
+/// The space above a row of the transcript, and the mark behind it that says where it is.
+private struct CompanionRowPlace: ViewModifier {
+    let marks: CompanionRowMarks
+    var space: CGFloat
+    var holds: Bool
+    func body(content: Content) -> some View {
+        content.padding(.top, space).background(alignment: .top) { CompanionRowMark(marks: marks, holds: holds) }
+    }
+}
+
+/// Who wrote each row: their provider's mark, colour and model, from the Team
+/// and the Mac's models. A working Team's panel changes all the time and who
+/// is in it seldom does, so rows go by `version`, which only the second moves.
+final class CompanionCast {
+    private struct Source: Equatable {
+        var members: [[String]] = []
+        var route = "", model = ""
+        var models: [RemoteValue] = []
+    }
+    private struct Author: Hashable { var id: String?; var name: String?; var route: String }
+    private static let fields = ["id", "name", "route", "choice", "label"]
+    private var source = Source()
+    private var known: [Author: CompanionPresentation] = [:]
+    private(set) var version = 0
+
+    /// The version after taking in what the Mac says now.
+    func follow(_ members: [RemoteValue], chat: RemoteChat, fallbackRoute: String, models: [RemoteValue]) -> Int {
+        let next = Source(members: members.map { row in Self.fields.map { row[$0].text } }, route: chat.route ?? fallbackRoute,
+                          model: chat.displayModel, models: models)
+        if next != source || version == 0 { source = next; known = [:]; version += 1 }
+        return version
+    }
+
+    func presentation(of item: RemoteTranscriptItem) -> CompanionPresentation {
+        let author = Author(id: item.memberID, name: item.memberName, route: item.route)
+        if let known = known[author] { return known }
+        let member = source.members.first { $0[0] == author.id || $0[1] == author.name }
+        let chosen = member.flatMap { $0[3].split(separator: "|").first.map(String.init) } ?? ""
+        let fallback = member.flatMap { $0[2].isEmpty ? nil : $0[2] } ?? (chosen.isEmpty ? source.route : chosen)
+        let made = CompanionBranding.presentation(route: author.route.isEmpty ? fallback : author.route,
+                                                  label: member?[4] ?? source.model, models: source.models)
+        known[author] = made
+        return made
     }
 }
 
@@ -988,9 +1127,8 @@ private struct CompanionBubbleLayout: Layout {
 }
 
 /// A reply laid out as the Mac lays it out: headings that step down, lists
-/// that hang, quotes behind a bar, tables and fenced code. Equatable on its
-/// inputs, so a streaming update re-parses only the reply that changed rather
-/// than every reply on the page.
+/// that hang, quotes behind a bar, tables and fenced code. Each block is
+/// Equatable, so a piece of a reply sets only the block it lands in again.
 private struct CompanionMessageText: View, Equatable {
     let text: String
     var size: CGFloat = 13
@@ -999,12 +1137,29 @@ private struct CompanionMessageText: View, Equatable {
         let blocks = CompanionMarkdown.blocks(text, streaming: streaming)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                view(block).padding(.top, index == 0 ? 0 : gap(blocks[index - 1], block))
+                CompanionMessageBlock(block: block, size: size).equatable()
+                    .padding(.top, index == 0 ? 0 : gap(blocks[index - 1], block))
             }
         }.lineSpacing(size * 0.16)
     }
 
-    @ViewBuilder private func view(_ block: CompanionMarkdown.Block) -> some View {
+    /// Space above a block: list items sit close, a heading keeps more above
+    /// it than below, and everything else stands a paragraph apart.
+    private func gap(_ previous: CompanionMarkdown.Block, _ block: CompanionMarkdown.Block) -> CGFloat {
+        switch (previous, block) {
+        case (.item, .item): return size * 0.3
+        case (_, .heading): return size * 1.2
+        case (.heading, _): return size * 0.5
+        default: return size * 0.75
+        }
+    }
+}
+
+private struct CompanionMessageBlock: View, Equatable {
+    let block: CompanionMarkdown.Block
+    let size: CGFloat
+
+    var body: some View {
         switch block {
         case .paragraph(let source): prose(source)
         case .heading(let level, let source):
@@ -1027,17 +1182,6 @@ private struct CompanionMessageText: View, Equatable {
         case .rule: CompanionTheme.hairline.frame(height: 1).accessibilityHidden(true)
         case .table(let headers, let rows, let alignments): table(headers, rows, alignments)
         case .code(let language, let source): CompanionCodeBlock(language: language, code: source, size: size)
-        }
-    }
-
-    /// Space above a block: list items sit close, a heading keeps more above
-    /// it than below, and everything else stands a paragraph apart.
-    private func gap(_ previous: CompanionMarkdown.Block, _ block: CompanionMarkdown.Block) -> CGFloat {
-        switch (previous, block) {
-        case (.item, .item): return size * 0.3
-        case (_, .heading): return size * 1.2
-        case (.heading, _): return size * 0.5
-        default: return size * 0.75
         }
     }
 

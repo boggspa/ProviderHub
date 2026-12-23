@@ -244,4 +244,23 @@ final class TranscriptParityTests: XCTestCase {
         let shellDiff = ChatToolFoldSummary.collect([RemoteTranscriptItem(entry: entry("shell-diff", detail: patch))])
         XCTAssertNil(shellDiff.stats, "Shell output resembling a diff is not a recorded patch")
     }
+
+    /// A working member's panel changes with every step; who they are does not.
+    func testRowsAreDrawnAgainForANewMemberAndNotForANewStatus() throws {
+        let chat = try RemoteChat.list(json: [["id": "a", "title": "A", "status": "working", "busy": true, "pendingApproval": false]])[0]
+        func member(_ status: String, route: String = "claude/claude-opus-5") -> RemoteValue {
+            .object(["id": .string("m"), "name": .string("Sol"), "status": .string(status), "route": .string(route), "label": .string("Opus")])
+        }
+        var entry = RemoteEntry.decode(["id": "r", "role": "assistant", "text": "Hi", "memberID": "m", "memberName": "Sol"], fallback: "r")
+        let cast = CompanionCast()
+        let first = cast.follow([member("working")], chat: chat, fallbackRoute: "", models: [])
+        let brand = cast.presentation(of: RemoteTranscriptItem(entry: entry))
+        XCTAssertEqual(brand.label, "Opus")
+        XCTAssertEqual(cast.follow([member("idle")], chat: chat, fallbackRoute: "", models: []), first)
+        XCTAssertNotEqual(cast.follow([member("idle", route: "codex/gpt-6")], chat: chat, fallbackRoute: "", models: []), first)
+        XCTAssertNotEqual(cast.presentation(of: RemoteTranscriptItem(entry: entry)), brand)
+        // A row that names its own route keeps it whoever the member is now.
+        entry.route = "claude/claude-opus-5"
+        XCTAssertEqual(cast.presentation(of: RemoteTranscriptItem(entry: entry)).provider, brand.provider)
+    }
 }
