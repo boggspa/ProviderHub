@@ -64,6 +64,16 @@ public struct ChatLaneReading<Item: ChatTranscriptItem> {
     /// Its first row in the run, and its last.
     public var first: Double?
     public var newest: Item?
+}
+
+/// Where a reading's rows are. A row is long and most are only looked at, so
+/// one is copied when it is known to be shown.
+private struct ChatLaneRows {
+    var message: Int?
+    /// Newest first.
+    var fold: [Int] = []
+    var first: Double?
+    var newest: Int
     /// An older message than the fold's: nothing before it is shown.
     var closed = false
 }
@@ -195,7 +205,7 @@ public enum ChatLaneRules {
     /// are that dispatch's, not an earlier one's.
     public static func readings<Item: ChatTranscriptItem>(_ rows: [Item], team: Bool, busy: Bool, turnStarted: Double?,
                                                           dispatch: (String) -> String? = { _ in nil }) -> [String: ChatLaneReading<Item>] {
-        var out: [String: ChatLaneReading<Item>] = [:]
+        var found: [String: ChatLaneRows] = [:]
         for index in rows.indices.reversed() {
             let kind = rows[index].kind
             if kind == "user" {
@@ -204,22 +214,26 @@ public enum ChatLaneRules {
                 continue
             }
             guard kind == "assistant" || kind == "tool", !rows[index].isHiddenReaction else { continue }
-            let row = rows[index], speaker = team ? row.memberID ?? "" : ""
             // A question has a card of its own.
-            if kind == "tool", ["request_user_input", "request_user_input_async", "wait_for_user_input"].contains(row.tool ?? "") { continue }
-            if let current = dispatch(speaker), row.dispatchID != current { continue }
-            var reading = out[speaker] ?? ChatLaneReading()
-            if reading.newest == nil { reading.newest = row }
-            reading.first = row.time ?? reading.first
-            if kind == "assistant", row.hasAttachments || !ChatReplySources.isBlank(row.text) {
-                if reading.message == nil { reading.message = row; reading.closed = !reading.fold.isEmpty } else { reading.closed = true }
-            } else if !reading.closed, kind == "tool" || row.reasoningSummary?.isEmpty == false || row.providerActivityLine != nil {
-                reading.fold.append(row)
+            if kind == "tool", ["request_user_input", "request_user_input_async", "wait_for_user_input"].contains(rows[index].tool ?? "") { continue }
+            let speaker = team ? rows[index].memberID ?? "" : ""
+            if let current = dispatch(speaker), rows[index].dispatchID != current { continue }
+            let said = kind == "assistant" && (rows[index].hasAttachments || !ChatReplySources.isBlank(rows[index].text))
+            note(index, time: rows[index].time, said: said, in: &found[speaker, default: ChatLaneRows(newest: index)]) {
+                kind == "tool" || rows[index].reasoningSummary?.isEmpty == false || rows[index].providerActivityLine != nil
             }
-            out[speaker] = reading
         }
-        for key in out.keys { out[key]!.fold.reverse() }
-        return out
+        return found.mapValues { found in
+            ChatLaneReading(message: found.message.map { rows[$0] }, fold: found.fold.reversed().map { rows[$0] }, first: found.first, newest: rows[found.newest])
+        }
+    }
+
+    /// One row further back in a speaker's reading.
+    private static func note(_ index: Int, time: Double?, said: Bool, in reading: inout ChatLaneRows, worked: () -> Bool) {
+        reading.first = time ?? reading.first
+        if said {
+            if reading.message == nil { reading.message = index; reading.closed = !reading.fold.isEmpty } else { reading.closed = true }
+        } else if !reading.closed, worked() { reading.fold.append(index) }
     }
 
     /// When it began and, once it is at rest, when it ended: its dispatch's
