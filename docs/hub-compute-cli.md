@@ -154,7 +154,7 @@ hub-compute shutdown              # alias: stop; only when idle
 ```
 
 `--json` prints the daemon's reply dict verbatim (sorted keys), the contract
-used by the desktop Compute inspector.
+used by the desktop Checks inspector.
 
 ## Environment
 

@@ -25,7 +25,7 @@ SWIFT_SOURCES=(
   "$SOURCE_DIR/MistralBridge.swift" "$SOURCE_DIR/HubWindow.swift" "$SOURCE_DIR/HubFileMenu.swift"
   "$SOURCE_DIR/ChatPaneSizing.swift" "$SOURCE_DIR/ChatPaneDivider.swift"
   "$SOURCE_DIR/ChatVisualEvidence.swift" "$SOURCE_DIR/ChatVisualEvidencePane.swift"
-  "$SOURCE_DIR/ChatCompute.swift" "$SOURCE_DIR/ChatComputePane.swift"
+  "$SOURCE_DIR/ChatCompute.swift" "$SOURCE_DIR/ChatChecksPane.swift"
   "$SOURCE_DIR/ChatMeshViewer.swift"
   "$SOURCE_DIR/ChatGitOverview.swift" "$SOURCE_DIR/ChatTeamControls.swift" "$SOURCE_DIR/HubTokenUsage.swift"
   "$SOURCE_DIR/HubModelUsage.swift" "$SOURCE_DIR/HubModelUsageReader.swift" "$SOURCE_DIR/HubModelUsageLocal.swift" "$SOURCE_DIR/HubPlanLimits.swift" "$SOURCE_DIR/HubPlanRings.swift"

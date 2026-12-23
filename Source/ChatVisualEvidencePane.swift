@@ -2,81 +2,29 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct ChatVisualEvidencePane: View {
-    let workspace: String
-    let latestEntry: String?
-    @Binding var selection: URL?
-    let outputs: () -> [String]
-    @State private var suggestions: [URL] = []
-    @State private var revision = UUID()
-    @State private var dropTarget = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Button("Open…", action: choose).fixedSize().help("Open a visual-verify report or folder")
-                    .accessibilityLabel("Open visual-verify report")
-                if !suggestions.isEmpty {
-                    Menu("From Chat") {
-                        ForEach(suggestions, id: \.self) { url in
-                            Button { select(url) } label: { Text(verbatim: url.deletingLastPathComponent().path) }
-                        }
-                    }.menuStyle(.borderlessButton).fixedSize()
-                }
-                Spacer(minLength: 0)
-                if let selection {
-                    Button { revision = UUID() } label: { Image(systemName: "arrow.clockwise") }
-                        .help("Reload from disk").accessibilityLabel("Reload report")
-                    Button { NSWorkspace.shared.activateFileViewerSelecting([selection]) } label: { Image(systemName: "folder") }
-                        .help(selection.path).accessibilityLabel("Reveal report in Finder")
-                    Button { self.selection = nil } label: { Image(systemName: "xmark.circle") }
-                        .help("Close report").accessibilityLabel("Close report")
-                }
-            }.buttonStyle(.plain).controlSize(.small).padding(12)
-            Divider()
-            if let selection {
-                ChatEvidenceRun(url: selection).id(selection).id(revision)
-            } else {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.stack").font(.system(size: 28, weight: .light)).accessibilityHidden(true)
-                    Text("Visual evidence").font(.headline)
-                    Text("Choose or drop a visual-verify output folder or report.json to review findings and sheets.")
-                    Text("Local only. Nothing is sent to the model or added to the chat.").foregroundStyle(.secondary)
-                }.multilineTextAlignment(.center).padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .font(.system(size: 12))
-        .contentShape(Rectangle())
-        .overlay { if dropTarget { RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 2).padding(4) } }
-        .dropDestination(for: URL.self, action: { urls, _ in
-            if let url = urls.first, url.isFileURL { select(url) }
-            return true
-        }, isTargeted: { dropTarget = $0 })
-        .onChange(of: latestEntry, initial: true) { _, _ in
-            suggestions = ChatVisualEvidence.suggestions(in: outputs(), workspace: workspace)
-        }
-    }
-
-    private func choose() {
+/// Asks for a visual-verify report: its report.json or the folder it is in.
+@MainActor enum ChatEvidencePicker {
+    static func choose(in folder: String?) -> URL? {
         let picker = NSOpenPanel()
         picker.title = "Choose a visual-verify output folder or report.json"
         picker.canChooseDirectories = true
         picker.canChooseFiles = true
         picker.showsHiddenFiles = true
         picker.allowedContentTypes = [.json]
-        picker.directoryURL = selection?.deletingLastPathComponent().deletingLastPathComponent()
-            ?? URL(fileURLWithPath: workspace, isDirectory: true)
-        if picker.runModal() == .OK, let url = picker.url { select(url) }
+        if let folder, !folder.isEmpty { picker.directoryURL = URL(fileURLWithPath: folder, isDirectory: true) }
+        return picker.runModal() == .OK ? picker.url.map(report) : nil
     }
 
-    private func select(_ url: URL) {
-        selection = url.hasDirectoryPath ? url.appendingPathComponent("report.json", isDirectory: false) : url
-        revision = UUID()
+    static func report(_ url: URL) -> URL {
+        url.hasDirectoryPath ? url.appendingPathComponent("report.json", isDirectory: false) : url
     }
 }
 
-private struct ChatEvidenceRun: View {
+/// One report: its verdict, sheets and findings, with whatever the caller
+/// knows about the run that wrote it beside the report's own provenance.
+struct ChatEvidenceRun<Details: View>: View {
     let url: URL
+    @ViewBuilder var details: Details
     @State private var report: ChatVisualEvidence?
     @State private var failure: String?
 
@@ -87,6 +35,7 @@ private struct ChatEvidenceRun: View {
                     summary(report)
                     if let delta = report.baseline { baseline(delta) }
                     provenance(report)
+                    details
                     if report.sheets.isEmpty { Text("No sheets listed in this report.").foregroundStyle(.secondary) }
                     else { ChatEvidenceSheets(url: url, sheets: report.sheets) }
                     Divider()
@@ -94,8 +43,9 @@ private struct ChatEvidenceRun: View {
                 } else if let failure {
                     Text(failure).foregroundStyle(.orange).textSelection(.enabled)
                     Text(verbatim: url.path).foregroundStyle(.secondary).textSelection(.enabled)
+                    details
                 } else { ProgressView("Reading report…").controlSize(.small) }
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            }.font(.system(size: 12)).padding(14).frame(maxWidth: .infinity, alignment: .leading)
         }.task {
             do {
                 let value = try await ChatEvidenceReader.shared.report(at: url)

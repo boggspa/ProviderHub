@@ -167,6 +167,14 @@ CASES = r'''
             let rejected = try? await reader.report(at: report(folder))
             precondition(rejected == nil, "accepted \(folder)")
         }
+        let written = try FileManager.default.attributesOfItem(atPath: selected.path)[.modificationDate] as! Date
+        let warned = await reader.result(at: selected, since: written.timeIntervalSince1970 - 3)
+        precondition(warned == .report(verdict: "WARN", fail: 0, warn: 1) && warned.text == "1 warning")
+        let stale = await reader.result(at: selected, since: written.timeIntervalSince1970 + 60)
+        precondition(stale == .missing, "an earlier run's report was credited to a later one")
+        let gone = await reader.result(at: report("absent")), broken = await reader.result(at: report("invalid"))
+        precondition(gone == .missing && broken == .unreadable)
+        precondition(ChatCheckResult.report(verdict: "FAIL", fail: 2, warn: 1).text == "2 problems")
         for name in ["../outside.png", "sheets/../sheet.png", "sheets/redirect/outside.png", "truncated.png",
                      "bad.png", "wide.png", "alias.png", "topology_form.png", "file:///outside.png"] {
             let rejected = try? await reader.image(name, beside: selected)
@@ -180,8 +188,8 @@ CASES = r'''
             let view = VStack(spacing: 0) {
                 ChatSharedInspectorTabs(items: ChatInspectorTab.allCases.map {
                     .init(id: $0.rawValue, label: $0.label, title: $0.title, icon: $0.icon, count: $0 == .processes ? 12 : 0)
-                }, selected: "evidence", accent: .blue) { _ in }
-                ChatVisualEvidencePane(workspace: root.path, latestEntry: nil, selection: .constant(selection)) { [output] }
+                }, selected: "checks", accent: .blue) { _ in }
+                ChatEvidenceRun(url: selection) { Text("Run") }
             }
             let hosting = NSHostingView(rootView: view)
             let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: width, height: 640),

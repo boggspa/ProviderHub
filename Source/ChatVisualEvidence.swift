@@ -121,8 +121,43 @@ struct ChatVisualEvidence: Decodable {
     }
 }
 
+/// What a check came to, as its row says it.
+enum ChatCheckResult: Equatable {
+    case report(verdict: String, fail: Int, warn: Int)
+    /// No report, or only one from before this run.
+    case missing
+    case unreadable
+
+    var text: String? {
+        switch self {
+        case .report("FAIL", let fail, _): fail == 1 ? "1 problem" : "\(fail) problems"
+        case .report("WARN", _, let warn): warn == 1 ? "1 warning" : "\(warn) warnings"
+        case .report(let verdict, _, _): verdict.capitalized
+        case .unreadable: "Can’t read report"
+        case .missing: nil
+        }
+    }
+}
+
 actor ChatEvidenceReader {
     static let shared = ChatEvidenceReader()
+    private var results: [URL: (changed: Date, result: ChatCheckResult)] = [:]
+
+    /// The verdict in a run's report. A report older than the run belongs to an
+    /// earlier one, so it says nothing about this run.
+    func result(at url: URL, since start: Double? = nil) -> ChatCheckResult {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { results[url] = nil; return .missing }
+        let changed = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+        if let start, changed.timeIntervalSince1970 < start - 1 { return .missing }
+        if let known = results[url], known.changed == changed { return known.result }
+        let result: ChatCheckResult
+        if let report = try? report(at: url) {
+            result = .report(verdict: report.verdict, fail: report.summary.fail, warn: report.summary.warn)
+        } else { result = .unreadable }
+        results[url] = (changed, result)
+        return result
+    }
 
     enum Failure: LocalizedError {
         case unreadable, tooLarge, invalidReport, invalidSheet

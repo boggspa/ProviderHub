@@ -667,6 +667,8 @@ final class ChatModel: ObservableObject {
     @Published private(set) var namedProjects: [ChatProject] = []
     @Published private var inspectorPreferred = false
     @Published private var inspectorSelection: ChatInspectorTab = .changes
+    /// The report open in each chat's Checks tab, by `checkReportKey`.
+    @Published var checkReports: [String: URL] = [:]
     var inspectorVisible: Bool {
         get { paneOwner?.inspectorVisible ?? inspectorPreferred }
         set {

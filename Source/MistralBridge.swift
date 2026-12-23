@@ -2202,6 +2202,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         tabs.select(.code); present()
         projectRequest.showing = true
     }
+    /// The Code window File › Open Check Report… acts on, and its chat.
+    private var checkReportModel: ChatModel { codeWindows.first { $0.window.isKeyWindow }?.model ?? chatModel }
+    /// File › Open Check Report…: a visual-verify report beside the chat on
+    /// screen. The way in for a workspace with no Checks tab yet.
+    @objc func openCheckReport() {
+        let target = checkReportModel
+        if target === chatModel { tabs.select(.code); present() }
+        if let url = ChatEvidencePicker.choose(in: target.selected?.workspace) { target.openCheckReport(url) }
+    }
+    @objc func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard item.action == #selector(openCheckReport) else { return true }
+        let target = checkReportModel
+        return !target.atHome && target.checkReportKey != nil
+    }
     /// File › Preferences…: Settings › General.
     @objc func showPreferences() { settingsNavigation.section = .general; tabs.select(.settings); present() }
     /// File › Model Usage…: Settings › Model Usage.

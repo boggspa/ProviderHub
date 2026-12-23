@@ -281,48 +281,50 @@ The right-hand **inspector** has six views, each using the whole pane:
   running processes. See background shells under Files and commands.
 - **Browser** opens this chat's [browser tabs](chat-capabilities.md#browser)
   unless they are already open in a workspace pane.
-- **Evidence** reviews local `visual-verify` results. Choose **Open…** or drop
-  the output folder (such as `.checks/seat/after`) or its `report.json` on
-  this tab. **From Chat** offers up to six workspace reports named in recent
-  shell output. It reads no files until you select one and never scans the
-  workspace. If the command printed JSON instead of a report path, use **Open…**.
-  Review the verdict, incomplete checks and changes since the baseline. A
-  skipped check is not a fix. Filter findings by code, subject, message or
-  severity; the pane shows the first 100 matches. Step through the sheets or
-  pick one by name, then click it for **Fit** or **Actual Size**. Reload after
-  a rerun, or reveal the full report in Finder. This view does not run
-  `vv receipt`, verify the asset's current bytes or certify visual quality.
+- **Checks** lists the `visual-verify` checks and heavy local jobs (renders,
+  builds, Blender work) that agents ran for this chat's workspace through
+  [`hub-compute`](hub-compute.md). The tab appears only when there is something
+  in it: a job in this workspace, a report named in the chat's recent shell
+  output, or a report you opened. Its badge counts this workspace's running and
+  waiting jobs.
 
-Evidence opens `vv check`, `vv textures`, `vv stack`, `vv edits` and `vv fields`
-reports up to 8 MiB.
-For a mesh comparison, run `vv edits before.obj after.obj --out .checks/edits`
-and open `.checks/edits` in **Evidence**. Filter findings for `EDITS_MOVED`,
-`EDITS_LOOP_CUT` or `EDITS_MERGED`. Choose **Edits** in the sheet menu to
-inspect the overlay when available. To check an effect, run
-`vv fields effect.json --out .checks/fields` and open `.checks/fields` in
-**Evidence**. Enter `FIELD_` in **Filter findings** to see `FIELD_*` codes.
-Choose **Fields** in the sheet menu to inspect `fields.png` when available.
-Reports without sheets still show findings.
+  Each check is one row, titled by its output folder, with what it came to:
+  problems, warnings, **Clean** or **Incomplete**. Runs into the same folder
+  replace each other's report, so only the newest is listed. **No result** or
+  **Checker crashed** means the run left no report of its own; an older report
+  in the folder is not credited to it. Choose a row to open its report.
 
-The inspector loads sheets on demand.
-It reads only the selected PNG (20 MiB, 16 megapixels and 8,192 pixels per
-side maximum), not the HTML gallery or source asset. Symlinks are refused.
-The viewer creates no attachments or transcript entries and sends no pixels
-to the model. For agent review, use [image inspection](chat-image-inspection.md)
-on the specific sheet or crop instead.
-- **Compute** monitors and controls the shared local `hub-compute` job scheduler
-  across Provider Hub, `visual-verify`, headless Blender helpers, and external
-  CLI agents. It displays live CPU, memory pressure, GPU, thermal state and
-  adaptive thread/job budgets (falling back to native macOS telemetry while the
-  daemon is in standby), summary counters (running, queued, completed, failed or
-  cache hits), active workloads grouped by class (`Blender`, `Heavy Mesh`,
-  `Rendering`, `Verification`, `Mesh`, `Textures`, `Build`, `Capture`,
-  `Compute`), queued jobs with admission wait reasons, and recent job history.
-  Expand any job to inspect its working directory, output artifacts (including
-  one-click **3D** mesh preview or Finder reveal), and bounded log tail, or
-  pause/resume the queue and cancel individual jobs. Compute status and logs
-  stay strictly local and never enter model context or chat history. See
-  [`docs/hub-compute-cli.md`](hub-compute-cli.md).
+  Running and waiting jobs come first, with a Stop button each; **Pause queue**
+  shows while a job is waiting. Expand any other job for its folder, artifacts
+  (including a **3D** mesh preview) and output. Switch **This workspace** to
+  **All on this Mac** to see every app's jobs. **Resources**, at the foot, has
+  CPU, memory, GPU, thermal state and the shared limits. The scheduler stops
+  itself when idle, so finished jobs are read from its history file (the last
+  100 on this Mac); a stopped scheduler keeps no output.
+
+A report shows the verdict, incomplete checks, changes since the baseline,
+sheets and findings. A skipped check is not a fix. Filter findings by code,
+subject, message or severity; the first 100 matches show. Step through the
+sheets or pick one by name, then click it for **Fit** or **Actual Size**. Reload
+after a rerun, or reveal the report in Finder. This view does not run
+`vv receipt`, verify the asset's current bytes or certify visual quality.
+
+To open a report nothing here lists, choose **File › Open Check Report…**, use
+the folder button in **Checks**, or drop an output folder (such as
+`.checks/seat/after`) or its `report.json` on the tab. Checks opens `vv check`,
+`vv textures`, `vv stack`, `vv edits`, `vv fields` and `vv rig` reports up to
+8 MiB. For a mesh comparison, run
+`vv edits before.obj after.obj --out .checks/edits` and filter its findings for
+`EDITS_MOVED`, `EDITS_LOOP_CUT` or `EDITS_MERGED`. To check an effect, run
+`vv fields effect.json --out .checks/fields` and filter for `FIELD_`. Reports
+without sheets still show findings.
+
+The list reads the reports it names for their verdicts and never scans the
+workspace. Sheets load on demand: only the selected PNG (20 MiB, 16 megapixels
+and 8,192 pixels per side maximum), not the HTML gallery or source asset.
+Symlinks are refused. Nothing here creates attachments or transcript entries,
+and nothing is sent to the model. For agent review, use
+[image inspection](chat-image-inspection.md) on the specific sheet or crop.
 
 Drag the hairline at either side of the conversation to resize the workspace
 rail (150–360 points, default 232) or inspector (at least 260 points, at most
@@ -748,7 +750,8 @@ and the Mac side of the roster picker (`ChatSharedRosterPicker.swift`, shared wi
 and `ChatTranscriptRows.swift` draws it. `chat_memory.py` provides transcript recall and source-linked decision
 notes. `ChatInspector.swift`, `ChatInspectorModel.swift` and
 `ChatBranches.swift` provide the inspector and Git controls. `ChatVisualEvidence.swift`
-and `ChatVisualEvidencePane.swift` read and present local reports. `chat_runtime.py`
+and `ChatVisualEvidencePane.swift` read and present local reports, which
+`ChatChecksPane.swift` lists beside the jobs from `ChatCompute.swift`. `chat_runtime.py`
 owns each conversation/tool loop and saved chats; `chat_sessions.py` hosts
 independent chat sessions in one process and routes events by chat identity.
 `chat_team.py` and

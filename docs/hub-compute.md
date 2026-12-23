@@ -44,7 +44,7 @@ Key properties:
 | [`Source/hub_compute.py`](../Source/hub_compute.py) | Standard-library CLI (`run`, `submit`, `verify` shortcut, queries, `install`/`uninstall`) |
 | [`scripts/hub-compute`](../scripts/hub-compute) | Symlink-resolving, bytecode-free (`sys.dont_write_bytecode = True`) launcher |
 | [`Source/hub_compute_blender.py`](../Source/hub_compute_blender.py) | Headless Blender discovery, dynamic `--threads` launcher, and compatible script batching |
-| [`Source/ChatCompute.swift`](../Source/ChatCompute.swift), [`Source/ChatComputePane.swift`](../Source/ChatComputePane.swift) | Provider Hub desktop **Inspector → Compute** tab |
+| [`Source/ChatCompute.swift`](../Source/ChatCompute.swift), [`Source/ChatChecksPane.swift`](../Source/ChatChecksPane.swift) | Provider Hub desktop **Inspector → Checks** tab |
 | [`docs/hub-compute-cli.md`](hub-compute-cli.md) | Detailed CLI syntax, flags, exit codes, and `verify` shortcut reference |
 
 ## Installing the CLI launcher
@@ -105,7 +105,7 @@ All jobs draw from one **shared thread budget** and one **shared concurrency cei
 | `HUB_COMPUTE_SOURCE` | Launcher | Override directory containing `hub_compute.py` |
 | `HUB_COMPUTE_LAUNCHER` | `install` / `uninstall` | Override launcher path symlinked by `install` |
 | `HUB_COMPUTE_BLENDER` | Blender helper | Explicit headless Blender executable path (checked before `VV_BLENDER` and `PATH`) |
-| `HUB_COMPUTE_BIN` | Provider Hub desktop | Explicit `hub-compute` executable override for the desktop Compute inspector |
+| `HUB_COMPUTE_BIN` | Provider Hub desktop | Explicit `hub-compute` executable override for the desktop Checks inspector |
 
 ## CLI quick reference
 
@@ -172,15 +172,15 @@ When `visual-verify` includes automatic `hub-compute` routing (`vvlib/compute.py
 - **Safe fallback & no double-execution**: if no launcher is installed, `vv` runs standalone as before. When routed, `vv` uses a private start marker so it falls back locally only if the scheduled child never started and was not cancelled (`130`) or timed out (`124`).
 - **Thread forwarding**: inside a scheduled run, `vv` forwards `HUB_COMPUTE_THREADS` as `--threads N` to any headless Blender subprocess it invokes, while the daemon caps NumPy/BLAS thread pools.
 
-## Provider Hub desktop Compute inspector
+## Provider Hub desktop Checks inspector
 
-In Provider Hub Desktop Chat/Code, open **Inspector → Compute** (`Source/ChatCompute.swift`, `Source/ChatComputePane.swift`) to monitor and control the shared local queue without injecting anything into chat transcripts or model context:
+In Provider Hub's Code window, **Inspector → Checks** (`Source/ChatCompute.swift`, `Source/ChatChecksPane.swift`) lists this workspace's jobs and opens the `visual-verify` reports they wrote. Nothing in it enters chat transcripts or model context:
 
-- Polls `python -B <worker>/hub_compute.py jobs --json` passively (never auto-starts the daemon; shows **Standby** with live local CPU/memory/thermal fallback telemetry when idle).
-- Displays live CPU, memory pressure, compressed memory, swap-out rate, GPU utilization, thermal state, adaptive throttle reasons, active jobs grouped by workload class, queued jobs with wait reasons, and recent terminal history.
-- Provides **Pause / Resume**, per-job **Cancel**, bounded **Log** inspection (`--limit 16384`), and artifact quick actions.
+- The tab appears once the chat's workspace has a job. With nothing running it only watches the date of `jobs.json`; while a job is active, or the tab is open, it asks `hub_compute.py jobs --json`. It never auto-starts the daemon.
+- After the daemon's idle shutdown, finished jobs come from `jobs.json`. A job saved there as active died with the daemon and shows as interrupted.
+- Offers **Pause queue / Resume** when a job is waiting, per-job **Cancel**, bounded output (`--limit 16384`, only while the daemon runs), and artifact quick actions. Host readings and shared limits are under **Resources**.
 
-See [`docs/chat.md`](chat.md) for the **Evidence** inspector tab, [`docs/chat-3d-mesh-viewer.md`](chat-3d-mesh-viewer.md) for the native 3D mesh viewer, and [`docs/chat-image-inspection.md`](chat-image-inspection.md) for bounded `view_image` crops.
+See [`docs/chat.md`](chat.md) for the tab itself, [`docs/chat-3d-mesh-viewer.md`](chat-3d-mesh-viewer.md) for the native 3D mesh viewer, and [`docs/chat-image-inspection.md`](chat-image-inspection.md) for bounded `view_image` crops.
 
 ## Cross-app setup guide
 
@@ -207,7 +207,7 @@ Because `hub-compute` uses a single per-user Unix socket (`~/.local/state/provid
 
 | App | Shared skill discovery | How it uses `hub-compute` | Notes |
 | --- | --- | --- | --- |
-| **Provider Hub (Chat / Code)** | Project `AGENTS.md` / `~/.agents/skills/visual-verify` | Agents call `hub-compute` or `vv` via `run_shell`; desktop **Inspector → Compute** uses bundled `Resources/worker/hub_compute.py` | Set `HUB_COMPUTE_BIN` only if you want the desktop UI to point at a non-default binary |
+| **Provider Hub (Chat / Code)** | Project `AGENTS.md` / `~/.agents/skills/visual-verify` | Agents call `hub-compute` or `vv` via `run_shell`; desktop **Inspector → Checks** uses bundled `Resources/worker/hub_compute.py` | Set `HUB_COMPUTE_BIN` only if you want the desktop UI to point at a non-default binary |
 | **Mistral Vibe (CLI & Desktop)** | `~/.agents/skills/visual-verify` (`/visual-verify`) | Shell tool calls `hub-compute` or `vv` (auto-routed when `vv` compute hook is installed) | GUI desktop apps on macOS may not inherit `~/.zshrc` `PATH`; call `$HOME/.local/bin/hub-compute` explicitly if `command -v hub-compute` is empty |
 | **Claude Code & Claude Desktop (Code)** | `~/.claude/skills/visual-verify` symlink (`/visual-verify`) | Shell tool calls `hub-compute` or `vv` in local Code sessions | Ordinary Claude Chat / Cowork sessions run in a separate sandbox without local shell access; use local Code sessions for shared compute |
 | **Codex CLI & Codex Desktop** | `~/.agents/skills/visual-verify` (`$visual-verify`) | Shell tool calls `hub-compute` or `vv` | Same macOS GUI `PATH` note: prefer `$HOME/.local/bin/hub-compute` if `~/.local/bin` is not in Codex's inherited `PATH` |

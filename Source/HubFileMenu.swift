@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// The menu bar's File menu: New Chat, New Window, New Project, then the ways
+// The menu bar's File menu: New Chat, New Window, New Project, Open Check Report, then the ways
 // into Settings by job (Preferences, Setup Models, Model Usage). AppDelegate
 // builds the menu and routes each item; this file holds what is new behind
 // them: extra Code windows and the New Project sheet.
@@ -29,6 +29,7 @@ enum HubFileMenu {
         ],
         [
             Item(title: "New Project…", action: #selector(AppDelegate.newProjectFromMenu), key: ""),
+            Item(title: "Open Check Report…", action: #selector(AppDelegate.openCheckReport), key: ""),
         ],
         [
             Item(title: "Preferences…", action: #selector(AppDelegate.showPreferences), key: ""),

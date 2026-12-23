@@ -2,11 +2,11 @@ import AppKit
 import SwiftUI
 
 enum ChatInspectorTab: String, CaseIterable, Identifiable {
-    case changes, agents, side, processes, browser, evidence, compute
+    case changes, agents, side, processes, browser, checks
     var id: String { rawValue }
-    var title: String { switch self { case .changes: "File Changes"; case .agents: "Team"; case .side: "Side Chat"; case .processes: "Background Processes"; case .browser: "Browser"; case .evidence: "Visual Evidence"; case .compute: "Local Compute" } }
-    var label: String { switch self { case .changes: "Changes"; case .agents: "Team"; case .side: "Side Chat"; case .processes: "Processes"; case .browser: "Browser"; case .evidence: "Evidence"; case .compute: "Compute" } }
-    var icon: String { switch self { case .changes: "filemenu.and.selection"; case .agents: "person.2"; case .side: "bubble.left.and.bubble.right"; case .processes: "terminal"; case .browser: "globe"; case .evidence: "photo.stack"; case .compute: "cpu" } }
+    var title: String { switch self { case .changes: "File Changes"; case .agents: "Team"; case .side: "Side Chat"; case .processes: "Background Processes"; case .browser: "Browser"; case .checks: "Visual Checks and Local Jobs" } }
+    var label: String { switch self { case .changes: "Changes"; case .agents: "Team"; case .side: "Side Chat"; case .processes: "Processes"; case .browser: "Browser"; case .checks: "Checks" } }
+    var icon: String { switch self { case .changes: "filemenu.and.selection"; case .agents: "person.2"; case .side: "bubble.left.and.bubble.right"; case .processes: "terminal"; case .browser: "globe"; case .checks: "checkmark.shield" } }
 }
 
 /// Each lane's to-do list as the worker saved it (chat_todos.py): the chat's
@@ -446,6 +446,13 @@ struct ChatTeamSnapshot: Decodable, Equatable {
     var canSendSide: Bool {
         connected && sideChat != nil && !branchBusy && !sideOpening && pendingSideText == nil && sideChat?.interrupting != true
             && !sideDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    /// Which chat a hand-opened check report belongs to.
+    var checkReportKey: String? { selected.map { $0.id + "|" + $0.workspace } }
+    /// Open a check report beside the chat on screen (File › Open Check Report…).
+    func openCheckReport(_ url: URL) {
+        guard let key = checkReportKey else { return }
+        checkReports[key] = url; showInspector(.checks)
     }
     func showInspector(_ tab: ChatInspectorTab) {
         inspectorTab = tab; inspectorVisible = true

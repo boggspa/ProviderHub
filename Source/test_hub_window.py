@@ -162,7 +162,7 @@ class FileMenuTests(unittest.TestCase):
         self.assertLess(launch.index("HubFileMenu.menu(target: self)"), launch.index("mainMenu.addItem(editItem)"))
         sections = between(self.menu, "static let sections: [[Item]] = [", "\n    ]\n")
         titles = re.findall(r'Item\(title: "([^"]+)"', sections)
-        self.assertEqual(titles, ["New Chat", "New Window", "New Project…", "Preferences…", "Setup Models…", "Model Usage…"])
+        self.assertEqual(titles, ["New Chat", "New Window", "New Project…", "Open Check Report…", "Preferences…", "Setup Models…", "Model Usage…"])
         self.assertEqual(sections.count("\n        ],"), 3)
         self.assertIn("if index > 0 { menu.addItem(.separator()) }", self.menu)
         self.assertIn("#selector(AppDelegate.showWindow)", between(sections, '"Setup Models…"', "\n"))

@@ -1,4 +1,4 @@
-"""Native Swift and live CLI/daemon qualification for the desktop Compute inspector."""
+"""Native Swift and live CLI/daemon qualification for the desktop Checks inspector."""
 import json
 from pathlib import Path
 import os
@@ -155,23 +155,30 @@ SWIFT_CASES = r'''
         check(snap.queuedJobs.map(\.id) == ["job_queue_1", "job_queue_2"], "Queued FIFO order wrong")
         // Terminal newest-first order: job_fail_1 (1699999960) before job_done_1 (1699999916)
         check(snap.terminalJobs.map(\.id) == ["job_fail_1", "job_done_1"], "Terminal order wrong")
-        let history = ChatComputeHistory(snapshot: snap, workspace: nil)
-        check(history.failureCount == 2 && history.failures.count == 1, "Keep aggregate failures with cache hits")
-        let scoped = ChatComputeHistory(snapshot: snap, workspace: wsPath)
-        check(scoped.failureCount == 0 && scoped.recent.map(\.id) == ["job_done_1"], "Workspace history leaked another failure")
-        var backlog = snap
-        for (i, status) in (["timed_out", "interrupted", "cancelled", "cancelling"] + Array(repeating: "succeeded", count: 21)).enumerated() {
-            var copy = history.recent[0]
-            copy.id = "copy_\(i)"
-            copy.ended = 1700000000 + Double(i)
-            copy.status = status
-            backlog.jobs.append(copy)
+        // The list: this workspace first, a check apart from other jobs
+        let everywhere = ChatCheckList(snapshot: snap, workspace: nil)
+        check(everywhere.others.map(\.id) == ["job_fail_1"] && everywhere.checks.map(\.id) == ["job_done_1"], "Whole-Mac list")
+        let scoped = ChatCheckList(snapshot: snap, workspace: wsPath)
+        check(scoped.others.isEmpty && scoped.checks.map(\.id) == ["job_done_1"], "Another workspace's job leaked in")
+        check(scoped.active.map(\.id) == ["job_blend_1", "job_verify_1", "job_queue_1", "job_queue_2"], "Active order: \(scoped.active.map(\.id))")
+        check(snap.jobs(in: wsPath).count == 5 && snap.jobs(in: nil).isEmpty && snap.jobs(in: "/Users/dev/Quiet").isEmpty, "Workspace jobs decide the tab")
+
+        // Runs into one folder are one row, the newest; a job's report path comes from its output
+        func run(_ id: String, _ out: String, ended: Double, status: String = "succeeded", kind: String = "verify") -> ChatComputeJob {
+            ChatComputeJob(id: id, kind: kind, label: "vv check hull", cwd: wsPath, status: status, started: ended - 5, ended: ended, artifacts: [out])
         }
-        let busy = ChatComputeHistory(snapshot: backlog, workspace: nil)
-        check(busy.failures.map(\.status) == ["interrupted", "timed_out", "failed"], "Failure lost below history limit")
-        check(busy.recent.count == 23 && busy.recent.contains { $0.status == "cancelled" }, "Cancellation history mismatch")
-        check(busy.preview(expanded: []).count == 20, "Default preview length")
-        check(busy.preview(expanded: ["job_done_1"]).last?.id == "job_done_1", "An inspected job disappeared after refresh")
+        var repeated = snap
+        repeated.jobs = [run("old", wsPath + "/.checks/hull", ended: 10), run("new", wsPath + "/.checks/hull/", ended: 30, status: "failed", kind: "blender"),
+                         run("other", wsPath + "/.checks/hull/after", ended: 20)]
+        let named = URL(fileURLWithPath: wsPath + "/.checks/direct/report.json", isDirectory: false)
+        let known = URL(fileURLWithPath: wsPath + "/.checks/hull/report.json", isDirectory: false)
+        let grouped = ChatCheckList(snapshot: repeated, workspace: wsPath, reports: [named, known])
+        check(grouped.checks.map(\.id) == [named.path, "new", "other"] && grouped.others.isEmpty, "Grouped checks: \(grouped.checks.map(\.id))")
+        check(grouped.checks[1].runs == 2 && grouped.checks[1].report == known && grouped.checks[1].title == "hull" && grouped.checks[1].input == nil, "Newest run stands for both")
+        check(grouped.checks[2].title == "hull/after" && grouped.checks[2].input == "hull" && grouped.checks[0].title == "direct", "Row names")
+        let long = (0..<30).map { run("r\($0)", "/x/\($0)", ended: Double($0)) }
+        check(ChatCheckList.preview(long, open: []).count == 20 && ChatCheckList.preview(long, open: ["r25"]).count == 26,
+              "An open row disappeared behind the preview")
         check(snap.jobs.first(where: { $0.id == "job_verify_1" })?.foreground == true, "Foreground flag lost")
         check(snap.jobs.first(where: { $0.id == "job_verify_1" })?.belongsToWorkspace(wsPath) == true, "Subfolder workspace match")
         check(snap.jobs.first(where: { $0.id == "job_render_1" })?.belongsToWorkspace(wsPath) == false, "Unrelated workspace matched")
@@ -213,18 +220,47 @@ SWIFT_CASES = r'''
         check(!unavailModel.cliAvailable && !unavailModel.notice.isEmpty, "Unavailable notice expected")
         check((unavailModel.snapshot?.resources.cpuCount ?? 0) >= 1, "Fallback CPU count should remain visible")
 
+        // 5b. The scheduler stops itself when idle; its history file still answers
+        let historyFile = tempRoot.appendingPathComponent("jobs.json")
+        func save(_ jobs: String, paused: Bool = false) throws {
+            try Data("{\"version\":1,\"paused\":\(paused),\"jobs\":[\(jobs)]}".utf8).write(to: historyFile, options: .atomic)
+        }
+        actor Calls { var count = 0; func add() { count += 1 } }
+        let calls = Calls()
+        let asleep = ChatComputeClient(history: historyFile) { _ in
+            await calls.add()
+            return .init(exitCode: 3, stdout: Data(#"{"running":false}"#.utf8), stderr: Data())
+        }
+        let done = "{\"id\":\"a\",\"kind\":\"verify\",\"label\":\"vv check hull\",\"cwd\":\"\(wsPath)\",\"status\":\"succeeded\",\"started\":5,\"ended\":9}"
+        let watching = ChatComputeModel(client: asleep)
+        await watching.observe()
+        check(watching.snapshot == nil, "No history file should mean nothing to show")
+        try save(done)
+        await watching.observe(); await watching.observe()
+        var asked = await calls.count
+        check(watching.snapshot?.jobs(in: wsPath).map(\.id) == ["a"] && asked == 0, "Finished jobs should need no process (\(asked))")
+        try save(done + ",{\"id\":\"b\",\"kind\":\"verify\",\"cwd\":\"\(wsPath)\",\"status\":\"running\",\"started\":10}", paused: true)
+        await watching.observe(); await watching.observe()
+        asked = await calls.count
+        check(asked == 1 && watching.activeJobCount == 0 && watching.snapshot?.paused == true, "A running job is checked with the scheduler once (\(asked))")
+        check(watching.snapshot?.jobs.map(\.status) == ["succeeded", "interrupted"], "A job that died with the scheduler is not running")
+        try Data("{".utf8).write(to: historyFile, options: .atomic)
+        await watching.observe()
+        check(watching.snapshot?.jobs.count == 2, "A bad history file wiped the list")
+
         // 6. Narrow (260 pt) and Wide (520 pt) Inspector hosting layout verification
         _ = NSApplication.shared
         await model.refresh()
         for width: CGFloat in [260, 520] {
             let view = VStack(spacing: 0) {
                 ChatSharedInspectorTabs(items: ChatInspectorTab.allCases.map { tab in
-                    let count = tab == .processes ? 12 : (tab == .compute ? 5 : 0)
+                    let count = tab == .processes ? 12 : (tab == .checks ? 5 : 0)
                     return .init(id: tab.rawValue, label: tab.label, title: tab.title, icon: tab.icon, count: count)
-                }, selected: "compute", accent: .orange) { _ in }
-                ChatComputePane(
+                }, selected: "checks", accent: .orange) { _ in }
+                ChatChecksPane(
                     compute: model,
                     workspace: wsPath,
+                    selection: .constant(nil),
                     accent: .orange,
                     canPreviewMesh: { $0.hasSuffix(".glb") },
                     onPreviewMesh: { _ in }
@@ -266,7 +302,7 @@ SWIFT_CASES = r'''
 '''
 
 
-@unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "SwiftUI Compute inspector tests require macOS")
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "SwiftUI Checks inspector tests require macOS")
 class ChatComputeInspectorTests(unittest.TestCase):
     def test_swift_compute_model_pane_security_layout_and_live_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -289,7 +325,9 @@ class ChatComputeInspectorTests(unittest.TestCase):
                 "-module-cache-path", str(root / "cache"),
                 str(SOURCE / "HubTheme.swift"),
                 str(SOURCE / "ChatCompute.swift"),
-                str(SOURCE / "ChatComputePane.swift"),
+                str(SOURCE / "ChatChecksPane.swift"),
+                str(SOURCE / "ChatVisualEvidence.swift"), str(SOURCE / "ChatVisualEvidencePane.swift"),
+                str(SOURCE / "ChatImageViewer.swift"),
                 str(root / "Cases.swift"),
                 "-framework", "AppKit", "-framework", "SwiftUI",
                 "-o", str(binary),
@@ -316,15 +354,17 @@ class ChatComputeInspectorTests(unittest.TestCase):
 
     def test_compute_inspector_wiring_and_signature_hygiene(self):
         tabs = (SOURCE / "ChatInspectorModel.swift").read_text()
-        self.assertIn("case changes, agents, side, processes, browser, evidence, compute", tabs)
-        self.assertIn('case .compute: "Local Compute"', tabs)
-        self.assertIn('case .compute: "Compute"', tabs)
-        self.assertIn('case .compute: "cpu"', tabs)
+        self.assertIn("case changes, agents, side, processes, browser, checks", tabs)
+        self.assertIn('case .checks: "Checks"', tabs)
+        for gone in ("case .evidence", "case .compute"):
+            self.assertNotIn(gone, tabs)
 
         inspector = (SOURCE / "ChatInspector.swift").read_text()
         self.assertIn("@StateObject private var compute = ChatComputeModel()", inspector)
-        self.assertIn("case .compute:", inspector)
-        self.assertIn("ChatComputePane(", inspector)
+        self.assertIn("ChatChecksPane(", inspector)
+        # The tab is there only with something to show, and nothing is left standing on it.
+        self.assertIn("allCases.filter { $0 != .checks || hasChecks }", inspector)
+        self.assertIn("if stranded { model.inspectorTab = .changes }", inspector)
 
         compute_swift = (SOURCE / "ChatCompute.swift").read_text()
         self.assertIn('env["PYTHONDONTWRITEBYTECODE"] = "1"', compute_swift)
@@ -344,7 +384,7 @@ class ChatComputeInspectorTests(unittest.TestCase):
         ):
             self.assertIn(expected, modules)
         self.assertIn('"$SOURCE_DIR/ChatCompute.swift"', build_sh)
-        self.assertIn('"$SOURCE_DIR/ChatComputePane.swift"', build_sh)
+        self.assertIn('"$SOURCE_DIR/ChatChecksPane.swift"', build_sh)
         self.assertIn('cp "$PACKAGE_DIR/scripts/hub-compute" "$APP_DIR/Contents/Resources/scripts/hub-compute"', build_sh)
 
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,12 +7,28 @@ struct ChatInspector: View {
     @ObservedObject var model: ChatModel
     var browserStore: ChatBrowserStore? = nil
     var browserInPane = false
-    @State private var evidence: [String: URL] = [:]
+    @State private var reports: [URL] = []
     @StateObject private var compute = ChatComputeModel()
+
+    private var report: Binding<URL?> {
+        Binding(get: { model.checkReportKey.flatMap { model.checkReports[$0] } },
+                set: { if let key = model.checkReportKey { model.checkReports[key] = $0 } })
+    }
+    /// Checks comes and goes with the work: this workspace has run something,
+    /// the chat named a report, or the user opened one.
+    private var hasChecks: Bool {
+        report.wrappedValue != nil || !reports.isEmpty || compute.snapshot?.jobs(in: model.selected?.workspace).isEmpty == false
+    }
+    private var tabs: [ChatInspectorTab] { ChatInspectorTab.allCases.filter { $0 != .checks || hasChecks } }
+    private var checksRunning: Int { compute.snapshot?.jobs(in: model.selected?.workspace).filter(\.isActive).count ?? 0 }
+    private var latestEntry: String {
+        (model.checkReportKey ?? "") + "|" + (model.entries.last.map { $0.id + ($0.recorded == false ? ":running" : "") } ?? "")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            ChatSharedInspectorTabs(items: ChatInspectorTab.allCases.map {
-                let count = $0 == .processes ? model.runningProcessCount : ($0 == .compute ? compute.activeJobCount : 0)
+            ChatSharedInspectorTabs(items: tabs.map {
+                let count = $0 == .processes ? model.runningProcessCount : ($0 == .checks ? checksRunning : 0)
                 return .init(id: $0.rawValue, label: $0.label, title: $0.title, icon: $0.icon, count: count)
             }, selected: model.inspectorTab.rawValue, accent: model.activeAccent) {
                 if let tab = ChatInspectorTab(rawValue: $0) { model.inspectorTab = tab }
@@ -27,27 +43,41 @@ struct ChatInspector: View {
                 if browserInPane { ChatInspectorEmpty(icon: "globe", text: "Browser is open in a workspace pane.") }
                 else if let browserStore, let chat = model.selectedID { ChatBrowserPane(chatID: chat, store: browserStore) }
                 else { ChatInspectorEmpty(icon: "globe", text: "Choose a chat to open its browser.") }
-            case .evidence:
-                if let chat = model.selected {
-                    let key = chat.id + "|" + chat.workspace
-                    let latest = model.entries.last.map { $0.id + ($0.recorded == false ? ":running" : "") }
-                    ChatVisualEvidencePane(workspace: chat.workspace, latestEntry: latest, selection: $evidence[key]) {
-                        model.entries.suffix(64).reversed().compactMap { entry in
-                            guard entry.kind == "tool", entry.tool == "run_shell" || entry.tool == "read_process" else { return nil }
-                            return entry.detail ?? entry.text
-                        }
-                    }.id(key)
-                } else { ChatInspectorEmpty(icon: "photo.stack", text: "Choose a chat to review local evidence.") }
-            case .compute:
-                ChatComputePane(
+            case .checks:
+                ChatChecksPane(
                     compute: compute,
                     workspace: model.selected?.workspace,
+                    reports: reports,
+                    activity: latestEntry,
+                    selection: report,
                     accent: model.activeAccent,
                     canPreviewMesh: { ChatMeshLoader.isSupported(path: $0) },
                     onPreviewMesh: { _ = ChatMeshViewer.shared.show(path: $0) }
-                )
+                ).id(model.checkReportKey)
             }
         }.frame(maxHeight: .infinity, alignment: .top)
+        .onChange(of: latestEntry, initial: true) { _, _ in reports = namedReports() }
+        // A chat with nothing to check has no Checks tab to stand on.
+        .onChange(of: model.inspectorTab == .checks && !hasChecks, initial: true) { _, stranded in
+            if stranded { model.inspectorTab = .changes }
+        }
+        .task {
+            while !Task.isCancelled {
+                await compute.observe()
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+            }
+        }
+    }
+
+    /// Reports this chat's recent shell output named, for checks run without
+    /// the scheduler. Only those still on disk.
+    private func namedReports() -> [URL] {
+        guard let workspace = model.selected?.workspace else { return [] }
+        let outputs = model.entries.suffix(64).reversed().compactMap { entry -> String? in
+            guard entry.kind == "tool", entry.tool == "run_shell" || entry.tool == "read_process" else { return nil }
+            return entry.detail ?? entry.text
+        }
+        return ChatVisualEvidence.suggestions(in: outputs, workspace: workspace).filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 }
 

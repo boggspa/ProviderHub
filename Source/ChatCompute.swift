@@ -351,6 +351,27 @@ struct ChatComputeJob: Decodable, Identifiable, Equatable {
         return String(format: "%dh %02dm", total / 3600, (total / 60) % 60)
     }
 
+    /// The words after `vv` in the label visual-verify gives its jobs: the
+    /// command, then the asset or folder it looked at.
+    private var checkLabel: (command: String, name: String)? {
+        let words = label.split(separator: " ", maxSplits: 2).map(String.init)
+        guard words.count >= 2, words[0] == "vv" else { return nil }
+        return (words[1], words.count == 3 ? words[2] : words[1])
+    }
+
+    /// A visual-verify run, whichever class it was queued in (one that has to
+    /// convert a file first takes a Blender slot).
+    var isCheck: Bool { checkLabel != nil || kind == "verify" }
+    var checkName: String { checkLabel.map { String($0.name.prefix(160)) } ?? displayTitle }
+    var checkKind: String { (checkLabel?.command ?? "check").capitalized }
+
+    /// Where this run writes its report: the output folder it declared.
+    var reportURL: URL? {
+        guard isCheck, let output = artifacts.first(where: { $0.hasPrefix("/") }) else { return nil }
+        let folder = output.hasSuffix("/") ? String(output.dropLast()) : output
+        return URL(fileURLWithPath: folder.hasSuffix("/report.json") ? folder : folder + "/report.json", isDirectory: false)
+    }
+
     func belongsToWorkspace(_ workspace: String?) -> Bool {
         guard let ws = workspace, !ws.isEmpty, !cwd.isEmpty else { return false }
         let cleanWS = ws.hasSuffix("/") ? String(ws.dropLast()) : ws
@@ -488,6 +509,8 @@ struct ChatComputeSnapshot: Equatable {
 
     var activeCount: Int { runningCount + queuedCount }
 
+    func jobs(in workspace: String?) -> [ChatComputeJob] { jobs.filter { $0.belongsToWorkspace(workspace) } }
+
     var completedCount: Int {
         counts["succeeded"] ?? counts["completed"] ?? jobs.filter { $0.status == "succeeded" }.count
     }
@@ -557,6 +580,51 @@ extension ChatComputeSnapshot: Decodable {
     }
 }
 
+/// The scheduler's own history file. It stops itself after 15 idle minutes and
+/// then answers nothing, so finished jobs are read from here; the file is
+/// replaced whole at every change, which also makes it cheap to watch.
+struct ChatComputeSavedJobs: Decodable, Equatable {
+    var version: Int
+    var paused: Bool
+    var jobs: [ChatComputeJob]
+    var changed = Date.distantPast
+    private enum CodingKeys: String, CodingKey { case version, paused, jobs }
+
+    static let maxBytes = 4 << 20
+
+    static var file: URL {
+        let home = ProcessInfo.processInfo.environment["HUB_COMPUTE_HOME"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+            ?? NSHomeDirectory() + "/.local/state/provider-hub/compute"
+        return URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("jobs.json", isDirectory: false)
+    }
+
+    /// Nil when there is no history, it can't be read, or it is still the one from `known`.
+    static func read(_ file: URL = file, unless known: Date? = nil) -> ChatComputeSavedJobs? {
+        let descriptor = open(file.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
+        guard descriptor >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes else { return nil }
+        let changed = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+        guard changed != known, let data = try? handle.read(upToCount: maxBytes),
+              var saved = try? JSONDecoder().decode(Self.self, from: data), saved.version == 1 else { return nil }
+        saved.changed = changed
+        return saved
+    }
+
+    /// With no scheduler running, a job saved as active died with it.
+    var settled: [ChatComputeJob] {
+        jobs.map { job in
+            guard job.isActive else { return job }
+            var job = job
+            job.status = "interrupted"; job.pid = nil; job.reason = nil
+            job.ended = job.ended ?? job.started ?? job.submitted
+            return job
+        }
+    }
+}
+
 actor ChatComputeClient {
     struct CommandOutput: Sendable {
         var exitCode: Int32
@@ -570,8 +638,10 @@ actor ChatComputeClient {
     static let maxOutputBytes = 512 * 1024
 
     private let runner: Runner
+    private let history: URL
 
-    init(runner: Runner? = nil) {
+    init(history: URL = ChatComputeSavedJobs.file, runner: Runner? = nil) {
+        self.history = history
         self.runner = runner ?? { args in
             try await Self.runDefaultProcess(arguments: args, timeout: 5.0)
         }
@@ -580,10 +650,12 @@ actor ChatComputeClient {
     func fetchJobs() async throws -> ChatComputeSnapshot {
         let out = try await runner(["jobs", "--json"])
         if out.exitCode == 3 {
-            if let snap = try? JSONDecoder().decode(ChatComputeSnapshot.self, from: out.stdout) {
-                return snap
+            var snap = (try? JSONDecoder().decode(ChatComputeSnapshot.self, from: out.stdout)) ?? .standby()
+            if !snap.serviceRunning, let saved = savedJobs() {
+                snap.jobs = saved.settled
+                snap.paused = saved.paused
             }
-            return .standby()
+            return snap
         }
         guard out.exitCode == 0 else {
             throw Self.parseFailure(stdout: out.stdout, stderr: out.stderr)
@@ -592,6 +664,10 @@ actor ChatComputeClient {
             throw ChatComputeError.invalidResponse
         }
         return snapshot
+    }
+
+    func savedJobs(unless known: Date? = nil) -> ChatComputeSavedJobs? {
+        ChatComputeSavedJobs.read(history, unless: known)
     }
 
     func setPaused(_ pause: Bool) async throws -> ChatComputeSnapshot {
@@ -830,12 +906,26 @@ actor ChatComputeClient {
 
     private let client: ChatComputeClient
     private var refreshInFlight = false
+    private var seenHistory: Date?
 
     init(client: ChatComputeClient = .shared) {
         self.client = client
     }
 
     var activeJobCount: Int { snapshot?.activeCount ?? 0 }
+
+    /// One tick of the inspector's watch, whichever tab is open. While nothing
+    /// runs it only checks the history file's date, so the tab and its badge
+    /// follow jobs from any app without starting a process each time.
+    func observe() async {
+        if activeJobCount > 0 { await refresh(); return }
+        guard let saved = await client.savedJobs(unless: seenHistory) else { return }
+        seenHistory = saved.changed
+        if saved.jobs.contains(where: \.isActive) { await refresh(); return }
+        var next = snapshot ?? .standby()
+        next.jobs = saved.jobs; next.counts = [:]; next.paused = saved.paused
+        snapshot = next
+    }
 
     func refresh(userInitiated: Bool = false) async {
         guard !refreshInFlight else { return }
@@ -902,6 +992,9 @@ actor ChatComputeClient {
             if let job = log.job, let current = snapshot {
                 snapshot = current.updatingJob(job)
             }
+        } catch ChatComputeError.daemonStandby {
+            // Output lives in the scheduler's memory, so it went when it stopped.
+            logs[jobID] = ChatComputeLog(output: "")
         } catch {
             logs[jobID] = ChatComputeLog(output: "(\(error.localizedDescription))", truncated: false, job: nil)
         }

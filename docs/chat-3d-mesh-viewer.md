@@ -35,10 +35,10 @@ The bottom HUD reports format, byte size, mesh/primitive/material counts, triang
 
 ## Checking a rig
 
-Use the 3D viewer to inspect the exported surface. To check the skeleton and the controls that move it, run `vv rig character.blend --out .checks/rig` with a version of `visual-verify` that includes `rig`. Open `.checks/rig` in **Inspector → Evidence**. Select **Rig** in the sheet menu to compare the skeleton views when provided. The inspector reads only the report and selected image.
+Use the 3D viewer to inspect the exported surface. To check the skeleton and the controls that move it, run `vv rig character.blend --out .checks/rig` with a version of `visual-verify` that includes `rig`. Open `.checks/rig` in **Inspector → Checks**. Select **Rig** in the sheet menu to compare the skeleton views when provided. The inspector reads only the report and selected image.
 
 Search for `RIG_` or a bone name. To isolate `shin.L` from similarly named bones such as `shin.L.001`, right-click a finding and choose **Filter by this subject**. Choose **Filter by this code** to compare the same check across bones. You can narrow either result with text search. Click the filter's × to remove it.
 
-An export can pass its skeleton checks without proving the original IK, constraints or drivers work. Evidence flags this distinction for GLB, glTF and FBX. Check the source rig and scrub through both sides of a bend, especially near full extension. If the report lists a sampling gap, resolve it before treating the run as complete.
+An export can pass its skeleton checks without proving the original IK, constraints or drivers work. The report flags this distinction for GLB, glTF and FBX. Check the source rig and scrub through both sides of a bend, especially near full extension. If the report lists a sampling gap, resolve it before treating the run as complete.
 
-See [`docs/chat.md`](chat.md) for the **Evidence** inspector tab (`visual-verify` `report.json` and contact sheets) and [`docs/chat-image-inspection.md`](chat-image-inspection.md) for bounded `view_image` agent crops.
+See [`docs/chat.md`](chat.md) for the **Checks** inspector tab (`visual-verify` `report.json` and contact sheets) and [`docs/chat-image-inspection.md`](chat-image-inspection.md) for bounded `view_image` agent crops.
