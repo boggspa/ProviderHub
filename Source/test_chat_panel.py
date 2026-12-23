@@ -4,9 +4,11 @@ Real ChatService scheduling with scripted providers, as test_chat_team. A Team
 whose structure is "team" must behave exactly as before.
 """
 import json
+import threading
 import time
 import unittest
 import unittest.mock
+from types import SimpleNamespace
 
 import chat_team
 import chat_todos
@@ -71,11 +73,17 @@ class PanelTests(unittest.TestCase):
         self.assertEqual([m["rank"] for m in chat_team.public(parent.chat["team"])["members"]], ["boss", "captain", "member"])
 
     def test_dispatch_starts_only_that_member_and_completes_its_task(self):
-        parent = self.service([[dispatch("Member 2"), response("Dispatched the parser tests")],
+        parent = self.service([[dispatch("Member 2"), response("Dispatched the parser tests"), response("The parser tests are in")],
                                [response("Parser tests written")], []])
         boss, second, third = self.configure(parent)
         self.send(parent); self.finish(parent)
-        self.assertEqual([len(t.requests) for t in self.transports], [2, 1, 0])
+        # The lead ended its turn without waiting: the lane's end still reaches it, once.
+        self.assertEqual([len(t.requests) for t in self.transports], [3, 1, 0])
+        resumed = self.text(self.transports[0])
+        self.assertIn("Dependency completed", resumed)
+        self.assertIn("Parser tests written", resumed)
+        self.assertIn('Its task \\"Parser tests\\"', resumed)
+        self.assertIn("is completed", resumed)
         brief = self.text(self.transports[1], 0)
         self.assertIn("[Panel dispatch from Member 1", brief)
         self.assertIn("Write the parser tests", brief)
@@ -85,7 +93,8 @@ class PanelTests(unittest.TestCase):
         self.assertEqual((task["title"], task["owner"], task["status"]), ("Parser tests", second["id"], "completed"))
         self.assertEqual(task["assignedBy"], {"id": boss["id"], "name": "Member 1"})
         ledger = parent.chat["team"]["dispatches"]
-        self.assertEqual([(row["to"], row["status"], row["evidence"]) for row in ledger], [(second["id"], "done", False)])
+        self.assertEqual([(row["to"], row["status"], row["evidence"], row.get("reported")) for row in ledger],
+                         [(second["id"], "done", False, True)])
         reply = next(e for e in parent.chat["entries"] if e.get("memberID") == second["id"] and e["kind"] == "assistant")
         self.assertEqual(reply["dispatchID"], ledger[0]["id"])
         self.assertEqual([boss["status"], second["status"], third["status"]], ["done", "done", "ready"])
@@ -136,13 +145,17 @@ class PanelTests(unittest.TestCase):
             return call("team_call", {"member": "Member 1", "request": "Which parser file?", "reason": "check_in"}, "ask")
         def answer(payload, cancel, delta):
             return response("Told it: parser.py")
-        parent = self.service([[dispatch("Member 2"), call("panel_await", {"seconds": 60}, "watch"), answer],
+        parent = self.service([[dispatch("Member 2"), call("panel_await", {"seconds": 60}, "watch"), answer,
+                                response("The tests are written")],
                                [ask, response("Wrote the tests after asking")]])
         self.configure(parent, ("boss", "member"))
         self.send(parent); self.finish(parent)
         answered = self.text(self.transports[0], 2)
         self.assertIn("A teammate sent you a message", answered)
         self.assertIn("Which parser file?", answered)
+        # The lane's result reaches the lead in that look if it had ended by then, else when the host resumes it.
+        self.assertIn("Wrote the tests after asking", self.text(self.transports[0]))
+        self.assertTrue(parent.chat["team"]["dispatches"][0]["reported"])
 
     def test_members_cannot_dispatch_claim_ask_the_user_or_call_peers(self):
         steps = [call("panel_dispatch", {"member": "Member 3", "brief": "Help", "task": "Help"}, "a"),
@@ -171,11 +184,11 @@ class PanelTests(unittest.TestCase):
                                 dispatch("Member 2", task="Captain work", identifier="lead"),
                                 dispatch("Member 3", task="Parser", identifier="first"),
                                 dispatch("Member 3", "Write the docs", task="Docs", identifier="second"),
-                                response("Planned")],
+                                response("Planned"), response("The parser is done")],
                                [response("Captain notes")], [busy]])
         self.configure(parent, ("boss", "captain", "member"))
         self.send(parent); self.finish(parent)
-        transcript = self.text(self.transports[0])
+        transcript = self.text(self.transports[0], 4)
         self.assertIn("Member 3 is not working on a task. Give it one with panel_dispatch", transcript)
         self.assertIn("Member 2 is a lead", transcript)
         self.assertIn('Member 3 is working on \\"Parser\\" for Member 1', transcript)
@@ -190,7 +203,7 @@ class PanelTests(unittest.TestCase):
             until(lambda: len(self.transports[0].requests) >= 3)
             return call("read_file", {"path": "notes.txt"}, "read")
         (self.root / "notes.txt").write_text("Parser notes\n")
-        parent = self.service([[dispatch("Member 2"), steer, response("Steered")],
+        parent = self.service([[dispatch("Member 2"), steer, response("Steered"), response("Empty input is covered")],
                                [busy, response("Covered empty input too")]])
         boss, second = self.configure(parent, ("boss", "member"))
         self.send(parent); self.finish(parent)
@@ -228,8 +241,10 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(second["status"], "ready")
 
     def test_an_idle_roster_edit_keeps_the_ledger_and_closes_leftover_lanes(self):
-        parent = self.service([[dispatch("Member 2"), response("Dispatched the parser tests")], [response("Parser tests written")],
-                               [dispatch("Docs", "Write the docs", "again", task="Docs"), response("Dispatched the docs")],
+        parent = self.service([[dispatch("Member 2"), response("Dispatched the parser tests"), response("The parser tests are in")],
+                               [response("Parser tests written")],
+                               [dispatch("Docs", "Write the docs", "again", task="Docs"), response("Dispatched the docs"),
+                                response("The docs are in")],
                                [response("Docs written")]])
         boss, second, third = self.configure(parent)
         self.send(parent); self.finish(parent)
@@ -307,6 +322,162 @@ class PanelTests(unittest.TestCase):
         self.assertNotIn(chat_team.PANEL_GUIDANCE, self.transports[0].requests[0]["system"])
         self.assertNotIn("dispatches", chat_team.public(parent.chat["team"]))
 
+    def dependency(self, transport, index=-1):
+        """The newest dependency result in a request, as its member read it."""
+        return [block["text"] for message in transport.requests[index]["messages"] for block in message["content"]
+                if block.get("type") == "text" and block["text"].startswith("[Dependency completed")][-1]
+
+    def test_two_lanes_started_without_waiting_resume_the_lead_once_with_both(self):
+        def slow(payload, cancel, delta):
+            until(lambda: len(self.transports[0].requests) >= 3)
+            return response("Docs done")
+        parent = self.service([[dispatch("Member 2", task="Parser"),
+                                dispatch("Member 3", "Write the docs", task="Docs", identifier="docs"),
+                                response("Both are under way"), response("Combined both")],
+                               [response("Parser done")], [slow]])
+        boss, second, third = self.configure(parent)
+        self.send(parent); self.finish(parent)
+        self.assertEqual(len(self.transports[0].requests), 4)
+        result = self.dependency(self.transports[0])
+        self.assertIn("Parser done", result)
+        self.assertIn("Docs done", result)
+        self.assertEqual([m["status"] for m in (boss, second, third)], ["done"] * 3)
+        self.assertNotIn("waitFor", boss)
+        self.assertTrue(all(row["reported"] for row in parent.chat["team"]["dispatches"]))
+
+    def test_a_members_question_does_not_cost_the_lead_its_wait(self):
+        ask = call("team_call", {"member": "Member 1", "request": "Which parser file?", "reason": "check_in", "wait": True}, "ask")
+        parent = self.service([[dispatch("Member 2", wait=True), response("Use parser.py"), response("The tests are in")],
+                               [ask, response("Wrote the tests in parser.py")]])
+        boss, second = self.configure(parent, ("boss", "member"))
+        self.send(parent); self.finish(parent)
+        # The lead answered and ended its turn. The member got that answer while the
+        # lead went back to waiting for it, and the lane's result still reached the lead.
+        self.assertEqual([len(t.requests) for t in self.transports], [3, 2])
+        self.assertIn("Which parser file?", self.text(self.transports[0], 1))
+        self.assertIn("that wait is paused while you answer, and goes on by itself", self.text(self.transports[0], 1))
+        answer = self.dependency(self.transports[1])
+        self.assertIn("took your call and is now waiting for Member 2 to finish", answer)
+        self.assertIn("Use parser.py", answer)
+        self.assertIn("Wrote the tests in parser.py", self.dependency(self.transports[0]))
+        self.assertEqual([boss["status"], second["status"]], ["done", "done"])
+        self.assertEqual(chat_todos.tasks(parent.chat)[0]["status"], "completed")
+
+    def test_a_new_message_ends_an_unfinished_lane_and_frees_its_task(self):
+        parent = self.service([[response("Boss plan")], [response("The entry point is parse()")]])
+        boss, second = self.configure(parent, ("boss", "member"))
+        self.send(parent); self.finish(parent)
+        # A lane left unfinished, as a failed request leaves one.
+        team = parent.chat["team"]
+        task = chat_todos.lead_assign(parent.chat, actor={"id": boss["id"], "name": boss["name"]}, boss=True,
+                                      owner=second["id"], title="Parser tests", detail="Write them", start=True)
+        team["dispatches"] = [{"id": "open", "runID": team["runID"], "from": boss["id"], "fromName": boss["name"],
+                               "to": second["id"], "toName": second["name"], "task": task["id"], "taskTitle": task["title"],
+                               "brief": "Write them", "status": "error", "time": 1.0, "ended": 2.0}]
+        second.update(status="error", dispatch={"id": "open", "from": boss["id"], "fromName": boss["name"], "task": task["id"],
+                                                 "taskTitle": task["title"], "time": 1.0, "contributions": []})
+        self.send(parent, "@Member 2 what is the parser's entry point?", tagged=True); self.finish(parent)
+        team = parent.chat["team"]
+        second = team["members"][1]
+        self.assertEqual((second["status"], "dispatch" in second), ("done", False))
+        self.assertEqual(team["dispatches"][0]["status"], "superseded")
+        # Answering the question did not complete the old lane's task, and nobody is working on it.
+        self.assertEqual(chat_todos.tasks(parent.chat)[0]["status"], "pending")
+
+    def test_a_tag_sent_while_the_panel_works_ends_a_failed_members_lane(self):
+        parent = self.service([[], []])
+        boss, second = self.configure(parent, ("boss", "member"))
+        chat_team.start_run(parent, new_input=True)
+        team = parent.chat["team"]
+        def lane(status):
+            team["dispatches"] = [{"id": "open", "runID": team["runID"], "from": boss["id"], "to": second["id"], "status": status}]
+            second.update(status=status, dispatch={"id": "open", "from": boss["id"], "task": "t"})
+        lane("error")
+        chat_team.queue_update(team, [second["id"]])
+        self.assertEqual((second["status"], "dispatch" in second, team["dispatches"][0]["status"]), ("queued", False, "superseded"))
+        # One still under way goes on and reads the message as steering.
+        lane("waiting")
+        chat_team.queue_update(team, [second["id"]])
+        self.assertEqual((second["status"], "dispatch" in second, team["dispatches"][0]["status"]), ("queued", True, "waiting"))
+
+    def test_stop_and_resume_do_not_restart_a_lead_that_had_finished(self):
+        entered = threading.Event()
+        def slow(payload, cancel, delta):
+            entered.set(); cancel.wait(3); raise InterruptedError("Stopped")
+        parent = self.service([[dispatch("Member 2", task="Parser"),
+                                dispatch("Member 3", "Write the docs", task="Docs", identifier="docs"),
+                                response("Both are under way")],
+                               [response("Parser done")], [slow],
+                               [response("Docs done")], [response("Combined both")]])
+        boss, second, third = self.configure(parent)
+        self.send(parent)
+        self.wait_for(lambda: entered.is_set() and boss["status"] == "waiting" and second["status"] == "done")
+        parent.handle({"command": "stop"}); self.finish(parent)
+        boss, second, third = parent.chat["team"]["members"]
+        # The lead had finished its own work and only waited for its lanes.
+        self.assertEqual([m["status"] for m in (boss, second, third)], ["done", "done", "stopped"])
+        self.assertNotIn("waitFor", boss)
+        parent.handle({"command": "team_resume", "id": parent.chat["id"], "request": "resume"}); self.finish(parent)
+        boss, second, third = parent.chat["team"]["members"]
+        self.assertEqual([m["status"] for m in (boss, second, third)], ["done"] * 3)
+        # Resume restarted the stopped lane alone; the lead then ran once, with both results.
+        self.assertEqual([len(t.requests) for t in self.transports], [3, 1, 1, 1, 1])
+        result = self.dependency(self.transports[4])
+        self.assertIn("Parser done", result)
+        self.assertIn("Docs done", result)
+
+    def test_a_lane_whose_reply_reaches_the_output_limit_carries_on(self):
+        cut = {**response("The first half of the report"), "stop_reason": "max_tokens"}
+        parent = self.service([[dispatch("Member 2", wait=True), response("Read the report")],
+                               [cut, response("and the second half")]])
+        boss, second = self.configure(parent, ("boss", "member"))
+        self.send(parent); self.finish(parent)
+        # Nobody was asked to send Continue, and the lane was not set aside.
+        self.assertEqual([len(t.requests) for t in self.transports], [2, 2])
+        self.assertIn(chat_team.CAP_NEXT_STEP, self.text(self.transports[1], 1))
+        notices = [e["text"] for e in parent.chat["entries"] if e["kind"] == "notice"]
+        self.assertEqual(notices, ["The response reached its output limit, so this member carries on from there."])
+        self.assertEqual([boss["status"], second["status"]], ["done", "done"])
+        self.assertEqual([row["status"] for row in parent.chat["team"]["dispatches"]], ["done"])
+        self.assertIn("and the second half", self.dependency(self.transports[0]))
+        self.assertEqual(chat_todos.tasks(parent.chat)[0]["status"], "completed")
+
+    def test_naming_the_same_members_again_waits_for_the_rest(self):
+        def slow(payload, cancel, delta):
+            until(lambda: len(self.transports[0].requests) >= 4)
+            time.sleep(.2)
+            return response("Docs done")
+        watch = {"members": ["Member 2", "Member 3"], "seconds": 60}
+        parent = self.service([[dispatch("Member 2", task="Parser"),
+                                dispatch("Member 3", "Write the docs", task="Docs", identifier="docs"),
+                                call("panel_await", watch, "first"), call("panel_await", watch, "second"),
+                                response("Combined both")],
+                               [response("Parser done")], [slow]])
+        self.configure(parent)
+        self.send(parent); self.finish(parent)
+        looks = [block["content"][0]["text"] for message in self.transports[0].requests[-1]["messages"]
+                 for block in message["content"] if block.get("type") == "tool_result" and block["tool_use_id"] in ("first", "second")]
+        self.assertEqual(len(looks), 2)
+        self.assertIn("Parser done", looks[0])
+        self.assertNotIn("Docs done", looks[0])
+        # The second look waited for the member still working instead of returning the same reply.
+        self.assertIn("Docs done", looks[1])
+        self.assertNotIn("Parser done", looks[1])
+        self.assertIn("its reply was given to you earlier", looks[1])
+        self.assertEqual(len(self.transports[0].requests), 5)
+
+    def test_two_dispatches_that_wait_in_one_message_are_one_wait(self):
+        both = {"role": "assistant", "stop_reason": "tool_use", "usage": {}, "content":
+                dispatch("Member 2", task="Parser", wait=True)["content"]
+                + dispatch("Member 3", "Write the docs", task="Docs", identifier="docs", wait=True)["content"]}
+        parent = self.service([[both, response("Combined both")], [response("Parser done")], [response("Docs done")]])
+        self.configure(parent)
+        self.send(parent); self.finish(parent)
+        self.assertEqual(len(self.transports[0].requests), 2)
+        result = self.dependency(self.transports[0])
+        self.assertIn("Parser done", result)
+        self.assertIn("Docs done", result)
+
 
 class PanelRuleTests(unittest.TestCase):
     """Rules checked directly against saved state."""
@@ -352,6 +523,65 @@ class PanelRuleTests(unittest.TestCase):
         self.assertTrue(chat_team._wait_cycle(peers, "lead", ["c", "a"]))
         self.assertFalse(chat_team._wait_cycle(peers, "lead", ["c"]))
         self.assertFalse(chat_team._wait_cycle(peers, "lead", ["a"], paused={"b"}))
+
+    def test_a_cut_reply_says_what_was_left_out_and_where_the_rest_is(self):
+        reply = {"id": "r1", "text": "x" * 500 + "THE END"}
+        self.assertEqual(chat_team._reply_text(reply, 1000), reply["text"])
+        cut = chat_team._reply_text(reply, 100)
+        self.assertTrue(cut.endswith("x" * 93 + "THE END"))
+        self.assertIn("507 characters", cut)
+        self.assertIn("first 407", cut)
+        self.assertIn("source r1", cut)
+        self.assertEqual([chat_team._reply_budget(count) for count in (1, 2, 3, 12, 40)], [12000, 6000, 4000, 1000, 1000])
+
+    def test_a_wait_for_a_reply_closes_no_loop(self):
+        peers = {"lead": {"status": "working"},
+                 "asked": {"status": "waiting", "waitFor": {"kind": "member", "id": "lead", "call": "check_in"}},
+                 "depends": {"status": "waiting", "waitFor": {"kind": "member", "id": "lead"}}}
+        self.assertFalse(chat_team._wait_cycle(peers, "lead", ["asked"]))
+        self.assertTrue(chat_team._wait_cycle(peers, "lead", ["depends"]))
+        self.assertTrue(chat_team._wait_cycle(peers, "lead", ["asked"], replies=True))
+
+    def test_when_a_called_member_that_waits_has_answered(self):
+        def called(wait, **peers):
+            return {"caller": {"status": "waiting"}, "called": {"id": "called", "status": "waiting", "waitFor": wait}, **peers}
+        process, other = {"kind": "process", "id": "p1"}, {"kind": "member", "id": "other"}
+        busy = {"other": {"status": "working"}}
+        def answered(reason, peers): return chat_team._answered(peers, "caller", peers["called"], reason)
+        # The reply to a question is in when the turn ends, whatever comes next.
+        self.assertTrue(answered("check_in", called(process)))
+        # The build or the teammate a rework waits for is part of that rework.
+        self.assertFalse(answered("rework", called(process)))
+        self.assertFalse(answered("rework", called(other, **busy)))
+        # A lead that only waits for its lanes had finished; the same wait of its own choice had not.
+        lanes = {"kind": "members", "ids": ["other"]}
+        self.assertTrue(answered("handoff", called({**lanes, "implicit": True}, **busy)))
+        self.assertFalse(answered("handoff", called(lanes, **busy)))
+        # It cannot finish before the caller does: directly, through a teammate, and through another call.
+        self.assertTrue(answered("rework", called({"kind": "member", "id": "caller"})))
+        for extra in ({}, {"call": "rework"}):
+            chain = {"other": {"status": "waiting", "waitFor": {"kind": "member", "id": "caller", **extra}}}
+            self.assertTrue(answered("rework", called(other, **chain)), extra)
+        # The scheduler asks exactly that before it resumes the caller.
+        caller = {"id": "caller", "name": "Caller", "status": "waiting", "waitFor": {"kind": "member", "id": "called", "call": "rework"}}
+        member = {"id": "called", "name": "Called", "status": "waiting", "waitFor": process, "waitReason": "Waiting for p1 to exit"}
+        parent = SimpleNamespace(chat={"id": "c", "entries": [], "team": {"members": [caller, member], "queue": []}},
+                                 process_registry=SimpleNamespace(inspect=lambda chat, identifier: {"status": "running"}))
+        self.assertFalse(chat_team.wake_dependencies(parent))
+        self.assertEqual(caller["status"], "waiting")
+        caller["waitFor"]["call"] = "check_in"
+        self.assertTrue(chat_team.wake_dependencies(parent))
+        self.assertIn("Member Called took your call and is now waiting for p1 to exit.", caller["dependencyResult"])
+
+    def test_closing_chat_leaves_a_lead_that_had_finished_done(self):
+        for implicit, status in ((True, "done"), (False, "interrupted")):
+            with self.subTest(implicit=implicit):
+                wait = {"kind": "members", "ids": ["m"], "mode": "all", "since": {}, **({"implicit": True} if implicit else {})}
+                boss = {"id": "b", "status": "waiting", "waitFor": wait, "waitReason": "Waiting for M to finish"}
+                chat = {"status": "working", "entries": [], "team": {"enabled": True, "status": "waiting", "members": [
+                    boss, {"id": "m", "status": "queued"}]}}
+                self.assertTrue(chat_team.recover(chat, None))
+                self.assertEqual((boss["status"], "waitFor" in boss), (status, False))
 
     def test_an_untagged_panel_message_reads_as_context_for_members(self):
         row = {"kind": "user", "text": "Plan the release", "panelTo": [{"id": "boss", "name": "Boss"}, {"id": "cap", "name": "Cap"}]}

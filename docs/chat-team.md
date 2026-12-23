@@ -169,12 +169,19 @@ transcript, under the caller, with the request in full.
   run's allowance or is waiting for the **user's answer** cannot be called:
   only the user resumes those.
 
-With `wait: true` the caller's contribution ends there, as with
-`team_status(waiting, member_id=...)`. It resumes when the called member
-finishes, with that member's reply in the result. A wait that would close a
-loop is refused. Without it, the caller carries on and the reply joins the
-shared transcript. A member's dependency result now carries the peer's latest
-reply (up to 4,000 characters) for any member wait, not only after a call.
+With `wait: true` the caller's contribution ends there and resumes with the
+called member's reply, normally once that member has finished: a build it waits
+for on the way is part of the work that was asked for. The reply is in sooner,
+when the called member's turn ends, for a `check_in`, for a Panel lead that
+then only waits for its lanes, and for a member that in turn waits for its
+caller. The called member may therefore wait for its caller, and one that
+answered a question can declare its earlier wait again. A wait for a member to
+finish (`team_status(waiting, member_id=...)`) that would close a loop is still
+refused. Without `wait`, the caller carries on and the reply joins the shared
+transcript. A member's dependency result carries the peer's latest reply for
+any member wait, not only after a call: about 12,000 characters, shared between
+the replies delivered together. A reply that is cut says how long it is, how
+much was left out and which source `read_history` returns in full.
 
 A call is a teammate's request, never user input. The called member reads it
 labelled as such and acts only within the user's latest request, its
@@ -225,6 +232,15 @@ Authentication and invalid requests fail immediately. After exhaustion, that
 member is parked while peers continue. One red warning line names the member;
 expand it for error codes, raw errors and attempt timings. The inspector shows
 the short reason. A new user message or Resume unfinished work can resume it.
+
+A CLI turn that used its whole 19-minute budget is retried once, not four
+times, on every CLI route. A CLI that fails sooner keeps the five attempts.
+
+A reply the host cannot use is discarded and asked for again, up to twice, with
+a note telling the model what went wrong. This covers an empty reply, a tool
+call with invalid or cut-off arguments, and a reply that ended before its tool
+call was finished, for example at the output limit. Nothing in a discarded
+reply is executed or saved to the member's history.
 
 A plan or usage limit is not transient, so it is not retried. The member makes
 one request and is parked with the limit, its model and account, and the reset
@@ -581,8 +597,19 @@ before its next model request, after its current tool outcomes are recorded.
 Members that already finished are queued for the next wave. Steering preserves
 the original contribution and continuation identities; Stop still cancels all work.
 
+Stop on one member's card reaches a member that is working, waiting or about
+to start. A working member's request is cancelled. One that waits or is queued
+is marked stopped where it stands: it keeps its place for Resume or Start, and
+a peer waiting for it is told it was stopped. When the rest of the Team then
+finishes, the run ends as finished and the app says so; only Stop Team ends a
+run as stopped. A run the repeat guard paused for review ends as needing
+attention. Starting one member after a run reached its allowance starts that
+member on a new allowance; the members the last run left parked stay parked.
+
 Reopening Chat does not restart Team automatically. Recorded successful
-contributions retain their outcome and queue position. Interrupted tool calls
+contributions retain their outcome and queue position. A Team whose last record
+had already finished it, or paused it for your answer, reopens in that state
+even if Chat closed before the run's closing snapshot. Interrupted tool calls
 receive an uncertainty result instructing the member to inspect the workspace
 before retrying; a host cannot prove whether an external side effect happened
 immediately before a crash. A provider failure, including HTTP 429, pauses only
@@ -665,7 +692,7 @@ share one checkpoint, with contribution IDs preventing duplicate settlement.
 New public rows, including peer rows still streaming, are checkpointed in their
 original append order so persisted index cursors retain their meaning after a
 crash. Unfinished rows remain unavailable to peer model context until recorded.
-The log folds into an atomic snapshot at 64 MiB and when the Team pauses/finishes.
+The log folds into an atomic snapshot at 32 MiB and when the Team pauses/finishes.
 The growing transcript and other members' private histories are not rewritten
 for every tool call. Saved attachments remain in the existing chat directory.
 

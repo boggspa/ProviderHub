@@ -36,6 +36,11 @@ def _prefix_and_full_digest(blocks, split):
     return prefix_digest, hasher.hexdigest()
 
 
+#: Marks a saved message as the user's own words. Host metadata: it is never
+#: part of a block, so no history fingerprint reads it.
+USER_INSTRUCTION = "_provider_hub_user_instruction"
+
+
 def native_context(choice):
     provider = choice.get("route", "").split("/", 1)[0]
     source = choice.get("source")
@@ -159,6 +164,20 @@ def append_peer_reference(messages, shared):
     return True
 
 
+def _mark_instructions(messages, turns):
+    """Mark the regrouped turns that carry the user's own words.
+
+    The text beside an instruction (a contribution's lead line, a reference
+    note) belongs with it, so the whole turn is marked. A turn that also holds
+    tool results is left alone: results are never taken for an instruction, and
+    no turn is split, so the wire keeps the shape every adapter already reads.
+    A steer that arrives with results is then found by its place among the
+    recent turns, as before."""
+    for index in turns:
+        if not any(block.get("type") == "tool_result" for block in messages[index]["content"]):
+            messages[index] = {**messages[index], USER_INSTRUCTION: True}
+
+
 class ContextProjection:
     def __init__(self):
         self.reset()
@@ -230,7 +249,14 @@ class ContextProjection:
         self.prefix = digest(new[:self.count])
         return True
 
-    def apply(self, messages, reference, *, key):
+    def apply(self, messages, reference, *, key, instructions=True):
+        """The wire for this request; ``instructions`` keeps USER_INSTRUCTION marks on it.
+
+        A cold CLI start replays a bounded excerpt and finds the user's request
+        by that mark, which regrouping used to drop. The marks change neither
+        the blocks nor their grouping, so no fingerprint moves. A route that
+        strips them anyway passes False.
+        """
         base = history_blocks(messages)
         fingerprint = digest(reference)
         if key == self.key and len(base) >= self.count:
@@ -250,12 +276,16 @@ class ContextProjection:
         # assistant/result turns. Splitting parallel tool_use blocks produces
         # another assistant before the first call's result on strict APIs.
         # Group contiguous roles without rewriting the consumed prefix.
-        fresh = []
-        for role, block in suffix:
+        fresh, marked = [], set()
+        # One flag per block, in history_blocks order.
+        flags = [instructions and message.get("role") == "user" and message.get(USER_INSTRUCTION) is True
+                 for message in messages or [] for _ in history_blocks([message])]
+        for (role, block), flag in zip(suffix, flags[len(base) - len(suffix):]):
             if fresh and fresh[-1]["role"] == role:
                 fresh[-1]["content"].append(deepcopy(block))
             else:
                 fresh.append({"role": role, "content": [deepcopy(block)]})
+            if flag: marked.add(len(fresh) - 1)
         if fingerprint != self.reference or not continues:
             current = _reference_parts(reference)
             if continues and self.parts and current:
@@ -279,6 +309,7 @@ class ContextProjection:
                             (text or "The saved reference snapshot is now empty."))
                     append_note(fresh, note)
             self.parts = None if current is None else {name: digest(text) for name, text in current.items()}
+        _mark_instructions(fresh, marked)
         if continues:
             projected = [*deepcopy(self.projected), *fresh]
             self.projected.extend(deepcopy(fresh))

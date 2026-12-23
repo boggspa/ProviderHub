@@ -272,13 +272,16 @@ class ValidatorTests(Contracts):
         chat_team.decide(one, {"state": "done"})
         chat_team.decide(two, {"state": "waiting", "member_id": first["id"], "next_step": "Use its lexer"})
 
-    def test_a_call_that_waits_counts_at_once(self):
+    def test_a_call_that_waits_is_a_wait_for_a_reply_and_closes_no_loop(self):
+        # A wait for a reply ends once its loop would close, so the called member may
+        # wait for its caller: a lead answering a member's question keeps its wait.
         parent, (first, second), (one, two) = self.children()
         chat_team.call(one, {"member": second["id"], "request": "Send the parser", "reason": "handoff", "wait": True})
-        with self.assertRaisesRegex(ValueError, "waiting cycle"):
-            chat_team.decide(two, {"state": "waiting", "member_id": first["id"], "next_step": "Use its lexer"})
-        with self.assertRaisesRegex(ValueError, "loop of waits"):
-            chat_team.call(two, {"member": first["id"], "request": "Send the lexer", "reason": "handoff", "wait": True})
+        self.assertEqual(first["decision"]["waitFor"]["call"], "handoff", "the wait counts before the first member saves")
+        chat_team.decide(two, {"state": "waiting", "member_id": first["id"], "next_step": "Use its lexer"})
+        chat_team.call(two, {"member": first["id"], "request": "Send the lexer", "reason": "handoff", "wait": True})
+        self.assertEqual({key: value for key, value in second["decision"]["waitFor"].items() if key != "since"},
+                         {"kind": "member", "id": first["id"], "call": "handoff"})
 
     def test_a_dispatch_that_waits_counts_at_once(self):
         parent, (boss, member), (lead,) = self.children(("boss", "member"))

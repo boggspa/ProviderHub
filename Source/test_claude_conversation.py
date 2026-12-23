@@ -85,6 +85,29 @@ class ConversationTests(unittest.TestCase):
         self.assertNotIn("First", json.dumps(cli.frames[1]))
         cli.process.terminate.assert_not_called()
 
+    def test_a_cold_start_gets_the_saved_reference_and_the_waiting_process_does_not(self):
+        import cli_routes
+        served = {**fixture._MCP_INIT, "tools": [*fixture._MCP_INIT["tools"], "mcp__host__read_history"]}
+        self.scripts = [[take(), served, *fixture._host_leg(),
+                         fixture._calls(("toolu_1", "exec_command", {"cmd": "ls"})), *reply("Done", "done", frames=[0])]]
+        tools = [*fixture._HOST_TOOLS, {"name": "read_history", "description": "Read a saved record",
+                                        "input_schema": {"type": "object"}}]
+        def leg(history):
+            payload = {"messages": history, "tools": tools, "stream": True, "_provider_hub_surface": "chat",
+                       "_provider_hub_conversation": "chat:member", "_provider_hub_reference": ["[Notebook]\nNOTE keep v2"]}
+            body = cli_routes.plan_turn("claude", "sonnet", payload, {}, wanted_output=4096)["body"]
+            return list(adapter.run_turn(body, pool=self.pool))
+        history = user(answered(fixture._TASK, "Earlier work " * 3000), "Carry on")
+        first = leg(history)
+        self.assertEqual(first[-1].get("stop_reason"), "tool_use", first)
+        [cli] = self.spawned
+        self.assertIn("NOTE keep v2", json.dumps(cli.frames[0]))
+        self.assertNotIn("Earlier work", json.dumps(cli.frames[0]))
+        call = ("toolu_1", "exec_command", {"cmd": "ls"})
+        self.assertEqual(leg(fixture._answered(history, [call], [("toolu_1", "a.txt")]))[-1]["stop_reason"], "end_turn")
+        self.assertEqual((len(self.spawned), len(cli.frames)), (1, 1))
+        self.assertNotIn("NOTE keep v2", json.dumps(cli.results["toolu_1"]))
+
     def test_steer_is_a_user_frame_separate_from_the_real_tool_result(self):
         self.scripts = [[take(), fixture._MCP_INIT, *fixture._host_leg(),
                          fixture._calls(("toolu_1", "exec_command", {"cmd": "ls"})), take(),

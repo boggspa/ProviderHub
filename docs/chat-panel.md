@@ -80,9 +80,10 @@ you"). `@Name` tags still reach any seat directly, members included. An update
 sent while the Panel works reaches the leads at their next step; members
 working on a task carry on.
 
-Nothing re-runs a lead automatically. A lead runs for your message, for a
-teammate's `team_call`, or when a wait it chose itself settles. There is no
-hop or dispatch budget; the Team's optional time and token limits still apply.
+A lead runs for your message, for a teammate's `team_call`, when a wait it
+chose settles, and when the lanes it dispatched have finished (see
+[Waiting and watching](#waiting-and-watching)). There is no hop or dispatch
+budget; the Team's optional time and token limits still apply.
 
 ## Dispatching a task
 
@@ -101,9 +102,16 @@ member and starts only that member:
   closes and the task is completed, unless the member set it blocked or
   paused with `team_task_update`. A lane that fails or is stopped stays with
   the member, so Resume continues it. A lane is superseded when a new message
-  moves on without it, and ends when its member is removed.
+  moves on without it or tags its member for something else (answering that
+  message then does not complete the old task), and ends when its member is
+  removed. The task of a lane that was set aside goes back to pending.
+- A member whose reply reaches the output limit carries on by itself, up to
+  three times. Only its lead reads it, so it is never set aside to wait for
+  Continue; after the third time the lane ends with what it has, and the lead
+  is told to read the reply before relying on it.
 - `wait: true` ends the lead's turn at once and resumes it once with the
-  member's reply, as `team_call` with `wait` does.
+  member's reply. Several dispatches with `wait: true` in one message are one
+  wait: the lead resumes once, when all of those members have settled.
 
 The Panel keeps a ledger of dispatches in the Team record (`dispatches`,
 published only for a Panel; the newest 64 plus any still running). Each row
@@ -125,29 +133,46 @@ pins of their own tasks but never create or claim one.
 
 ## Waiting and watching
 
-A lead chooses how to follow the lanes it started:
+A lane's end always reaches the lead that dispatched it. The lead chooses how:
 
+- **End the turn.** A lead that ends its turn while lanes it dispatched are
+  still working waits for them without asking: the host resumes it once, with
+  their replies, when all of them have settled. That includes a lane that ended
+  while the lead was working and that it had not been shown, and a lane that
+  starts again later (a usage limit that reset, a member you resumed). A result
+  a lead has been given is not sent to it again. If the Team stops meanwhile,
+  the lead counts as done: Resume restarts the lanes, not the lead, and the lead
+  then gets every result it had not been shown.
 - **Release and resume.** `team_status(waiting, member_ids=[…], wait_for=all|any)`
   ends the lead's turn; no model request runs while it waits. It resumes once,
   when every named member has settled (`all`, the default) or the first one has
-  (`any`), with each member's latest reply since it was dispatched (about
-  12,000 characters shared between them; `read_history` has the rest). Cyclic
+  (`any`), with each member's latest reply since it was dispatched. Cyclic
   waits are refused, as for single waits.
 - **Stay in the turn.** `panel_await(members?, seconds?)` blocks inside one tool
   call for up to 120 seconds (default 45). It returns as soon as a teammate
-  messages the lead, you send an update, a watched member stops working, or the
-  lead's settings change, naming every reason that holds, with each finished
-  member's latest reply. Without `members` it watches the lanes this lead
-  started that are running or have finished since it last looked. Watching is
-  not progress in Task mode.
+  messages the lead (a message that came while the lead's model was answering
+  counts), you send an update, a watched member stops working, or the lead's
+  settings change, naming every reason that holds, with each finished member's
+  latest reply. A member whose reply the lead has already been given is listed
+  in one line, so naming the same members again waits for the rest. Without
+  `members` it watches the lanes this lead started that are running or have
+  finished since it last looked. Watching is not progress in Task mode.
 - **Talk to the lane.** `team_call` from a lead to a working member is read at
   that member's next step and cancels nothing. Steering a running lane is not
   counted against the Team's call allowance; calling an idle member is refused
   (dispatch it instead).
 
+Each result names where the lane's task stands and carries the member's latest
+reply: about 12,000 characters, shared between the replies delivered together
+(never under 1,000 each). A reply that is cut says how long it is, how much was
+left out and which source `read_history` returns in full.
+
 Members message leads with `team_call` (counted as Team calls are), never
 other members, and cannot ask you directly: `team_status` offers them no
-`needs_input`. A lead decides what to ask you.
+`needs_input`. A lead decides what to ask you. A member's question does not
+cost a lead its wait: the member has its reply when the lead's answering turn
+ends, and the lead goes straight back to waiting for that member's lane without
+declaring it again.
 
 ## The one loop guard
 

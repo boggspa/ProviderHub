@@ -164,6 +164,50 @@ class ChatRuntimeTests(unittest.TestCase):
         self.assertEqual(stored["entries"][-1]["text"], "Done")
         self.assertNotIn("Host note", json.dumps(stored["messages"]))
 
+    def unfinished(self, stop_reason, command="printf ran > unfinished.txt"):
+        """A complete tool call in a reply that did not stop to have it run."""
+        return {"role": "assistant", "stop_reason": stop_reason, "usage": {"input_tokens": 5}, "content": [
+            {"type": "text", "text": "Discarded words"},
+            {"type": "tool_use", "id": "cut", "name": "run_shell", "input": {"command": command}}]}
+
+    def test_an_unfinished_tool_reply_is_corrected_and_never_executed_or_saved(self):
+        for stop_reason in ("max_tokens", "end_turn", None):
+            with self.subTest(stop_reason=stop_reason):
+                retry = {"content": [{"type": "tool_use", "id": "again", "name": "run_shell",
+                                      "input": {"command": "printf ran > finished.txt"}}], "stop_reason": "tool_use"}
+                service, transport = self.service([self.unfinished(stop_reason), retry, response("Done")])
+                service.handle({"command": "configure", "approvalMode": "yolo"})
+                self.send(service); self.finish(service)
+                self.assertEqual(service.chat["status"], "ready")
+                self.assertEqual(len(transport.requests), 3)
+                self.assertNotIn("Host note", json.dumps(transport.requests[0]))
+                note = json.dumps(transport.requests[1]["messages"][-1])
+                self.assertIn("ended before its tool call was finished, so nothing was executed", note)
+                self.assertIn(f"stop_reason {stop_reason or 'none'}", note)
+                self.assertEqual("The model reached its output limit" in note, stop_reason == "max_tokens")
+                # The note was for that one request, and only the retried call ran.
+                self.assertNotIn("Host note", json.dumps(transport.requests[2]))
+                self.assertFalse((self.root / "unfinished.txt").exists())
+                self.assertEqual((self.root / "finished.txt").read_text(), "ran")
+                (self.root / "finished.txt").unlink()
+                stored = self.store.load(service.chat["id"])
+                for discarded in ("Discarded words", "unfinished.txt", "Host note", '"cut"'):
+                    self.assertNotIn(discarded, json.dumps([stored["messages"], stored["entries"]]))
+                self.assertEqual([row["kind"] for row in stored["entries"]], ["user", "assistant", "tool", "assistant"])
+
+    def test_an_unfinished_tool_reply_fails_once_its_corrections_are_used(self):
+        service, transport = self.service([self.unfinished("max_tokens")] * (MAX_CORRECTIONS + 2))
+        service.handle({"command": "configure", "approvalMode": "yolo"})
+        self.send(service); self.finish(service)
+        self.assertEqual(len(transport.requests), 1 + MAX_CORRECTIONS)
+        stored = self.store.load(service.chat["id"])
+        self.assertEqual(stored["status"], "error")
+        self.assertEqual(stored["entries"][-1]["text"], "The model reached its output limit and did not finish its tool "
+                         "response (stop_reason max_tokens). No action was executed.")
+        self.assertFalse((self.root / "unfinished.txt").exists())
+        self.assertEqual([m["role"] for m in stored["messages"]], ["user"])
+        self.assertFalse(any(row["kind"] == "tool" for row in stored["entries"]))
+
     def test_streaming_reply_saved_with_opaque_reasoning(self):
         reply = response()
         reply["content"].insert(0, {"type": "thinking", "thinking": "private reasoning", "signature": "opaque-signature"})
@@ -1055,6 +1099,59 @@ class RoundNoticeTests(unittest.TestCase):
         transient = ModelRequestError("upstream hiccup", code="api_error")
         result, _, transport = self.team_round([transient] * 5)
         self.assertEqual(len(transport.requests), 5)
+
+    def timed_round(self, script, route, source):
+        """team_round on a clock where each scripted (seconds, reply) takes that long."""
+        import chat_runtime
+        clock = [0.0]
+
+        def after(seconds, item):
+            def run(payload, cancel, delta):
+                clock[0] += seconds
+                if isinstance(item, Exception): raise item
+                return item
+            return run
+        row = {**model(route), "source": source}
+        with mock.patch.object(chat_runtime.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(ChatService, "choice", lambda service, identifier=None: row):
+            return self.team_round([after(*step) for step in script], route=route)
+
+    def test_a_cli_turn_that_spent_its_whole_budget_is_retried_once_on_every_route(self):
+        ended = " CLI route failed: the {} CLI stream ended before completing the turn"
+        for route, message in (("claude/opus", "Claude" + ended.format("claude")), ("grok/grok-4.7", "Grok" + ended.format("grok")),
+                               ("antigravity/gemini", "AntiGravity CLI route failed: the agy CLI did not finish after 1140s"),
+                               ("muse/muse", "Muse CLI route failed: the muse CLI did not finish within 1140s; Provider Hub stopped it"),
+                               ("codex/gpt-6", "Codex CLI route failed: The Codex turn did not complete within its time budget.")):
+            with self.subTest(route=route):
+                error = ModelRequestError(message, code="api_error")
+                result, service, transport = self.timed_round([(1140.2, error)] * 5, route, "cli")
+                self.assertIsInstance(result, ModelRequestError)
+                self.assertEqual(len(transport.requests), 2)
+                self.assertIn("(2/2)", self.notices(service)[0])
+
+    def test_a_quick_cli_crash_or_a_long_api_stream_keeps_its_five_attempts(self):
+        ended = ModelRequestError("Claude CLI route failed: the claude CLI stream ended before completing the turn", code="api_error")
+        cut = ModelRequestError("The model stream ended before its response completed.", code="incomplete_stream", retryable=True)
+        for seconds, error, source in ((3, ended, "cli"), (900, ended, "cli"), (1500, cut, "keychain")):
+            with self.subTest(seconds=seconds, source=source):
+                _, _, transport = self.timed_round([(seconds, error)] * 5, "claude/opus", source)
+                self.assertEqual(len(transport.requests), 5)
+        # One crash, then a hang: the hang still gets its one more try.
+        _, service, transport = self.timed_round([(3, ended), *[(1140.2, ended)] * 4], "claude/opus", "cli")
+        self.assertEqual(len(transport.requests), 3)
+        self.assertIn("(3/3)", self.notices(service)[0])
+
+    def test_a_member_is_not_parked_by_one_unfinished_tool_reply(self):
+        cut = {**response("", "patch"), "stop_reason": "max_tokens"}
+        result, service, transport = self.team_round([cut, cut, response("Done.")])
+        self.assertEqual(result["stop_reason"], "end_turn")
+        self.assertEqual(len(transport.requests), 1 + MAX_CORRECTIONS)
+        self.assertEqual(self.notices(service), [])  # Like the other corrections: no failure row.
+        # An ordinary failure keeps its own five attempts beside the corrections.
+        hiccup = ModelRequestError("upstream hiccup", code="api_error")
+        result, _, transport = self.team_round([cut, hiccup, cut, *[hiccup] * 5])
+        self.assertEqual(len(transport.requests), 7)
+        self.assertEqual([a.get("correction", False) for a in result.attempts], [True, False, True, False, False, False, False])
 
     def test_route_status_updates_share_one_notice(self):
         def retries(payload, cancel, delta):

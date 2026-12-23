@@ -57,6 +57,7 @@ from chat_git import git_status
 from chat_git_overview import handle as handle_git_overview
 from chat_provider_activity import LatestProviderActivity, uses_provider_activity
 from chat_workspaces import NO_FOLDER, ChatWorkspaces, available_workspace
+from cli_routes import CLI_TURN_TIMEOUT
 from protocol import compact_conversation, estimated_tokens
 from ollama_lifecycle import CLIENT_TIMEOUT_SECONDS as OLLAMA_CLIENT_TIMEOUT
 from responses_visualize import FENCE_OPEN
@@ -355,6 +356,15 @@ def empty_response_error(stop_reason):
                              + (f" (stop_reason {stop_reason})." if stop_reason else "."), code="empty_response", retryable=True)
 
 
+def unfinished_tool_error(stop_reason):
+    """A reply with complete tool calls that did not stop to have them run.
+
+    Whatever else it meant to write is missing, so none of its calls may run."""
+    limit = "reached its output limit and " if stop_reason == "max_tokens" else ""
+    return ModelRequestError(f"The model {limit}did not finish its tool response (stop_reason {stop_reason or 'none'}). "
+                             "No action was executed.", code="unfinished_tool_call", retryable=False)
+
+
 #: Failures in what the model wrote, not in the connection. Resending the same
 #: request reproduces them, so the retry tells the model what went wrong.
 CORRECTIONS = {
@@ -367,6 +377,11 @@ CORRECTIONS = {
         "[Host note: your previous reply was discarded because a tool call's arguments were not "
         "valid JSON, so nothing was executed. Detail: {error} Retry the step with a valid JSON "
         "object; if the content is large, split it into smaller calls.]"),
+    "unfinished_tool_call": (
+        "[Host note: your previous reply was discarded because it ended before its tool call was "
+        "finished, so nothing was executed. Detail: {error} Make the call again now. If the reply "
+        "reached the output limit ({limit} tokens), use smaller steps: fewer calls in one reply, a "
+        "large patch or file write split into several calls, and little text before the call.]"),
     "empty_response": (
         "[Host note: your previous reply contained no text and no tool call, so nothing happened. "
         "Continue the task now: make the next tool call, or reply if the task is complete.]"),
@@ -376,11 +391,26 @@ MAX_CORRECTIONS = 2
 #: CLI adapters' own deadline errors. A turn that ran out its whole budget
 #: (cli_routes.CLI_TURN_TIMEOUT, 19 minutes) is retried once, not four times:
 #: a Team member showed "Thinking…" for about 95 minutes (chat 58a7480c, 8 Dec 2026).
-CLI_DEADLINE_ERRORS = ("did not finish before its deadline", "did not finish before the request deadline")
+#: Devin, Vibe and Codex say so; the others are recognised by spent_cli_budget.
+CLI_DEADLINE_ERRORS = ("did not finish before its deadline", "did not finish before the request deadline",
+                       "did not complete within its time budget")
+#: An attempt this close to the whole budget has spent it. The host's clock
+#: starts before the gateway's, so it reads at least the budget at a deadline;
+#: the margin is only for a CLI that gives up moments before its own.
+CLI_DEADLINE_SLACK = 10
 
 
 def cli_deadline_error(exc):
     return any(phrase in str(exc) for phrase in CLI_DEADLINE_ERRORS)
+
+
+def spent_cli_budget(elapsed, choice):
+    """Whether a failed attempt on a CLI route used up its whole turn budget.
+
+    Claude, Grok and Antigravity word a timeout like a crash ("stream ended
+    before completing the turn"), so only the time tells them apart. An API
+    stream has no such budget, and a Persistent turn's is a day long."""
+    return choice.get("source") == "cli" and elapsed >= CLI_TURN_TIMEOUT - CLI_DEADLINE_SLACK
 
 
 def corrected_payload(payload, code, error):
@@ -2877,7 +2907,9 @@ class ChatService:
         if stable:
             # Keep saved history portable; the projection retains only this
             # service's current context and resets on edits/compaction/switches.
-            projected = self.context_projection.apply(payload["messages"], memory, key=projection_key)
+            # Only the Claude CLI's cold replay reads the marks on a projected wire.
+            claude_cli = choice.get("source") == "cli" and choice.get("route", "").split("/", 1)[0] == "claude"
+            projected = self.context_projection.apply(payload["messages"], memory, key=projection_key, instructions=claude_cli)
             if bounded:
                 ceiling = budget
                 advertised = choice.get("context")
@@ -2892,8 +2924,13 @@ class ChatService:
                     if not compacted_now and estimated_tokens(payload) >= compact_budget:
                         compact(compact_budget)
                     self.context_projection.reset()
-                    projected = self.context_projection.apply(chat["messages"], memory, key=projection_key)
+                    projected = self.context_projection.apply(chat["messages"], memory, key=projection_key, instructions=claude_cli)
             payload = {**payload, "messages": projected}
+            if memory and claude_cli:
+                # Unchanged parts are not sent twice, and only the adapter learns
+                # that a request went cold. Its bounded replay takes them from
+                # here (cli_routes._cold_reference); a live CLI never sees this.
+                payload["_provider_hub_reference"] = [part["text"] for part in memory["content"] if part.get("type") == "text"]
         elif memory:
             # Projection only: never duplicate notebook text in saved provider
             # history. Reserve its budget before trimming complete tool cycles.
@@ -2969,6 +3006,8 @@ class ChatService:
         limit = len(REQUEST_BACKOFF) + 1 if self.role == "team" else 1
         route = current.get("route") or payload.get("model") or ""
         who = f"{self.team_member['name']} · " if self.role == "team" and self.team_member else ""
+        try: choice = self.choice()
+        except ValueError: choice = {}  # Gone from the catalogue mid-turn; the gateway answers for that.
         round_notice = None
         limit_waited = False
 
@@ -3041,6 +3080,9 @@ class ChatService:
                 if not any(block.get("type") in {"tool_use", "image"} or block.get("type") == "text" and block.get("text", "").strip()
                            for block in message["content"]):
                     raise empty_response_error(message.get("stop_reason"))
+                if message.get("stop_reason") != "tool_use" and any(
+                        block.get("type") == "tool_use" for block in message["content"]):
+                    raise unfinished_tool_error(message.get("stop_reason"))
                 return message
             except Exception as exc:
                 if self.role == "parent":
@@ -3065,7 +3107,8 @@ class ChatService:
                     delay = .5
                 else:
                     ordinary = index - corrections
-                    deadline = cli_deadline_error(exc)
+                    deadline = cli_deadline_error(exc) or not persistent and spent_cli_budget(
+                        attempts[-1]["elapsed"], choice)
                     if deadline:
                         attempts[-1]["deadline"] = True
                     asked = time.time()
@@ -3082,7 +3125,7 @@ class ChatService:
                     if self.role == "team" and not attempts[-1].get("limitWait"):
                         reason = " ".join(str(exc).split())[:160]
                         notice(f"request failed ({reason}); retrying in {round(delay)} s "
-                               f"({ordinary + 2}/{2 if deadline else limit}).")
+                               f"({ordinary + 2}/{ordinary + 2 if deadline else limit}).")
                 attempts[-1]["wait"] = round(delay, 3)
                 with self._mutex:
                     current.update(text="", recorded=False)
@@ -3255,8 +3298,7 @@ class ChatService:
                         detail = "Search failed: " + str(data.get("error_code") or "unknown error")
                     self.add(entry("tool", route=chat["route"], tool="web_search", summary="Web search" + (": " + str(query)[:300] if query else ""),
                                    detail=detail or "The provider completed this search without returning source links.", isError=bool(failed)))
-                if calls and stop_reason != "tool_use":
-                    raise ValueError("The model did not finish its tool response. No action was executed.")
+                # request_round returns calls only with stop_reason "tool_use".
                 if calls and not valid_tool_ids:
                     raise ValueError("The model returned invalid or too many tool calls. No action was executed.")
                 history = copy.deepcopy(content)
@@ -3283,7 +3325,7 @@ class ChatService:
                         # The reply is complete; the turn goes on with the update.
                         continue
                     if message.get("stop_reason") == "max_tokens":
-                        self.add(entry("notice", "The response reached its output limit. Send Continue to carry on.", chat["route"]))
+                        self.add(entry("notice", chat_team.output_limit_text(self), chat["route"]))
                         if self.role == "team":
                             chat["status"] = "yielded" if chat["teamDecision"]["state"] == "continue" else "needs_input"
                             break

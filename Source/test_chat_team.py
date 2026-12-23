@@ -628,6 +628,28 @@ class TeamTests(unittest.TestCase):
                     "continue": [second["id"], first["id"]], "needs_input": [first["id"], second["id"]]}[outcome])
                 self.assertFalse(any(t.requests for t in self.transports))
 
+    def test_a_team_whose_last_record_settled_it_reopens_settled(self):
+        # The Host died after the last member's record and before the run's closing snapshot.
+        for outcome in ("done", "needs_input"):
+            with self.subTest(outcome=outcome):
+                parent = self.service([[]]); (only,) = self.configure(parent, 1)
+                chat_team.start_run(parent, new_input=True)
+                only.update(status="working", contributionID="contribution-1")
+                parent.chat["team"]["activeMemberID"] = only["id"]
+                parent.chat["status"] = "working"
+                parent.save()
+                row = entry("assistant", "Completed the requested work", memberID=only["id"], contributionID="contribution-1")
+                parent.chat["entries"].append(row)
+                child = {"messages": [{"role": "assistant", "content": [{"type": "text", "text": row["text"]}]}],
+                         "status": "ready", "route": only["route"],
+                         "teamDecision": {"state": outcome, "next_step": "Which file?" if outcome != "done" else ""}}
+                chat_team.MemberStore(parent, only, {row["id"]: row}).save(child)
+                loaded = self.store.load(parent.chat["id"])
+                self.assertEqual((loaded["status"], loaded["team"]["status"]), ("working", outcome))
+                parent.recover_chat(loaded)
+                self.assertEqual((loaded["status"], loaded["team"]["status"]), ("ready", outcome))
+                self.assertFalse(any("Interrupted" in (item.get("text") or "") for item in loaded["entries"]))
+
     def test_stop_just_after_final_checkpoint_preserves_completed_member(self):
         started = threading.Event()
         def finished(payload, cancel, delta):

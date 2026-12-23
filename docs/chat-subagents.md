@@ -20,6 +20,19 @@ wait. Up to four helpers can be launched in one turn. Helpers continue until
 their model finishes or they are stopped. The host rejects
 recursive delegation even if a child invents a call.
 
+With a helper's ID, `delegate_status` returns that helper's state and up to the
+last 32,000 characters of its latest answer, from the saved record when the
+chat was closed or the Host restarted since. A helper that did not finish
+reports why, and one saved as working that nothing runs any more is reported as
+interrupted. Without an ID it lists only the caller's own helpers (a Team
+member never sees another member's): those still working and results not read
+yet in full, up to 8,000 characters each and 24,000 together, and up to 20
+others in one line each. Results that do not fit are named and stay unread for
+the next list. A result counts as read once it has been returned; that mark is
+saved with the helper's record, so after a crash a Team member may be shown a
+result once more. A list is never an error because a helper in it failed;
+asking by ID for a helper that failed or was interrupted is.
+
 ## Continuing a finished helper
 
 When a helper's result is incomplete or wrong, or needs a follow-up, the parent
@@ -51,7 +64,8 @@ that fails never returns the earlier answer.
   started with, and it must still be in the chat's folder.
 - A read-only lane continues as a read-only lane, on its own; lanes in a
   `tasks` call are always new helpers.
-- A Team member continues only helpers it started itself.
+- A Team member continues only helpers it started itself, and reads only those
+  with `delegate_status`.
 
 ## Helper models
 

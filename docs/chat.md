@@ -629,6 +629,8 @@ After an interruption, Chat keeps recorded results and marks unanswered tools
 as interrupted. Retry resumes from those results instead of replaying completed
 actions. If an action began but its result could not be saved, inspect the
 workspace before retrying; Chat does not guess whether it completed.
+If a reply ends before its tool call is finished, Chat runs none of it and asks
+the model again, up to twice, before the turn fails.
 
 ## History, context and accents
 
@@ -641,7 +643,12 @@ worker at a time. Saved transcripts remain available if the gateway is offline.
 For models with a known context limit, older complete conversation units are
 trimmed before the limit is reached. This is routine on long turns, so it adds
 no transcript notice; the full visible history remains saved and recoverable
-with search_history. Unknown limits stay unknown. The token
+with search_history. Unknown limits stay unknown. When a Claude CLI
+process has to start again, Chat sends it a bounded excerpt: your request as
+that conversation received it, the turn that opened the current work, the most
+recent steps, and the current notebook, to-dos and work record (up to about
+18 KB, marked where shortened). Earlier messages stay available through
+search_history and read_history. The token
 indicator reports the latest request's input usage, rather than a lifetime
 token total. With a known limit, a small ring beside it fills in the provider
 accent, turning amber at 80% and red at 95% of the window; with an unknown

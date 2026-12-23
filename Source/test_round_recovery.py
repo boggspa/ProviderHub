@@ -4,6 +4,7 @@ import unittest
 
 import cli_routes
 import grok_cli_agent
+import chat_runtime
 from chat_runtime import (CORRECTIONS, MAX_CORRECTIONS, ModelRequestError, corrected_payload, empty_response_error,
                           entry, grok_progress_hint, grok_recall, retryable_request)
 from cli_tool_call import TOOL_RESULTS_KEY
@@ -151,6 +152,81 @@ class ClaudePromptBudgetTests(unittest.TestCase):
         self.assertIn("Earlier reasoning", json.dumps(external["messages"]))
 
 
+    TOOLS = [{"name": "read_history", "description": "Read a saved record", "input_schema": {"type": "object"}}]
+
+    @staticmethod
+    def said(text, **extra):
+        return {"role": "user", "content": [{"type": "text", "text": text}], **extra}
+
+    def second_contribution(self, reference, *, rounds=16):
+        """A member's real wire in its second contribution, past the replay's budget in both."""
+        from chat_context import ContextProjection
+        projector, saved = ContextProjection(), [
+            self.said("REQUEST fix the parser", _provider_hub_user_instruction=True), self.said("Begin your contribution")]
+        def work(name):
+            for index in range(rounds):
+                projector.apply(saved, reference, key="chat")
+                saved.append({"role": "assistant", "content": [{"type": "tool_use", "id": f"{name}{index}", "name": "read_file",
+                                                                "input": {"path": "a.py"}}]})
+                saved.append({"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"{name}{index}",
+                                                           "content": f"{name} line {index}\n" * 150}]})
+        work("first")
+        saved.append({"role": "assistant", "content": [{"type": "text", "text": "Waiting for a teammate."}]})
+        saved.append(self.said("BRIEF check the header case next"))
+        work("second")
+        return projector.apply(saved, reference, key="chat")
+
+    def cold(self, wire, **extra):
+        payload = {"messages": wire, "_provider_hub_surface": "chat", "_provider_hub_conversation": "chat",
+                   "tools": self.TOOLS, **extra}
+        return cli_routes.plan_turn("claude", "sonnet", payload, {}, wanted_output=4096)["body"]
+
+    def test_projected_history_replays_the_users_request_and_the_current_brief(self):
+        body = self.cold(self.second_contribution(None))
+        prompt = json.dumps(body["messages"])
+        self.assertIn("REQUEST fix the parser", prompt)
+        self.assertIn("BRIEF check the header case next", prompt)
+        self.assertNotIn("first line 5", prompt)
+        self.assertLess(len(prompt), 30_000)
+
+    def test_cold_replay_restores_the_current_reference_and_a_live_session_never_sees_it(self):
+        parts = ["[Saved work record]\nNEXT header", "[Saved decision notebook]\nNOTE keep v2",
+                 "[Saved to-dos]\n" + "TODO parse header\n" * 3000]
+        reference = {"role": "user", "content": [{"type": "text", "text": text} for text in parts]}
+        wire = self.second_contribution(reference)
+        without, body = self.cold(wire), self.cold(wire, _provider_hub_reference=parts)
+        prompt = "\n".join(message["content"] for message in body["messages"])
+        # The delivered copy went with the turns the bound left out, or is still there: once either way.
+        for marker in ("NEXT header", "NOTE keep v2"):
+            self.assertEqual(prompt.count(marker), 1, marker)
+        self.assertIn("second line 15", body["messages"][-1]["content"], "the newest result still ends the prompt")
+        # Everything a waiting CLI is matched and continued by is the same without the field.
+        self.assertEqual({key: value for key, value in body.items() if key != "messages"},
+                         {key: value for key, value in without.items() if key != "messages"})
+        self.assertNotIn("_provider_hub_reference", json.dumps(body))
+        self.assertEqual(body["history"], wire)
+
+    def test_cold_reference_is_bounded_ordered_and_sent_only_where_missing(self):
+        def step(index):
+            return [{"role": "assistant", "content": [{"type": "tool_use", "id": f"c{index}", "name": "read_file", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"c{index}", "content": "x" * 3000}]}]
+        wire = [self.said("Request\n[Notebook]\nold", _provider_hub_user_instruction=True), *(m for i in range(20) for m in step(i))]
+        wire[-1]["content"][0]["content"] += "\n[Work record]\nfresh"
+        parts = ["[Work record]\nfresh", "[Notebook]\nnew", "[To-dos]\n" + "item\n" * 9000]
+        replay = cli_routes._claude_chat_replay(wire, reference=parts)
+        texts = ["\n".join(cli_routes._texts(message["content"])) for message in replay]
+        [place] = [index for index, text in enumerate(texts) if text.startswith("[Host reference, current")]
+        self.assertLess(next(index for index, text in enumerate(texts) if "[Notebook]\nold" in text), place)
+        self.assertEqual(replay[place + 1]["role"], "assistant")
+        self.assertIn("[Notebook]\nnew", texts[place])
+        self.assertNotIn("[Work record]", texts[place], "the newest result already carries it")
+        self.assertIn("[Shortened here.", texts[place])
+        self.assertLess(len(texts[place]), cli_routes.COLD_REFERENCE_BYTES + 600)
+        # A prompt that keeps everything already holds every delivery.
+        whole = wire[:3]
+        self.assertIs(cli_routes._claude_chat_replay(whole, reference=parts), whole)
+
+
 class ColdReasonTests(unittest.TestCase):
     def test_diagnostics_never_raise(self):
         class Lease:
@@ -207,3 +283,18 @@ class ToolArgumentFailureTests(unittest.TestCase):
         self.assertNotIn("Host note", json.dumps(payload["messages"]))
         self.assertEqual(MAX_CORRECTIONS, 2)
         self.assertTrue(set(CORRECTIONS) >= {"output_truncated", "invalid_tool_arguments", "empty_response"})
+
+    def test_unfinished_tool_note_names_the_stop_reason_and_asks_for_smaller_steps(self):
+        payload = {"max_tokens": 16384, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Write the file"}]}]}
+        for stop_reason, limit in (("max_tokens", True), ("end_turn", False), (None, False)):
+            with self.subTest(stop_reason=stop_reason):
+                error = chat_runtime.unfinished_tool_error(stop_reason)
+                self.assertFalse(retryable_request(error))  # Only the corrected retries, as before for bad JSON.
+                self.assertIsNone(chat_runtime.usage_limit(error))
+                note = json.dumps(corrected_payload(payload, error.code, error)["messages"])
+                self.assertIn(f"stop_reason {stop_reason or 'none'}", note)
+                self.assertEqual("The model reached its output limit" in note, limit)
+                for expected in ("nothing was executed", "Make the call again", "16384 tokens", "smaller steps"):
+                    self.assertIn(expected, note)
+        self.assertNotIn("Host note", json.dumps(payload))

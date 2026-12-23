@@ -929,9 +929,24 @@ final class ChatModel: ObservableObject {
                                    detail: ChatAttention.line(detail), notify: reach.notify))
     }
     /// A turn that ran to its end, or failed. A stop is the user's own doing,
-    /// here or on a paired device, and asks for no one's attention.
+    /// here or on a paired device, and asks for no one's attention. A Team that
+    /// ends waiting for an answer or for a new allowance has not finished: it
+    /// says what it waits for, not "Finished" with some member's last line.
     private func turnEnded(_ status: String) {
         guard !["Stopped", "Team stopped"].contains(status) else { return }
+        let snapshot = value(\.team)
+        let team = snapshot?.enabled == true ? snapshot : nil
+        if status == "Team needs your input" {
+            let asker = team?.members.first(where: { $0.status == "needs_input" })
+            let question = (asker?.nextStep ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = asker.map { $0.name + " needs your reply" } ?? ""
+            raise(.question, question.isEmpty ? fallback : question)
+            return
+        }
+        if let team, team.status == "limit_reached" {
+            raise(.question, team.limitAdvice ?? status)
+            return
+        }
         raise(["Request failed", "Team needs attention"].contains(status) ? .failed : .finished, value(\.lastLine))
     }
     /// A new approval, not the same one sent again in a state refresh.

@@ -1,7 +1,9 @@
 """Member card commands use the real scheduler, cancellation and persistence."""
 import copy
 import threading
+import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import chat_team
@@ -112,6 +114,57 @@ class MemberControlTests(unittest.TestCase):
         self.assertIn("active work to stop", self.events[-1]["notice"])
         self.assertTrue(parent.cancel.is_set())
         release.set(); self.finish(parent)
+
+    def test_stop_reaches_a_member_that_is_waiting(self):
+        entered, release, roster = threading.Event(), threading.Event(), {}
+        def wait_for_peer(payload, cancel, delta):
+            return call("team_status", {"state": "waiting", "member_id": roster["peer"]["id"], "next_step": "Use its result"})
+        parent = self.service([[wait_for_peer, response("Used it")], [self.blocked(entered, release)]])
+        members = self.configure(parent)
+        roster["peer"] = members[1]
+        self.send(parent)
+        self.wait_for(lambda: entered.is_set() and members[0]["status"] == "waiting")
+        # The app offers Stop on a waiting member's card; no request of its own is running.
+        self.action(parent, members[0])
+        self.assertEqual((members[0]["status"], members[0].get("memberStoppedByUser"), "waitFor" in members[0]),
+                         ("stopped", True, False))
+        release.set(); self.finish(parent)
+        self.assertEqual([m["status"] for m in members], ["stopped", "done"])
+        self.assertEqual(len(self.transports[0].requests), 1, "a stopped member was resumed with its dependency")
+        # The rest finished by themselves: that is not the user stopping the Team, which the app passes over.
+        self.assertEqual([e["status"] for e in self.events if e.get("event") == "state"][-1], "Team finished")
+
+    def test_starting_one_member_after_a_run_limit_runs_it(self):
+        parent = self.service([[response("First")], [response("Second")], [response("Started again")]])
+        members = self.configure(parent)
+        self.send(parent); self.finish(parent)
+        # The last run ended at its allowance with the second member parked.
+        members[1]["status"] = "limit_reached"
+        parent.chat["team"].update(queue=[members[1]["id"]], status="limit_reached")
+        parent.chat["status"] = "limit_reached"
+        self.action(parent, members[0], start=True); self.finish(parent)
+        self.assertEqual(len(self.transports[2].requests), 1, "the member the user started did not run")
+        self.assertEqual([m["status"] for m in members], ["done", "limit_reached"])
+
+    def test_a_member_started_after_a_run_limit_may_wait(self):
+        started = []
+        def inspect(chat, identifier):
+            # It outlasts the member's own turn, so for a while nothing of this run is working.
+            started.append(time.monotonic())
+            return {"id": identifier, "status": "running" if started[-1] - started[0] < .6 else "exited"}
+        parent = self.service([[response("First")], [response("Second")],
+                               [call("team_status", {"state": "waiting", "process_id": "p1", "next_step": "Read the build"}),
+                                response("The build passed")]])
+        members = self.configure(parent)
+        self.send(parent); self.finish(parent)
+        members[1]["status"] = "limit_reached"
+        parent.chat["team"].update(queue=[members[1]["id"]], status="limit_reached")
+        parent.chat["status"] = "limit_reached"
+        with patch.object(parent, "process_registry", SimpleNamespace(inspect=inspect)):
+            self.action(parent, members[0], start=True); self.finish(parent)
+        # The peer parked at the last run's limit did not end this run under the wait.
+        self.assertEqual(len(self.transports[2].requests), 2)
+        self.assertEqual([m["status"] for m in members], ["done", "limit_reached"])
 
     def test_stop_pending_approval_denies_target_and_leaves_peer_working(self):
         entered, release = threading.Event(), threading.Event()

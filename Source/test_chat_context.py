@@ -4,7 +4,7 @@ import json
 import unittest
 
 import claude_conversation
-from chat_context import ContextProjection, append_note
+from chat_context import USER_INSTRUCTION, ContextProjection, append_note
 from chat_context import _prefix_and_full_digest
 from cli_live_session import continuation
 from codex_session_pool import Lease, digest, history_blocks, image_stub
@@ -26,6 +26,14 @@ def waiting(history, identifier="call-1"):
     blocks = history_blocks(history)
     return Lease(key="model", pending={"prefix": digest(blocks), "prefix_count": len(blocks),
                  "calls": {identifier: {"name": "read_file", "arguments": {"path": "file.py"}}}})
+
+
+def handed_over(history, identifier="call-1"):
+    """The record a scoped Claude conversation leaves at a host call (claude_conversation.advance)."""
+    lease = waiting(history, identifier)
+    lease.pending["reply"] = digest([{"type": "tool_use", "id": identifier, "name": "read_file",
+                                      "input": {"path": "file.py"}}])
+    return lease
 
 
 def picture(number):
@@ -62,6 +70,48 @@ class ContextTests(unittest.TestCase):
         fresh = projector.apply(saved, changed, key="grok")
         self.assertIn("This replaces the previous saved reference snapshot", str(fresh))
         self.assertIn("N" * 4000, str(fresh))
+
+    def test_user_instruction_marks_cross_the_projection_and_no_fingerprint(self):
+        def asked(text): return {**reference(text), USER_INSTRUCTION: True}
+        projector, plain = ContextProjection(), ContextProjection()
+        saved = [asked("Fix the parser"), reference("Begin your contribution")]
+        first = projector.apply(saved, reference("[Notebook]\nv1"), key="claude")
+        # Beside other user text it stays one turn, and that turn is the user's.
+        self.assertEqual([message.get(USER_INSTRUCTION) for message in first], [True])
+        plain.apply(saved, reference("[Notebook]\nv1"), key="claude", instructions=False)
+        saved = [*answer(saved), asked("Only the header, please")]
+        untouched = copy.deepcopy(saved)
+        second = projector.apply(saved, reference("[Notebook]\nv2"), key="claude")
+        # A turn that holds tool results is never marked, and no turn is split: the wire keeps its shape.
+        self.assertEqual([(message["role"], message.get(USER_INSTRUCTION)) for message in second],
+                         [("user", True), ("assistant", None), ("user", None)])
+        self.assertEqual(saved, untouched)
+        unmarked = plain.apply(saved, reference("[Notebook]\nv2"), key="claude", instructions=False)
+        self.assertNotIn(USER_INSTRUCTION, str(unmarked))
+        self.assertEqual([{key: value for key, value in message.items() if key != USER_INSTRUCTION} for message in second], unmarked)
+        self.assertEqual(digest(history_blocks(second)), digest(history_blocks(unmarked)))
+        self.assertEqual((projector.prefix, projector.count), (plain.prefix, plain.count))
+        # A CLI waiting since the first wire takes the result and the correction, marked or not.
+        for wire in (second, unmarked):
+            results, words = claude_conversation.advance(handed_over(first), wire)
+            self.assertIn("v2", str(results["call-1"]))
+            self.assertEqual(words, [{"type": "text", "text": "Only the header, please"}])
+
+    def test_only_the_claude_cli_payload_marks_instructions_and_names_its_reference(self):
+        import tempfile
+        from pathlib import Path
+        from test_chat_team_peer_context import team_fixture
+        with tempfile.TemporaryDirectory() as directory:
+            _, children, _ = team_fixture(Path(directory))
+            child = children[0]
+            for route, source, named in (("claude/opus", "cli", True), ("claude/opus", "keychain", False),
+                                         ("grok/grok-4.7", "cli", False), ("kimi/test", "keychain", False)):
+                child.context_projection.reset()
+                payload = child.payload({**child.choice(), "route": route, "source": source})
+                self.assertEqual("_provider_hub_reference" in payload, named, (route, source))
+                self.assertEqual(any(USER_INSTRUCTION in message for message in payload["messages"]), named, (route, source))
+                if named:
+                    self.assertIn("[Saved user request addressed to you", payload["_provider_hub_reference"][0])
 
     def test_rebase_keeps_the_delivered_wire_after_a_host_trim(self):
         projector = ContextProjection()

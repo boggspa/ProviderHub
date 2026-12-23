@@ -30,10 +30,11 @@ MAX_SHARED_REPLY = 240
 MAX_SHARED_TOOL = 160
 # The journal folds into a full snapshot of the chat at this size. Each record
 # carries its member's whole history, so at 8 MiB a busy Team folded every few
-# records and rewrote the chat file each time; at 64 MiB it writes about a
-# third as much. The cost is a longer replay, of at most this much, after a
-# crash in the middle of a run.
-JOURNAL_CHECKPOINT_BYTES = 64 * 1024 * 1024
+# records and rewrote the chat file each time; at 32 MiB it writes less than
+# half as much. Larger still saves little more and costs twice over: the replay
+# after a crash in mid-run is at most this long, and members that have finished
+# keep their histories in memory until the next fold (LazyMember.keep_on_disk).
+JOURNAL_CHECKPOINT_BYTES = 32 * 1024 * 1024
 RESUMABLE = {"queued", "continuing", "stopped", "interrupted", "error", "waiting", "limit_reached"}
 STATUS_TOOL = _tool("team_status", "Set contribution outcome (default: done). Use continue + next_step only for concrete remaining work; needs_input when the user must answer; waiting + process_id/member_id + next_step ends your contribution immediately and yields until exit/completion. Optionally save objective, findings, owned_paths (reference notes, not locks).", {
         "state": {"type": "string", "enum": ["done", "continue", "needs_input", "waiting"]},
@@ -88,7 +89,7 @@ MAX_WAIT_REPLIES = 12000
 BOOKKEEPING = frozenset({"team_status", "team_call", "team_task_update", "team_tasks_read", "todo_write", "todo_read",
                          "react_to_message"})
 PANEL_TOOLS = frozenset({"panel_dispatch", "panel_assign", "panel_await"})
-DISPATCH_TOOL = _tool("panel_dispatch", "Panel leads only: give a member one task and start its turn now. Name an existing task_id or a new task title; brief states the goal, paths, constraints and the result you need back. The member works in parallel and finishes its turn when the task is done (the host then marks it completed). Leads are never dispatched, and a member already working is refused. wait=true also ends your turn and resumes you once with its reply.", {
+DISPATCH_TOOL = _tool("panel_dispatch", "Panel leads only: give a member one task and start its turn now. Name an existing task_id or a new task title; brief states the goal, paths, constraints and the result you need back. The member works in parallel and finishes its turn when the task is done (the host then marks it completed). Leads are never dispatched, and a member already working is refused. Once your turn has ended and every member you dispatched has finished, the host resumes you with their replies; wait=true ends your turn now.", {
         "member": {"type": "string", "maxLength": 200},
         "brief": {"type": "string", "maxLength": 4000},
         "task_id": {"type": "string", "maxLength": 64},
@@ -99,7 +100,7 @@ ASSIGN_TOOL = _tool("panel_assign", "Panel leads only: schedule a task without s
         "task_id": {"type": "string", "maxLength": 64},
         "task": {"type": "string", "maxLength": 200},
         "detail": {"type": "string", "maxLength": 8000}}, ["member"])
-AWAIT_TOOL = _tool("panel_await", f"Panel leads only: stay in your turn and watch lanes. Returns as soon as a watched member is no longer working, a teammate messages you or the user sends an update, else after seconds (default {DEFAULT_AWAIT_SECONDS}, at most {MAX_AWAIT_SECONDS}). members defaults to the members you dispatched that are still working. To release the model until they finish instead, use team_status waiting with member_ids.", {
+AWAIT_TOOL = _tool("panel_await", f"Panel leads only: stay in your turn and watch lanes. Returns as soon as a watched member is no longer working, a teammate messages you or the user sends an update, else after seconds (default {DEFAULT_AWAIT_SECONDS}, at most {MAX_AWAIT_SECONDS}). members defaults to the members you dispatched that are still working. To release the model until they finish instead, end your turn: the host resumes you with their replies when all have finished (team_status waiting with member_ids and wait_for any resumes you at the first).", {
         "members": {"type": "array", "maxItems": MAX_MEMBERS, "items": {"type": "string", "maxLength": 200}},
         "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_AWAIT_SECONDS}}, [])
 LEAD_STATUS_TOOL = copy.deepcopy(STATUS_TOOL)
@@ -113,7 +114,7 @@ MEMBER_STATUS_TOOL["description"] = MEMBER_STATUS_TOOL["description"].replace("n
 MEMBER_STATUS_TOOL["input_schema"]["properties"]["state"]["enum"] = ["done", "continue", "waiting"]
 PANEL_GUIDANCE = """This Team runs as a Panel. The Boss and Captains (the leads) take the user's untagged messages, plan together and dispatch tasks; members work only on a task a lead dispatches to them, or on a message the user tags them in. The Team task list records who holds what."""
 LEAD_GUIDANCE = """As a lead: agree a plan with the other leads (Blackboard, team_call), then give members self-contained tasks with panel_dispatch, one task each, with a brief stating the goal, paths, constraints and the result you need. panel_assign schedules a task without starting it. Leads are never dispatched and members never dispatch. Read Team tasks first and never dispatch a task another lead holds.
-Dispatched members run in parallel and finish their turn when their task is done. Meanwhile you can keep working, watch with panel_await, message a working member with team_call, or end your turn with team_status waiting + member_ids (wait_for all or any) to resume once with their replies. Nothing re-runs you automatically: when their results matter to the user, wait for them, check them, then answer. If no member fits a piece of work, delegate it to a helper."""
+Dispatched members run in parallel and finish their turn when their task is done. Meanwhile you can keep working, watch with panel_await, or message a working member with team_call. When you end your turn while members you dispatched are still working, the host resumes you once, with their replies, when they have all finished: check them, then answer. To be resumed at the first one instead, end your turn with team_status waiting + member_ids and wait_for any. If no member fits a piece of work, delegate it to a helper."""
 BOSS_GUIDANCE = "You are the Boss: you have the final word on assignments (you may reassign any task) and give the user the combined answer."
 CAPTAIN_GUIDANCE = "You are a Captain: you dispatch with the same authority as the Boss for the tasks you assign; only the Boss reassigns a task another lead or the user assigned. Leave the combined answer to the user to the Boss unless the Boss asks you."
 MEMBER_GUIDANCE = """As a Panel member: work only on the task a lead dispatched to you (your Team tasks show it) or on a message the user tagged you in. When it is done, reply with what you did and found, then finish; the host marks the task completed. If you cannot finish it, set it blocked or paused with team_task_update and say why. Ask a lead with team_call (wait=true if you cannot go on without the answer). You cannot ask the user directly, claim unassigned tasks or start other members' work."""
@@ -501,10 +502,17 @@ def due_limits(team, now=None):
     return [key for key, at in _limit_times(team).items() if now >= at]
 
 
-def _blocked(team):
-    """Work that waits for the user holds back the whole Team."""
-    return any(m["status"] in {"needs_input", "limit_reached"} or
-               m["status"] == "stopped" and not m.get("memberStoppedByUser") for m in team["members"])
+def _blocked(team, *, this_run=False):
+    """Work that waits for the user holds back the whole Team.
+
+    For a run in progress (`this_run`) an allowance or a review pause counts only
+    for the members that run queued: starting one member after a limit is the
+    user's decision to go on, and the peers the last run left parked must not
+    end it before it starts."""
+    queue = team.get("queue", []) if this_run else None
+    return any(m["status"] == "needs_input" or (queue is None or m["id"] in queue) and
+               (m["status"] == "limit_reached" or m["status"] == "stopped" and not m.get("memberStoppedByUser"))
+               for m in team["members"])
 
 
 def _resumes_unasked(chat):
@@ -624,6 +632,29 @@ def _end_lane(team, member):
     row = _ledger_row(team, lane.get("id")) if isinstance(lane, dict) else None
     if row is not None and row.get("status") not in {"done", "removed"}:
         row.update(status="superseded", ended=time.time())
+
+
+def release_lane_tasks(chat):
+    """Put back to pending the tasks of lanes that were set aside unfinished.
+
+    A lane closed by a new message, a Team edit or its member's removal leaves its
+    task "in progress" with nobody working on it, which the leads and the Tasks
+    board read as work under way. A lane that failed or was stopped keeps its
+    task: Resume continues it."""
+    team = chat.get("team") or {}
+    if not panel(team): return False
+    held = {member["dispatch"].get("task") for member in team["members"] if isinstance(member.get("dispatch"), dict)}
+    last = {row.get("task"): row for row in team.get("dispatches", [])}
+    try: rows = chat_todos.tasks(chat)
+    except ValueError: return False
+    changed = False
+    for task in rows:
+        row = last.get(task["id"])
+        if (task["status"] == "in_progress" and task["id"] not in held and row is not None
+                and row.get("status") in {"superseded", "removed"} and task.get("owner", "") in ("", row.get("to"))):
+            task.update(status="pending", updated=chat_todos._now())
+            changed = True
+    return changed
 
 
 def _tagged(item, member):
@@ -939,6 +970,10 @@ def configure(parent, command):
     for member in members: _end_lane(candidate["team"], member)
     for row in candidate["team"].get("dispatches", []):
         if row.get("status") in {"queued", "working"}: row.update(status="superseded", ended=time.time())
+    if candidate.get("teamTasks"):
+        # On copies, as above: the live rows stay as they are if the save fails.
+        candidate["teamTasks"] = copy.deepcopy(candidate["teamTasks"])
+        release_lane_tasks(candidate)
     if command["enabled"] and enabled(previous):
         _carry_replaced(parent, candidate, previous["team"])
     # Provider histories are private to seats. Solo mode resumes from visible
@@ -1020,7 +1055,14 @@ def start_run(parent, *, new_input=False, member_id=None, contribute=False):
             queue.remove(member_id); queue.insert(0, member_id)
     if not queue:
         raise ValueError("Team has no incomplete work. Send a new request to start another contribution.")
+    before = team.get("runID")
     team.update(queue=queue, runID=uuid.uuid4().hex, activeMemberID=None, activeMemberIDs=[], status="working")
+    if before and not new_input and not contribute and team.get("dispatches"):
+        # Resume goes on with the same work: a lane that ended just before the
+        # stop is still news to its lead. New rows, since the caller restores the
+        # old Team record if the save fails.
+        team["dispatches"] = [{**row, "runID": team["runID"]} if row.get("runID") == before else row
+                              for row in team["dispatches"]]
     chat_execution.begin(team)
     # A tag, Resume or Start is the user's decision to try those members. The
     # rest are not sent back into a limit they are known to be at.
@@ -1041,6 +1083,9 @@ def start_run(parent, *, new_input=False, member_id=None, contribute=False):
             member.pop("waitFor", None)
             member.pop("waitReason", None)
             if new_input:
+                # The message is new work. A lane this member had not finished is
+                # over, or its end would complete that lane's task whatever was asked.
+                _end_lane(team, member)
                 member.update(nextStep="", repeats=0, lastFingerprint=None, idleCheckpoints=0, seenEvidence=[], newEvidence=False)
                 request = (latest_request(parent.chat) or {}).get("text", "")
                 previous = member.get("progress", {})
@@ -1049,7 +1094,35 @@ def start_run(parent, *, new_input=False, member_id=None, contribute=False):
                                       "owned_paths": previous.get("owned_paths", []), "next_step": "", "waiting_for": None}
         elif targets:
             _stand_by(team, member)
-    if new_input: held_notice(parent.chat, held)
+    if new_input:
+        held_notice(parent.chat, held)
+        if release_lane_tasks(parent.chat): chat_todos.publish_tasks(parent)
+
+
+def _stop_idle(parent, member):
+    """Stop a member that is waiting or queued, as the user asked for that one member.
+
+    It keeps its place in the queue, so Resume or Start reaches it; a peer that
+    waits for it is told it was stopped. A process it waited for runs on."""
+    team, saved = parent.chat["team"], copy.deepcopy(member)
+    lane = _ledger_row(team, (member.get("dispatch") or {}).get("id")) if isinstance(member.get("dispatch"), dict) else None
+    row = dict(lane) if lane is not None else None
+    member.update(status="stopped", memberStoppedByUser=True)
+    for key in ("waitFor", "waitReason"): member.pop(key, None)
+    if member.get("progress"): member["progress"]["waiting_for"] = None
+    _mark_lane(team, member, "stopped")
+    refresh_status(parent.chat)
+    try: parent.save()
+    except Exception:
+        member.clear(); member.update(saved)
+        if lane is not None: lane.clear(); lane.update(row)
+        refresh_status(parent.chat)
+        raise
+    from chat_agents import cancel_background
+    try: cancel_background(parent, member=member["id"])
+    except Exception: pass  # A stop never fails because a helper could not be released.
+    publish(parent)
+    parent.team_wake.set()
 
 
 def member_control(parent, command):
@@ -1068,6 +1141,11 @@ def _member_control_locked(parent, command):
     if parent._branch_working: raise ValueError("Wait for the checkout's branch operation to finish.")
     if command["command"] == "team_member_stop":
         child = parent.team_children.get(member["id"])
+        if member["status"] in {"waiting", "queued", "continuing"}:
+            # The app offers Stop for a member that waits or is about to start.
+            # No request of its own is running, so there is nothing to cancel.
+            _stop_idle(parent, member)
+            return
         if member["status"] != "working" or child is None:
             raise ValueError("That member has no current run to stop.")
         if member.get("memberStoppedByUser"):
@@ -1268,17 +1346,20 @@ def _dependency_ids(dependency):
     return []
 
 
-def _wait_cycle(peers, waiter, target, *, paused=()):
+def _wait_cycle(peers, waiter, target, *, paused=(), replies=False):
     """Whether `waiter` waiting for `target` (one ID or a list) closes a loop of member waits.
 
     A working member counts with the outcome it has recorded so far; one in
-    `paused` is about to run for a call, so its own wait does not count."""
+    `paused` is about to run for a call, so its own wait does not count. Nor
+    does a wait for a call's reply, unless `replies` asks for those too: such a
+    wait ends once its loop would close, so it holds nobody up (_answered)."""
     def visit(cursor, path):
         if cursor not in peers: return False
         if cursor in path: return True
         if cursor in paused: return False
         pending = peers[cursor].get("decision", {}) if peers[cursor].get("status") == "working" else {}
         dependency = peers[cursor].get("waitFor") or pending.get("waitFor") or {}
+        if dependency.get("call") and not replies: return False
         return any(visit(following, path | {cursor}) for following in _dependency_ids(dependency))
     targets = target if isinstance(target, (list, tuple)) else [target]
     return any(visit(item, frozenset({waiter})) for item in targets)
@@ -1391,8 +1472,9 @@ def _calls_text(calls):
     for item in calls:
         lines.append(f"{item['fromName']} ({CALL_REASONS.get(item['reason'], item['reason'])}): {item['request']}")
         if item.get("pausedWait"):
-            lines.append(f"You were waiting for {item['pausedWait']}; that wait is paused while you answer. "
-                         "Declare it again with team_status if you still depend on it.")
+            lines.append(f"You were waiting for {item['pausedWait']}; that wait is paused while you answer" +
+                         (", and goes on by itself when you finish your reply." if item.get("waitGoesOn") else
+                          ". Declare it again with team_status if you still depend on it."))
     lines.append("Answer it first, within the user's latest request, your responsibility and your permissions; if it "
                  "conflicts with them, say so instead. Reply with what you did or found, since the caller reads your "
                  "reply. A check-in needs a short status: what is done, what remains, and when it will be ready.")
@@ -1456,6 +1538,9 @@ def call(child, args):
             record["pausedWait"] = (_join(named) if named else dependency.get("id") or "a dependency")
             for key in ("waitFor", "waitReason"): target.pop(key, None)
             if target.get("progress"): target["progress"]["waiting_for"] = None
+            # A lead's wait for its own lanes is taken again when its turn ends.
+            lanes = _lanes_wait(team, target)
+            record["waitGoesOn"] = bool(named and lanes and set(_dependency_ids(dependency)) <= set(lanes["ids"]))
         target.setdefault("pendingCalls", []).append(record)
         label = CALL_REASONS[args["reason"]]
         if status != "working":
@@ -1469,8 +1554,10 @@ def call(child, args):
             counts["pairs"][pair] = counts["pairs"].get(pair, 0) + 1
         if wait:
             next_step = f"Use {name}'s reply to my call ({label})"
+            # "call" marks a wait for a reply; _answered says when that is in.
             _record_decision(child, {"state": "waiting", "next_step": next_step, "explicit": True,
-                                     "waitFor": {"kind": "member", "id": target["id"], "since": record["time"]}})
+                                     "waitFor": {"kind": "member", "id": target["id"], "since": record["time"],
+                                                 "call": args["reason"]}})
             caller["progress"] = {**caller.get("progress", {}), "next_step": next_step,
                                   "waiting_for": {"kind": "member", "id": target["id"]}}
         refresh_status(parent.chat)
@@ -1556,13 +1643,13 @@ def _settle_lane(chat, member):
     return True
 
 
-def _members_result(chat, peers, wait):
+def _members_result(chat, peers, wait, waiter=None):
     """A lead's wait on several members, once all (or, for any, one) of them settled."""
     ids = list(wait.get("ids") or [])
     settled = [i for i in ids if i not in peers or peers[i]["status"] in SETTLED]
     if not ids or (len(settled) < len(ids) if wait.get("mode") != "any" else not settled):
         return None
-    since, budget, parts = wait.get("since") or {}, max(1000, MAX_WAIT_REPLIES // len(ids)), []
+    since, budget, parts = wait.get("since") or {}, _reply_budget(len(ids)), []
     for identifier in ids:
         peer = peers.get(identifier)
         if peer is None:
@@ -1574,11 +1661,19 @@ def _members_result(chat, peers, wait):
         if peer["status"] == "ready":
             parts.append(f"Member {peer['name']} is standing by: nothing has started it, so it will not finish this work.")
             continue
-        text = _outcome(chat["team"], peer) + peer.get("nextStep", "")
-        reply = _latest_reply(chat, identifier, since.get(identifier))
-        if reply: text += f"\nTheir latest reply (source {reply['id']}):\n" + reply["text"][-budget:]
-        parts.append(text)
+        parts.append(_settled_text(chat, peer, waiter, since.get(identifier), budget))
     return "\n\n".join(parts)
+
+
+def _dispatch_wait(decision, target, at):
+    """The wait a dispatch with wait=true records. Another in the same turn joins it:
+    the lead is resumed once, when every member it dispatched that way has settled."""
+    held, since = (decision or {}).get("waitFor") or {}, {}
+    if (decision or {}).get("state") == "waiting" and held.get("lanes"):
+        since = dict(held["since"]) if held.get("kind") == "members" else {held["id"]: held.get("since")}
+    since[target] = at
+    if len(since) == 1: return {"kind": "member", "id": target, "since": at, "lanes": True}
+    return {"kind": "members", "ids": list(since), "mode": "all", "since": since, "lanes": True}
 
 
 def _require_lead(team, member, tool):
@@ -1678,12 +1773,15 @@ def _dispatch(child, args):
                                 "findings": previous.get("findings", ""), "owned_paths": previous.get("owned_paths", []),
                                 "next_step": "", "waiting_for": None})
         if target["id"] not in team["queue"]: team["queue"].append(target["id"])
+        awaited = 0
         if wait:
-            next_step = f"Use {name}'s result on {row['title']}"
-            _record_decision(child, {"state": "waiting", "next_step": next_step, "explicit": True,
-                                     "waitFor": {"kind": "member", "id": target["id"], "since": at}})
+            wait_for = _dispatch_wait(child.chat.get("teamDecision"), target["id"], at)
+            awaited = len(_dependency_ids(wait_for))
+            next_step = (f"Use {name}'s result on {row['title']}" if awaited == 1 else
+                         "Use the results of the members I dispatched")
+            _record_decision(child, {"state": "waiting", "next_step": next_step, "explicit": True, "waitFor": wait_for})
             caller["progress"] = {**caller.get("progress", {}), "next_step": next_step,
-                                  "waiting_for": {"kind": "member", "id": target["id"]}}
+                                  "waiting_for": {key: wait_for[key] for key in ("kind", "id", "ids") if key in wait_for}}
         refresh_status(chat)
         checkpoint(parent); publish(parent)
         held = next((m["name"] for m in team["members"] if m["status"] == "needs_input"), None)
@@ -1692,8 +1790,11 @@ def _dispatch(child, args):
     lines = [f"Dispatched {name} on \"{row['title']}\" (task {row['id']}). It starts now and finishes its turn when the task is done."]
     if held:
         lines.append(f"The Team is paused until the user answers {held}, so {name} starts after that.")
-    lines.append("Finish your reply now; the host resumes you with its result." if wait else
-                 "Carry on: watch with panel_await, message it with team_call, or wait with team_status waiting and member_ids.")
+    lines.append("Finish your reply now; the host resumes you with its result." if awaited == 1 else
+                 f"Finish your reply now; the host resumes you once, with the results of all {awaited} members you "
+                 "dispatched with wait." if awaited else
+                 "Carry on, or finish your reply: the host resumes you with the results once every member you "
+                 "dispatched has finished. Within this turn, panel_await watches them and team_call messages one.")
     return {"content": [{"type": "text", "text": "\n".join(lines)}], "is_error": False,
             "summary": "Panel dispatch: " + name + " · " + row["title"], "changed_files": []}
 
@@ -1761,25 +1862,32 @@ def _await(child, args):
             watch += [row["to"] for row in team.get("dispatches", []) if row.get("from") == caller["id"]
                       and row.get("runID") == team.get("runID") and row.get("ended") and not row.get("reported")
                       and row.get("to") not in watch and any(m["id"] == row.get("to") for m in team["members"])]
+        watch = list(dict.fromkeys(watch))
         if not watch:
             return {"content": [{"type": "text", "text": "None of the members you dispatched is working, so there is "
                                  "nothing to watch. Dispatch a task, or finish your reply."}],
                     "is_error": False, "summary": "Panel: no lanes to watch", "changed_files": []}
-        heard = len(caller.get("pendingCalls") or [])
+        # What this lead has already been shown as finished, so that naming the same
+        # members again waits for the rest instead of returning the same replies.
+        shown = child.__dict__.setdefault("_awaited", {})
     deadline = time.monotonic() + seconds
     while True:
         if child.cancel.is_set() or parent.cancel.is_set(): raise InterruptedError("Stopped")
         with parent._mutex:
             _active(parent, child)
             peers = {m["id"]: m for m in team["members"]}
+            going = [i for i in watch if i in peers and peers[i]["status"] in LANE_ACTIVE]
+            fresh = [i for i in watch if i not in going and shown.get(i) != _ended_mark(peers.get(i))]
             # Every reason that holds is reported: a member can message and finish within one poll.
+            # A message that came in while this lead's model was answering is unread, so it counts.
             reasons = [reason for reason, holds in (
-                ("message", len(caller.get("pendingCalls") or []) > heard),
+                ("message", bool(caller.get("pendingCalls"))),
                 ("update", has_update(parent.chat, caller)),
-                ("finished", any(i not in peers or peers[i]["status"] not in LANE_ACTIVE for i in watch)),
+                ("finished", bool(fresh)),
                 ("change", _changing(child))) if holds]
-            if reasons or time.monotonic() >= deadline:
-                text = _lanes_report(parent.chat, peers, watch, reasons)
+            if reasons or not going or time.monotonic() >= deadline:
+                text = _lanes_report(parent.chat, peers, watch, reasons, fresh, caller["id"])
+                for identifier in fresh: shown[identifier] = _ended_mark(peers.get(identifier))
                 break
         time.sleep(AWAIT_POLL)
     return {"content": [{"type": "text", "text": text}], "is_error": False,
@@ -1792,9 +1900,22 @@ AWAIT_REASONS = {"message": "A teammate sent you a message; you read it at your 
                  "change": "The user changed your settings; finish this step."}
 
 
-def _lanes_report(chat, peers, watch, reasons):
+def _ended_mark(peer):
+    """Tells one end of a member's work from the next: its finished turns so far."""
+    return -1 if peer is None else 1 + peer.get("contributions", 0)
+
+
+def _lanes_report(chat, peers, watch, reasons, fresh=None, lead=None):
+    """What panel_await returns. `fresh` are the watched members that have stopped
+    working and whose reply this lead has not been given yet."""
     team = chat["team"]
-    lines = [AWAIT_REASONS[reason] for reason in reasons] or ["The watched members are all still working."]
+    idle = [i for i in watch if i not in peers or peers[i]["status"] not in LANE_ACTIVE]
+    fresh = idle if fresh is None else fresh
+    lines = [AWAIT_REASONS[reason] for reason in reasons] or [
+        "The watched members are all still working." if not idle else
+        "The other watched members are still working." if len(idle) < len(watch) else
+        "None of the watched members is working, and you have been given their results."]
+    budget = _reply_budget(len(fresh))
     for identifier in watch:
         peer = peers.get(identifier)
         if peer is None:
@@ -1806,9 +1927,13 @@ def _lanes_report(chat, peers, watch, reasons):
         if peer.get("waitReason") and peer["status"] in LANE_ACTIVE: line += " · " + peer["waitReason"]
         if _limit_cause(peer): line += f" · {_limit_cause(peer)}. {_limit_advice(team, peer)}"
         if peer["status"] not in LANE_ACTIVE:
-            reply = _latest_reply(chat, identifier, row.get("time") if row and row.get("runID") == team.get("runID") else None)
-            if reply: line += f"\n  Latest reply (source {reply['id']}):\n  " + reply["text"][-1500:]
-            if row and row.get("ended"): row["reported"] = True
+            if identifier in fresh:
+                reply = _latest_reply(chat, identifier, row.get("time") if row and row.get("runID") == team.get("runID") else None)
+                if reply: line += f"\n  Latest reply (source {reply['id']}):\n  " + _reply_text(reply, budget)
+            else:
+                line += " · its reply was given to you earlier"
+            # Only its own lead's look counts: another lead watching must not hide the result from it.
+            if row and row.get("ended") and (lead is None or row.get("from") in (lead, None)): row["reported"] = True
         lines.append(line)
     return "\n".join(lines)
 
@@ -2139,6 +2264,9 @@ def queue_update(team, targets=(), *, tagged=None):
         member = members.get(identifier)
         if member is not None and tagged: _release_hold(team, member)
         if member is None or member["status"] == "working": continue
+        # As in start_run: a tag is new work for a member whose lane failed or was
+        # stopped. A lane still under way goes on, and reads the message as steering.
+        if tagged and member["status"] not in LANE_ACTIVE: _end_lane(team, member)
         hold = usage_hold(team, member)
         if hold:
             # A wait costs no request, so it goes on.
@@ -2191,6 +2319,29 @@ def consume_update(child, choice):
             child.save()
 
 
+MAX_CAP_CONTINUES = 3
+CAP_NEXT_STEP = "Carry on from where my last reply reached its output limit, without repeating it."
+CAP_GAVE_UP = "Its replies reached the output limit several times; read the reply before relying on it."
+
+
+def _capped_lane(team, member):
+    """The lane of a dispatched member, whose turn never waits for the user; else None."""
+    lane = member.get("dispatch")
+    return lane if isinstance(lane, dict) and panel(team) and not is_lead(member) else None
+
+
+def output_limit_text(service):
+    """The row for a reply that reached its output limit. A member that carries on by
+    itself must not ask the user to send Continue."""
+    if service.role == "team":
+        lane = _capped_lane(service.team_parent.chat["team"], service.team_member)
+        if lane is not None and lane.get("capped", 0) >= MAX_CAP_CONTINUES:
+            return "The response reached its output limit again, so this member stops here. Its lead reads what it has."
+        if lane is not None or service.chat["teamDecision"]["state"] == "continue":
+            return "The response reached its output limit, so this member carries on from there."
+    return "The response reached its output limit. Send Continue to carry on."
+
+
 def finish_contribution(chat, member):
     """Settle the outcome in the same checkpoint as its terminal provider reply.
 
@@ -2205,6 +2356,14 @@ def finish_contribution(chat, member):
     team = chat["team"]
     decision = member.get("decision") or {"state": "done", "next_step": ""}
     member["appliedContributionID"] = contribution
+    lane = _capped_lane(team, member) if terminal == "needs_input" else None
+    if lane is not None:
+        # A dispatched member's reply reached the output limit. Only its lead reads
+        # it and nobody was asked anything, so the lane goes on instead of being
+        # set aside for the user; past the bound it ends with what it has.
+        lane["capped"] = lane.get("capped", 0) + 1
+        terminal, decision = (("yielded", {"state": "continue", "next_step": CAP_NEXT_STEP})
+                              if lane["capped"] <= MAX_CAP_CONTINUES else ("ready", {"state": "done", "next_step": CAP_GAVE_UP}))
     if terminal == 'ready':
         for source in chat['entries']:
             if (source.get('kind') == 'assistant' and source.get('recorded') is not False and
@@ -2270,6 +2429,9 @@ def finish_contribution(chat, member):
             member["waitReason"] = "Paused: same contribution three times"
             return member["name"] + " repeated the same contribution three times. Team paused for review."
     else:
+        # A Panel lead with lanes still going, or ended and not yet shown to it,
+        # waits for them: a lane's end would otherwise wake nobody.
+        if _await_lanes(team, member): return
         member["status"] = "done"
         _settle_lane(chat, member)
     if not team["queue"]: team["status"] = "done"
@@ -2278,7 +2440,12 @@ def finish_contribution(chat, member):
 def recover(chat, settle):
     team = chat.get("team")
     if not isinstance(team, dict): return False
-    changed = team.get("status") == "working" or team.get("activeMemberID") is not None or bool(team.get("activeMemberIDs"))
+    # The journal's replay leaves the chat "working". A Team whose last record had
+    # already settled it (finished, or paused for an answer) only lacked its closing
+    # snapshot: it takes that outcome below instead of reopening as interrupted.
+    closing = enabled(chat) and chat.get("status") == "working" and team.get("status") != "working"
+    changed = (closing or team.get("status") == "working" or team.get("activeMemberID") is not None
+               or bool(team.get("activeMemberIDs")))
     for member in team.get("members", []):
         # A change that had not landed when Chat closed is dropped whole.
         pending = member.pop("pendingChange", None)
@@ -2287,6 +2454,7 @@ def recover(chat, settle):
             changed = True
     interrupted = set()
     for member in team.get("members", []):
+        if _end_lanes_wait(member): changed = True
         if member.get("status") == "waiting":
             # Process identities belong to the old worker; never attach a saved
             # dependency to a new process that happens to reuse its display ID.
@@ -2779,8 +2947,9 @@ def contribution(parent, member, transport, *, commit=True, attachment_cache=Non
         lane["contributions"] = [*lane.get("contributions", []), contribution_id][-MAX_LEDGER:]
         record = _ledger_row(team, lane.get("id"))
         if record is not None:
-            record["status"] = "working"
-            record.pop("ended", None)
+            # A lane that starts again belongs to this run, and its next end is news to its lead.
+            record.update(status="working", runID=team.get("runID"))
+            for key in ("ended", "reported"): record.pop(key, None)
     lane_id = lane.get("id") if lane else None
     member["modelContext"] = choice.get("context")
     member["context"] = chat_execution.context(team, choice)
@@ -2887,7 +3056,95 @@ def contribution(parent, member, transport, *, commit=True, attachment_cache=Non
     return child
 
 
-MAX_DEPENDENCY_REPLY = 4000
+def _reply_budget(count):
+    """How much of each reply a waiting member is given, by how many it gets at once."""
+    return max(1000, MAX_WAIT_REPLIES // max(1, count))
+
+
+def _reply_text(reply, budget):
+    """A recorded reply within `budget`: its end, where a result is stated. A cut
+    says so, with the whole length and the source that returns all of it."""
+    text = reply["text"]
+    if len(text) <= budget: return text
+    return (f"[This reply is {len(text):,} characters; its first {len(text) - budget:,} are left out here. "
+            f"read_history with source {reply['id']} returns all of it.]\n" + text[-budget:])
+
+
+def _lane_note(chat, waiter, peer):
+    """Where the task `waiter` dispatched to `peer` stands; nothing for any other wait."""
+    row = next((item for item in reversed(chat["team"].get("dispatches", []))
+                if item.get("to") == peer["id"] and item.get("from") == waiter), None) if waiter else None
+    if row is None: return ""
+    try: task = next((item for item in chat_todos.tasks(chat) if item["id"] == row.get("task")), None)
+    except ValueError: task = None
+    state = task["status"].replace("_", " ") if task else "no longer in the task list"
+    return f"Its task \"{row.get('taskTitle', '')}\" (task {row.get('task', '')}) is {state}. "
+
+
+def _settled_text(chat, peer, waiter, since, budget):
+    """What a member that waited for `peer` reads once it has settled: one form for
+    a single wait, a wait on several members and panel_await."""
+    text = _outcome(chat["team"], peer) + _lane_note(chat, waiter, peer) + peer.get("nextStep", "")
+    reply = _latest_reply(chat, peer["id"], since)
+    # A call's answer is what the waiting member asked for.
+    if reply: text += f"\nTheir latest reply (source {reply['id']}):\n" + _reply_text(reply, budget)
+    return text
+
+
+def _mark_reported(team, lead, ids):
+    """These members' results have reached the lead that dispatched them: their
+    ended lanes are not reported to it again."""
+    for row in team.get("dispatches", []):
+        if row.get("from") == lead and row.get("to") in ids and row.get("ended"): row["reported"] = True
+
+
+def _lanes_wait(team, member):
+    """The wait a Panel lead takes for the lanes it dispatched when its own work ends.
+
+    A lane's end would otherwise wake nobody. The lead is resumed once, with the
+    results, when every lane it started has settled; that includes a lane which
+    ended while the lead worked and which it has not been shown. A lane whose
+    member waits for this lead to finish is left out: the two would wait for
+    each other."""
+    if not panel(team) or not is_lead(member): return None
+    peers, since, looped = {m["id"]: m for m in team["members"]}, {}, set()
+    for row in team.get("dispatches", []):
+        target = peers.get(row.get("to"))
+        if row.get("from") != member["id"] or target is None or row.get("reported"): continue
+        lane = _lane(target)
+        if lane and lane.get("id") == row.get("id"):
+            if _wait_cycle(peers, member["id"], target["id"]): looped.add(target["id"])
+            else: since[target["id"]] = row.get("time")
+        elif (row.get("ended") and row.get("runID") == team.get("runID")
+              and row.get("status") not in {"superseded", "removed"}):
+            since.setdefault(target["id"], row.get("time"))
+    # An earlier lane of the same member that ended unreported must not bring it back in.
+    for identifier in looped: since.pop(identifier, None)
+    return {"kind": "members", "ids": list(since), "mode": "all", "since": since, "implicit": True} if since else None
+
+
+def _end_lanes_wait(member):
+    """Cut short the wait a lead took for its lanes (Stop, a run limit, Chat closed).
+
+    It had finished its own work, so it is done and Resume does not start it over:
+    Resume restarts the lanes, and their end finds this lead again."""
+    if member.get("status") != "waiting" or not (member.get("waitFor") or {}).get("implicit"): return False
+    member["status"] = "done"
+    for key in ("waitFor", "waitReason"): member.pop(key, None)
+    if member.get("progress"): member["progress"]["waiting_for"] = None
+    return True
+
+
+def _await_lanes(team, member):
+    """Leave a lead that has finished its own work waiting for its lanes; False when
+    none is going or unreported."""
+    wait = _lanes_wait(team, member)
+    if not wait: return False
+    names = [m["name"] for m in team["members"] if m["id"] in wait["ids"]]
+    member.update(status="waiting", waitFor=wait, waitReason="Waiting for " + _join(names) + " to finish")
+    if member.get("progress"): member["progress"]["waiting_for"] = {"kind": "members", "ids": wait["ids"]}
+    if member["id"] not in team["queue"]: team["queue"].append(member["id"])
+    return True
 
 
 def _latest_reply(chat, member_id, since=None):
@@ -2901,10 +3158,26 @@ def _latest_reply(chat, member_id, since=None):
     return None
 
 
+def _answered(peers, caller, callee, reason):
+    """Whether a called member that is now waiting has given the reply its caller waits for.
+
+    Its turn is over, and what it waits for decides. That turn's reply answers a
+    check-in. It is also all there will be from a member that had finished its own
+    work and only waits for lanes it dispatched, and from one that waits, itself or
+    through others, for this caller. Any other wait, such as a build it started for
+    the rework, is part of what was asked for."""
+    return (reason == "check_in" or bool((callee.get("waitFor") or {}).get("implicit"))
+            or _wait_cycle(peers, caller, callee["id"], replies=True))
+
+
 def wake_dependencies(parent):
     team = parent.chat["team"]
     peers = {member["id"]: member for member in team["members"]}
     changed = False
+    for member in team["members"]:
+        # A lane that started again after its lead finished (a limit that reset, a
+        # member the user resumed) still reports to that lead.
+        if member["status"] == "done" and _await_lanes(team, member): changed = True
     for member in team["members"]:
         if member["status"] != "waiting": continue
         wait = member.get("waitFor") or {}
@@ -2921,7 +3194,7 @@ def wake_dependencies(parent):
             if process["status"] not in {"running", "stopping"}:
                 result = json.dumps(process, ensure_ascii=False)
         elif wait.get("kind") == "members":
-            result = _members_result(parent.chat, peers, wait)
+            result = _members_result(parent.chat, peers, wait, member["id"])
         else:
             peer = peers.get(wait.get("id"))
             if peer is None:
@@ -2930,13 +3203,17 @@ def wake_dependencies(parent):
                 # Standing by until a message addresses it: this work will not finish.
                 result = (f"Member {peer['name']} is standing by: the latest message does not address it, "
                           "so it will not finish this work. " + peer.get("nextStep", ""))
-            elif peer and peer["status"] in {"done", "error", "stopped", "interrupted", "needs_input", "limit_reached"}:
-                result = _outcome(team, peer) + peer.get("nextStep", "")
+            elif peer["status"] in {"done", "error", "stopped", "interrupted", "needs_input", "limit_reached"}:
+                result = _settled_text(parent.chat, peer, member["id"], wait.get("since"), _reply_budget(1))
+            elif (wait.get("call") and peer["status"] == "waiting" and not peer.get("pendingCalls")
+                  and _answered(peers, member["id"], peer, wait["call"])):
+                reason = peer.get("waitReason") or "waiting"
+                result = f"Member {peer['name']} took your call and is now {reason[:1].lower() + reason[1:]}."
                 reply = _latest_reply(parent.chat, peer["id"], wait.get("since"))
-                if reply:
-                    # A call's answer is what the waiting member asked for.
-                    result += f"\nTheir latest reply (source {reply['id']}):\n" + reply["text"][-MAX_DEPENDENCY_REPLY:]
+                result += (f"\nTheir latest reply (source {reply['id']}):\n" + _reply_text(reply, _reply_budget(1))
+                           if reply else " It recorded no reply.")
         if result is not None:
+            _mark_reported(team, member["id"], _dependency_ids(wait))
             member.update(status="continuing", dependencyResult=result)
             member.pop("waitFor", None)
             member.pop("waitReason", None)
@@ -2946,10 +3223,25 @@ def wake_dependencies(parent):
     return changed
 
 
+def _ending(team, halted):
+    """The status line a run ends with.
+
+    The app treats "Team stopped" as the user's own doing and raises nothing for
+    it. A run that ended by itself with a stopped member is not that: the rest
+    finished after the user stopped one member, or the repeat guard paused the
+    Team for review."""
+    if team["status"] == "stopped" and not halted:
+        paused = any(m["status"] == "stopped" and not m.get("memberStoppedByUser") for m in team["members"])
+        return "Team needs attention" if paused else "Team finished"
+    return {"done": "Team finished", "needs_input": "Team needs your input", "stopped": "Team stopped",
+            "error": "Team needs attention", "limit_reached": team.get("limitReason", "Run limit reached")}.get(team["status"], "Ready")
+
+
 def run(parent):
     from chat_runtime import entry
     chat, team = parent.chat, parent.chat["team"]
     services, threads = {}, {}
+    halted = False  # the run was stopped or failed, rather than running out of work
     waiting_notified = False
     parent.team_approvals = FifoGate()
     parent.team_saved_entries = len(chat["entries"])
@@ -2978,6 +3270,7 @@ def run(parent):
                 if reason:
                     team["limitReason"] = reason
                     for member in team["members"]:
+                        if _end_lanes_wait(member): changed = True
                         if member["status"] in {"queued", "continuing", "waiting"}:
                             member["status"] = "limit_reached"
                             changed = True
@@ -2989,7 +3282,7 @@ def run(parent):
                     waiting_notified = True
                 else:
                     waiting_notified = False
-                blocked = reason or _blocked(team)
+                blocked = reason or _blocked(team, this_run=True)
                 if not blocked:
                     for key in due_limits(team): resume_limited(parent, key)
                 ready = [] if blocked else [next(m for m in team["members"] if m["id"] == identifier)
@@ -3001,7 +3294,11 @@ def run(parent):
                     for member, hold in held: _park_held(team, member, hold)
                     refresh_status(chat); checkpoint(parent); publish(parent)
                     continue
-                if not threads and not ready and (blocked or team["status"] != "waiting"):
+                # The Team's status does not say this: a member the last run left at
+                # its limit outranks a wait there, and would end this run under it.
+                states = {m["status"] for m in team["members"]}
+                waiting = "waiting" in states and not states & {"queued", "continuing"}
+                if not threads and not ready and (blocked or not waiting):
                     parent.team_closing = True  # a later edit cannot reach this run
                     break
                 children = []
@@ -3033,6 +3330,7 @@ def run(parent):
             parent.team_wake.wait(.25)
     except Exception as exc:
         stopped = parent.cancel.is_set() or isinstance(exc, InterruptedError)
+        halted = True
         with parent._mutex:
             parent.team_closing = True
             cancel_children(parent)
@@ -3042,6 +3340,7 @@ def run(parent):
         with parent._mutex:
             team["status"] = "stopped" if stopped else "error"
             for member in team["members"]:
+                _end_lanes_wait(member)
                 if member["status"] in {"working", "waiting"}: member["status"] = team["status"]
             parent.add(entry("notice" if stopped else "error", "Team stopped. Recorded results are kept." if stopped else str(exc), chat["route"], isError=not stopped))
     finally:
@@ -3055,11 +3354,13 @@ def run(parent):
             for member in team["members"]:
                 pending = member.pop("pendingChange", None)
                 if pending: _discard(chat, member, pending, "the Team stopped first", notes)
+            released = release_lane_tasks(chat)
             chat["status"] = "ready" if team["status"] in {"done", "needs_input"} else team["status"]
             try: parent.save(); parent.publish()
             except Exception:
                 team["status"] = "error"
                 parent.emit({"event": "error", "message": "Team could not checkpoint its result. Reopen Chat to recover recorded work."})
+            if released: chat_todos.publish_tasks(parent)
             with parent._mutex:
                 # An update that arrived after the scheduler chose to stop
                 # queued its members into this closing run: start the next one
@@ -3081,5 +3382,4 @@ def run(parent):
                     parent.emit({"event": "state", "busy": True, "interrupting": False, "status": "Update sent · Team continuing"})
                 else:
                     parent._working = False
-                    parent.emit({"event": "state", "busy": False, "interrupting": False,
-                                 "status": {"done": "Team finished", "needs_input": "Team needs your input", "stopped": "Team stopped", "error": "Team needs attention", "limit_reached": team.get("limitReason", "Run limit reached")}.get(team["status"], "Ready")})
+                    parent.emit({"event": "state", "busy": False, "interrupting": False, "status": _ending(team, halted)})

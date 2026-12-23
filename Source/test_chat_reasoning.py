@@ -31,8 +31,12 @@ def block(index, content, *deltas, published=False):
 
 
 def wire_message(*blocks):
-    return [{"type": "message_start"}, *(event for events in blocks for event in events),
-            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"}]
+    """One provider message. A reply with a tool call stops for it, as real ones do:
+    the runtime discards a tool call that arrives with any other stop reason."""
+    events = [event for events in blocks for event in events]
+    tool = any((event.get("content_block") or {}).get("type") == "tool_use" for event in events)
+    return [{"type": "message_start"}, *events,
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use" if tool else "end_turn"}}, {"type": "message_stop"}]
 
 
 def wire_thinking(index, text, *, published=False):

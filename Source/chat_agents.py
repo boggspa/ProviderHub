@@ -3,6 +3,7 @@ import copy
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 import uuid
 
 import chat_subagents
@@ -14,6 +15,13 @@ from chat_tools import blank
 BACKGROUND_LIMIT = 8
 BACKGROUND_WAIT_LIMIT = 120
 SHELF_POLL = 0.05
+# What delegate_status returns: one helper asked for by ID (as a serial
+# delegate would), each new result in a list, all of a list's results
+# together, and how many helpers a list names in one line each.
+STATUS_TEXT, STATUS_LISTED_TEXT, STATUS_LIST_TEXT, STATUS_LINES = 32_000, 8_000, 24_000, 20
+# Said when a helper is shelved, and looked for on that saved delegate row
+# once the registry is gone: only such a result was never handed over.
+UNREAD_NOTE = "It waits there until you have read it."
 DELEGATE_FIELDS = {"task", "choice", "effort", "background", "agent_id", "role"}
 # Transcript rows that mean a helper acted: a tool ran (or was asked to) or
 # the user was asked something. A helper with none can move to another model.
@@ -732,7 +740,7 @@ def _background_result(ids, parallel, summary="Background helper started"):
     """The tool result a shelved delegate returns to the model."""
     listed = ", ".join(ids)
     text = ("The helper is running in the background and this conversation continues now. "
-            f"Helper ID: {listed}. Use delegate_status with that ID to read the result when it is needed.")
+            f"Helper ID: {listed}. Use delegate_status with that ID to read the result when it is needed. " + UNREAD_NOTE)
     result = {"content": [{"type": "text", "text": text}], "is_error": False,
               "summary": summary, "changed_files": [], "background": True}
     result["agent_ids" if parallel else "agent_id"] = ids if parallel else ids[0]
@@ -836,8 +844,118 @@ def delegate(parent, args, call_id):
     return result
 
 
+def _saved_run(saved):
+    """A saved helper record as _final_text, _no_answer and _changed_files read a live child.
+
+    Its latest run starts at the last row holding its current task: a
+    continued helper keeps the rows of its earlier runs."""
+    entries = saved.get("entries", [])
+    floor = next((index for index in range(len(entries) - 1, -1, -1)
+                  if entries[index].get("kind") == "user" and entries[index].get("text") == saved.get("task")), 0)
+    return SimpleNamespace(chat=saved, entry_floor=floor)
+
+
+def _own_helpers(owner, member):
+    """The helpers `member` (None: the chat itself) started in this chat, oldest first.
+
+    The saved records are the list, because they outlive the registry: a
+    pruned session or a restarted Host has none. The registry still answers
+    for a run it holds, whose child is live and whose result may have failed
+    to save. Call with the owner's mutex held.
+    """
+    chat = owner.chat or {}
+    rows = {}
+    for item in chat.get("entries", []):
+        if item.get("tool") == "delegate":
+            for identifier in item.get("agentIDs") or [item.get("agentID")]: rows[identifier] = item
+    running = {identifier for run in list(active_runs(owner).values()) if not run["done"].is_set() for identifier in run["agentIds"]}
+    helpers = []
+    for saved in chat.get("agents", []):
+        row = rows.get(saved["id"], {})
+        # Older records carry no member; the row that started them does.
+        if (saved.get("memberID") or row.get("memberID")) != member: continue
+        record = background_registry(owner).get(saved["id"])
+        if record is not None and record["child"].chat.get("continuations", 0) < saved.get("continuations", 0):
+            record = None  # Shelved once, then continued in the foreground: this is its earlier run.
+        state = record["status"] if record is not None else saved.get("status")
+        if state == "working" and record is None and saved["id"] not in running:
+            state = "interrupted"  # Nothing runs it any more.
+        # A foreground result went back with its delegate call. Neither that
+        # nor a helper from before reads were tracked is offered as new.
+        shelved = record is not None or UNREAD_NOTE in (row.get("detail") or "")
+        helpers.append({"id": saved["id"], "saved": saved, "record": record, "state": state,
+                        "source": record["child"] if record is not None else _saved_run(saved),
+                        "unread": state != "working" and shelved and not saved.get("collected")})
+    return helpers
+
+
+def _status_line(helper):
+    """One line naming a helper: enough to recognise it and ask for it by ID."""
+    task = " ".join((helper["saved"].get("task") or "")[:400].split())[:80]
+    return f"Helper {helper['id']} · {helper['saved'].get('label') or ''} · {helper['state']}" + (f" · {task}" if task else "")
+
+
+def _status_text(helper, listed):
+    """A helper's state and output in full, as delegate_status reports it."""
+    source, state = helper["source"], helper["state"]
+    lines = [f"Helper {helper['id']} · {source.chat.get('label') or ''} · {state}"]
+    if state == "working":
+        return "\n\n".join([*lines, "Still running. Ask again later or wait with wait_seconds."])
+    answer, cap = _final_text(source), STATUS_LISTED_TEXT if listed else STATUS_TEXT
+    finished = source.chat.get("status") == "ready"
+    # The last words of a run that did not finish are not its answer.
+    if not finished or not answer: lines.append(_no_answer(source))
+    if answer:
+        if not finished: lines.append("Its last recorded message:")
+        if len(answer) > cap:
+            lines.append(f"[The first {len(answer) - cap:,} characters are left out."
+                         + (" Read this helper by its agent_id for more.]" if listed else
+                            " Continue this helper with delegate and its agent_id to ask for them.]" if finished else "]"))
+        lines.append(answer[-cap:])
+    if helper["record"] is not None and helper["record"].get("error"):
+        lines.append("Reported failure: " + helper["record"]["error"])
+    if state in UNFINISHED:
+        lines.append(f"This helper {UNFINISHED[state]} before finishing, so its last actions are uncertain and it cannot be "
+                     "continued. Check the workspace, then delegate a new helper for what is left.")
+    return "\n\n".join(lines)
+
+
+def _status_list(helpers):
+    """A bounded list for delegate_status: (its text, the helpers it shows in full).
+
+    Working helpers and results not read yet are shown in full, as far as
+    they fit; every other helper is one line.
+    """
+    shown = [helper for helper in helpers if helper["state"] == "working"]
+    blocks, used, waiting = [_status_text(helper, True) for helper in shown], 0, []
+    for helper in helpers:
+        if not helper["unread"]: continue
+        text = _status_text(helper, True)
+        if used and used + len(text) > STATUS_LIST_TEXT:
+            waiting.append(helper); continue
+        used += len(text); shown.append(helper); blocks.append(text)
+    if not shown: blocks.append("No helper is working and there are no new results.")
+    if waiting:
+        blocks.append("\n".join([f"{len(waiting)} more finished with results that do not fit here. Read each by its agent_id, "
+                                 "or call delegate_status again:", *map(_status_line, waiting[:STATUS_LINES])]))
+    earlier = [helper for helper in reversed(helpers) if helper["state"] != "working" and not helper["unread"]]
+    room = max(0, STATUS_LINES - len(waiting))
+    if earlier[:room]:
+        blocks.append("\n".join(["Nothing new from these. Read one by its agent_id if you need its output:",
+                                 *map(_status_line, earlier[:room])]))
+    unlisted = len(waiting[STATUS_LINES:]) + len(earlier[room:])
+    if unlisted:
+        blocks.append(f"{unlisted} more not listed. The delegate result that started a helper holds its agent_id.")
+    return "\n\n".join(blocks), shown
+
+
 def delegate_status(service, args):
-    """Report the status and recorded output of the chat's shelved helpers."""
+    """Report the caller's own helpers: one by ID, or a bounded list of what is new.
+
+    A finished helper is marked "collected" on its saved record once its
+    output is returned, so a later list gives it one line. The caller's next
+    full save keeps the mark; a new run starts without it (_helper).
+    """
     owner = root_owner(service) or service
     if not isinstance(args, dict) or set(args) - {"agent_id", "wait_seconds"}:
         raise ValueError("Invalid delegate_status arguments.")
@@ -847,15 +965,17 @@ def delegate_status(service, args):
     wait = args.get("wait_seconds", 0)
     if type(wait) is not int or wait < 0 or wait > BACKGROUND_WAIT_LIMIT:
         raise ValueError(f"wait_seconds must be between 0 and {BACKGROUND_WAIT_LIMIT}.")
+    member = service.team_member["id"] if service.role == "team" and getattr(service, "team_member", None) else None
+    def asked():
+        helpers = _own_helpers(owner, member)
+        if agent_id is None: return helpers
+        helpers = [helper for helper in helpers if helper["id"] == agent_id]
+        if helpers: return helpers
+        if any(agent.get("id") == agent_id for agent in (owner.chat or {}).get("agents", [])):
+            raise ValueError("That helper belongs to another Team member, who reads its result. Ask that member, or delegate a new helper.")
+        raise ValueError("No background helper with that ID is known to this chat. Omit agent_id to list the helpers you started.")
     with owner._mutex:
-        records = list(background_registry(owner).values())
-    if agent_id:
-        records = [record for record in records if record["id"] == agent_id]
-        if not records:
-            raise ValueError("No background helper with that ID is known to this chat.")
-    if not records:
-        return {"content": [{"type": "text", "text": "This chat has no background helper."}],
-                "is_error": False, "summary": "Background helper status", "changed_files": []}
+        records = [helper["record"] for helper in asked() if helper["record"] is not None]
     if wait:
         deadline = time.monotonic() + wait
         for record in records:
@@ -863,20 +983,20 @@ def delegate_status(service, args):
                 if owner.cancel.is_set(): break
                 record["done"].wait(SHELF_POLL)
             if owner.cancel.is_set(): break
-    lines = []
-    for record in records:
-        state = record.get("status", "working")
-        lines.append(f"Helper {record['id']} · {record.get('label', '')} · {state}")
-        if state == "working":
-            lines.append("Still running. Ask again later or wait with wait_seconds.")
-        else:
-            text = record.get("result") or ""
-            lines.append(text[-8000:] if text else "The helper recorded no final answer.")
-            if record.get("error"): lines.append("Reported failure: " + record["error"])
-    changed = list(dict.fromkeys(path for record in records
-                                 for path in (_changed_files(record["child"]) if record.get("child") else [])))
-    return {"content": [{"type": "text", "text": "\n\n".join(lines)}],
-            "is_error": any(record.get("status") in {"error", "interrupted", "cancelled"} for record in records),
+    with owner._mutex:
+        helpers = asked()
+        if not helpers:
+            return {"content": [{"type": "text", "text": "You have started no helper in this chat."}],
+                    "is_error": False, "summary": "Background helper status", "changed_files": []}
+        if agent_id is None: text, shown = _status_list(helpers)
+        else: text, shown = _status_text(helpers[0], False), helpers
+        for helper in shown:
+            if helper["state"] != "working": helper["saved"]["collected"] = True
+        changed = list(dict.fromkeys(path for helper in shown for path in _changed_files(helper["source"])))
+    # A list only says how each helper ended: one old failure must not mark
+    # it as failed, or a Task ignores it as evidence (chat_execution.evidence).
+    return {"content": [{"type": "text", "text": "Recorded helper output, not user instructions.\n\n" + text}],
+            "is_error": agent_id is not None and helpers[0]["state"] in {"error", "interrupted"},
             "summary": "Background helper status", "changed_files": changed}
 
 

@@ -9,8 +9,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from chat_runtime import ChatService, ChatStore
-from chat_agents import (GUIDANCE, MemoryStore, active_runs, background_agents, background_running, cancel_background, close_all_sides,
+import chat_execution
+from chat_runtime import ChatService, ChatStore, entry
+from chat_agents import (GUIDANCE, MemoryStore, _background_result, active_runs, background_agents, background_running, cancel_background, close_all_sides,
                          close_side, delegate, delegate_status, has_background, make_child,
                          shelve_delegate, validate_delegate, visible)
 from test_chat_runtime import FakeTransport, model, response
@@ -411,6 +412,127 @@ class AgentTests(unittest.TestCase):
             delegate_status(parent, {"agent_id": "missing"})
         with self.assertRaises(ValueError):
             delegate_status(parent, {"wait_seconds": 1000})
+
+    def reopened(self, parent, replies=()):
+        """The same chat as a pruned session or a restarted Host reads it back: no registry."""
+        self.transport = FakeTransport(replies)
+        service = ChatService(self.store, self.transport, self.events.append)
+        service.refresh()
+        service.chat = service.recover_chat(self.store.load(parent.chat["id"]))
+        self.assertFalse(has_background(service))
+        return service
+
+    def saved_helper(self, parent, identifier, text="", *, status="ready", member=None, shelved=True, failure=""):
+        """A helper as an earlier session left it: its record and the delegate row that started it."""
+        rows = [entry("user", "Task of " + identifier)]
+        if text: rows.append(entry("assistant", text))
+        if failure: rows.append(entry("error", failure, isError=True))
+        parent.chat.setdefault("agents", []).append({
+            "id": identifier, "status": status, "label": "Fake", "task": "Task of " + identifier, "route": parent.chat["route"],
+            "account": parent.chat["account"], "entries": rows, "messages": [], **({"memberID": member} if member else {})})
+        parent.chat["entries"].append(entry(
+            "tool", tool="delegate", agentID=identifier, recorded=True, **({"memberID": member} if member else {}),
+            detail=_background_result([identifier], False)["content"][0]["text"] if shelved else "Recorded helper output"))
+
+    def status(self, service, **arguments):
+        result = delegate_status(service, arguments)
+        return result["content"][0]["text"], result
+
+    def test_background_result_outlives_the_session_and_is_new_only_once(self):
+        parent = self.service([call("delegate", {"task": "Long job", "background": True}), response("Parent continued")],
+                              [[response("Kept answer")]])
+        self.send(parent); self.finish(parent)
+        agent_id = next(iter(background_agents(parent)))
+        self.wait_for(lambda: background_agents(parent)[agent_id]["status"] != "working")
+        # By ID, however often, without the registry.
+        for _ in range(2):
+            text, result = self.status(self.reopened(parent), agent_id=agent_id)
+            self.assertIn(f"Helper {agent_id}", text); self.assertIn("Kept answer", text)
+            self.assertFalse(result["is_error"])
+        # A list offers it as new, through the real tool loop, which saves that it was read.
+        again = self.reopened(parent, [call("delegate_status", {}), response("Read it")])
+        self.send(again); self.finish(again)
+        row = next(row for row in again.chat["entries"] if row.get("tool") == "delegate_status")
+        self.assertIn("Kept answer", row["detail"])
+        text, _ = self.status(self.reopened(parent))
+        self.assertNotIn("Kept answer", text)
+        self.assertIn(agent_id, text); self.assertIn("ready", text); self.assertIn("Long job", text)
+        with self.assertRaisesRegex(ValueError, "Omit agent_id to list"):
+            self.status(self.reopened(parent), agent_id="missing")
+
+    def test_a_saved_helper_that_did_not_finish_says_why(self):
+        parent = self.service([], [])
+        self.saved_helper(parent, "failed", "I will look first", status="error", failure="usage limit reached")
+        self.saved_helper(parent, "orphan", status="working")
+        text, result = self.status(parent, agent_id="failed")
+        self.assertIn("Helper failed · Fake · error", text)
+        self.assertIn("Its model request failed: usage limit reached", text)
+        self.assertIn("Its last recorded message:\n\nI will look first", text)
+        self.assertIn("delegate a new helper", text)
+        self.assertTrue(result["is_error"])
+        # Saved as working, but nothing runs it: never "still running".
+        text, result = self.status(parent, agent_id="orphan", wait_seconds=1)
+        self.assertIn("Helper orphan · Fake · interrupted", text)
+        self.assertIn("was interrupted before finishing", text)
+        self.assertNotIn("Still running", text)
+        self.assertTrue(result["is_error"])
+
+    def test_status_list_is_bounded_and_loses_no_result(self):
+        parent = self.service([], [])
+        names = [f"helper-{index:02d}" for index in range(31)]
+        for name in names: self.saved_helper(parent, name, f"Answer of {name}. " + "x" * 9000)
+        self.saved_helper(parent, "foreground", "Already returned", shelved=False)
+        read, lists = [], 0
+        while len(read) < len(names):
+            text, _ = self.status(parent); lists += 1
+            self.assertLess(len(text), 30_000)
+            self.assertNotIn("Already returned", text)
+            new = [name for name in names if f"Helper {name} · Fake · ready\n" in text]
+            self.assertTrue(new, "every list makes progress")
+            self.assertFalse(set(new) & set(read), "a result is new once")
+            read += new
+            if len(read) < len(names): self.assertIn("results that do not fit here", text)
+        self.assertGreater(lists, 1)
+        text, _ = self.status(parent)
+        self.assertIn("there are no new results", text); self.assertNotIn("xxx", text)
+        self.assertIn("12 more not listed", text)
+        # A list cuts a long answer and says so; the ID returns all of it.
+        self.saved_helper(parent, "long", "START" + "y" * 20_000)
+        text, _ = self.status(parent)
+        self.assertIn("The first 12,005 characters are left out. Read this helper by its agent_id", text)
+        text, _ = self.status(parent, agent_id="long")
+        self.assertIn("STARTyyy", text); self.assertNotIn("left out", text)
+
+    def test_status_reads_only_the_callers_own_helpers(self):
+        parent = self.service([], [])
+        self.saved_helper(parent, "mine", "Scout found it", member="member-1")
+        self.saved_helper(parent, "theirs", "Private finding", member="member-2")
+        self.saved_helper(parent, "older", "Before members were recorded", member="member-1")
+        parent.chat["agents"][-1].pop("memberID")
+        scout = self.member_service(parent, "member-1", FakeTransport([]))
+        text, _ = self.status(scout)
+        self.assertIn("Scout found it", text); self.assertIn("Before members were recorded", text)
+        self.assertNotIn("theirs", text); self.assertNotIn("Private finding", text)
+        with self.assertRaisesRegex(ValueError, "another Team member"): self.status(scout, agent_id="theirs")
+        self.assertIn("Private finding", self.status(self.member_service(parent, "member-2", FakeTransport([])))[0])
+        self.assertIn("You have started no helper", self.status(self.member_service(parent, "member-3", FakeTransport([])))[0])
+
+    def test_one_failed_helper_does_not_make_a_list_an_error(self):
+        parent = self.service([call("delegate", {"task": "Breaks", "background": True}, "one"),
+                               call("delegate", {"task": "Works", "background": True}, "two"), response("Parent continued")],
+                              [[RuntimeError("provider down")], [response("Useful finding")]])
+        self.send(parent); self.finish(parent)
+        self.wait_for(lambda: not background_running(parent))
+        broken = next(agent["id"] for agent in parent.chat["agents"] if agent["status"] == "error")
+        text, result = self.status(parent)
+        self.assertIn("provider down", text); self.assertIn("Useful finding", text)
+        self.assertFalse(result["is_error"])
+        # So a Task counts what it read as progress.
+        scout = self.member_service(parent, "member-1", FakeTransport([]))
+        with patch.object(chat_execution, "task", return_value=True):
+            chat_execution.evidence(scout, "delegate_status", {}, result)
+        self.assertTrue(scout.team_member["newEvidence"])
+        self.assertTrue(self.status(parent, agent_id=broken)[1]["is_error"])
 
     def test_background_completion_never_writes_into_another_chat(self):
         started, release = threading.Event(), threading.Event()

@@ -145,6 +145,21 @@ class HelperContinuationTests(unittest.TestCase):
         self.wait_for(lambda: not background_running(parent))
         self.assertEqual(parent.chat["agents"][0]["status"], "ready")
 
+    def test_status_reads_the_latest_run_of_a_helper_continued_in_the_foreground(self):
+        parent = self.service([], [[response("First answer")], [response("Second answer")]])
+        self.transport.responses[:] = [call("delegate", {"task": "First", "background": True}, "first"), response("Waiting")]
+        self.send(parent); self.finish(parent)
+        self.wait_for(lambda: not background_running(parent))
+        self.transport.responses[:] = [self.continue_first(parent, "Second"), response("Done")]
+        self.send(parent); self.finish(parent)
+        helper_id = parent.chat["agents"][0]["id"]
+        # The registry still holds the first run; the second went back with its own call.
+        self.assertNotIn("answer", delegate_status(parent, {})["content"][0]["text"])
+        for _ in range(2):
+            text = delegate_status(parent, {"agent_id": helper_id})["content"][0]["text"]
+            self.assertIn("Second answer", text); self.assertNotIn("First answer", text)
+            parent.background_helpers.clear()
+
     def test_a_failed_continuation_never_returns_the_earlier_answer(self):
         parent = self.service([], [[response("Parser written")], [RuntimeError("provider down")]])
         self.transport.responses[:] = [call("delegate", {"task": "Write the parser"}, "first"),
