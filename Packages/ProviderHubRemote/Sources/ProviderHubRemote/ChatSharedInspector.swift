@@ -259,14 +259,14 @@ struct ChatSharedPatchText: View {
         #if os(iOS)
         return Color(uiColor: .systemGreen)
         #else
-        return Color(nsColor: .systemGreen)
+        return Color.green
         #endif
     }
     static var removed: Color {
         #if os(iOS)
         return Color(uiColor: .systemRed)
         #else
-        return Color(nsColor: .systemRed)
+        return Color.red
         #endif
     }
     /// Each drawn line's kind, in order; every line is plain unless the text is a patch.
