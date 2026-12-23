@@ -86,7 +86,9 @@ one is asked while **Choose Accounts…** is open, so that each says its plan
 there. `Source/plan_limits.py` also spaces out each login: ten minutes after an
 answer, an hour after silence (signed out, not installed, or a client too old to
 answer). A login whose client had no time to answer, on a busy Mac, stays due,
-and each answer is saved as it comes.
+and each answer is saved as it comes. The worker runs at normal priority: at a
+lower one, with other builds running, no client answered in 80 seconds, while at
+the same moment all three did in 17.
 
 Answers are kept in `plan-limits.json` beside the hub's settings, readable only
 by the user: percentages, reset times, plans and the account names chosen in the

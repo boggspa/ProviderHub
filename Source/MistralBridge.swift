@@ -519,8 +519,6 @@ final class BridgeModel: ObservableObject {
                 process.environment = environment
                 let output = Pipe(), errors = Pipe(), stdin = Pipe()
                 process.standardOutput = output; process.standardError = errors; process.standardInput = stdin
-                // Nobody waits for this one; it keeps to the efficiency cores.
-                if command == "plan-limits" { process.qualityOfService = .utility }
                 do {
                     try process.run()
                     if let input { try stdin.fileHandleForWriting.write(contentsOf: input) }
