@@ -34,7 +34,9 @@ class OneWindowRoutingTests(unittest.TestCase):
         # Halves are installed once into one hierarchy and switched by
         # visibility, never by swapping the window's content view.
         self.assertEqual(self.delegate.count("window.contentView ="), 1)
-        self.assertIn("content.install(ChatWindow(model: chatModel)", self.delegate)
+        # Code and Lanes draw one arrangement of panes, and the pages in them.
+        self.assertIn("content.install(ChatWindow(model: chatModel, workspace: workspace, browser: browser)", self.delegate)
+        self.assertEqual(self.delegate.count("ChatWorkspaceController()"), 1)
         # Providers is a section of Settings now; no separate hub half or
         # classic design is installed.
         self.assertNotIn("CompactShell", self.delegate)
@@ -51,7 +53,7 @@ class OneWindowRoutingTests(unittest.TestCase):
         self.assertIn("content.install(ChatTasksPart(model: tasksModel, chat: chatModel).environment(\\.hubWindow, windowContext), for: .tasks)", apply)
         self.assertLess(apply.index("if tab == .tasks, !content.has(.tasks)"), apply.index("content.show(tab)"))
         self.assertIn("if tab == .lanes, !content.has(.lanes)", apply)
-        self.assertIn("content.install(ChatLanesPart(model: chatModel).environment(\\.hubWindow, windowContext), for: .lanes)", apply)
+        self.assertIn("content.install(ChatLanesPart(model: chatModel, workspace: workspace, browser: browser).environment(\\.hubWindow, windowContext), for: .lanes)", apply)
         self.assertLess(apply.index("if tab.showsChat, !content.has(.code)"), apply.index("if tab == .lanes, !content.has(.lanes)"))
         self.assertLess(apply.index("if tab == .lanes, !content.has(.lanes)"), apply.index("content.show(tab)"))
         self.assertIn("content.show(tab)", apply)
@@ -117,14 +119,18 @@ class OneWindowRoutingTests(unittest.TestCase):
         self.assertIn("if tabs.current == .lanes { return NSSize(width: 720, height: 536) }", minimum)
         self.assertIn("return NSSize(width: 760, height: 536)", minimum)
         apply = between(self.delegate, "func applyTab() {", "\n    }\n")
-        # Lanes shows Chat's text, so it zooms; only Code has panes to command.
+        # Lanes shows Chat's text and panes as Code does, so the View menu's
+        # zoom and pane commands act on either, on the window's own panes.
         self.assertIn("ChatZoomCommands.shared.window = tab.showsChat ? window : nil", apply)
-        self.assertIn("ChatPaneCommands.shared.showing = tab == .code", apply)
-        # Code and Lanes have a composer each on one draft, and a chat seen in
-        # either is seen.
-        self.assertIn("chatModel.lanesInFront = tab == .lanes", apply)
-        self.assertIn("chatModel.resyncComposers()", between(apply, "if tab.showsChat {", "\n        }\n"))
-        self.assertIn("chatModel.markFrontChatRead()", between(apply, "if tab.showsChat {", "\n        }\n"))
+        self.assertIn("guard ChatZoomCommands.shared.window?.isKeyWindow == true, let command", read("ChatFonts.swift"))
+        self.assertIn("self.workspace.perform(command, model: self.chatModel)", self.delegate)
+        self.assertNotIn("ChatPaneCommands.shared", read("ChatWorkspaceUI.swift"), "an extra window would take the menu from this one")
+        # Code and Lanes have a composer each on one draft, a chat seen in
+        # either is seen, and the caret goes to the pane they both focus.
+        shown = between(apply, "if tab.showsChat {", "\n        }\n")
+        self.assertIn("chatModel.resyncComposers()", shown)
+        self.assertIn("chatModel.markFrontChatRead()", shown)
+        self.assertIn("if !chatModel.atHome, ComposerTextView.free(window.firstResponder) { workspace.takeKeyboard() }", shown)
         self.assertIn("var showsChat: Bool { self == .code || self == .lanes }", read("HubWindow.swift"))
         self.assertIn("self.tabs?.current.showsChat == true", between(self.delegate, "chatModel.isFrontmost = {", "\n        }\n"))
         self.assertIn("window.minSize = minimumSize", apply)
@@ -178,7 +184,7 @@ class FileMenuTests(unittest.TestCase):
         self.assertIn("present(); chatModel.newChat()", new_chat)
         project = between(self.delegate, "@objc func newProjectFromMenu() {", "\n    }\n")
         self.assertIn("projectRequest.showing = true", project)
-        self.assertIn("ChatWindow(model: chatModel).modifier(HubNewProjectSheet(request: projectRequest, model: chatModel))",
+        self.assertIn("ChatWindow(model: chatModel, workspace: workspace, browser: browser)\n                .modifier(HubNewProjectSheet(request: projectRequest, model: chatModel))",
                       between(self.delegate, "func applyTab() {", "\n    }\n"))
         self.assertIn("ChatProjectSheet(save: model.createProject)", self.menu)
 

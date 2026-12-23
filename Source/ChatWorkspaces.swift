@@ -623,7 +623,7 @@ private struct ChatRailRow: View {
         } else if case .failed(let why) = standing {
             Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5))
                 .foregroundStyle(Semantic.approvalYolo).accessibilityLabel("Failed: " + why)
-        } else if !paneOpener.openChats.contains(chat.id) && model.isActive(chat.id) {
+        } else if standing != nil || !paneOpener.openChats.contains(chat.id), model.isActive(chat.id) {
             ChatSharedSpinner(accent: route?.accent ?? Semantic.secondaryInk)
         } else if unread {
             Circle().fill(route?.accent ?? Semantic.secondaryInk).frame(width: 7, height: 7).accessibilityLabel("Finished, not yet seen")

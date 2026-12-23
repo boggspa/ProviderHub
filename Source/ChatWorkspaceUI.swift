@@ -95,6 +95,7 @@ final class ChatWorkspaceController: ObservableObject {
                 case nil:
                     model.setPaneFocus(nil)
                 }
+                takeKeyboard()
             } else {
                 selected(model.selectedID, model: model)
             }
@@ -153,10 +154,12 @@ final class ChatWorkspaceController: ObservableObject {
     /// Move focus to the next or previous pane in reading order.
     func focusAdjacent(_ step: Int, model: ChatModel) {
         guard layout.panes.count > 1 else { return }
-        let pane = layout.adjacentPane(step)
-        focus(pane, model: model)
-        keyboardFocusRequest = (pane, UUID())
+        focus(layout.adjacentPane(step), model: model)
+        takeKeyboard()
     }
+    /// The caret goes to the pane that has the focus: as the saved panes open,
+    /// and as Code or Lanes comes forward with the panes they share.
+    func takeKeyboard() { keyboardFocusRequest = (layout.focusedPaneID, UUID()) }
     func drop(chat: String, pane: UUID, zone: ChatPaneDropZone, model: ChatModel) {
         guard model.chats.contains(where: { $0.id == chat }) else { return }
         model.leaveHome()
@@ -174,24 +177,54 @@ final class ChatWorkspaceController: ObservableObject {
     func leftHome(_ model: ChatModel) {
         if !model.startingChat, model.pendingSelection == nil, let chat = model.selectedID,
            case .some(nil) = layout.assignment(for: layout.focusedPaneID) { selected(chat, model: model) }
-        keyboardFocusRequest = (layout.focusedPaneID, UUID())
+        takeKeyboard()
     }
     func close(_ pane: UUID, model: ChatModel) {
         layout.close(paneID: pane); focusedOnly = false
         focus(layout.focusedPaneID, model: model); model.observe(chats: chatIDs)
     }
+
+    /// The View menu's pane commands (ChatPaneCommands), by name.
+    func perform(_ command: String, model: ChatModel) {
+        let pane = layout.focusedPaneID
+        switch command {
+        case "right": split(.right, pane: pane); model.setPaneFocus(nil)
+        case "below": split(.bottom, pane: pane); model.setPaneFocus(nil)
+        case "close": close(pane, model: model)
+        case "focus": focusedOnly.toggle()
+        case "next": focusAdjacent(1, model: model)
+        case "previous": focusAdjacent(-1, model: model)
+        default: break
+        }
+    }
+    func allows(_ command: String, model: ChatModel) -> Bool {
+        guard !model.atHome else { return false }
+        switch command {
+        case "right": return canSplit(.right, pane: layout.focusedPaneID)
+        case "below": return canSplit(.bottom, pane: layout.focusedPaneID)
+        case "close", "focus", "next", "previous": return layout.panes.count > 1
+        default: return false
+        }
+    }
 }
 
-struct ChatWorkspaceContent: View {
+/// The window's panes, drawn as Code's transcripts or as Lanes' lanes. There
+/// is one arrangement of them for both, so a pane opened, moved, closed or
+/// focused in either part is the same in the other. Each keeps it in step with
+/// the chats whether it is on screen or not; the second to do so finds it done.
+struct ChatWorkspaceContent<Header: View, Pane: View>: View {
     private typealias Semantic = HubTheme.Semantic
     @ObservedObject var model: ChatModel
     @ObservedObject var workspace: ChatWorkspaceController
     @ObservedObject var browser: ChatBrowserStore
-    /// The window's usage history, for each pane's New Thread room.
-    var usage: HubModelUsageStore
     var railVisible: Bool
     var railAvailable: Bool
     var toggleRail: () -> Void
+    var lanes = false
+    /// One line over every pane, which Home covers with them.
+    @ViewBuilder var header: () -> Header
+    /// A chat, or the room for the first one, drawn from its own model.
+    @ViewBuilder var pane: (ChatModel) -> Pane
 
     private struct PaneHeader: Hashable {
         let title: String
@@ -206,7 +239,6 @@ struct ChatWorkspaceContent: View {
         let owner: ObjectIdentifier
         let workspace: ObjectIdentifier
         let model: ObjectIdentifier
-        let usage: ObjectIdentifier
         let browser: ObjectIdentifier
         let railVisible: Bool
         let railAvailable: Bool
@@ -221,35 +253,36 @@ struct ChatWorkspaceContent: View {
         let openChats = workspace.chatIDs
         let multiple = workspace.layout.panes.count > 1
         VStack(spacing: 0) {
-            ChatSplitWorkspace(layout: $workspace.layout,
-                focusedPaneID: Binding(get: { workspace.layout.focusedPaneID }, set: { if let id = $0 { focusPane(id) } }),
-                leafContent: { id, assignment in leaf(id, assignment) },
-                onFocus: { focusPane($0) },
-                // Over Home there are no panes to aim between.
-                onDropChat: { pane, zone, chat in workspace.drop(chat: chat, pane: pane, zone: model.atHome ? .center : zone, model: model) },
-                focusedOnly: workspace.focusedOnly, keyboardFocusRequest: workspace.keyboardFocusRequest,
-                contentKey: { id, assignment in
-                    PaneContentKey(owner: ObjectIdentifier(model), workspace: ObjectIdentifier(workspace),
-                        model: ObjectIdentifier(paneModel(assignment)), usage: ObjectIdentifier(usage),
-                        browser: ObjectIdentifier(browser), railVisible: railVisible, railAvailable: railAvailable,
-                        openChats: openChats, header: multiple || workspace.focusedOnly ? headerState(id, assignment) : nil,
-                        emptyChat: assignment == nil && !multiple && model.chats.isEmpty,
-                        starting: isStarting(id, assignment),
-                        pickerBrowser: assignment == nil ? pickerBrowser : nil)
-                })
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { workspace.area = $0 }
-                .onAppear { registerCommands() }
-                // Home covers the panes and leaves them as they are, so they
-                // come back with their places, drafts and scrolling.
-                .opacity(model.atHome ? 0 : 1).allowsHitTesting(!model.atHome).accessibilityHidden(model.atHome)
-                .overlay {
-                    if model.atHome {
-                        ChatHome(model: model, railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail) {
-                            workspace.drop(chat: $0, pane: workspace.layout.focusedPaneID, zone: .center, model: model)
-                        }
+            VStack(spacing: 0) {
+                header()
+                ChatSplitWorkspace(layout: $workspace.layout,
+                    focusedPaneID: Binding(get: { workspace.layout.focusedPaneID }, set: { if let id = $0 { focusPane(id) } }),
+                    leafContent: { id, assignment in leaf(id, assignment) },
+                    onFocus: { focusPane($0) },
+                    // Over Home there are no panes to aim between.
+                    onDropChat: { pane, zone, chat in workspace.drop(chat: chat, pane: pane, zone: model.atHome ? .center : zone, model: model) },
+                    focusedOnly: workspace.focusedOnly, keyboardFocusRequest: workspace.keyboardFocusRequest,
+                    contentKey: { id, assignment in
+                        PaneContentKey(owner: ObjectIdentifier(model), workspace: ObjectIdentifier(workspace),
+                            model: ObjectIdentifier(paneModel(assignment)),
+                            browser: ObjectIdentifier(browser), railVisible: railVisible, railAvailable: railAvailable,
+                            openChats: openChats, header: multiple || workspace.focusedOnly ? headerState(id, assignment) : nil,
+                            emptyChat: assignment == nil && !multiple && model.chats.isEmpty,
+                            starting: isStarting(id, assignment),
+                            pickerBrowser: assignment == nil ? pickerBrowser : nil)
+                    }, onRoom: { workspace.area = $0 })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            // Home covers the panes and leaves them as they are, so they
+            // come back with their places, drafts and scrolling.
+            .opacity(model.atHome ? 0 : 1).allowsHitTesting(!model.atHome).accessibilityHidden(model.atHome)
+            .overlay {
+                if model.atHome {
+                    ChatHome(model: model, railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail, lanes: lanes) {
+                        workspace.drop(chat: $0, pane: workspace.layout.focusedPaneID, zone: .center, model: model)
                     }
                 }
+            }
             if !workspace.notice.isEmpty {
                 Text(workspace.notice).font(.caption).foregroundStyle(.secondary).padding(5)
             }
@@ -278,15 +311,11 @@ struct ChatWorkspaceContent: View {
         VStack(spacing: 0) {
             if workspace.layout.panes.count > 1 || workspace.focusedOnly { paneHeader(id, assignment, headerState(id, assignment)) }
             switch assignment {
-            case .chat:
-                ChatPane(model: paneModel(assignment), usage: usage,
-                         railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail)
+            case .chat: pane(paneModel(assignment))
             case .browser(let chat): ChatBrowserPane(chatID: chat, store: browser)
             case nil:
-                if model.chats.isEmpty && workspace.layout.panes.count == 1 {
-                    ChatPane(model: model, usage: usage,
-                             railVisible: railVisible, railAvailable: railAvailable, toggleRail: toggleRail)
-                } else if isStarting(id, assignment) { ChatStartingPane() } else { picker(id) }
+                if model.chats.isEmpty && workspace.layout.panes.count == 1 { pane(model) }
+                else if isStarting(id, assignment) { ChatStartingPane(header: !lanes) } else { picker(id) }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .environment(\.chatPaneOpener, workspace.paneOpener(model: model))
@@ -363,27 +392,5 @@ struct ChatWorkspaceContent: View {
             openBrowser: pickerBrowser.map { chat in
                 { workspace.layout.assignBrowser(paneID: pane, surface: chat); workspace.focus(pane, model: model) }
             })
-    }
-    private func registerCommands() {
-        ChatPaneCommands.shared.perform = { command in
-            switch command {
-            case "right": workspace.split(.right, pane: workspace.layout.focusedPaneID); model.setPaneFocus(nil)
-            case "below": workspace.split(.bottom, pane: workspace.layout.focusedPaneID); model.setPaneFocus(nil)
-            case "close": workspace.close(workspace.layout.focusedPaneID, model: model)
-            case "focus": workspace.focusedOnly.toggle()
-            case "next": workspace.focusAdjacent(1, model: model)
-            case "previous": workspace.focusAdjacent(-1, model: model)
-            default: break
-            }
-        }
-        ChatPaneCommands.shared.enabled = { command in
-            guard !model.atHome else { return false }
-            switch command {
-            case "right": return workspace.canSplit(.right, pane: workspace.layout.focusedPaneID)
-            case "below": return workspace.canSplit(.bottom, pane: workspace.layout.focusedPaneID)
-            case "close", "focus", "next", "previous": return workspace.layout.panes.count > 1
-            default: return false
-            }
-        }
     }
 }

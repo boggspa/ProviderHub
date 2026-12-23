@@ -404,6 +404,20 @@ struct FocusBrowser: NSViewRepresentable {
         settle()
         check(window.firstResponder === editor(b), "a stale navigation stole focus after a newer selection")
 
+        // One that opens beside the pane with the focus leaves the caret there,
+        // and a pane can take it back for its own chat, after what it holds.
+        let quiet = NSHostingView(rootView: ComposerTextView(text: .constant("half a thought"), height: .constant(24), placeholder: "", enabled: true,
+                                                             onSend: {}, chat: "quiet", takesKeyboard: false).frame(width: 200, height: 24))
+        quiet.frame = NSRect(x: 0, y: 0, width: 200, height: 24); controller.view.addSubview(quiet); settle()
+        guard let shy = findEditor(quiet) else { fatalError("the quiet composer is missing") }
+        check(window.firstResponder === editor(b), "a composer without the pane's focus took the caret as it opened")
+        check(ComposerTextView.free(shy) && ComposerTextView.free(nil) && !ComposerTextView.free(NSTextView()), "a search field keeps the caret from a tab switch, a composer does not")
+        quiet.isHidden = true; ComposerTextView.focusShown(chat: "quiet", in: window)
+        check(window.firstResponder === editor(b), "a hidden composer took the caret")
+        quiet.isHidden = false; ComposerTextView.focusShown(chat: "quiet", in: window)
+        check(window.firstResponder === shy && shy.selectedRange().location == 14, "the caret is not after the chat's own draft: \(shy.selectedRange())")
+        quiet.removeFromSuperview()
+
         navigate(a, maximized: true)
         check(window.firstResponder === editor(a), "maximized navigation did not focus the mounted composer")
         navigate(b, maximized: true)

@@ -45,6 +45,10 @@ struct ChatSummary { var id:String }
    let model = ChatModel()
    controller.reconcile(model)
    check(controller.layout.focusedPaneID == pane,"restore focused "+label)
+   check(controller.keyboardFocusRequest?.pane == pane,"the restored focus has the caret, "+label)
+   let asked = controller.keyboardFocusRequest?.token
+   controller.reconcile(model); controller.selected(nil,model:model)
+   check(controller.keyboardFocusRequest?.token == asked,"and is asked for it once: Code and Lanes both keep the panes in step")
    check(controller.layout.panes.first(where:{$0.id == pane})?.assignment == assignment,"restore assignment "+label)
    check(model.requested.last == "b","restore selects saved "+label+" owner")
    let visible = controller.paneOpener(model:model).openChats
@@ -93,6 +97,20 @@ struct ChatSummary { var id:String }
   navigation.focusAdjacent(-1,model:model)
   check(navigation.layout.focusedPaneID == firstPane && navigation.keyboardFocusRequest?.pane == firstPane,
         "previous selects and requests the previous pane")
+  // The View menu's commands act on the panes in front, Code's or Lanes'.
+  navigation.area = CGSize(width:1200,height:500)
+  check(!navigation.allows("right",model:model) && !navigation.allows("below",model:model) && navigation.allows("close",model:model),"a full window splits no further")
+  navigation.area = CGSize(width:1300,height:500)
+  check(navigation.allows("right",model:model) && !navigation.allows("below",model:model),"a wider one does")
+  navigation.perform("right",model:model)
+  check(navigation.layout.panes.count == 3 && model.focused == nil,"New Pane Right opens an empty pane, which has no keys to give")
+  navigation.perform("close",model:model); navigation.perform("focus",model:model)
+  check(navigation.layout.panes.count == 2 && navigation.focusedOnly,"Close Pane, and Focus Pane")
+  navigation.perform("focus",model:model); navigation.perform("next",model:model)
+  check(!navigation.focusedOnly && navigation.keyboardFocusRequest?.pane == navigation.layout.focusedPaneID,"and Next Pane, with the caret")
+  model.atHome = true
+  check(!["right","below","close","focus","next","previous"].contains { navigation.allows($0,model:model) },"Home has no panes to command")
+  model.atHome = false
   for (below, width, expected) in [(false,1200,ChatWorkspaceAxis.horizontal),(true,1200,.vertical),(false,600,.vertical)] {
    let workspace = ChatWorkspaceController()
    let owner = ChatModel()
@@ -174,7 +192,7 @@ class WorkspaceControllerTests(unittest.TestCase):
     def test_production_controller_restoration_focus_and_close(self):
         source = Path(__file__).parent
         # Compile the exact controller; view dependencies are irrelevant to state.
-        controller = (source / "ChatWorkspaceUI.swift").read_text().split("struct ChatWorkspaceContent:", 1)[0]
+        controller = (source / "ChatWorkspaceUI.swift").read_text().split("struct ChatWorkspaceContent<", 1)[0]
         rail = (source / "ChatWorkspaces.swift").read_text()
         window = (source / "ChatWindow.swift").read_text()
         controller += rail[rail.index("struct ChatPaneOpener {"):rail.index("private struct ChatPaneOpenerKey")]
@@ -185,9 +203,9 @@ class WorkspaceControllerTests(unittest.TestCase):
         self.assertIn("paneOpener.beside()", new_chat)
         self.assertIn("paneOpener.below()", new_chat)
         self.assertIn('title: "Home"', rail.split('title: "New chat"', 1)[1].split("if searching", 1)[0])
-        content = (source / "ChatWorkspaceUI.swift").read_text().split("struct ChatWorkspaceContent:", 1)[1]
+        content = (source / "ChatWorkspaceUI.swift").read_text().split("struct ChatWorkspaceContent<", 1)[1]
         leaf = content.split("private func leaf(", 1)[1].split("private func headerState(", 1)[0]
-        self.assertLess(leaf.index("ChatStartingPane()"), leaf.index("picker(id)"))
+        self.assertLess(leaf.index("ChatStartingPane(header: !lanes)"), leaf.index("picker(id)"))
         self.assertIn("starting: isStarting(id, assignment)", content)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -147,6 +147,18 @@ import Combine
   check(resultA["is_error"] as? Bool == false && resultB["is_error"] as? Bool == false,"different request IDs serialized successfully")
   check(store.sessions["fixture"]?.page.url.hasSuffix("final") == true,"queued navigation finishes last")
   subscription.cancel()
+  // Code and Lanes each have a pane for the page: the one on screen shows it.
+  let stands = [BrowserWebContainer.Stand(),BrowserWebContainer.Stand()], page = store.sessions["fixture"]!.webView
+  let shelf = NSWindow(contentRect:NSRect(x:0,y:0,width:600,height:400),styleMask:[.titled],backing:.buffered,defer:false)
+  stands[1].isHidden = true
+  for stand in stands { stand.frame = NSRect(x:0,y:0,width:600,height:400); shelf.contentView!.addSubview(stand); stand.webView = page }
+  check(page.superview === stands[0] && page.frame.size == NSSize(width:600,height:400),"the hidden pane leaves the page alone")
+  stands[0].isHidden = true; stands[1].isHidden = false
+  check(page.superview === stands[1],"the pane that comes forward has it")
+  stands[1].isHidden = true; stands[0].isHidden = false
+  check(page.superview === stands[0],"and so does the first when it is back")
+  let other = WKWebView(); stands[0].webView = other
+  check(page.superview == nil && other.superview === stands[0],"another tab takes its place")
   store.close(chatID:"fixture")
   print("WEBKIT_INTEGRATION_OK"); exit(0)
  }

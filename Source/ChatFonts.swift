@@ -156,11 +156,10 @@ final class ChatPaneCommands: NSObject, NSMenuItemValidation {
     static let shared = ChatPaneCommands()
     var perform: ((String) -> Void)?
     var enabled: ((String) -> Bool)?
-    /// The window shows Code. Lanes zooms its text too, but has no panes.
-    var showing = true
     @objc private func invoke(_ sender: NSMenuItem) { if let command = sender.representedObject as? String { perform?(command) } }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        guard showing, ChatZoomCommands.shared.window?.isKeyWindow == true, let command = item.representedObject as? String else { return false }
+        // Zoom has the window while a chat shows in it, and its panes with it.
+        guard ChatZoomCommands.shared.window?.isKeyWindow == true, let command = item.representedObject as? String else { return false }
         return enabled?(command) ?? false
     }
     func add(to menu: NSMenu) {

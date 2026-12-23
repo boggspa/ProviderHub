@@ -301,6 +301,10 @@ struct ChatGitStatus: Decodable, Equatable {
 /// contains no provider credentials; the existing authenticated gateway owns them.
 private struct ChatSessionState {
     var entries: [ChatEntry] = []
+    /// The Host has sent the rows, though there may be none.
+    var arrived = false
+    /// Nothing shows the rows, so they go until something does and the Host sends them again.
+    mutating func dropRows() { entries = []; arrived = false; transcriptToken = nil }
     var transcriptToken: String?
     var transcriptVersion: UInt64 = 0
     var lastDeltaEntryID: String?
@@ -741,6 +745,8 @@ final class ChatModel: ObservableObject {
     var hasEarlierEntries: Bool { value(\.hasEarlierEntries) }
     var loadingEarlierEntries: Bool { value(\.loadingEarlierEntries) }
     var totalEntriesCount: Int { value(\.totalEntriesCount) }
+    /// Its rows are here. Until then a chat with a history looks like a new one.
+    private(set) var arrived: Bool { get { value(\.arrived) } set { update(\.arrived, newValue) } }
     static let initialPageLimit = 250
     var entries: [ChatEntry] { get { value(\.entries) } set { update(\.entries, newValue) } }
     var draft: String {
@@ -894,11 +900,6 @@ final class ChatModel: ObservableObject {
         guard let owner = paneOwner else { return true }
         return owner.focusedChatID == selectedID
     }
-    /// Lanes is in front: it shows the selected chat and no other, whichever
-    /// of Code's panes last had the focus.
-    var lanesInFront = false {
-        didSet { if lanesInFront != oldValue { for pane in paneModels.values { pane.objectWillChange.send() } } }
-    }
     /// Home is in front of the chats, in Code and Lanes alike. The chat behind
     /// it stays selected but is not on screen: its keys rest and it can become
     /// unread. Kept on the window's own model, as the selection is.
@@ -934,7 +935,7 @@ final class ChatModel: ObservableObject {
     /// window being visible on the Code half.
     var isFrontmost: () -> Bool = { NSApp?.isActive ?? false }
 
-    private var focusedChatID: String? { atHome ? nil : paneFocusManaged && !lanesInFront ? focusedViewChatID : selectedID }
+    private var focusedChatID: String? { atHome ? nil : paneFocusManaged ? focusedViewChatID : selectedID }
     private func markRead(_ chat: String) { if unreadChats.contains(chat) { unreadChats.remove(chat) } }
     /// The user is back in front of Chat: the focused pane's chat is seen.
     func markFrontChatRead() {
@@ -944,7 +945,7 @@ final class ChatModel: ObservableObject {
         guard let chat = stateChatID else { return }
         storage.sessions[chat]?.lastMoment = kind
         let reach = ChatAttention.reach(chat: chat, front: isFrontmost(), focused: focusedChatID,
-                                        onScreen: !atHome && (lanesInFront ? chat == selectedID : isObserved(chat)))
+                                        onScreen: !atHome && isObserved(chat))
         if reach.unread, !unreadChats.contains(chat) { unreadChats.insert(chat) }
         onAttention?(ChatAttention(kind: kind, chat: chat, title: chats.first { $0.id == chat }?.title ?? "",
                                    detail: ChatAttention.line(detail), notify: reach.notify))
@@ -993,7 +994,7 @@ final class ChatModel: ObservableObject {
                 write(command)
             }
         }
-        // Lanes draws the selected chat from its pane model, in a pane or not.
+        // Lanes' header names the selected chat from its pane model, in a pane or not.
         for id in Array(paneModels.keys) where !valid.contains(id) && id != selectedID { paneModels[id] = nil }
         trimTranscriptCache()
     }
@@ -1011,8 +1012,7 @@ final class ChatModel: ObservableObject {
         let pinned = owner.observedChats.union(owner.selectedID.map { [$0] } ?? [])
         for id in Array(sessions.keys) where !pinned.contains(id) {
             if sessions[id]?.transcriptToken == nil || isActive(id) {
-                sessions[id]?.entries = []
-                sessions[id]?.transcriptToken = nil
+                sessions[id]?.dropRows()
             }
         }
         storage.cachedTranscriptOrder.removeAll { sessions[$0]?.entries.isEmpty ?? true }
@@ -1031,8 +1031,7 @@ final class ChatModel: ObservableObject {
         while unpinnedKept.count > Self.transcriptCacheCountLimit || (unpinnedKept.count > 1 && unpinnedBytes > Self.transcriptCacheUTF8Limit) {
             let victim = unpinnedKept.removeFirst()
             unpinnedBytes = max(0, unpinnedBytes - utf8Cost(victim))
-            sessions[victim]?.entries = []
-            sessions[victim]?.transcriptToken = nil
+            sessions[victim]?.dropRows()
             storage.cachedTranscriptOrder.removeAll { $0 == victim }
         }
     }
@@ -2253,6 +2252,7 @@ final class ChatModel: ObservableObject {
                 storage.sessions[id]?.totalEntriesCount = total
             }
         }
+        if !arrived { arrived = true }
         if let id = stateChatID, !(sessions[id]?.entries.isEmpty ?? true) { noteTranscriptAccess(id) }
         tokenUsage = event["usage"] as? Int; contextLimit = selectedRoute?.context
         if let current = event["busy"] as? Bool { setBusy(current) }
@@ -2285,7 +2285,7 @@ final class ChatModel: ObservableObject {
             }
             if let id = stateChatID { storage.sessions[id]?.transcriptToken = nil }
             guard isObserved(stateChatID) else {
-                if let id = stateChatID { storage.sessions[id]?.entries = [] }
+                if let id = stateChatID { storage.sessions[id]?.dropRows() }
                 return
             }
             if let index = entries.lastIndex(where: { $0.id == entry.id }) { entries[index] = entry } else { entries.append(entry) }
@@ -2319,8 +2319,7 @@ final class ChatModel: ObservableObject {
             let wasBusy = busy, previous = approval?.id
             setBusy(event["busy"] as? Bool ?? false); status = event["status"] as? String ?? "Ready"
             if busy, !isObserved(stateChatID), let id = stateChatID {
-                storage.sessions[id]?.transcriptToken = nil
-                storage.sessions[id]?.entries = []
+                storage.sessions[id]?.dropRows()
             }
             interrupting = event["interrupting"] as? Bool ?? (busy && interrupting)
             if event.keys.contains("usage") { tokenUsage = event["usage"] as? Int }

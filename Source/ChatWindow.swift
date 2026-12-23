@@ -57,14 +57,20 @@ struct ChatWindow: View {
     @State private var railSearchRequest: UUID?
     @State private var settingsOpen = false
     @State private var settingsSection: HubSettingsSection = .general
-    @StateObject private var workspace = ChatWorkspaceController()
+    /// The panes and the pages open in them: the app window's, which Lanes
+    /// draws too, or an extra window's own.
+    @StateObject private var workspace: ChatWorkspaceController
+    @StateObject private var browser: ChatBrowserStore
     /// The usage history the New Thread room's elements draw, read from
     /// Limit Counter's archive and the Hub's own ledger.
     @StateObject private var usage = HubModelUsageStore()
-    @StateObject private var browser = ChatBrowserStore(storageRoot: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent(Bundle.main.object(forInfoDictionaryKey: "BridgeStateName") as? String ?? "Provider Hub", isDirectory: true)
-        .appendingPathComponent("browser", isDirectory: true))
     @Environment(\.hubWindow) private var hubWindow
+
+    init(model: ChatModel, workspace: ChatWorkspaceController? = nil, browser: ChatBrowserStore? = nil) {
+        self.model = model
+        _workspace = StateObject(wrappedValue: workspace ?? ChatWorkspaceController())
+        _browser = StateObject(wrappedValue: browser ?? ChatBrowserStore())
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -93,9 +99,10 @@ struct ChatWindow: View {
                             // Without the rail the switch keeps its place in a band
                             // over the panes, so it never leaves the window.
                             if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
-                            ChatWorkspaceContent(model: model, workspace: workspace, browser: browser,
-                                                 usage: usage,
-                                                 railVisible: panes.rail > 0, railAvailable: panes.railAvailable) { railPreferred.toggle() }
+                            ChatWorkspaceContent(model: model, workspace: workspace, browser: browser, railVisible: panes.rail > 0,
+                                                 railAvailable: panes.railAvailable, toggleRail: { railPreferred.toggle() }) { EmptyView() } pane: {
+                                ChatPane(model: $0, usage: usage, railVisible: panes.rail > 0, railAvailable: panes.railAvailable) { railPreferred.toggle() }
+                            }
                                 .environment(\.chatPaneTitled, workspace.layout.panes.count > 1 || workspace.focusedOnly)
                         }
                         if inspecting {
@@ -536,13 +543,15 @@ struct ChatLanesComposer: View {
     @ObservedObject var model: ChatModel
     /// Nil where there is no Team to give a task to.
     var addTask: (() -> Void)?
+    /// The folder and its changes, under the composer where there is room.
+    var footer = true
     var inspect: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
             if !model.scheduled.isEmpty { ChatScheduledLine(model: model) }
             ChatComposer(model: model, addTask: addTask)
-            if model.selectedID != nil {
+            if footer, model.selectedID != nil {
                 ChatWorkspaceFooter(model: model, inspect: inspect).padding(.horizontal, 4).padding(.top, 5)
             }
         }
@@ -824,10 +833,14 @@ private struct ChatKeyboardRest: NSViewRepresentable {
 /// The pane a new chat is about to fill: the New Thread room's paper without
 /// its words, so the room arrives in place of nothing.
 struct ChatStartingPane: View {
+    /// A pane of Code's has a header of its own to keep room for.
+    var header = true
     var body: some View {
         VStack(spacing: 0) {
-            Color.clear.frame(height: 36)
-            Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
+            if header {
+                Color.clear.frame(height: 36)
+                Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
+            }
             ChatStartingNote()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background { ChatSkyBackdrop(); ChatSeasonalBackdrop() }
@@ -1000,7 +1013,9 @@ private struct ChatComposer: View {
                 }, onDropFiles: model.acceptChatDrop, onDropTargeted: { editorDropTargeted = $0 },
                                  mentions: model.mentionTargets, mentionMenu: mentionMenu,
                                  // Focus can change inside a SwiftUI update, where state may not.
-                                 onFocus: { value in DispatchQueue.main.async { focused = value } })
+                                 onFocus: { value in DispatchQueue.main.async { focused = value } },
+                                 // Side by side, only the pane with the focus has the caret as it opens.
+                                 chat: model.stateChatID, takesKeyboard: model.hasPaneFocus)
                     .frame(height: height)
                     // With the text view's own 5 pt of line padding, the text
                     // starts under the + glyph's left edge.
@@ -1142,7 +1157,7 @@ private struct ChatComposer: View {
                 .frame(width: 28, height: 28).contentShape(Rectangle())
         }
         .buttonStyle(.plain).modifier(ChatHoverFill()).disabled(!model.connected)
-        .keyboardShortcut(.return, modifiers: [.command, .option])
+        .keyboardShortcut(model.hasPaneFocus ? KeyboardShortcut(.return, modifiers: [.command, .option]) : nil)
         .help("Add as a task without interrupting anyone (⌥⌘Return). Start it with @Name to give it to that lane.")
         .accessibilityLabel("Add as a task")
     }

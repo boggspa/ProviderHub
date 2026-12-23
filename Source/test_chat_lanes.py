@@ -65,14 +65,34 @@ class LanesSourceTests(unittest.TestCase):
     def test_the_lists_scroller_takes_no_room(self):
         # A legacy scroller would push the lanes out from under the composer.
         self.assertIn(".scrollIndicators(.never)", between(read("ChatLanesView.swift"), "struct ChatLanesList: View {", "\n}\n"))
-        self.assertIn(".scrollIndicators(.never)", between(read("ChatLanesNeeds.swift"), "struct ChatLanesNeeds: View {", "\n}\n"))
 
-    def test_a_card_keeps_its_state_when_the_stack_has_to_scroll(self):
+    def test_a_card_keeps_its_state_and_its_parts_in_a_short_pane(self):
         # Two copies, one that fits and one that scrolls, each kept its own
         # "Show details": in a small window the first click opened nothing.
-        stack = between(read("ChatLanesNeeds.swift"), "struct ChatLanesNeeds: View {", "\n}\n")
-        self.assertNotIn("ViewThatFits", stack)
-        self.assertEqual(stack.count("stack(open, rest)"), 1)
+        # Only the lines over the card, which hold nothing, come in sizes.
+        needs = read("ChatLanesNeeds.swift")
+        stack = between(needs, "struct ChatLanesNeeds: View {", "\n}\n")
+        self.assertEqual(stack.count("card(open)"), 1)
+        self.assertNotIn("card(", between(stack, "ViewThatFits(in: .vertical) {", "\n                }\n"))
+        # What gives way is the words between a card's name and its answers, so
+        # Allow is never on screen without the command it allows.
+        self.assertNotIn("ScrollView", stack)
+        self.assertIn("ChatCappedHeight(ceiling: ceiling, yields: true)", between(needs, "private struct ChatLaneWords<Content: View>: View {", "\n}\n"))
+        self.assertIn("ChatLaneWords(ceiling: textStyle.scaled(ceiling), content: content)", between(needs, "private struct ChatLaneApproval: View {", "\n}"))
+
+    def test_lanes_draws_the_windows_panes(self):
+        # One arrangement for Code and Lanes, kept by the app and drawn by one view.
+        part = between(read("ChatLanesPart.swift"), "struct ChatLanesPart: View {", "\n}\n")
+        self.assertIn("ChatWorkspaceContent(model: model, workspace: workspace, browser: browser,", part)
+        self.assertIn("ChatWorkspaceContent(model: model, workspace: workspace, browser: browser,", read("ChatWindow.swift"))
+        self.assertIn(".environment(\\.chatPaneOpener, workspace.paneOpener(model: model))", part)
+        # A chat's open card and folded lanes are its own, in whichever pane.
+        self.assertIn("ChatLanesPane(model: pane, memory: memories[pane.stateChatID]", part)
+        # Its keys act for the pane with the focus, and no other.
+        for name, key in (("ChatWindow.swift", "KeyboardShortcut(.return, modifiers: [.command, .option])"),
+                          ("ChatWindow.swift", 'KeyboardShortcut(".", modifiers: .command)')):
+            self.assertIn("model.hasPaneFocus ? " + key, read(name))
+        self.assertIn("ComposerTextView.focusShown(chat: model.stateChatID)", read("ChatLanesPart.swift"))
 
     def test_every_lane_can_be_taken_to_one_row(self):
         row = between(read("ChatLanesView.swift"), "struct ChatLaneRow: View {", "\n}\n")
@@ -82,8 +102,8 @@ class LanesSourceTests(unittest.TestCase):
         # A card's words travel with it, and none show outside it as it closes.
         self.assertIn(".geometryGroup()", between(read("ChatLanesView.swift"), "struct ChatLanesList: View {", "\n}\n"))
         self.assertLess(row.index(".clipShape(RoundedRectangle"), row.index(".modifier(ChatLaneSurface("))
-        # Whether anything was folded is the window's to remember, by chat.
-        self.assertIn("@Published var collapsed: [String: Set<String>]", read("ChatLanesNeeds.swift"))
+        # What was folded by hand is the window's to remember, chat by chat.
+        self.assertIn("@Published var folded: [String: Bool]", between(read("ChatLanesNeeds.swift"), "final class ChatLanesMemory: ObservableObject {", "\n}\n"))
 
     def test_an_option_and_a_quiet_action_are_easy_to_hit(self):
         needs = read("ChatLanesNeeds.swift")
@@ -382,7 +402,27 @@ typealias Row = [String: Any]
             let long = ChatLanes.room(height: height, above: 5000, composer: 110)
             check(long.composer + 110 + ChatLanes.least <= height + 0.5 || long.composer == empty.composer, "a long card leaves room for a lane")
             check(long.above == long.composer, "and scrolls in what it has")
+            check(empty.lanes == empty.composer + 110 && empty.lanes + empty.below == height, "the lanes have the rest: \(empty)")
         }
+        // Side by side a pane can be too short for halves.
+        for height in stride(from: CGFloat(268), to: ChatLanes.short, by: 20) {
+            let empty = ChatLanes.room(height: height, above: 0, composer: 110, docked: true), card = ChatLanes.room(height: height, above: 120, composer: 110, docked: true)
+            check(empty.composer == height - 110 && card.composer == empty.composer, "the composer is at the foot, and a card moves nothing: \(height)")
+            check(empty.lanes == 0 && empty.below == height - 110 && card.below == height - 230 && card.above == 120, "the card's room comes from the lanes: \(card)")
+            let long = ChatLanes.room(height: height, above: 5000, composer: 110, docked: true)
+            check(long.above == height - 110 && long.below == 0, "to the last of it")
+        }
+        // The smallest window there is, its sidebar hidden, holds one pane taller than that.
+        check(ChatLanes.short <= 536 - 36 - 36 - 37 && ChatLanes.shortest < ChatLanes.short, "a single pane always has its composer in the middle")
+
+        // A short pane starts its lanes at a row each, until one is asked for.
+        var several = [("a", ChatLane.State.working), ("b", .asks), ("c", .ready)].map { ChatLane(id: $0.0, name: $0.0, model: "", effort: "", route: "", choice: "", state: $0.1) }
+        several.insert(ChatLane(id: "h", parent: "a", name: "h", model: "", effort: "", route: "", choice: "", state: .working), at: 1)
+        check(ChatLanes.collapsed(several, folded: [:], docked: false).isEmpty, "a tall one opens them")
+        check(ChatLanes.collapsed(several, folded: [:], docked: true) == ["a", "b", "c"], "a short one closes them, and a helper goes with its lane")
+        check(ChatLanes.collapsed(several, folded: ["a": false, "c": true], docked: true) == ["b", "c"], "one opened by hand stays open")
+        check(ChatLanes.collapsed(several, folded: ["a": false, "c": true], docked: false) == ["c"], "and one closed by hand closed, whatever the height")
+        check(ChatLanes.collapsed([several[0]], folded: [:], docked: true).isEmpty, "a lane alone has the pane to itself")
     }
 
     // MARK: What waits on the user
@@ -471,6 +511,7 @@ typealias Row = [String: Any]
             return (lanes, needs.map { String($0.id.prefix { $0 != ":" }) }, chat)
         }
         var (lanes, needs, chat) = replay("held.jsonl")
+        check(chat.arrived, "the Host's own events bring its rows")
         guard lanes.count == 3 else { return check(false, "a lane for each member: \(lanes.map(\.name))") }
         check(lanes.map(\.name) == ["Opus", "Sol", "Kimi"] && lanes[0].rank == .boss && lanes.map(\.state) == [.waiting, .asks, .asks], "who holds whom up: \(lanes.map(\.state))")
         check(lanes[0].reason == "Waiting for Sol and Kimi to finish" && lanes[0].message?.text == "Split in two.", "why the Boss waits: \(lanes[0].reason)")
@@ -550,13 +591,32 @@ typealias Row = [String: Any]
         listed([])
         check(model.openQuestions(in: "other") == 0 && model.standing(of: "other") == .idle, "settled out of sight, it is gone")
 
-        // Code's focused pane may show another chat; in Lanes the selected one has the keys.
+        // A chat is empty until its rows come, and a new one after that too.
+        send(["event": "chats", "chats": chats + ["late", "new"].map { id in chats[0].merging(["id": id]) { $1 } }])
+        model.observe(chats: ["team", "late", "new"])
+        let late = model.paneModel(for: "late"), fresh = model.paneModel(for: "new")
+        check(late.entries.isEmpty && !late.arrived && !fresh.arrived, "an opening chat is no new thread yet")
+        var heard = 0; let ear = fresh.objectWillChange.sink { heard += 1 }
+        for (id, rows) in [("late", [row("l", "user", 1)]), ("new", [])] {
+            send(["event": "snapshot", "chat": id, "id": id, "entries": rows, "transcriptToken": id, "busy": false, "status": "Ready", "approval": NSNull()])
+        }
+        for _ in 0..<40 where heard == 0 { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        ear.cancel()
+        check(late.arrived && late.entries.count == 1 && fresh.arrived && fresh.entries.isEmpty && heard > 0, "and is told apart once the Host has answered: \(heard)")
+        // Out of every pane its rows are kept until they are out of date.
+        model.observe(chats: ["team"])
+        check(late.arrived && fresh.arrived, "and is still here if a pane shows it again")
+        send(["event": "entry", "chat": "late", "entry": row("l2", "user", 2)])
+        send(["event": "state", "chat": "new", "busy": true, "status": "Working"])
+        check(late.entries.isEmpty && !late.arrived && !fresh.arrived, "unless it has moved on, when the Host sends it afresh: \(late.arrived), \(fresh.arrived)")
+        send(["event": "state", "chat": "new", "busy": false, "status": "Ready"])
+
+        // The keys are the focused pane's, in Lanes as in Code, from the click
+        // on: the Host has still to open that chat.
         model.setPaneFocus("other")
-        check(!chat.hasPaneFocus, "in Code the focused pane has the keys")
-        model.lanesInFront = true
-        check(chat.hasPaneFocus, "in Lanes its own chat does")
-        model.lanesInFront = false
-        check(!chat.hasPaneFocus, "and Code's pane has them back")
+        check(model.selectedID == "team" && !chat.hasPaneFocus && model.paneModel(for: "other").hasPaneFocus, "the pane with the focus has the keys, whichever chat is open")
+        model.setPaneFocus("team")
+        check(chat.hasPaneFocus, "and gives them back")
         // Typing publishes nothing, so the other composer catches up when it shows.
         var told = 0; let watch = chat.objectWillChange.sink { told += 1 }
         model.resyncComposers(); watch.cancel()

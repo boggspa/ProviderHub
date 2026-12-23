@@ -48,20 +48,22 @@ public struct ChatSplitWorkspace<Leaf: View>: NSViewControllerRepresentable {
     let onDropChat: (UUID, ChatPaneDropZone, String) -> Void
     let focusedOnly: Bool
     let keyboardFocusRequest: (pane: UUID, token: UUID)?
+    let onRoom: (CGSize) -> Void
 
     public init(layout: Binding<ChatWorkspaceLayout>, focusedPaneID: Binding<UUID?>,
                 leafContent: @escaping (UUID, ChatPaneAssignment?) -> Leaf,
                 onFocus: @escaping (UUID) -> Void,
                 onDropChat: @escaping (UUID, ChatPaneDropZone, String) -> Void,
                 focusedOnly: Bool = false, keyboardFocusRequest: (pane: UUID, token: UUID)? = nil,
-                contentKey: ((UUID, ChatPaneAssignment?) -> AnyHashable)? = nil) {
+                contentKey: ((UUID, ChatPaneAssignment?) -> AnyHashable)? = nil,
+                onRoom: @escaping (CGSize) -> Void = { _ in }) {
         _layout = layout; _focusedPaneID = focusedPaneID
-        self.contentKey = contentKey
+        self.contentKey = contentKey; self.onRoom = onRoom
         self.leafContent = leafContent; self.onFocus = onFocus; self.onDropChat = onDropChat
         self.focusedOnly = focusedOnly; self.keyboardFocusRequest = keyboardFocusRequest
     }
     public func makeNSViewController(context: Context) -> ChatNativeWorkspaceController {
-        let controller = ChatNativeWorkspaceController(); update(controller); return controller
+        let controller = ChatNativeWorkspaceController(); controller.onRoom = onRoom; update(controller); return controller
     }
     public func updateNSViewController(_ controller: ChatNativeWorkspaceController, context: Context) { update(controller) }
     private func update(_ controller: ChatNativeWorkspaceController) {
@@ -81,7 +83,25 @@ public final class ChatNativeWorkspaceController: NSViewController {
     private var monitor: Any?
     private var focusedPaneID: UUID?
     private var lastKeyboardFocusRequest: UUID?
-    public override func loadView() { view = NSView(); view.wantsLayer = true }
+    /// The room the panes share, told only while they are on screen.
+    var onRoom: (CGSize) -> Void = { _ in }
+    private var room: CGSize?
+    /// Code and Lanes each draw one arrangement of panes, one hidden behind
+    /// the other. The hidden one has no part in clicks, keys or room.
+    private var onScreen: Bool { view.window != nil && !view.isHiddenOrHasHiddenAncestor }
+    public override func loadView() {
+        let ground = ChatWorkspaceGround()
+        ground.wantsLayer = true; ground.shown = { [weak self] in self?.tellRoom() }
+        view = ground
+    }
+    public override func viewDidLayout() { super.viewDidLayout(); tellRoom() }
+    /// After the pass that found it: whoever hears may have views to update.
+    private func tellRoom() {
+        guard onScreen else { room = nil; return }
+        guard room != view.bounds.size else { return }
+        room = view.bounds.size
+        DispatchQueue.main.async { [weak self] in if let self, let room = self.room { self.onRoom(room) } }
+    }
     deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
 
     // Exposed internally for executable identity/geometry qualification.
@@ -99,7 +119,7 @@ public final class ChatNativeWorkspaceController: NSViewController {
         focusedPaneID = focused ?? layout.focusedPaneID
         if monitor == nil {
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-                guard let self, let window = self.view.window, event.window === window else { return event }
+                guard let self, let window = self.view.window, event.window === window, self.onScreen else { return event }
                 let point = self.view.convert(event.locationInWindow, from: nil)
                 for host in self.hosts.values where host.view.window != nil {
                     if host.view.convert(host.view.bounds, to: self.view).contains(point) { host.focus(); break }
@@ -173,10 +193,10 @@ public final class ChatNativeWorkspaceController: NSViewController {
             lastKeyboardFocusRequest = request.token
             // Materialize the destination before the deferred handoff, including
             // when maximized mode has just reparented a different leaf.
-            view.layoutSubtreeIfNeeded()
+            if onScreen { view.layoutSubtreeIfNeeded() }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.lastKeyboardFocusRequest == request.token,
-                      self.focusedPaneID == request.pane, let host = self.hosts[request.pane],
+                      self.onScreen, self.focusedPaneID == request.pane, let host = self.hosts[request.pane],
                       let window = self.view.window, host.view.window === window else { return }
                 host.view.layoutSubtreeIfNeeded()
                 let target = self.keyboardTarget(in: host.view) ?? host.surface
@@ -199,6 +219,13 @@ public final class ChatNativeWorkspaceController: NSViewController {
         }) { return composer }
         return find(root, matching: { $0 is WKWebView && $0.acceptsFirstResponder })
     }
+}
+
+/// What the panes stand on, which says when it comes back on screen.
+@MainActor
+private final class ChatWorkspaceGround: NSView {
+    var shown: () -> Void = {}
+    override func viewDidUnhide() { super.viewDidUnhide(); shown() }
 }
 
 @MainActor

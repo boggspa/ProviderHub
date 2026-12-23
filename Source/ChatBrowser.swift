@@ -814,6 +814,13 @@ final class ChatBrowserStore: ObservableObject, ChatBrowserHost {
         self.storageRoot = storageRoot
     }
 
+    /// The app's own profiles, beside its other state.
+    convenience init() {
+        self.init(storageRoot: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(Bundle.main.object(forInfoDictionaryKey: "BridgeStateName") as? String ?? "Provider Hub", isDirectory: true)
+            .appendingPathComponent("browser", isDirectory: true))
+    }
+
     private func createSession(for chatID: String) throws -> ChatBrowserSession {
         let tabID = UUID().uuidString
         let dir = storageRoot.appendingPathComponent(chatID, isDirectory: true)
@@ -1221,8 +1228,27 @@ struct ChatBrowserPane: View {
 
 /// Hosts a WKWebView inside SwiftUI. WKWebView is an AppKit view; bridge it
 /// through ``NSViewRepresentable``.
+///
+/// A page is one view and stands in one place, while Code and Lanes each draw
+/// a pane for it. The pane on screen has it, and takes it back as it returns.
 struct BrowserWebContainer: NSViewRepresentable {
     let webView: WKWebView
-    func makeNSView(context: Context) -> WKWebView { webView }
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
+    func makeNSView(context: Context) -> Stand { Stand() }
+    func updateNSView(_ stand: Stand, context: Context) { stand.webView = webView }
+
+    final class Stand: NSView {
+        var webView: WKWebView? {
+            didSet {
+                if let oldValue, oldValue !== webView, oldValue.superview === self { oldValue.removeFromSuperview() }
+                take()
+            }
+        }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); take() }
+        override func viewDidUnhide() { super.viewDidUnhide(); take() }
+        private func take() {
+            guard let webView, webView.superview !== self, window != nil, !isHiddenOrHasHiddenAncestor else { return }
+            webView.frame = bounds; webView.autoresizingMask = [.width, .height]
+            addSubview(webView)
+        }
+    }
 }

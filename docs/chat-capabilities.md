@@ -26,6 +26,9 @@ not stop or delete the chat. Focus mode preserves the stored arrangement.
 The existing active-chat and provider-request limits still govern execution;
 adding a view never starts a model request.
 
+Code and Lanes show the same panes, with the same focus, so all of this works
+in both; [Lanes](chat-lanes.md#side-by-side) says what differs.
+
 One Python worker owns every chat. Each visible pane subscribes to its chat's
 snapshot and subsequent events. Swift shares session state through pane
 facades, while sends, approvals and Stop carry explicit chat identities.

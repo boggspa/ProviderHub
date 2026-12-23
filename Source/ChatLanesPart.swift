@@ -1,6 +1,6 @@
 import SwiftUI
 
-// The Lanes part of the window: a chat of Code's without its transcript.
+// The Lanes part of the window: Code's chats without their transcripts.
 //
 // It keeps the New Thread room for the whole life of a thread. The composer
 // stays in the middle, where the first prompt was written; above it stands
@@ -8,22 +8,32 @@ import SwiftUI
 // says what it has in hand. It is the same chat, draft, Team and task board
 // as Code and Tasks show, so any of the three can be left for another
 // mid-run, and everything the lanes leave out is one click away in Code.
+// Side by side, the panes are Code's own: ChatWorkspaceContent draws both.
 
 private typealias Semantic = HubTheme.Semantic
 
 struct ChatLanesPart: View {
     @ObservedObject var model: ChatModel
+    @StateObject private var workspace: ChatWorkspaceController
+    @StateObject private var browser: ChatBrowserStore
     @AppStorage(HubSidebarMetrics.visibleKey) private var railPreferred = true
     @AppStorage(HubSidebarMetrics.widthKey) private var railWidth = Double(ChatPaneSizing.railDefault)
     @AppStorage(HubTheme.WindowStyle.defaultsKey) private var windowStyle = HubTheme.WindowStyle.Mode.glass
-    @StateObject private var memory = ChatLanesMemory()
+    @StateObject private var memories = ChatLanesMemories()
     @State private var search: UUID?
     @Environment(\.hubWindow) private var hubWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// The window's panes, which Code draws too; its own when drawn alone.
+    init(model: ChatModel, workspace: ChatWorkspaceController? = nil, browser: ChatBrowserStore? = nil) {
+        self.model = model
+        _workspace = StateObject(wrappedValue: workspace ?? ChatWorkspaceController())
+        _browser = StateObject(wrappedValue: browser ?? ChatBrowserStore())
+    }
+
     var body: some View {
-        // The chat's own model, as Code's pane for it uses: streamed text
-        // reaches that one alone.
+        // The chat's own model, as its pane uses: streamed text reaches that
+        // one alone.
         let chat = model.selectedID.map { model.paneModel(for: $0) } ?? model
         VStack(spacing: 0) {
             HubTitleRow {
@@ -43,17 +53,19 @@ struct ChatLanesPart: View {
                     }
                     VStack(spacing: 0) {
                         if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }
-                        if model.atHome {
-                            ChatHome(model: model, railVisible: panes.rail > 0, railAvailable: panes.railAvailable,
-                                     toggleRail: { railPreferred.toggle() }, lanes: true) { model.select($0) }
-                        } else {
+                        ChatWorkspaceContent(model: model, workspace: workspace, browser: browser, railVisible: panes.rail > 0,
+                                             railAvailable: panes.railAvailable, toggleRail: { railPreferred.toggle() }, lanes: true) {
                             ChatLanesHeader(model: chat, railVisible: panes.rail > 0, railAvailable: panes.railAvailable,
-                                            toggleRail: { railPreferred.toggle() }, openInCode: openInCode)
+                                            toggleRail: { railPreferred.toggle() }, openInCode: { openInCode(nil) })
                             Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
-                            ChatLanesPane(model: chat, memory: memory, openInCode: openInCode).id(chat.stateChatID)
+                        } pane: { pane in
+                            ChatLanesPane(model: pane, memory: memories[pane.stateChatID], openInCode: { openInCode(pane.stateChatID) })
+                                .id(pane.stateChatID)
                         }
+                        .environment(\.chatPaneTitled, workspace.layout.panes.count > 1 || workspace.focusedOnly)
                     }
                 }
+                .environment(\.chatPaneOpener, workspace.paneOpener(model: model))
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: railPreferred)
             }
             // A launch or gateway notice from the title row shows here too.
@@ -61,7 +73,7 @@ struct ChatLanesPart: View {
         }
         .frame(minWidth: 720, minHeight: 500)
         .environment(\.chatSearchRequest, search)
-        .onChange(of: model.selectedID) { _, _ in model.markFrontChatRead() }
+        .onAppear { if !model.chats.isEmpty { workspace.reconcile(model) } }
         .background {
             Button("Search all threads") { railPreferred = true; search = UUID() }
                 .keyboardShortcut("f", modifiers: [.command, .shift]).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
@@ -80,13 +92,18 @@ struct ChatLanesPart: View {
         .modifier(ChatFileDrop(model: chat))
     }
 
-    private func openInCode() { hubWindow?.tabs.select(.code) }
+    /// Code has the same panes, so the chat asked about is in front there.
+    private func openInCode(_ chat: String?) {
+        if let pane = chat.flatMap(workspace.layout.pane(showing:)) { workspace.focus(pane, model: model) }
+        hubWindow?.tabs.select(.code)
+    }
 }
 
 // MARK: - Header
 
 /// The thread's name and where it works, as Code's header, with the way to
-/// its transcript at the end.
+/// its transcript at the end. One line for all of the panes: side by side,
+/// each has its thread's name over it.
 private struct ChatLanesHeader: View {
     @ObservedObject var model: ChatModel
     var railVisible: Bool
@@ -95,18 +112,21 @@ private struct ChatLanesHeader: View {
     var openInCode: () -> Void
     @State private var showingChats = false
     @Environment(\.chatSearchRequest) private var search
+    @Environment(\.chatPaneTitled) private var paneTitled
 
     var body: some View {
+        // Home covers this line with one of its own, and its keys with it.
+        let keys = !model.rootModel.atHome
         HStack(spacing: HubTheme.Spacing.sm) {
             icon("sidebar.left", railVisible ? "Hide the sidebar" : "Show the sidebar", "Sidebar (⌃⌘S)") {
                 if railAvailable { toggleRail() } else { showingChats.toggle() }
             }
-            .keyboardShortcut("s", modifiers: [.command, .control])
+            .keyboardShortcut(keys ? KeyboardShortcut("s", modifiers: [.command, .control]) : nil)
             .popover(isPresented: $showingChats, arrowEdge: .bottom) {
                 ChatWorkspaceRail(model: model.rootModel, lanes: true).frame(width: 260, height: 420)
             }
             if !railVisible { icon("square.and.pencil", "New thread", "New thread (⌘N)") { model.newChat() }.disabled(!model.connected) }
-            if let chat = model.selected {
+            if !paneTitled, let chat = model.selected {
                 let title = chat.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 Text(title.isEmpty ? "New thread" : title).font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
                     .lineLimit(1).truncationMode(.tail).help(title).accessibilityAddTraits(.isHeader)
@@ -131,12 +151,12 @@ private struct ChatLanesHeader: View {
         }
         .padding(.horizontal, HubTheme.Spacing.md).padding(.vertical, 7)
         .background {
-            Button("New thread") { model.newChat() }.keyboardShortcut("n", modifiers: .command).disabled(!model.connected)
+            Button("New thread") { model.newChat() }.keyboardShortcut(keys ? KeyboardShortcut("n", modifiers: .command) : nil).disabled(!model.connected)
                 .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
         }
         .onChange(of: model.selectedID) { _, _ in showingChats = false }
         .onChange(of: model.rootModel.atHome) { _, _ in showingChats = false }
-        .onChange(of: search) { _, request in if request != nil, !railAvailable { showingChats = true } }
+        .onChange(of: search) { _, request in if request != nil, !railAvailable, keys { showingChats = true } }
     }
 
     private func icon(_ name: String, _ label: String, _ help: String, _ action: @escaping () -> Void) -> some View {
@@ -157,6 +177,9 @@ private struct ChatLanesHeader: View {
 /// The New Thread room's three places: what needs the user, the composer in
 /// the middle of the pane, the lanes. ChatLanes.room decides the heights.
 struct ChatLanesLayout: Layout {
+    /// The composer is at the foot, and the lanes over everything.
+    var docked = false
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         CGSize(width: proposal.width ?? 720, height: proposal.height ?? 640)
     }
@@ -165,13 +188,13 @@ struct ChatLanesLayout: Layout {
         guard subviews.count == 3 else { return }
         let row = ProposedViewSize(width: bounds.width, height: nil)
         let composer = subviews[1].sizeThatFits(row).height
-        let place = ChatLanes.room(height: bounds.height, above: subviews[0].sizeThatFits(row).height, composer: composer)
-        subviews[0].place(at: CGPoint(x: bounds.midX, y: bounds.minY + place.composer - place.above), anchor: .top,
+        let place = ChatLanes.room(height: bounds.height, above: subviews[0].sizeThatFits(row).height, composer: composer, docked: docked)
+        // Against the composer, so what cannot shrink to its room loses its top.
+        subviews[0].place(at: CGPoint(x: bounds.midX, y: bounds.minY + place.composer), anchor: .bottom,
                           proposal: ProposedViewSize(width: bounds.width, height: place.above))
         subviews[1].place(at: CGPoint(x: bounds.midX, y: bounds.minY + place.composer), anchor: .top, proposal: row)
-        let below = place.composer + composer
-        subviews[2].place(at: CGPoint(x: bounds.midX, y: bounds.minY + below), anchor: .top,
-                          proposal: ProposedViewSize(width: bounds.width, height: max(0, bounds.height - below)))
+        subviews[2].place(at: CGPoint(x: bounds.midX, y: bounds.minY + place.lanes), anchor: .top,
+                          proposal: ProposedViewSize(width: bounds.width, height: place.below))
     }
 }
 
@@ -180,47 +203,62 @@ struct ChatLanesPane: View {
     @ObservedObject var memory: ChatLanesMemory
     var openInCode: () -> Void
     @Environment(\.chatTextStyle) private var textStyle
+    @Environment(\.chatPaneTitled) private var paneTitled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { proxy in
             let lanes = ChatLanes.build(model.laneSource)
             let column = textStyle.scaled(760), width = min(proxy.size.width - 2 * ChatLanes.margin, column)
-            ChatLanesLayout {
-                above(lanes, width: width)
-                ChatLanesComposer(model: model, addTask: model.team?.enabled == true ? addTask : nil, inspect: review)
+            let fresh = model.arrived && model.isNewThread, short = proxy.size.height < ChatLanes.short
+            let docked = short && model.selectedID != nil && !fresh
+            ChatLanesLayout(docked: docked) {
+                above(lanes, width: width, docked: docked)
+                ChatLanesComposer(model: model, addTask: model.team?.enabled == true ? addTask : nil,
+                                  footer: proxy.size.height >= ChatLanes.shortest, inspect: review)
                     .frame(maxWidth: column).padding(.horizontal, ChatLanes.margin).frame(maxWidth: .infinity)
                     // As Code pads its own, so a new thread's composer is in
                     // the same place in both.
                     .padding(.bottom, 12)
-                below(lanes, pane: proxy.size.width, column: column)
+                // They fade from one side of the composer to the other, not through it.
+                below(lanes, pane: proxy.size.width, column: column, docked: docked).id(docked).transition(.opacity)
             }
+            // The first prompt settles a short pane's composer at its foot, as
+            // it does in Code. A change of size only lays it out again: a pane
+            // has had more than one by the time it is first seen.
+            .animation(short && !fresh && !reduceMotion ? .spring(response: 0.5, dampingFraction: 0.86) : nil, value: fresh)
         }
         .background {
             ChatSkyBackdrop().opacity(model.isNewThread ? 1 : 0.55)
             ChatSeasonalBackdrop()
         }
-        .overlay(alignment: .topTrailing) { ChatSeasonalHidePill() }
+        .overlay(alignment: .topTrailing) { ChatSeasonalHidePill(visible: !paneTitled || model.hasPaneFocus) }
         .hubGlassPane(.transcript)
         .modifier(ChatAnimationVisibility())
     }
 
     // MARK: Above: what needs the user
 
-    @ViewBuilder private func above(_ lanes: [ChatLane], width: CGFloat) -> some View {
+    @ViewBuilder private func above(_ lanes: [ChatLane], width: CGFloat, docked: Bool) -> some View {
         if model.selectedID == nil, model.startingChat {
             ChatStartingNote()
         } else if model.selectedID == nil {
             ChatWelcome(model: model, open: { model.select($0) }, newChat: { model.newChat() })
-        } else if !model.connected {
+        } else if !model.connectionError.isEmpty {
             // The roster went with the worker, so nothing about it is known.
             headline("Chat is disconnected.", "The lanes come back with the connection.")
+        } else if !model.connected || !model.arrived {
+            // Moments, as the window or the chat opens: the composer says so.
+            Color.clear.frame(height: 0)
         } else if model.isNewThread {
             ChatNewThreadWelcome(model: model, roster: model.team?.enabled != true)
         } else {
             let needs = ChatLanes.needs(lanes: lanes, questions: model.pendingQuestions(), approval: model.approval, tasks: model.teamTasks,
                                         entries: model.entries, busy: model.busy, stopped: model.runStopped, dismissed: memory.dismissed)
-            if needs.isEmpty { headline("Nothing needs you.", ChatLanes.summary(lanes)) } else {
+            if needs.isEmpty {
+                // Its room is the lanes', which say as much, once there is little of it.
+                if docked { Color.clear.frame(height: 0) } else { headline("Nothing needs you.", ChatLanes.summary(lanes)) }
+            } else {
                 ChatLanesNeeds(model: model, needs: needs, lanes: lanes, width: width, memory: memory, actions: ChatLaneNeedActions(
                     answer: { model.answerQuestion($0.record, answers: $1, dismiss: $2) },
                     decide: { model.decideApproval(allow: $1, target: $0) },
@@ -251,24 +289,28 @@ struct ChatLanesPane: View {
 
     // MARK: Below: the lanes
 
-    @ViewBuilder private func below(_ lanes: [ChatLane], pane: CGFloat, column: CGFloat) -> some View {
-        if model.selectedID == nil || !model.connected { Color.clear } else { GeometryReader { slot in
+    @ViewBuilder private func below(_ lanes: [ChatLane], pane: CGFloat, column: CGFloat, docked: Bool) -> some View {
+        if model.selectedID == nil || !model.connected || !model.arrived { Color.clear } else { GeometryReader { slot in
             let grid = ChatLanes.grid(lanes, pane: pane, column: column, zoom: textStyle.scaled(1))
             let open = model.teamTasks.filter { $0.status != "completed" }
-            let collapsed = memory.collapsed[model.stateChatID ?? ""] ?? [], folding = lanes.filter { ChatLanes.folds($0, in: grid) }
+            let collapsed = ChatLanes.collapsed(lanes, folded: memory.folded, docked: docked), folding = lanes.filter { ChatLanes.folds($0, in: grid) }
             let allCollapsed = folding.allSatisfy { collapsed.contains($0.id) }
+            // In a short pane a card may leave them a line, or not even that.
+            let line = slot.size.height >= textStyle.scaled(30), rows = slot.size.height >= textStyle.scaled(78)
             VStack(spacing: 0) {
-                if !model.isNewThread || !model.teamTasks.isEmpty {
+                if line, !model.isNewThread || !model.teamTasks.isEmpty {
                     ChatLanesRunHeader(model: model, prompt: model.entries.last { $0.kind == "user" }, progress: ChatTaskProgress(team: model.teamTasks),
                                        // A failure has its own Resume, above.
                                        start: canStart && !open.isEmpty && !lanes.contains { $0.state == .failed } ? start : nil,
                                        collapsed: allCollapsed, fold: folding.count > 1 ? { fold(lanes, !allCollapsed) } : nil)
-                        .frame(width: grid.width).padding(.top, 2).padding(.bottom, 8)
+                        .frame(width: grid.width).padding(.top, docked ? 8 : 2).padding(.bottom, 8)
                 }
-                ChatLanesList(model: model, lanes: lanes, grid: grid, collapsed: collapsed, actions: ChatLaneActions(
-                    mention: mention, stop: stop, open: open(_:), show: show, give: give,
-                    fold: { lane, down in fold(lane.map { [$0] } ?? lanes, down) })).padding(.top, 2)
-                if !model.teamTasksNotice.isEmpty {
+                if rows {
+                    ChatLanesList(model: model, lanes: lanes, grid: grid, collapsed: collapsed, actions: ChatLaneActions(
+                        mention: mention, stop: stop, open: open(_:), show: show, give: give,
+                        fold: { lane, down in fold(lane.map { [$0] } ?? lanes, down) })).padding(.top, 2)
+                }
+                if rows, !model.teamTasksNotice.isEmpty {
                     Text(model.teamTasksNotice).font(.system(size: 11)).foregroundStyle(Semantic.accentOnSurface).lineLimit(2).textSelection(.enabled)
                         .frame(width: grid.width, alignment: .leading).padding(.vertical, 4)
                 }
@@ -287,9 +329,8 @@ struct ChatLanesPane: View {
     /// Every lane is put away by name, at rest or not, so one that starts
     /// later starts as the row it was.
     private func fold(_ lanes: [ChatLane], _ down: Bool) {
-        let ids = Set(lanes.filter { $0.parent == nil }.map(\.id)), chat = model.stateChatID ?? ""
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-            if down { memory.collapsed[chat, default: []].formUnion(ids) } else { memory.collapsed[chat]?.subtract(ids) }
+            for lane in lanes where lane.parent == nil { memory.folded[lane.id] = down }
         }
     }
 
@@ -297,7 +338,7 @@ struct ChatLanesPane: View {
     private func mention(_ lane: ChatLane) {
         let tag = "@" + lane.name
         if lane.memberID != nil, !model.draft.contains(tag) { model.draft = tag + " " + model.draft }
-        DispatchQueue.main.async { ComposerTextView.focusShown() }
+        DispatchQueue.main.async { ComposerTextView.focusShown(chat: model.stateChatID) }
     }
     private func stop(_ lane: ChatLane) {
         if let member = lane.memberID { model.controlTeamMember(member, start: false) } else { model.stop() }

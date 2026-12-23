@@ -48,11 +48,14 @@ import SwiftUI
 /// docked chrome, because this file compiles alone in its test target.
 struct ChatCappedHeight: Layout {
     var ceiling: CGFloat
+    /// Takes less when it is offered less, so its scroll view gives way before
+    /// whatever stands around it.
+    var yields = false
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard let scroll = subviews.first else { return .zero }
         let content = scroll.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        return CGSize(width: proposal.width ?? content.width, height: min(content.height, ceiling))
+        return CGSize(width: proposal.width ?? content.width, height: min(content.height, ceiling, yields ? proposal.height ?? .infinity : .infinity))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {

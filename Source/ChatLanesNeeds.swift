@@ -7,13 +7,26 @@ import SwiftUI
 
 private typealias Semantic = HubTheme.Semantic
 
-/// What the user has opened, cleared or put away, for as long as the window lives.
+/// What the user has opened, cleared or put away in one chat.
 @MainActor final class ChatLanesMemory: ObservableObject {
     @Published var dismissed: Set<String> = []
     /// The need opened by hand; nil leaves the most pressing one open.
     @Published var opened: String?
-    /// Lanes taken down to one row, by chat.
-    @Published var collapsed: [String: Set<String>] = [:]
+    /// Lanes taken to one row by hand, or back from it. The pane's height
+    /// decides for the rest.
+    @Published var folded: [String: Bool] = [:]
+}
+
+/// Each chat's, for as long as the window lives, whichever pane it is in.
+@MainActor final class ChatLanesMemories: ObservableObject {
+    private var chats: [String: ChatLanesMemory] = [:]
+    subscript(chat: String?) -> ChatLanesMemory {
+        let chat = chat ?? ""
+        if let memory = chats[chat] { return memory }
+        let memory = ChatLanesMemory()
+        chats[chat] = memory
+        return memory
+    }
 }
 
 /// What a card asks of the part around it.
@@ -48,8 +61,6 @@ struct ChatLanesNeeds: View {
     var actions = ChatLaneNeedActions()
     /// Lines above the open card before the rest are only counted.
     static let lines = 3
-    /// Over the stack's own margin until there is more of it to scroll to.
-    private static let fade: CGFloat = 14
     @Environment(\.chatTextStyle) private var textStyle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -57,31 +68,31 @@ struct ChatLanesNeeds: View {
         let open = needs.first { $0.id == memory.opened && $0.opens } ?? needs.first(where: \.opens)
         // Most pressing nearest the card, so the eye goes up from it.
         let rest = needs.filter { $0.id != open?.id }
-        // The stack keeps its size while there is room, and scrolls when a
-        // long card would push the composer off the pane. It is one view
-        // either way, so what is open or half typed in a card stays so.
-        ScrollView(.vertical) { stack(open, rest) }
-            .defaultScrollAnchor(.bottom).scrollIndicators(.never).scrollBounceBehavior(.basedOnSize)
-            .mask {
-                VStack(spacing: 0) {
-                    LinearGradient(colors: [.black.opacity(0), .black], startPoint: .top, endPoint: .bottom).frame(height: Self.fade)
-                    Color.black
+        // Where the pane has not the room for it all, the lines over the card
+        // give way first, a whole one at a time, then the words inside it: its
+        // name, the action it asks about and its answers are never apart.
+        VStack(spacing: 0) {
+            if !rest.isEmpty {
+                ViewThatFits(in: .vertical) {
+                    ForEach((0...Self.lines).reversed(), id: \.self) { lines(rest, showing: $0) }
+                    Color.clear.frame(height: 0)
                 }
             }
+            // One view whatever its room, so what is open or half typed in it stays so.
+            if let open { card(open).layoutPriority(1) }
+        }
+        .frame(width: width)
+        .padding(.top, 6).padding(.bottom, 10)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: needs.map(\.id))
         .accessibilityElement(children: .contain).accessibilityLabel("Needs you")
     }
 
-    private func stack(_ open: ChatLaneNeed?, _ rest: [ChatLaneNeed]) -> some View {
+    private func lines(_ rest: [ChatLaneNeed], showing count: Int) -> some View {
         VStack(spacing: 6) {
-            if rest.count > Self.lines { more(Array(rest.dropFirst(Self.lines))) }
-            ForEach(rest.prefix(Self.lines).reversed()) { line($0) }
-            if let open { card(open) }
+            if rest.count > count { more(Array(rest.dropFirst(count))) }
+            ForEach(rest.prefix(count).reversed()) { line($0) }
         }
-        .frame(width: width)
-        // The card's shadow, inside whatever clips the stack.
-        .padding(.top, Self.fade).padding(.bottom, 10)
-        .frame(maxWidth: .infinity)
+        .padding(.bottom, 6)
     }
 
     // MARK: Lines
@@ -201,22 +212,43 @@ struct ChatLanesNeeds: View {
 
     /// Why it stopped, who could take the task over, and starting it again.
     @ViewBuilder private func failure(_ need: ChatLaneNeed, _ lane: ChatLane) -> some View {
-        Text(lane.reason.isEmpty ? "It stopped without saying why. Its rows in Code have the details." : lane.reason)
-            .font(textStyle.system(13)).foregroundStyle(Semantic.ink).lineLimit(6).textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+        ChatLaneWords {
+            Text(lane.reason.isEmpty ? "It stopped without saying why. Its rows in Code have the details." : lane.reason)
+                .font(textStyle.system(13)).foregroundStyle(Semantic.ink).lineLimit(6).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        ViewThatFits(in: .horizontal) {
+            failureActions(need, lane, named: true)
+            failureActions(need, lane, named: false)
+        }
+    }
+
+    /// The lanes that could take it are named beside each other, or in a menu
+    /// where the pane is too narrow for that.
+    private func failureActions(_ need: ChatLaneNeed, _ lane: ChatLane, named: Bool) -> some View {
         HStack(spacing: 8) {
             Button("Dismiss") { memory.dismissed.insert(need.id) }.buttonStyle(ChatLaneQuietButton())
             let others = takers(of: lane)
             if let task = lane.task?.id, !others.isEmpty {
-                Text("Give the task to").font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).padding(.leading, 8).fixedSize()
-                ForEach(others) { other in
-                    Button { actions.give(task, other) } label: {
-                        HStack(spacing: 5) {
-                            ChatProviderIcon(presentation: model.models.first { $0.id == other.choice }?.presentation, size: 13)
-                            Text(other.name)
+                if named {
+                    Text("Give the task to").font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk).padding(.leading, 8).fixedSize()
+                    ForEach(others) { other in
+                        Button { actions.give(task, other) } label: {
+                            HStack(spacing: 5) {
+                                ChatProviderIcon(presentation: model.models.first { $0.id == other.choice }?.presentation, size: 13)
+                                Text(other.name)
+                            }
                         }
+                        .buttonStyle(ChatButtonStyle())
                     }
-                    .buttonStyle(ChatButtonStyle())
+                } else {
+                    Menu {
+                        ForEach(others) { other in Button(other.name) { actions.give(task, other) } }
+                    } label: {
+                        HStack(spacing: 5) { Text("Give to"); Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)) }
+                    }
+                    .menuStyle(.button).buttonStyle(ChatButtonStyle()).menuIndicator(.hidden).fixedSize()
+                    .help("Give the task to another lane")
                 }
             }
             Spacer(minLength: 8)
@@ -255,8 +287,18 @@ struct ChatLanesNeeds: View {
 
     /// A reply in full, in the transcript's own type, scrolling past a dozen lines.
     private func reading(_ entry: ChatEntry, _ accent: Color) -> some View {
-        ChatCappedHeight(ceiling: textStyle.scaled(230)) {
-            ScrollView(.vertical) { AssistantRow(entry: entry, accent: accent, streaming: false) }.scrollBounceBehavior(.basedOnSize)
+        ChatLaneWords(ceiling: textStyle.scaled(230)) { AssistantRow(entry: entry, accent: accent, streaming: false) }
+    }
+}
+
+/// What a card says, between its name and its answers: as tall as it is, up
+/// to the ceiling, and scrolling in less where the pane is short of room.
+private struct ChatLaneWords<Content: View>: View {
+    var ceiling = CGFloat.infinity
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        ChatCappedHeight(ceiling: ceiling, yields: true) {
+            ScrollView(.vertical) { content() }.scrollBounceBehavior(.basedOnSize)
         }
     }
 }
@@ -277,16 +319,21 @@ private struct ChatLaneQuestion: View {
 
     var body: some View {
         let items = question.record.questions
-        ForEach(items) { item in
-            VStack(alignment: .leading, spacing: textStyle.scaled(8)) {
-                if !item.header.isEmpty, items.count > 1 {
-                    Text(item.header).font(textStyle.system(10.5, weight: .semibold)).foregroundStyle(accent)
+        ChatLaneWords {
+            VStack(alignment: .leading, spacing: textStyle.scaled(10)) {
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: textStyle.scaled(8)) {
+                        if !item.header.isEmpty, items.count > 1 {
+                            Text(item.header).font(textStyle.system(10.5, weight: .semibold)).foregroundStyle(accent)
+                        }
+                        Text(item.question).font(textStyle.system(13)).foregroundStyle(Semantic.ink).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if drafts.isWriting(item, of: question.id) { field(item) } else { options(item) }
+                        if items.count > 1, !item.options.isEmpty { other(item) }
+                    }
                 }
-                Text(item.question).font(textStyle.system(13)).foregroundStyle(Semantic.ink).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                if drafts.isWriting(item, of: question.id) { field(item) } else { options(item) }
-                if items.count > 1, !item.options.isEmpty { other(item) }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         HStack(spacing: 16) {
             Button("Dismiss") { answer([:], true) }.buttonStyle(ChatLaneQuietButton())
@@ -394,6 +441,8 @@ private struct ChatLaneApproval: View {
             Text(approval.command).font(textStyle.system(11.5, design: .monospaced)).foregroundStyle(Semantic.ink).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10).padding(.vertical, 8)
         }
+        // Its details scroll in what the action itself leaves them.
+        .layoutPriority(1)
         if details, let detail = approval.detail {
             well(ceiling: 180) { PatchText(text: detail, gutter: 8).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading) }
         }
@@ -412,11 +461,9 @@ private struct ChatLaneApproval: View {
             .buttonStyle(ChatButtonStyle(primary: primary)).accessibilityLabel(title)
     }
 
-    private func well<Content: View>(ceiling: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
-        ChatCappedHeight(ceiling: textStyle.scaled(ceiling)) {
-            ScrollView(.vertical) { content() }.scrollBounceBehavior(.basedOnSize)
-        }
-        .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.raisedSurface))
-        .clipShape(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous))
+    private func well<Content: View>(ceiling: CGFloat, @ViewBuilder _ content: @escaping () -> Content) -> some View {
+        ChatLaneWords(ceiling: textStyle.scaled(ceiling), content: content)
+            .background(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).fill(Semantic.raisedSurface))
+            .clipShape(RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous))
     }
 }

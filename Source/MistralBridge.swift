@@ -1867,6 +1867,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Which Settings section shows; Providers is its first.
     let settingsNavigation = HubSettingsNavigation()
     var chatModel: ChatModel!
+    /// One arrangement of panes, and the pages open in them: Code draws it as
+    /// transcripts and Lanes as lanes.
+    let workspace = ChatWorkspaceController()
+    let browser = ChatBrowserStore()
     /// The Tasks board over Code's chats (ChatTasksModel.swift); it talks to
     /// the same worker through chatModel.
     var tasksModel: ChatTasksModel!
@@ -1941,6 +1945,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return NSApp.isActive && window.occlusionState.contains(.visible) && self.tabs?.current.showsChat == true
         }
         chatModel.onAttention = { ChatNotifications.shared.post($0) }
+        ChatPaneCommands.shared.perform = { [weak self] command in
+            guard let self else { return }
+            self.workspace.perform(command, model: self.chatModel)
+        }
+        ChatPaneCommands.shared.enabled = { [weak self] command in
+            guard let self else { return false }
+            return self.workspace.allows(command, model: self.chatModel)
+        }
         ChatNotifications.shared.open = { [weak self] chat in
             guard let self else { return }
             // Lanes shows what a chat wants of its user as well as Code does,
@@ -2041,26 +2053,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // Lanes runs Code's threads, so Code is installed behind it: Code's
         // browser answers a lane's tools, and Open in Code is immediate.
         if tab.showsChat, !content.has(.code) {
-            content.install(ChatWindow(model: chatModel).modifier(HubNewProjectSheet(request: projectRequest, model: chatModel))
+            content.install(ChatWindow(model: chatModel, workspace: workspace, browser: browser)
+                .modifier(HubNewProjectSheet(request: projectRequest, model: chatModel))
                 .environment(\.hubWindow, windowContext), for: .code)
         }
         if tab == .tasks, !content.has(.tasks) {
             content.install(ChatTasksPart(model: tasksModel, chat: chatModel).environment(\.hubWindow, windowContext), for: .tasks)
         }
         if tab == .lanes, !content.has(.lanes) {
-            content.install(ChatLanesPart(model: chatModel).environment(\.hubWindow, windowContext), for: .lanes)
+            content.install(ChatLanesPart(model: chatModel, workspace: workspace, browser: browser).environment(\.hubWindow, windowContext), for: .lanes)
         }
         content.show(tab)
-        chatModel.lanesInFront = tab == .lanes
         if tab.showsChat {
             chatModel.markFrontChatRead()
-            // The other part's composer holds the same draft.
+            // The other part's composers hold the same drafts.
             chatModel.resyncComposers()
+            // Nor is the pane with the focus always the one this part was left
+            // in. Only a caret in some other field stays where it was.
+            if !chatModel.atHome, ComposerTextView.free(window.firstResponder) { workspace.takeKeyboard() }
         }
-        // The zoom commands act on Chat's text, so only while it shows, and
-        // the pane commands on Code's panes.
+        // The zoom commands act on Chat's text and the pane commands on its
+        // panes, so only while they show.
         ChatZoomCommands.shared.window = tab.showsChat ? window : nil
-        ChatPaneCommands.shared.showing = tab == .code
         for (item, menuItem) in tabMenuItems { menuItem.state = item == tab ? .on : .off }
         window.minSize = minimumSize
         growToMinimum()

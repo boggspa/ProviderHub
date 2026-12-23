@@ -60,6 +60,10 @@ struct ComposerTextView: NSViewRepresentable {
     var mentionMenu: ChatMentionMenu? = nil
     /// The text view took or gave up the keyboard, for the composer's rim.
     var onFocus: ((Bool) -> Void)? = nil
+    /// Whose draft this is, so a pane can hand the keyboard to its own.
+    var chat: String? = nil
+    /// Takes the keyboard as it appears.
+    var takesKeyboard = true
 
     /// One line of the default 14 pt editor font with its insets fits with a
     /// point to spare, so an empty or one-line draft never overflows.
@@ -67,6 +71,7 @@ struct ComposerTextView: NSViewRepresentable {
     private static let maxLines: CGFloat = 10
 
     final class SendTextView: NSTextView {
+        var chat: String?
         var onSend: (() -> Void)?
         var onSendFresh: (() -> Void)?
         var onPasteFiles: (([URL]) -> Bool)?
@@ -322,13 +327,17 @@ struct ComposerTextView: NSViewRepresentable {
         }
     }
 
-    /// Hands the keyboard to the composer on screen, with the caret after its
-    /// text: a part's hidden composer is passed over.
-    @MainActor static func focusShown() {
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow, let root = window.contentView else { return }
+    /// Nobody is typing here, unless it is in a chat's composer.
+    @MainActor static func free(_ responder: NSResponder?) -> Bool { !(responder is NSText) || responder is SendTextView }
+
+    /// Hands the keyboard to a chat's composer on screen, with the caret after
+    /// its text: the hidden part's is passed over, and so are other panes'.
+    @MainActor static func focusShown(chat: String?, in window: NSWindow? = nil) {
+        guard let window = window ?? NSApp.keyWindow ?? NSApp.mainWindow, let root = window.contentView else { return }
         func find(_ view: NSView) -> SendTextView? {
             guard !view.isHidden else { return nil }
-            return view as? SendTextView ?? view.subviews.lazy.compactMap(find).first
+            if let editor = view as? SendTextView { return editor.chat == chat ? editor : nil }
+            return view.subviews.lazy.compactMap(find).first
         }
         guard let view = find(root) else { return }
         window.makeFirstResponder(view)
@@ -370,7 +379,10 @@ struct ComposerTextView: NSViewRepresentable {
         view.onComposition = { [weak view, weak coordinator] in
             if let view { coordinator?.changed(view) }
         }
-        DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
+        view.chat = chat
+        DispatchQueue.main.async { [weak coordinator] in
+            if coordinator?.parent.takesKeyboard == true { view.window?.makeFirstResponder(view) }
+        }
         return scroll
     }
 
@@ -378,6 +390,7 @@ struct ComposerTextView: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
         guard let view = scroll.documentView as? SendTextView else { return }
+        view.chat = chat
         view.onSend = onSend
         view.onSendFresh = onSendFresh
         view.onPasteFiles = onPasteFiles

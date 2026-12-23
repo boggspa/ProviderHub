@@ -400,15 +400,42 @@ enum ChatLanes {
 
     /// What the lanes always keep under the composer: the run's line and one lane.
     static let least: CGFloat = 104
+    /// A pane shorter than this has half of it for neither a card nor the
+    /// lanes, so its composer goes to the foot, as Code's is, and leaves them
+    /// the whole of the rest. No window holds a single pane this short.
+    static let short: CGFloat = 420
+    /// And one shorter than this keeps the folder's line for the lanes.
+    static let shortest: CGFloat = 330
 
-    /// Where the composer starts, and how tall the stack above it may be. It
-    /// is in the middle of the pane, as a new thread's is, whatever stands
-    /// above or below it. Only a card too tall for the half above moves it,
-    /// and then no further than leaves room for a lane.
-    static func room(height: CGFloat, above: CGFloat, composer: CGFloat) -> (composer: CGFloat, above: CGFloat) {
-        let centre = max(0, (height - composer) / 2)
-        let above = min(above, max(centre, height - composer - least))
-        return (max(centre, above), above)
+    /// Where a pane's three parts stand, down from its top.
+    struct Room: Equatable {
+        /// The composer's top, and how tall the stack against it may be.
+        var composer: CGFloat
+        var above: CGFloat
+        /// The lanes' top and height.
+        var lanes: CGFloat
+        var below: CGFloat
+    }
+
+    /// The composer is in the middle of the pane, as a new thread's is,
+    /// whatever stands above or below it. Only a card too tall for the half
+    /// above moves it, and then no further than leaves room for a lane.
+    /// Docked, it stays at the foot, and a card takes its room from the lanes.
+    static func room(height: CGFloat, above: CGFloat, composer: CGFloat, docked: Bool = false) -> Room {
+        let rest = max(0, height - composer)
+        if docked {
+            let above = min(above, rest)
+            return Room(composer: rest, above: above, lanes: 0, below: rest - above)
+        }
+        let above = min(above, max(rest / 2, rest - least)), top = max(rest / 2, above)
+        return Room(composer: top, above: above, lanes: top + composer, below: rest - top)
+    }
+
+    /// The lanes down to one row: those put away by hand, and in a docked
+    /// pane every lane of several that was not opened by hand.
+    static func collapsed(_ lanes: [ChatLane], folded: [String: Bool], docked: Bool) -> Set<String> {
+        let mains = lanes.filter { $0.parent == nil }
+        return Set(mains.filter { folded[$0.id] ?? (docked && mains.count > 1) }.map(\.id))
     }
 
     /// It stands more than one row tall, so its chevron takes it to one.

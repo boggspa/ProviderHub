@@ -121,6 +121,21 @@ class MultiviewTests(unittest.TestCase):
             print(result.stdout)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
+    def test_the_hidden_half_of_one_arrangement_stays_out_of_it(self):
+        # Code and Lanes each draw the window's panes, one behind the other.
+        source = Path(__file__).parent
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases = root / "Shared.swift"
+            cases.write_text(SHARED)
+            binary = root / "shared"
+            result = subprocess.run(["xcrun", "swiftc", "-parse-as-library", str(source / "ChatWorkspaceLayout.swift"), str(source / "ChatSplitWorkspace.swift"),
+                                     str(cases), "-o", str(binary)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("one arrangement, two views passed", result.stdout)
+
     def test_production_multiview_split_close_size_persistence(self):
         source = Path(__file__).parent
         with tempfile.TemporaryDirectory() as directory:
@@ -159,8 +174,76 @@ class MultiviewAffordanceTests(unittest.TestCase):
         menu = (source / "ChatFonts.swift").read_text()
         self.assertIn('("Next Pane", "next", "]"', menu)
         self.assertIn('("Previous Pane", "previous", "["', menu)
-        self.assertIn('case "next": workspace.focusAdjacent(1, model: model)', ui)
+        self.assertIn('case "next": focusAdjacent(1, model: model)', ui)
 
+
+SHARED = r'''
+import AppKit
+import SwiftUI
+/// One of the window's two views of the panes, and what it told.
+@MainActor final class Part {
+ let controller = ChatNativeWorkspaceController(), host = NSView()
+ var focused:[UUID] = [], rooms:[CGSize] = []
+ init(width:CGFloat,in root:NSView) {
+  host.frame = NSRect(x:0,y:0,width:width,height:700); root.addSubview(host)
+  controller.view.frame = host.bounds; controller.view.autoresizingMask = [.width,.height]; host.addSubview(controller.view)
+  controller.onRoom = { [unowned self] in rooms.append($0) }
+ }
+}
+@main struct Shared {
+ @MainActor static func main() {
+  NSApplication.shared.setActivationPolicy(.prohibited)
+  var failures:[String] = []
+  func check(_ yes:Bool,_ words:String) { if !yes { failures.append(words) } }
+  func pump() { RunLoop.main.run(until:Date().addingTimeInterval(0.12)) }
+  let window = NSWindow(contentRect:NSRect(x:0,y:0,width:1300,height:700),styleMask:[.titled],backing:.buffered,defer:false)
+  let root = NSView(); window.contentView = root
+  window.setFrameOrigin(NSPoint(x:-20000,y:-20000)); window.orderFrontRegardless()
+  // Code's panes are narrower than Lanes': its inspector stands beside them.
+  let code = Part(width:900,in:root), lanes = Part(width:1300,in:root)
+  var layout = ChatWorkspaceLayout.initial(chatID:"a")
+  let a = layout.focusedPaneID
+  layout.splitRight(a,assignment:.chat(id:"b"))
+  let b = layout.focusedPaneID
+  var request:(pane:UUID,token:UUID)?
+  func update() {
+   for part in [code,lanes] {
+    part.controller.update(layout:layout,focused:layout.focusedPaneID,focusedOnly:false,content:{ _,_ in AnyView(Text("A chat")) },
+     onFocus:{ part.focused.append($0) },onDrop:{ _,_,_ in },onResize:{ _,_ in },keyboardFocusRequest:request)
+   }
+   pump()
+  }
+  func click(_ x:CGFloat) {
+   let event = NSEvent.mouseEvent(with:.leftMouseDown,location:NSPoint(x:x,y:300),modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,
+    windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+   NSApp.postEvent(event,atStart:true)
+   if let next = NSApp.nextEvent(matching:.any,until:Date(),inMode:.default,dequeue:true) { NSApp.sendEvent(next) }
+   pump()
+  }
+  func holds(_ part:Part) -> Bool { (window.firstResponder as? NSView)?.isDescendant(of:part.host) == true }
+
+  code.host.isHidden = true; update()
+  click(550) // In Lanes' first pane, and over Code's second.
+  check(lanes.focused == [a] && code.focused.isEmpty,"a click is the shown view's: \(lanes.focused == [a]), \(code.focused.count)")
+  request = (b,UUID()); update()
+  check(holds(lanes),"the keyboard goes to the pane on screen")
+  check(lanes.rooms == [CGSize(width:1300,height:700)] && code.rooms.isEmpty,"the room is the shown view's: \(lanes.rooms) \(code.rooms)")
+
+  lanes.host.isHidden = true; code.host.isHidden = false; pump()
+  check(code.rooms == [CGSize(width:900,height:700)],"and is told again as the other comes forward: \(code.rooms)")
+  request = (b,UUID()); update()
+  check(holds(code),"the keyboard follows")
+  click(550)
+  check(code.focused == [b] && lanes.focused == [a],"and so do clicks: \(code.focused == [b]), \(lanes.focused.count)")
+
+  lanes.host.setFrameSize(NSSize(width:1200,height:700)); pump()
+  check(lanes.rooms.count == 1,"a hidden view keeps its size to itself")
+  code.host.isHidden = true; lanes.host.isHidden = false; pump()
+  check(lanes.rooms.last == CGSize(width:1200,height:700),"until it is back: \(lanes.rooms)")
+  print(failures.isEmpty ? "one arrangement, two views passed" : failures.joined(separator:"\n")); exit(failures.isEmpty ? 0 : 1)
+ }
+}
+'''
 
 RENDERER = r'''
 import AppKit

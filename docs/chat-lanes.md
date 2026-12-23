@@ -45,10 +45,10 @@ and the window remembers which are, for each chat, until you quit.
 
 While a Team runs, its lanes stand two or three across where the window has
 room: with the sidebar at its usual width, two from about 1270 points and three
-from about 1750. There the task has a row of its own under the name. Otherwise
-the lanes keep the composer's width. While others work, more than two waiting
-lanes to a column gather into one line, and so do finished ones. A Panel's Boss
-and Captains never do.
+from about 1750. Side by side, a pane needs about 1030 for two. There the task
+has a row of its own under the name. Otherwise the lanes keep the composer's
+width. While others work, more than two waiting lanes to a column gather into
+one line, and so do finished ones. A Panel's Boss and Captains never do.
 
 ## What needs you
 
@@ -69,7 +69,8 @@ the agent there will be no answer, as it does in Code.
 ## The composer
 
 The composer stays in the middle of the pane, where a new chat's is, whatever
-stands around it. It sends exactly as Code's does; `@Name` addresses one member.
+stands around it, unless a [split](#side-by-side) leaves the pane too short. It
+sends exactly as Code's does; `@Name` addresses one member.
 
 **⌥⌘↩**, or the checklist button, adds the draft to the Team's task list instead
 of sending it, so nobody is interrupted. The first line is the title, a longer
@@ -79,6 +80,25 @@ when the Team is free. If the Host refuses the task, the draft comes back.
 
 Tasks nobody has yet wait along the foot of the pane. Drag one onto a lane, or
 click it and choose who takes it. An idle Team with open tasks shows **Start**.
+
+## Side by side
+
+Lanes shows the same panes as Code, as lanes instead of transcripts. Split,
+move, resize, maximise or close one in either part and it is done in both: from
+a chat's **Open in** menu in the sidebar, by dragging the chat onto a pane's
+edge, or with the View menu's pane commands. A browser pane shows its page in
+whichever part is in front. [Chat capabilities and panes](chat-capabilities.md#panes)
+has the shortcuts and sizes.
+
+- The pane with the ring is the one in use. ⌘Y, ⌘D, ⌘. and ⌥⌘↩ act on its chat
+  alone, and when you change part the caret goes to its composer.
+- Each chat keeps its own open card, its cleared ones and the lanes you put
+  away, whichever pane it is in.
+- In a pane under 420 points tall the composer stands at the foot, as Code's
+  does, and the lanes above it start at one row each. A card takes its room from
+  them. If that is still too little, what the card says scrolls; its name and
+  its buttons stay, so **Allow once** is never there without the command.
+- In a narrow pane, who else could take a failed task is a menu, **Give to**.
 
 ## The sidebar
 
@@ -98,12 +118,18 @@ stopped on a question, an approval or a failure you have not seen, and
 - Lanes observes the chat's pane model, as a pane in Code does. Streamed text
   reaches only the message row it belongs to, so a reply arriving redraws one
   line and not the list.
-- Code is installed hidden behind Lanes. Its browser answers an agent's browser
-  tools, and its panes follow the selection.
+- The app keeps one `ChatWorkspaceController` and one `ChatBrowserStore`, and
+  gives both to Code and Lanes. `ChatWorkspaceContent` draws the panes for
+  either, from what each gives it for a chat. An extra Code window has its own.
+- Code is installed hidden behind Lanes, and its browser answers an agent's
+  browser tools. Of the two, only the one on screen takes clicks, the keyboard
+  and a page, and says how much room there is to split
+  ([ChatSplitWorkspace.swift](../Source/ChatSplitWorkspace.swift)).
+- Hidden, Code goes on drawing its transcripts, so four busy panes cost about
+  what they cost in Code: in a debug build some 210 ms for each round of text,
+  of which Lanes' own part is 16.
 - Code and Lanes each have a composer on one draft. Typing publishes nothing, so
-  `ChatModel.resyncComposers` brings the other up to date when it shows.
-- `ChatModel.lanesInFront` makes the selected chat the one that is seen and has
-  the keys, whichever of Code's panes had them last.
+  `ChatModel.resyncComposers` brings the others up to date when they show.
 - `ChatModel.standing(of:)` says what a chat is doing when no pane shows it. Such
   a chat keeps no rows, so the Host sends its questions all the same, and lists
   the open ones with each chat (`pendingQuestions` in `chats`).
@@ -115,4 +141,6 @@ stopped on a question, an approval or a failure you have not seen, and
 
 Tests: [test_chat_lanes.py](../Source/test_chat_lanes.py), which also replays a
 Panel run recorded from the real Host, and
-[test_hub_window.py](../Source/test_hub_window.py).
+[test_hub_window.py](../Source/test_hub_window.py). The panes are in
+[test_chat_workspace_ui.py](../Source/test_chat_workspace_ui.py) and
+[test_chat_multiview.py](../Source/test_chat_multiview.py).
