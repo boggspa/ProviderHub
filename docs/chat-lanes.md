@@ -106,6 +106,37 @@ Lanes uses Code's sidebar with two sections on top: **Needs you**, for chats
 stopped on a question, an approval or a failure you have not seen, and
 **Working**, with how many of each Team are working and waiting.
 
+## On the iPhone and iPad
+
+The companion shows a chat as lanes too, in place of its transcript. The switch
+is in the chat's header (⌃⌘L on a keyboard) and holds for every chat, as the
+Mac's tab does.
+
+- **Layout.** A phone has one column, with a hairline between lanes and a colour
+  down the leading edge: the provider's while it works, blue when it needs you,
+  red when it failed. Where two columns of 340 points fit, lanes are cards two
+  across. It goes by the width the app is given and never by the device, so an
+  open iPhone Duo, half an iPad and a phone on its side each get what fits.
+- **A lane** is closed until you tap it: its name, its task, and what it is doing
+  or said a moment ago. Open, it has its last message in full, its to-dos, the
+  tools beside that message, and **Message**, **Stop** or **Resume**, and
+  **Transcript**. One is open at a time. A solo chat has one lane, already open.
+- **What needs you** is one card above the composer, in the transcript and in
+  lanes alike, the most pressing first: a question, an approval, a member that
+  wants a reply, an agent that stopped. A question is answered there, no longer in
+  the transcript. An agent that stopped takes one line, with **Resume**, until you
+  open it. The words are said once: a lane whose card is up shows only **Needs
+  you**, and tapping it brings its card forward.
+- **At rest** the answer stands in a card over the lanes and the composer stays
+  at the foot, where a thumb and the keyboard are.
+- **The iPhone's header** keeps the chat list, the title, the switch and New chat.
+  The title opens the inspector's pages, the Tasks board and Settings. What has
+  changed in the workspace ends the line under the composer.
+
+With a Mac before 0.5.123, an approval that was already waiting when you opened
+the chat does not show, a long command is cut at 500 characters (the card says
+so), and a helper is not placed under its member.
+
 ## How it is built
 
 - [ChatLaneRules.swift](../Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/ChatLaneRules.swift)
@@ -119,7 +150,9 @@ stopped on a question, an approval or a failure you have not seen, and
 - [CompanionLanes.swift](../Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/CompanionLanes.swift)
   reads the same lanes from what the Mac sends a phone or an iPad. It has a
   chat's newest rows and pages in the rest, so a member that last spoke before
-  them shows its state and its task but no words.
+  them shows its state and its task but no words. Its views are
+  [CompanionLanesView.swift](../Packages/ProviderHubRemote/Sources/ProviderHubRemote/CompanionLanesView.swift)
+  and [CompanionNeeds.swift](../Packages/ProviderHubRemote/Sources/ProviderHubRemote/CompanionNeeds.swift).
 - [ChatLanesView.swift](../Source/ChatLanesView.swift) draws the lanes,
   [ChatLanesNeeds.swift](../Source/ChatLanesNeeds.swift) the cards, and
   [ChatLanesPart.swift](../Source/ChatLanesPart.swift) the part around them.

@@ -83,10 +83,19 @@ struct CompanionWorkspaceFooter: View {
     var chooseWorkspace: (() -> Void)? = nil
     let workspace: String
     let git: CompanionGitSummary?
+    /// Set on a phone, where this line ends with what has changed in place of
+    /// a pill above the composer.
+    var showChanges: (() -> Void)?
 
     var body: some View {
         if !workspace.isEmpty || git != nil {
-            place.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 6)
+            HStack(spacing: 12) {
+                place
+                if let git, let showChanges {
+                    Spacer(minLength: 0)
+                    CompanionGitPill(git: git, plain: true, showChanges: showChanges).layoutPriority(1)
+                }
+            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 6)
         }
     }
 
@@ -99,7 +108,7 @@ struct CompanionWorkspaceFooter: View {
             if !workspace.isEmpty {
                 let label = Label(RemoteWorkspaceChoice.name(workspace), systemImage: "folder")
                 if let chooseWorkspace {
-                    Button(action: chooseWorkspace) { label }.buttonStyle(.plain).accessibilityHint("Choose a host workspace")
+                    Button(action: chooseWorkspace) { label.modifier(CompanionLineTarget()) }.buttonStyle(.plain).accessibilityHint("Choose a host workspace")
                 } else { label }
             }
             if let git { Label(git.branch, systemImage: "arrow.triangle.branch") }
@@ -107,15 +116,32 @@ struct CompanionWorkspaceFooter: View {
     }
 }
 
+/// A finger's height for a word on a line of small type, without moving the line.
+private struct CompanionLineTarget: ViewModifier {
+    func body(content: Content) -> some View { content.padding(.vertical, 14).contentShape(Rectangle()).padding(.vertical, -14) }
+}
+
 struct CompanionGitPill: View {
     let git: CompanionGitSummary
+    /// The counts alone, at the end of a line.
+    var plain = false
     let showChanges: () -> Void
 
     private var hasDiff: Bool { git.files > 0 || git.added > 0 || git.deleted > 0 }
     private var behind: Int { git.behind ?? 0 }
 
     var body: some View {
-        if hasDiff || git.ahead > 0 || behind > 0 {
+        if plain {
+            if hasDiff || git.ahead > 0 || behind > 0 {
+                Button(action: showChanges) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { files; lines; commitCounts }.fixedSize()
+                        HStack(spacing: 8) { lines; commitCounts }.fixedSize()
+                    }.font(.caption.weight(.medium)).monospacedDigit().modifier(CompanionLineTarget())
+                }
+                .buttonStyle(.plain).companionHover().accessibilityLabel(accessibilitySummary).accessibilityHint("Open Changes")
+            }
+        } else if hasDiff || git.ahead > 0 || behind > 0 {
             let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
             Button(action: showChanges) {
                 ViewThatFits(in: .horizontal) {
@@ -140,12 +166,19 @@ struct CompanionGitPill: View {
     }
 
     @ViewBuilder private var diffCounts: some View {
+        if hasDiff { HStack(spacing: 7) { files; lines }.lineLimit(1).minimumScaleFactor(0.75) }
+    }
+
+    @ViewBuilder private var files: some View {
+        if hasDiff { Text(git.files == 1 ? "1 file" : "\(git.files) files").foregroundStyle(CompanionTheme.secondary) }
+    }
+
+    @ViewBuilder private var lines: some View {
         if hasDiff {
             HStack(spacing: 7) {
-                Text(git.files == 1 ? "1 file" : "\(git.files) files").foregroundStyle(CompanionTheme.secondary)
                 DigitOdometer(value: git.added, sign: "+", size: 11, weight: .semibold, color: ChatSharedPatchText.added)
                 DigitOdometer(value: git.deleted, sign: "−", size: 11, weight: .semibold, color: ChatSharedPatchText.removed)
-            }.lineLimit(1).minimumScaleFactor(0.75)
+            }
         }
     }
 

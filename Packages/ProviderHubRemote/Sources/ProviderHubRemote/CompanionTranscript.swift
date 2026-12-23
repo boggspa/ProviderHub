@@ -45,7 +45,6 @@ struct CompanionTranscript: View {
     /// A Panel's dispatch ledger (the team control's `dispatches`), which
     /// names each lane card's member, task and state.
     var dispatches: [RemoteValue] = []
-    var answer: (RemoteQuestion, [String: [String]], Bool) -> Void = { _, _, _ in }
     @State private var followsLatest = true
     @State private var expanded = Set<String>()
     /// Each Fleet's shown lane (ChatTranscriptFleets.Member.encoded), by Fleet id.
@@ -430,7 +429,7 @@ struct CompanionTranscript: View {
         switch entry.role {
         case "question":
             if let question = entry.question {
-                CompanionQuestionCard(question: question, accent: brand.accent, enabled: connected) { values, dismiss in answer(question, values, dismiss) }
+                CompanionQuestionCard(question: question, accent: brand.accent)
             }
         case "user":
             VStack(alignment: .trailing, spacing: 6) {
@@ -1132,7 +1131,7 @@ private struct CompanionBubbleLayout: Layout {
 /// A reply laid out as the Mac lays it out: headings that step down, lists
 /// that hang, quotes behind a bar, tables and fenced code. Each block is
 /// Equatable, so a piece of a reply sets only the block it lands in again.
-private struct CompanionMessageText: View, Equatable {
+struct CompanionMessageText: View, Equatable {
     let text: String
     var size: CGFloat = 13
     var streaming = false

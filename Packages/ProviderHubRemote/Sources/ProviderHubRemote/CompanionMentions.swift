@@ -260,6 +260,8 @@ final class CompanionMentionMenu: ObservableObject {
     var choose: ((CompanionMentionTarget) -> Void)?
     /// Starts a tag at the caret, for the composer's @ button.
     var begin: (() -> Void)?
+    /// Puts the caret after the draft and raises the keyboard.
+    var focus: (() -> Void)?
     private var closedAt: Int?
 
     var current: CompanionMentionTarget? { state.map { $0.candidates[$0.selected] } }

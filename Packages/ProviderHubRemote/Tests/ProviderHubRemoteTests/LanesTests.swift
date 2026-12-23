@@ -81,7 +81,7 @@ final class LanesTests: XCTestCase {
         let user = row("u", "user", at: 0), tool = row("t", "tool", at: 5, ["tool": "run_shell"]), said = row("a", at: 60, text: "Done.")
         let busy = lanes([user, tool], ["configuration": ["effort": "high"], "todos": ["team": false, "lanes": [["id": "solo", "items": [["id": "1", "content": "Build", "status": "in_progress"]]]]]])
         XCTAssertEqual(busy.lanes.map(\.id), [CompanionLanes.soloID])
-        XCTAssertEqual(busy.lanes[0].state, .working); XCTAssertEqual(busy.lanes[0].identity, "High")
+        XCTAssertEqual(busy.lanes[0].state, .working); XCTAssertEqual(busy.lanes[0].identity, "High effort")
         XCTAssertEqual(busy.lanes[0].task?.title, "Build", "a solo chat has no task board")
         let done = lanes([user, tool, said, row("n", "notice", at: 61)], busy: false)
         XCTAssertEqual(done.lanes[0].state, .done); XCTAssertEqual(done.answer?.id, "a"); XCTAssertEqual(done.run.seconds, 61)

@@ -182,8 +182,9 @@ accent hairline. System, Light/Dark and Glass/Solid choices are in Settings.
 iPhone uses a chat-list sheet; wide iPad layouts show a chat rail that the
 sidebar button hides and restores, as on the Mac.
 
-The header carries chat navigation, the title, inspector and Settings. The
-composer shows the provider mark for a solo chat or up to four overlapping
+The header carries chat navigation, the title, the switch to Lanes, the
+inspector and Settings. An iPhone's keeps the chat list, the title, the switch
+and New chat, and its title opens the rest. The composer shows the provider mark for a solo chat or up to four overlapping
 Team marks with status dots and a remaining-member count. The context ring
 opens the reported usage and window for each model. The folder, branch and
 available Git counts appear beneath the composer, where tapping the counts
@@ -192,11 +193,31 @@ The [companion design notes](../../docs/companion-design-parity.md) describe
 the corresponding Mac layouts and host-only features.
 
 Text uses native Dynamic Type. Tool rows expand for detail; code blocks are
-selectable and scroll horizontally. Approvals stay beside the composer and
-always target the exact chat and action shown. With a hardware keyboard,
+selectable and scroll horizontally. Questions and approvals stay above the
+composer and always target the exact chat and action shown. With a hardware keyboard,
 Command-Return sends (Return starts a new line), and the Mac's other shortcuts
 apply: Command-. stops, Command-D and Command-Y deny or allow,
-Control-Command-S shows chats and Control-Command-I the inspector.
+Control-Command-S shows chats, Control-Command-I the inspector and
+Control-Command-L Lanes.
+
+### Lanes, and what needs you
+
+The switch in the header shows the selected chat as lanes in place of its
+transcript, and one card above the composer holds what waits on the user, in both
+views. `docs/chat-lanes.md` ("On the iPhone and iPad") says what they show.
+
+`CompanionLanes` in `ProviderHubRemoteCore` reads the lanes from the rows and
+panels the Mac already sends, by the rules the Mac's own Lanes use
+(`ChatLaneRules`). `CompanionLanesView`, `CompanionNeeds` and `CompanionQuestions`
+draw them. They are read once for each message that changed something, so typing
+reads nothing, and only an open lane has a moving label.
+
+The layout goes by the window the app is given (`CompanionFit`), never by the
+device: the shortest header under 600 points, the chat list beside the chat from
+670, two columns of lanes where each can have 340, and the inspector beside the
+chat from 1,000. In a short window, such as a phone on its side, the card takes
+the room between the header and the composer, and what has changed goes to the
+line under the composer.
 
 ## Pair
 

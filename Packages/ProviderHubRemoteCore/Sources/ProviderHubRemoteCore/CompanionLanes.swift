@@ -46,9 +46,11 @@ public struct CompanionLane: ChatLanePlaced, Equatable {
 
     /// The reason on one line: a question's words, or the whole of an action.
     public var asks: String { asksCode ? ChatLaneRules.oneLine(reason) : ChatLaneRules.preview(reason) }
-    /// "Opus 5.6 · High", without a model that is already the lane's name.
+    /// "Opus 5.6 · High", or "High effort" when the model is already the lane's name.
     public var identity: String {
-        [model == name ? "" : model, effort.isEmpty ? "" : ChatSharedEffort.title(effort)].filter { !$0.isEmpty }.joined(separator: " · ")
+        let effort = effort.isEmpty ? "" : ChatSharedEffort.title(effort)
+        if model == name { return effort.isEmpty ? "" : effort + " effort" }
+        return [model, effort].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 

@@ -284,6 +284,7 @@ struct MentionTextEditor: UIViewRepresentable {
         context.coordinator.view = view
         menu.choose = { [weak coord = context.coordinator] target in coord?.accept(target, in: coord?.view) }
         menu.begin = { [weak coord = context.coordinator] in coord?.beginTag() }
+        menu.focus = { [weak coord = context.coordinator] in coord?.takeFocus() }
         return view
     }
 
@@ -308,6 +309,7 @@ struct MentionTextEditor: UIViewRepresentable {
         }
         menu.choose = { [weak coord = context.coordinator] target in coord?.accept(target, in: coord?.view) }
         menu.begin = { [weak coord = context.coordinator] in coord?.beginTag() }
+        menu.focus = { [weak coord = context.coordinator] in coord?.takeFocus() }
         context.coordinator.apply(view)
     }
 
@@ -385,6 +387,15 @@ struct MentionTextEditor: UIViewRepresentable {
             view.insertText(opens ? "@" : " @")
         }
 
+        /// After this update, so what was just written to the draft is in the view.
+        func takeFocus() {
+            DispatchQueue.main.async { [weak self] in
+                guard let view = self?.view, view.isEditable else { return }
+                view.becomeFirstResponder()
+                view.selectedRange = NSRange(location: (view.text as NSString).length, length: 0)
+            }
+        }
+
         func accept(_ target: CompanionMentionTarget, in view: UITextView?) {
             guard let view, let state = parent.menu.state else { return }
             let caret = view.selectedRange, string = view.text as NSString
@@ -444,6 +455,7 @@ struct MentionTextEditor: NSViewRepresentable {
         context.coordinator.view = view
         menu.choose = { [weak coord = context.coordinator] target in coord?.accept(target) }
         menu.begin = { [weak coord = context.coordinator] in coord?.beginTag() }
+        menu.focus = { [weak coord = context.coordinator] in coord?.takeFocus() }
         return scroll
     }
 
@@ -465,6 +477,7 @@ struct MentionTextEditor: NSViewRepresentable {
         view.isEditable = enabled
         menu.choose = { [weak coord = context.coordinator] target in coord?.accept(target) }
         menu.begin = { [weak coord = context.coordinator] in coord?.beginTag() }
+        menu.focus = { [weak coord = context.coordinator] in coord?.takeFocus() }
         context.coordinator.apply(view)
     }
 
@@ -529,6 +542,14 @@ struct MentionTextEditor: NSViewRepresentable {
             let caret = view.selectedRange().location, string = view.string as NSString
             let opens = caret == 0 || caret > string.length || [0x20, 0x09, 0x0A].contains(string.character(at: caret - 1))
             view.insertText(opens ? "@" : " @", replacementRange: view.selectedRange())
+        }
+
+        func takeFocus() {
+            DispatchQueue.main.async { [weak self] in
+                guard let view = self?.view, view.isEditable else { return }
+                view.window?.makeFirstResponder(view)
+                view.setSelectedRange(NSRange(location: (view.string as NSString).length, length: 0))
+            }
         }
 
         func accept(_ target: CompanionMentionTarget) {

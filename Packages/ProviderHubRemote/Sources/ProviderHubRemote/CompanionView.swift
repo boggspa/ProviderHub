@@ -54,6 +54,8 @@ import PhotosUI
     @ObservationIgnored var loadingThumbnails = Set<String>()
     @ObservationIgnored public weak var link: CompanionLink?
     public var pairingText = ""
+    /// The lanes last read, and what they were read from (CompanionLanesModel).
+    @ObservationIgnored var lanesRead: (key: CompanionLanesKey, lanes: CompanionLanes)?
     private let connection: CompanionTransport
     private let preferences: UserDefaults
     @ObservationIgnored private var resumeEnabled = true
@@ -304,8 +306,9 @@ import PhotosUI
         link?.send(RemoteCommand(method: "chat.stop", requestId: UUID().uuidString, chat: chat))
     }
 
-    public func decide(_ allow: Bool) {
-        guard let approval = store.approval, let chat = approval.chat else { return }
+    /// `shown` is the approval on the card: never one that has just replaced it.
+    public func decide(_ allow: Bool, on shown: RemoteApproval? = nil) {
+        guard let approval = shown ?? store.approval, let chat = approval.chat else { return }
         link?.send(RemoteCommand(method: "chat.approve", requestId: UUID().uuidString, chat: chat, approvalId: approval.id, allow: allow))
     }
     public func answerQuestion(_ question: RemoteQuestion, chat: String, answers: [String: [String]], dismiss: Bool) {
@@ -343,6 +346,8 @@ public struct CompanionView: View {
     @AppStorage("companionAppearance") private var appearance = "system"
     @AppStorage("companionSurface") private var surfaceStyle = "solid"
     @AppStorage("companionRailVisible") private var railVisible = true
+    /// The chat as one row an agent in place of its transcript.
+    @AppStorage("companionLanes") private var lanesOn = false
 
     var computerName: String?
     var openComputers: (() -> Void)?
@@ -360,22 +365,22 @@ public struct CompanionView: View {
         let hasChats = model.store.hasChats, chatOpen = model.hasSelectedChat, phase = model.connectionPhase
         let outdated = model.isConnected && !model.extendedControlsAvailable, host = hostName
         GeometryReader { geometry in
-            let wide = geometry.size.width >= 800, rail = wide && railVisible && hasChats
+            let fits = CompanionFit.showsRail(geometry.size.width), rail = fits && railVisible && hasChats
             let inspecting = !horizontalInspectorIsSheet && inspector && chatOpen, inspectorWidth = min(370, geometry.size.width * 0.32)
             // With a pane beside it, the middle one is told what is left. Left to
             // find that out, the stack asks it for its size with no width and with
             // endless width too, and every row of the transcript is laid out for each.
             let beside = rail || inspecting
-            let middle = max(0, geometry.size.width - (rail ? 251 : 0) - (inspecting ? inspectorWidth + 1 : 0))
+            let middle = max(0, geometry.size.width - (rail ? CompanionFit.rail + 1 : 0) - (inspecting ? inspectorWidth + 1 : 0))
             HStack(spacing: 0) {
                 if rail {
-                    sidebar.frame(width: 250)
+                    sidebar.frame(width: CompanionFit.rail)
                     CompanionTheme.hairline.frame(width: 1)
                 }
                 VStack(spacing: 0) {
-                    CompanionHeader(model: model, wide: wide, railVisible: $railVisible, inspector: $inspector,
+                    CompanionHeader(model: model, rail: fits, compact: CompanionFit.compact(geometry.size.width), railVisible: $railVisible, lanesOn: $lanesOn, inspector: $inspector,
                                     showChats: { chatList = true }, newChat: { creatingChat = true }, openTasks: { tasksOpen = true },
-                                    openSettings: { settings = true })
+                                    openSettings: { settings = true }, inspect: { inspectorTab = $0; inspector = true })
                     if outdated {
                         Text("Update the Mac host to enable older messages, attachments, new chats and Blackboard.")
                             .font(.caption).foregroundStyle(.orange).padding(.horizontal, 18).padding(.bottom, 8)
@@ -396,7 +401,8 @@ public struct CompanionView: View {
                     // on the transcript rather than on a band under a hard edge.
                     Group {
                         if chatOpen {
-                            CompanionChatColumn(model: model, hostName: host, computers: openComputers,
+                            CompanionChatColumn(model: model, window: geometry.size, lanesOn: $lanesOn,
+                                hostName: host, computers: openComputers,
                                 attachFiles: { importingFiles = true }, attachPhotos: { showingPhotos = true },
                                 choosePermission: choosePermission, showChanges: { inspectorTab = .changes; inspector = true })
                         } else {
@@ -506,9 +512,7 @@ public struct CompanionView: View {
         if horizontalInspectorIsSheet { inspector = false } else { tasksOpen = true }
     }
 
-    private var horizontalInspectorIsSheet: Bool {
-        viewWidth < 1000
-    }
+    private var horizontalInspectorIsSheet: Bool { !CompanionFit.inspectorBeside(viewWidth) }
     private func choosePermission(_ mode: String) {
         if mode == "yolo" { showingPermissionConfirmation = true }
         else { model.configure(["approvalMode": .string(mode)]) }
@@ -643,85 +647,222 @@ private struct CompanionSettings: View {
     }
 }
 
-/// One row of controls with the chat's title between them, then the
-/// chat's model (or Team) beneath. An open, connected app needs no label
-/// saying so; a missing connection has its own line under this one.
+/// One row of controls with the chat's title between them. An open, connected
+/// app needs no label saying so; a missing connection has its own line under
+/// this one. A phone keeps the chat list, the switch to Lanes and New chat, and
+/// the rest is under the title.
 struct CompanionHeader: View {
     var model: CompanionModel
-    var wide: Bool
+    /// The chat list has room beside the chat.
+    var rail: Bool
+    var compact: Bool
     @Binding var railVisible: Bool
+    @Binding var lanesOn: Bool
     @Binding var inspector: Bool
     var showChats: () -> Void
     var newChat: () -> Void
     var openTasks: () -> Void
     var openSettings: () -> Void
+    var inspect: (RemoteInspectorTab) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
-                if model.store.hasChats {
-                    Button { if wide { railVisible.toggle() } else { showChats() } } label: { Image(systemName: "sidebar.left").frame(width: 40, height: 40) }
-                        .companionHover().accessibilityLabel(wide && railVisible ? "Hide chats" : "Show chats")
-                        .keyboardShortcut("s", modifiers: [.command, .control])
+        let chat = model.selectedChat, folded = compact && chat != nil
+        HStack(spacing: 0) {
+            if model.store.hasChats {
+                Button { if rail { railVisible.toggle() } else { showChats() } } label: {
+                    glyph("sidebar.left", alert: waitingElsewhere && !(rail && railVisible))
                 }
-                if model.isConnected {
-                    Button(action: newChat) { Image(systemName: "square.and.pencil").frame(width: 40, height: 40) }
-                        .companionHover().accessibilityLabel("New chat").keyboardShortcut("n", modifiers: .command)
-                }
+                .companionHover().accessibilityLabel(rail && railVisible ? "Hide chats" : waitingElsewhere ? "Show chats, one is waiting on you" : "Show chats")
+                .keyboardShortcut("s", modifiers: [.command, .control])
+            }
+            if !folded {
+                newChatButton
                 if model.tasksAvailable {
-                    Button(action: openTasks) {
-                        Image(systemName: "checklist").frame(width: 40, height: 40)
-                            .overlay(alignment: .topTrailing) {
-                                // A Team waiting on an approval is the board's one alert.
-                                if !(model.store.tasksBoard?.approvals.isEmpty ?? true) {
-                                    Circle().fill(CompanionTheme.manual).frame(width: 7, height: 7).padding(8)
-                                }
-                            }
-                    }.companionHover().accessibilityLabel("Tasks board").keyboardShortcut("t", modifiers: [.command, .shift])
+                    // A Team waiting on an approval is the board's one alert.
+                    Button(action: openTasks) { glyph("checklist", alert: !(model.store.tasksBoard?.approvals.isEmpty ?? true)) }
+                        .companionHover().accessibilityLabel("Tasks board").keyboardShortcut("t", modifiers: [.command, .shift])
                 }
-                Text(model.selectedChat?.title ?? "")
+            }
+            if folded { titleMenu } else {
+                Text(chat?.title ?? "")
                     .font(.headline).lineLimit(1).truncationMode(.tail)
                     .padding(.horizontal, 6).frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
-                if model.selectedChat != nil {
-                    Button { inspector.toggle() } label: { Image(systemName: "sidebar.right").frame(width: 40, height: 40) }
+            }
+            if chat != nil { lanesSwitch }
+            if folded { newChatButton } else {
+                if chat != nil {
+                    Button { inspector.toggle() } label: { glyph("sidebar.right") }
                         .companionHover().accessibilityLabel(inspector ? "Hide inspector" : "Show inspector")
                         .keyboardShortcut("i", modifiers: [.command, .control])
                 }
-                Button(action: openSettings) { Image(systemName: "gearshape").frame(width: 40, height: 40) }
+                Button(action: openSettings) { glyph("gearshape") }
                     .companionHover().accessibilityLabel("Connection and appearance settings")
-            }.buttonStyle(.plain)
-        }.padding(.horizontal, 10)
+            }
+        }.buttonStyle(.plain).padding(.horizontal, 10)
+    }
+
+    private func glyph(_ symbol: String, alert: Bool = false) -> some View {
+        Image(systemName: symbol).frame(width: 40, height: 40).contentShape(Rectangle())
+            .overlay(alignment: .topTrailing) { if alert { Circle().fill(CompanionTheme.manual).frame(width: 7, height: 7).padding(8) } }
+    }
+
+    /// Another chat has stopped until its person answers.
+    private var waitingElsewhere: Bool { model.store.chats.contains { $0.waiting && $0.id != model.selectedChatID } }
+
+    @ViewBuilder private var newChatButton: some View {
+        if model.isConnected {
+            Button(action: newChat) { glyph("square.and.pencil") }
+                .companionHover().accessibilityLabel("New chat").keyboardShortcut("n", modifiers: .command)
+        }
+    }
+
+    /// The chat as lanes, or as its transcript. It is one choice for every
+    /// chat, as the Mac's tab is.
+    private var lanesSwitch: some View {
+        Button { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { lanesOn.toggle() } } label: {
+            glyph("rectangle.grid.1x2").foregroundStyle(lanesOn ? CompanionTheme.ink : CompanionTheme.secondary)
+                .background(lanesOn ? CompanionTheme.selection : .clear, in: RoundedRectangle(cornerRadius: CompanionTheme.rowRadius, style: .continuous).inset(by: 3))
+        }
+        .companionHover().keyboardShortcut("l", modifiers: [.command, .control])
+        .accessibilityLabel("Lanes").accessibilityHint("Shows one row for each agent in place of the transcript")
+        .accessibilityAddTraits(lanesOn ? .isSelected : [])
+    }
+
+    /// A phone's title holds everything that is not used every minute: the
+    /// inspector's pages, the Tasks board and Settings.
+    private var titleMenu: some View {
+        Menu {
+            Section {
+                ForEach(RemoteInspectorTab.allCases) { tab in
+                    Button { inspect(tab) } label: { Label(tab.title, systemImage: tab.icon) }
+                }
+            }
+            Section {
+                if model.tasksAvailable { Button(action: openTasks) { Label("Tasks board", systemImage: "checklist") } }
+                Button(action: openSettings) { Label("Settings", systemImage: "gearshape") }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(model.selectedChat?.title ?? "").font(.headline).lineLimit(1).truncationMode(.tail)
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(CompanionTheme.secondary)
+            }
+            .padding(.horizontal, 6).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+        }
+        .accessibilityLabel(model.selectedChat?.title ?? "Chat").accessibilityHint("Shows the inspector, the Tasks board and Settings").accessibilityAddTraits(.isHeader)
     }
 }
 
-/// One chat from its transcript to its composer: one sheet of paper, with the
-/// live strip and the composer on the transcript rather than on a band under a
-/// hard edge.
+/// One chat, as its transcript or as lanes, down to its composer: one sheet of
+/// paper, with the live strip, what waits on the user and the composer on it
+/// rather than on a band under a hard edge. It reads no row itself; each view
+/// under it reads its own part.
 struct CompanionChatColumn: View {
     var model: CompanionModel
+    /// What the app is given, less the keyboard; the header is in it too.
+    var window: CGSize
+    @Binding var lanesOn: Bool
     var hostName: String
     var computers: (() -> Void)?
     var attachFiles: () -> Void
     var attachPhotos: () -> Void
     var choosePermission: (String) -> Void
     var showChanges: () -> Void
+    /// What the user has put away without settling it: a failure's card.
+    @State private var cleared = Set<String>()
+    /// The card brought forward by hand, by its own button or from its lane.
+    @State private var raised: String?
+    /// The composer grows with a long draft, its files and its notices.
+    @State private var composerHeight: CGFloat = 150
+    /// Held, not observed: only the composer redraws as a tag is typed.
+    @State private var mentionMenu = CompanionMentionMenu()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
             if let chat = model.selectedChat {
-                if model.store.selectedID == chat.id {
-                    CompanionChatTranscript(model: model, chat: chat).id(chat.id)
-                } else {
+                if model.store.selectedID != chat.id {
                     VStack(spacing: 10) { ProgressView(); Text("Opening conversation…").font(.caption).foregroundStyle(CompanionTheme.secondary) }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if lanesOn {
+                    CompanionChatLanes(model: model, chat: chat, cleared: cleared, raised: $raised, write: write, show: show, showChanges: showChanges)
+                        .id(chat.id).transition(.opacity)
+                } else {
+                    CompanionChatTranscript(model: model, chat: chat).id(chat.id).transition(.opacity)
                 }
-                CompanionActivityStrip(model: model)
-                if let approval = model.store.approval { CompanionApprovalStrip(model: model, approval: approval) }
-                CompanionComposer(model: model, chat: chat, hostName: hostName, computers: computers, attachFiles: attachFiles,
-                                  attachPhotos: attachPhotos, choosePermission: choosePermission, showChanges: showChanges)
+                CompanionChatNeeds(model: model, chat: chat, room: window.height - 45 - composerHeight, inLanes: lanesOn, cleared: $cleared, raised: $raised, write: write)
+                CompanionComposer(model: model, chat: chat, window: window, mentionMenu: mentionMenu, hostName: hostName, computers: computers,
+                                  attachFiles: attachFiles, attachPhotos: attachPhotos, choosePermission: choosePermission, showChanges: showChanges)
+                    .background {
+                        GeometryReader { slot in Color.clear.onChange(of: slot.size.height, initial: true) { _, height in composerHeight = height } }
+                    }
             }
         }
+    }
+
+    /// Writes to one member from the composer.
+    private func write(to lane: CompanionLane) {
+        model.address(lane)
+        mentionMenu.focus?()
+    }
+
+    /// Goes to a row in the transcript, which has to be there first.
+    private func show(_ row: String) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { lanesOn = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { model.jumpToActivity(row) }
+    }
+}
+
+/// The chat as lanes. It reads the rows and the panels, once for each change
+/// of them (`CompanionModel.lanes`).
+private struct CompanionChatLanes: View {
+    var model: CompanionModel
+    var chat: RemoteChat
+    var cleared: Set<String>
+    @Binding var raised: String?
+    var write: (CompanionLane) -> Void
+    var show: (String) -> Void
+    var showChanges: () -> Void
+
+    var body: some View {
+        let rows = model.store.visibleEntries
+        // An empty chat has no lanes to show: its invitation is the transcript's.
+        if rows.isEmpty, !model.runIsOpen { CompanionChatTranscript(model: model, chat: chat) } else {
+            let lanes = model.lanes, needs = model.needs(lanes, cleared: cleared)
+            CompanionLanesView(lanes: lanes, prompt: rows.last { $0.role == "user" }?.text ?? "", activities: model.liveActivities,
+                               models: model.models, changes: model.lastChanges, docked: Set(needs.compactMap(\.lane)),
+                               actions: CompanionLaneActions(message: write, stop: model.stopMember, start: model.startMember, show: show, review: showChanges,
+                                                             // As it stands at the tap: a lane does not redraw for a card that only replaced another.
+                                                             raise: { lane in raised = model.needs(model.lanes, cleared: cleared).first { $0.lane == lane.id }?.id },
+                                                             loadOlder: model.store.hasOlder && model.extendedControlsAvailable && !model.historyLoading
+                                                                 ? { Task { @MainActor in await model.loadOlder() } } : nil),
+                               refresh: { await model.refreshSnapshot() })
+        }
+    }
+}
+
+/// What is going on, and what waits on the user, from the same reading as the
+/// lanes. Lanes say what everyone is doing themselves, and where there is
+/// little room what waits comes first.
+private struct CompanionChatNeeds: View {
+    var model: CompanionModel
+    var chat: RemoteChat
+    var room: CGFloat
+    var inLanes: Bool
+    @Binding var cleared: Set<String>
+    @Binding var raised: String?
+    var write: (CompanionLane) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let lanes = model.lanes, needs = model.needs(lanes, cleared: cleared)
+        if !inLanes, needs.isEmpty || room >= CompanionFit.tight { CompanionActivityStrip(model: model) }
+        CompanionNeeds(needs: needs, lanes: lanes.lanes, models: model.models, accent: chat.providerAccent, enabled: model.isConnected, room: room, inLanes: inLanes,
+                       actions: CompanionNeedActions(answer: { model.answerQuestion($0, chat: chat.id, answers: $1, dismiss: $2) }, decide: { model.decide($1, on: $0) },
+                                                     reply: write, resume: model.startMember, give: model.giveTask, dismiss: { cleared.insert($0) }),
+                       chosen: $raised)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: needs.map(\.id))
     }
 }
 
@@ -738,57 +879,7 @@ private struct CompanionChatTranscript: View {
             loadOlder: { Task { @MainActor in await model.loadOlder() } }, turnSummaries: model.store.turnSummaries,
             runIsOpen: model.runIsOpen, activities: model.liveActivities, jumpEntryID: model.activityJumpID,
             jumpToken: model.activityJumpToken, workspace: model.configuration["workspace"].text,
-            teamEnabled: model.team["enabled"].flag, dispatches: model.team["dispatches"].rows) { question, answers, dismiss in
-            model.answerQuestion(question, chat: chat.id, answers: answers, dismiss: dismiss)
-        }
-    }
-}
-
-/// The runtime frames an action as a line ending in a colon ("Run in
-/// /folder:") and then the action itself. The frame reads as a caption and
-/// the action sits in a well that hugs it, scrolling only when it is long.
-struct CompanionApprovalStrip: View {
-    var model: CompanionModel
-    var approval: RemoteApproval
-
-    var body: some View {
-        let parts = approval.summary.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-        let framed = parts.count == 2 && parts[0].hasSuffix(":")
-        let well = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "hand.raised.fill").foregroundStyle(CompanionTheme.manual)
-                Text("Approval needed").font(.subheadline.weight(.semibold))
-                Spacer()
-                if approval.chat != model.selectedChatID {
-                    Text(model.store.chats.first { $0.id == approval.chat }?.title ?? "Another chat").font(.caption).foregroundStyle(CompanionTheme.secondary).lineLimit(1)
-                }
-            }
-            if framed { Text(parts[0]).font(.caption).foregroundStyle(CompanionTheme.secondary).textSelection(.enabled) }
-            ScrollView {
-                Text(framed ? String(parts[1]) : approval.summary).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-            }.frame(maxHeight: 132).fixedSize(horizontal: false, vertical: true).background(CompanionTheme.cardFill, in: well)
-            if !approval.detail.isEmpty {
-                DisclosureGroup("Action details") {
-                    ScrollView {
-                        Text(approval.detail).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                    }.frame(maxHeight: 120).fixedSize(horizontal: false, vertical: true).background(CompanionTheme.cardFill, in: well).padding(.top, 8)
-                }.font(.footnote).tint(CompanionTheme.secondary)
-            }
-            HStack(spacing: 10) {
-                Button { CompanionHaptic.warning.play(); model.decide(false) } label: {
-                    Text("Deny").frame(maxWidth: .infinity, minHeight: 44).background(CompanionTheme.selection, in: well).contentShape(well)
-                }.companionHover(cornerRadius: CompanionTheme.blockRadius).keyboardShortcut("d", modifiers: .command)
-                Button { CompanionHaptic.success.play(); model.decide(true) } label: {
-                    Text("Allow once").foregroundStyle(CompanionTheme.surface)
-                        .frame(maxWidth: .infinity, minHeight: 44).background(CompanionTheme.ink, in: well).contentShape(well)
-                }.companionHover(cornerRadius: CompanionTheme.blockRadius).keyboardShortcut("y", modifiers: .command)
-            }.buttonStyle(.plain).font(.subheadline.weight(.semibold))
-                .disabled(!model.isConnected).opacity(model.isConnected ? 1 : 0.4)
-        }.padding(14).modifier(CompanionElevation(cornerRadius: CompanionTheme.panelRadius, rim: CompanionTheme.manual.opacity(0.4)))
-            .modifier(CompanionColumn()).padding(.bottom, 4)
+            teamEnabled: model.team["enabled"].flag, dispatches: model.team["dispatches"].rows)
     }
 }
 
@@ -798,6 +889,10 @@ struct CompanionApprovalStrip: View {
 struct CompanionComposer: View {
     var model: CompanionModel
     var chat: RemoteChat
+    var window: CGSize
+    /// The column's, which starts a message to one member with it. Observed by
+    /// the field and the list, not here.
+    var mentionMenu: CompanionMentionMenu
     var hostName: String
     var computers: (() -> Void)?
     var attachFiles: () -> Void
@@ -808,8 +903,6 @@ struct CompanionComposer: View {
     @State private var scheduleOpen = false
     @State private var choosingWorkspace = false
     @State private var dropTargeted = false
-    /// Observed by the field and the list, not here.
-    @State private var mentionMenu = CompanionMentionMenu()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var sizeClass
 
@@ -832,9 +925,7 @@ struct CompanionComposer: View {
             if model.scheduleAvailable, !model.scheduled.isEmpty {
                 CompanionScheduledLine(model: model, accent: chat.providerAccent) { scheduleOpen = true }
             }
-            if let git {
-                CompanionGitPill(git: git, showChanges: showChanges)
-            }
+            if let git, !changesOnLine { CompanionGitPill(git: git, showChanges: showChanges) }
             // One card: the draft, then the tools that act on it. Nothing in
             // it comes or goes with the keyboard, so raising it moves the card
             // and changes nothing inside.
@@ -885,7 +976,7 @@ struct CompanionComposer: View {
             if model.selectionBound {
                 CompanionWorkspaceFooter(hostName: hostName, computers: computers,
                                          chooseWorkspace: model.canPickWorkspace ? { choosingWorkspace = true } : nil,
-                                         workspace: model.configuration["workspace"].text, git: git)
+                                         workspace: model.configuration["workspace"].text, git: git, showChanges: changesOnLine ? showChanges : nil)
             }
         }.modifier(CompanionColumn()).padding(.top, 8).padding(.bottom, 10)
         .task(id: scenePhase == .active ? model.gitRefreshKey : nil) {
@@ -907,6 +998,10 @@ struct CompanionComposer: View {
         .sheet(isPresented: $scheduleOpen) { CompanionScheduleSheet(model: model, accent: chat.providerAccent) }
     }
 
+    /// Where a pill of its own would take room the chat needs, what has
+    /// changed ends the line under the composer.
+    private var changesOnLine: Bool { CompanionFit.compact(window.width) || CompanionFit.short(window.height) }
+
     /// The card's bottom row: attach, mention, the approval mode and how the
     /// last turn ended on the left; the roster chip, the turn time, the clock
     /// and send on the right.
@@ -926,7 +1021,7 @@ struct CompanionComposer: View {
             CompanionRestingStatus(model: model)
             Spacer(minLength: 8)
             CompanionRosterChip(model: model, detail: chip) { rosterOpen = true }
-            CompanionComposerContext(model: model).id(chat.id)
+            if !CompanionFit.narrow(window.width) { CompanionComposerContext(model: model).id(chat.id) }
             if turnTime, let started = model.turnStartedAt { CompanionTurnTime(startedAt: started).font(.footnote).padding(.horizontal, 6) }
             if model.scheduleAvailable {
                 CompanionScheduleButton(model: model, accent: chat.providerAccent) { scheduleOpen = true }.padding(.trailing, 4)
@@ -1131,12 +1226,13 @@ struct CompanionChatList: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(chat.title).font(.subheadline.weight(.medium)).lineLimit(1)
                         // How the chat stands, its age and its banked messages never
-                        // give way, as the Mac rail's do not: the model truncates first.
+                        // give way, as the Mac rail's do not: the model truncates first,
+                        // and a chat that waits on the user says only that.
                         // The age keeps its own time, so an idle list does not show a stale one.
                         // It counts from the user's last message, the list's order.
                         HStack(spacing: 0) {
-                            Text(chat.displayModel).lineLimit(1)
-                            if let standing = chat.standing { Text(" · " + standing).fixedSize() }
+                            if !chat.waiting { Text(chat.displayModel).lineLimit(1) }
+                            if let standing = chat.standing { Text((chat.waiting ? "" : " · ") + standing).fixedSize() }
                             if let listed = chat.listTime {
                                 TimelineView(.everyMinute) { _ in Text(" · " + ChatRailTime.short(Date(timeIntervalSince1970: listed))).fixedSize() }
                             }
@@ -1144,7 +1240,8 @@ struct CompanionChatList: View {
                     }
                     Spacer(minLength: 0)
                     if chat.waiting {
-                        Image(systemName: "hand.raised.fill").font(.footnote).foregroundStyle(CompanionTheme.manual).accessibilityLabel("Waiting on you")
+                        Image(systemName: chat.pendingApproval ? "hand.raised.fill" : "questionmark.circle.fill").symbolRenderingMode(chat.pendingApproval ? .monochrome : .palette).font(.footnote).foregroundStyle(chat.pendingApproval ? CompanionTheme.manual : .white, CompanionTheme.manual)
+                            .accessibilityLabel(chat.pendingApproval ? "Needs your approval" : "Has a question for you")
                     } else if chat.running {
                         ProgressView().controlSize(.small).tint(chat.providerAccent).accessibilityLabel("Working")
                     } else if chat.status == "error" {

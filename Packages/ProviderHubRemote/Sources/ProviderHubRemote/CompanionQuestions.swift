@@ -12,21 +12,20 @@ import SwiftUI
     }
 }
 
+/// A question where it was asked in the transcript. While it is open it is
+/// answered above the composer (CompanionNeeds), where it cannot scroll away,
+/// so here it says only what was asked.
 @MainActor struct CompanionQuestionCard: View {
     let question: RemoteQuestion
     let accent: Color
-    let enabled: Bool
-    var answer: ([String: [String]], Bool) -> Void
-    @ObservedObject private var drafts = CompanionQuestionDrafts.shared
     private var pending: Bool { question.status == "pending" }
-    private var complete: Bool { question.questions.allSatisfy { !(drafts.answers[question.id]?[$0.id] ?? []).isEmpty } }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "questionmark.bubble").foregroundStyle(accent)
                 Text(question.asker + (pending ? " asks" : " asked")).font(.caption.weight(.semibold))
                 Spacer(minLength: 8)
-                Text(pending ? (question.mode == "wait" ? "Waiting for you" : "Answer when ready") :
+                Text(pending ? "Answer below" :
                         question.status == "answered" ? "Answered" : question.status == "dismissed" ? "Dismissed · no answer sent" : "Cancelled · no answer sent")
                     .font(.caption2).foregroundStyle(CompanionTheme.secondary)
             }
@@ -34,25 +33,37 @@ import SwiftUI
                 VStack(alignment: .leading, spacing: 8) {
                     if !item.header.isEmpty { Text(item.header).font(.caption2.weight(.semibold)).foregroundStyle(accent) }
                     Text(item.question).font(.subheadline).textSelection(.enabled)
-                    if pending { controls(item).disabled(!enabled) }
-                    else if let values = question.answers[item.id], !values.isEmpty {
+                    if !pending, let values = question.answers[item.id], !values.isEmpty {
                         Label(values.joined(separator: "; "), systemImage: "checkmark").font(.subheadline.weight(.medium)).foregroundStyle(accent)
                     }
                 }
             }
-            if pending {
-                HStack {
-                    Button("Dismiss") { answer([:], true) }.buttonStyle(.plain).foregroundStyle(CompanionTheme.secondary)
-                        .padding(.vertical, 10).contentShape(Rectangle()).padding(.vertical, -10)
-                    Spacer()
-                    Button("Send answer") { answer(drafts.answers[question.id] ?? [:], false) }
-                        .fontWeight(.semibold).buttonStyle(.borderedProminent).tint(accent).disabled(!complete)
-                }.font(.subheadline).disabled(!enabled)
-            }
         }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
             .companionCard(cornerRadius: CompanionTheme.panelRadius, accent: accent)
-            .onChange(of: question.status) { _, value in if value != "pending" { drafts.clear(question.id) } }
+            .onChange(of: question.status) { _, value in if value != "pending" { CompanionQuestionDrafts.shared.clear(question.id) } }
             .accessibilityElement(children: .contain)
+    }
+}
+
+/// What an open question asks, with a way to answer each part of it.
+@MainActor struct CompanionQuestionFields: View {
+    let question: RemoteQuestion
+    let accent: Color
+    @ObservedObject private var drafts = CompanionQuestionDrafts.shared
+    @FocusState private var field: String?
+    /// The keyboard is up for one of these fields.
+    static private(set) var typing = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(question.questions) { item in
+                VStack(alignment: .leading, spacing: 8) {
+                    if !item.header.isEmpty, question.questions.count > 1 { Text(item.header).font(.caption2.weight(.semibold)).foregroundStyle(accent) }
+                    Text(item.question).font(.subheadline).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    controls(item)
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .onChange(of: field) { _, field in Self.typing = field != nil }.onDisappear { Self.typing = false }
     }
     @ViewBuilder private func controls(_ item: RemoteQuestion.Item) -> some View {
         let key = question.id + ":" + item.id
@@ -61,7 +72,7 @@ import SwiftUI
                 drafts.text[key] = value
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 drafts.answers[question.id, default: [:]][item.id] = trimmed.isEmpty ? [] : [trimmed]
-            }), axis: .vertical).lineLimit(2...6).textFieldStyle(.plain).padding(10)
+            }), axis: .vertical).focused($field, equals: key).lineLimit(2...6).textFieldStyle(.plain).padding(10)
                 .background(CompanionTheme.raised, in: RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous))
                 .accessibilityLabel("Your answer to " + item.question)
             if !item.options.isEmpty {
@@ -96,6 +107,21 @@ import SwiftUI
             Button("Other…") { drafts.custom.insert(key); drafts.answers[question.id, default: [:]][item.id] = [] }
                 .buttonStyle(.plain).font(.footnote).foregroundStyle(accent)
                 .padding(.leading, 12).padding(.vertical, 10).contentShape(Rectangle()).padding(.vertical, -6)
+        }
+    }
+}
+
+/// Sends the drafted answer, or says there will be none.
+@MainActor struct CompanionQuestionButtons: View {
+    let question: RemoteQuestion
+    var answer: ([String: [String]], Bool) -> Void
+    @ObservedObject private var drafts = CompanionQuestionDrafts.shared
+    private var complete: Bool { question.questions.allSatisfy { !(drafts.answers[question.id]?[$0.id] ?? []).isEmpty } }
+    var body: some View {
+        CompanionCardAnswers {
+            CompanionCardButton("Dismiss") { answer([:], true) }
+            CompanionCardButton("Send answer", primary: true) { CompanionHaptic.success.play(); answer(drafts.answers[question.id] ?? [:], false) }
+                .disabled(!complete)
         }
     }
 }
