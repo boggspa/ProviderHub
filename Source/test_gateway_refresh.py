@@ -192,9 +192,21 @@ class GatewayRefreshTests(unittest.TestCase):
         status, value = self.request("/_bridge/refresh", {"catalogue_fingerprint": "outdated"})
         self.assertEqual(status, 400, value)
         self.assertIs(self.runtime.settings, before)
-        for invalid in [{}, {"unknown": "value"}, {"catalogue_fingerprint": 5}]:
+        for invalid in [{}, {"reload": False}, {"reload": True, **expected}, {"unknown": "value"}, {"catalogue_fingerprint": 5}]:
             self.assertEqual(self.request("/_bridge/refresh", invalid)[0], 400)
         self.assertEqual(self.request("/_bridge/refresh", expected)[0], 200)
+
+    def test_save_reloads_whatever_is_saved_without_a_prepared_selection(self):
+        before = self.runtime.settings
+        expected = self.prepare_new()
+        self.assertEqual(self.request("/_bridge/refresh", {"reload": True}, token="wrong")[0], 401)
+        self.assertIs(self.runtime.settings, before)
+        status, value = self.request("/_bridge/refresh", {"reload": True})
+        self.assertEqual(status, 200, value)
+        self.assertEqual(value["catalogue_fingerprint"], expected["catalogue_fingerprint"])
+        self.settings["port"] += 1
+        atomic_json(self.root / "settings.json", self.settings)
+        self.assertEqual(self.request("/_bridge/refresh", {"reload": True})[0], 400)
 
     def test_refresh_does_not_move_listener_or_refresh_a_stopping_service(self):
         before = self.runtime.settings

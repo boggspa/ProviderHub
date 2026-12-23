@@ -34,6 +34,17 @@ enum ChangeKind: String, Equatable {
     case shared
 }
 
+/// Providers whose connection differs, by the same rule as `classifyChange`:
+/// the CLI accounts are read on every turn, so a change there is not one.
+func changedConnections(_ settings: RouteSettings, from saved: RouteSettings) -> Set<String> {
+    Set(Set(settings.providers.keys).union(saved.providers.keys).filter { id in
+        var mine = settings.providers[id]
+        mine?.cli_accounts = saved.providers[id]?.cli_accounts
+        mine?.cli_account = saved.providers[id]?.cli_account
+        return mine != saved.providers[id]
+    })
+}
+
 func classifyChange(_ settings: RouteSettings, from saved: RouteSettings) -> ChangeKind {
     if settings == saved { return .unchanged }
     // The gateway re-reads the active CLI account on every turn, so adding,
@@ -158,6 +169,8 @@ protocol LaunchHost: AnyObject {
     var chatWindowOpen: Bool { get }
     var chatWorking: Bool { get }
     var chatHasActiveWork: Bool { get }
+    /// The providers Chat's working turns run on; nil when that is not known.
+    var chatProviders: Set<String>? { get }
     /// Running on the profile the Hub activated for this gateway.
     var claudeLive: Bool { get }
     var codexLive: Bool { get }
@@ -172,6 +185,8 @@ protocol LaunchHost: AnyObject {
     func startGateway() async throws
     func stopGateway() async
     func refreshGateway(_ surface: LaunchSurface, expected: String) async throws -> GatewayStatus?
+    /// Have the running gateway load the saved settings for new requests.
+    func reloadGateway() async throws
 }
 
 extension LaunchHost {
@@ -208,6 +223,59 @@ extension LaunchHost {
         default:
             return nil
         }
+    }
+
+    /// Why the pending settings cannot be saved yet, or nil. Requests in flight
+    /// keep the routing they started with, so they block only a port change.
+    func saveRefusal() -> String? {
+        let kind = changeKind
+        if kind == .unchanged || kind == .prefs { return nil }
+        if let refusal = liveProfileRefusal(kind) { return refusal }
+        guard kind == .shared else { return nil }
+        if claudeLive || codexLive || vibeLive || antigravityLive {
+            return "Quit the desktop sessions using this gateway before changing its port or provider connections."
+        }
+        if running && settings.port != savedSettings.port && (chatBusy || activeRequests > 0) {
+            return "Wait for the gateway's requests to finish before changing its port."
+        }
+        // A turn is tied to the connection it started on: its next request
+        // would be refused if that connection changed underneath it.
+        let connections = changedConnections(settings, from: savedSettings)
+        if chatBusy, !connections.isEmpty, chatProviders.map({ !$0.isDisjoint(with: connections) }) ?? true {
+            return "Let the Chat turn using this provider finish, or stop it, before changing the provider's connection."
+        }
+        return nil
+    }
+
+    /// Save the pending settings and leave the gateway as it was found: a
+    /// running one keeps running and loads them. Only a new port needs a
+    /// restart. Returns a warning when the settings are saved but the running
+    /// gateway could not load them for the desktop apps.
+    @discardableResult
+    func saveSettings() async throws -> String? {
+        await waitForCatalogueRefresh()
+        refreshDesktopState()
+        let kind = changeKind
+        if kind == .unchanged { return nil }
+        if let refusal = saveRefusal() { throw LaunchRefusal(message: refusal) }
+        if running && settings.port != savedSettings.port {
+            // The poll's cached count may be stale, so read it live.
+            guard let active = try await gatewayStatus()?.active else {
+                throw LaunchRefusal(message: "Could not verify that the gateway is idle.")
+            }
+            activeRequests = active
+            if let refusal = saveRefusal() { throw LaunchRefusal(message: refusal) }
+            await stopGateway()
+            do { try await writeSettings() }
+            catch { try? await startGateway(); throw error }
+            do { try await startGateway() }
+            catch { throw LaunchRefusal(message: "Settings saved, but the gateway did not start on its new port. " + error.localizedDescription) }
+            return nil
+        }
+        try await writeSettings()
+        guard running, kind != .prefs else { return nil }
+        do { try await reloadGateway(); return nil }
+        catch { return "The running gateway could not load them for the desktop apps yet; launching one tries again. " + error.localizedDescription }
     }
 
     /// Save pending settings, prepare `surface`, and leave the gateway serving

@@ -1197,6 +1197,11 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < length <= 4096 or self.headers.get("Transfer-Encoding"):
                 raise ValueError("Send the prepared catalogue fingerprint or digest.")
             request = json.loads(self.rfile.read(length))
+            if request == {"reload": True}:
+                # Save loads whatever is saved: unlike a launch, it has no
+                # prepared selection to check it against.
+                self.json_response(200, self.server.runtime.refresh_routes())
+                return
             keys = {"catalogue_fingerprint", "codex_catalogue_digest", "vibe_catalogue_digest",
                     "antigravity_catalogue_digest"}
             if (not isinstance(request, dict) or not request or not set(request) <= keys

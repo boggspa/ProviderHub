@@ -448,6 +448,13 @@ listener, provider admission limits, response ownership, replay keys and
 usage counters remain shared. Chat activity and in-flight requests do not
 block this refresh or require a restart confirmation.
 
+Saving settings in Provider Hub also leaves the gateway running. It sends
+`{"reload": true}` to the same endpoint, which loads whatever is saved, and
+then tells Chat to ask for its model list again, so open pickers update. A new
+port is the exception: Save restarts an idle gateway on it. Save waits only
+for a live desktop app whose own selection or connections would change, or for
+a Chat turn running on a provider whose connection changed.
+
 A pending port edit remains pending while a gateway is already listening, so
 launching another app keeps the endpoint used by existing sessions. It can be
 saved after the gateway is stopped, or used at the next fresh start. Editing

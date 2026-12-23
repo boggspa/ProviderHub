@@ -1090,6 +1090,20 @@ final class ChatModel: ObservableObject {
     }
     var activeAccent: Color { selectedRoute?.accent ?? .secondary }
     var hasActiveWork: Bool { unselected.active || sessions.values.contains(where: \.active) }
+    /// The providers working chats run on: their own model's, and those of
+    /// their Team, helpers and side chat. nil when a working chat's is unknown.
+    var workingProviders: Set<String>? {
+        guard !unselected.active else { return nil }
+        var routes: [String] = []
+        for (id, state) in sessions where state.active {
+            guard let chat = chats.first(where: { $0.id == id }) else { return nil }
+            routes.append(chat.route)
+            routes += state.team?.members.map(\.route) ?? []
+            routes += state.agents.filter(\.busy).map(\.route)
+            if let side = state.sideChat { routes.append(side.route) }
+        }
+        return Set(routes.map { String($0.prefix { $0 != "/" }) })
+    }
     /// Includes active turns, approvals, pending user questions, and running background
     /// processes so quit prompts and update restarts never orphan or overwrite live Host work.
     var hasBackgroundDaemonWork: Bool {

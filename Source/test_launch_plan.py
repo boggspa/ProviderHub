@@ -22,6 +22,7 @@ func check(_ yes: Bool, _ text: String) {
     var chatWindowOpen = false
     var chatWorking = false
     var chatHasActiveWork = false
+    var chatProviders: Set<String>? = []
     var claudeLive = false
     var codexLive = false
     var vibeLive = false
@@ -63,6 +64,11 @@ func check(_ yes: Bool, _ text: String) {
         if let refreshError { throw LaunchRefusal(message: refreshError) }
         if !wrongRefresh { load() }
         return GatewayStatus(active: inFlight, fingerprint: fingerprint, digest: digest, vibeDigest: vibeDigest)
+    }
+    func reloadGateway() async throws {
+        events.append("reload")
+        if let refreshError { throw LaunchRefusal(message: refreshError) }
+        load()
     }
     func startGateway() async throws { events.append("start"); running = true; load() }
     func stopGateway() async { events.append(inFlight > 0 ? "SEVERED" : "stop"); running = false }
@@ -189,6 +195,62 @@ func check(_ yes: Bool, _ text: String) {
         let chat = ScriptedHost(); chat.chatWindowOpen = true
         await chat.stopGatewayIfUnused()
         check(chat.running, "open Chat lost gateway")
+
+        // Save leaves a running gateway running and loads the settings into
+        // it, whatever Chat and other requests are doing.
+        for count in [0, 3] {
+            let h = ScriptedHost()
+            h.inFlight = count; h.activeRequests = count; h.chatWorking = count > 0; h.chatProviders = ["kimi"]
+            h.settings.mappings["claude-opus-5"] = "kimi/k3"
+            let warning = try await h.saveSettings()
+            check(warning == nil && h.events == ["write", "reload"], "save: \(h.events)")
+            check(h.running && h.disk == h.settings && h.fingerprint == ScriptedHost.fp(h.disk), "save not served")
+        }
+        // A gateway the user stopped stays stopped, and preferences need none.
+        let stopped = ScriptedHost(); stopped.running = false; stopped.settings.codex_model = "mistral/new"
+        try await stopped.saveSettings()
+        check(stopped.events == ["write"] && !stopped.running, "save started a stopped gateway")
+        let prefs = ScriptedHost(); prefs.settings.auto_stop.toggle(); prefs.chatWorking = true; prefs.claudeLive = true
+        try await prefs.saveSettings()
+        check(prefs.events == ["write"], "preference reloaded the gateway")
+        // A new connection waits only for a turn that runs on that provider.
+        func connection(_ providers: Set<String>?) -> ScriptedHost {
+            let h = ScriptedHost(); h.chatWorking = true; h.chatProviders = providers
+            for id in ["kimi", "grok"] {
+                h.settings.providers[id] = ProviderConnection(region: "", base_url: "https://" + id, credential_mode: "keychain")
+            }
+            h.disk = h.settings; h.savedSettings = h.settings
+            h.settings.providers["kimi"]?.credential_mode = "cli"
+            return h
+        }
+        check(changedConnections(connection([]).settings, from: connection([]).savedSettings) == ["kimi"], "changed connections")
+        let other = connection(["grok"])
+        try await other.saveSettings()
+        check(other.events == ["write", "reload"], "another provider's turn blocked a save")
+        for providers in [["grok", "kimi"], nil] as [Set<String>?] {
+            let h = connection(providers)
+            check((try? await h.saveSettings()) == nil && h.events.isEmpty, "connection changed under its turn")
+            h.chatWorking = false
+            check(h.saveRefusal() == nil, "idle Chat blocked a save")
+        }
+        let desktop = connection([]); desktop.chatWorking = false; desktop.codexLive = true
+        check(desktop.saveRefusal()?.hasPrefix("Quit") == true, "connection changed under a desktop app")
+        let profile = ScriptedHost(); profile.claudeLive = true; profile.settings.mappings["claude-opus-5"] = "kimi/k3"
+        check(profile.saveRefusal()?.hasPrefix("Quit") == true, "live profile saved")
+        // A new port restarts an idle gateway on it, and never a busy one,
+        // even when the poll's count is out of date.
+        let moved = ScriptedHost(); moved.settings.port += 1
+        try await moved.saveSettings()
+        check(moved.events == ["status", "stop", "write", "start"] && moved.running && moved.port == moved.settings.port, "port save: \(moved.events)")
+        let busyPort = ScriptedHost(); busyPort.settings.port += 1; busyPort.inFlight = 1
+        check((try? await busyPort.saveSettings()) == nil && busyPort.events == ["status"] && busyPort.running, "port save severed a request")
+        let failedPort = ScriptedHost(); let oldPort = failedPort.port
+        failedPort.settings.port += 1; failedPort.writes = ["fail"]
+        check((try? await failedPort.saveSettings()) == nil && failedPort.running && failedPort.port == oldPort, "failed port save left the gateway stopped")
+        // Settings that reached the disk are reported saved, with a warning.
+        let unloaded = ScriptedHost(); unloaded.settings.codex_model = "mistral/new"; unloaded.refreshError = "Refresh failed"
+        let warning = try await unloaded.saveSettings()
+        check(warning?.contains("Refresh failed") == true && unloaded.savedSettings == unloaded.settings && unloaded.running, "reload failure lost")
         print("ok")
     }
 }

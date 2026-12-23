@@ -91,6 +91,11 @@ final class BridgeModel: ObservableObject {
     /// The floating recent-chat composer (QuickComposerPanel.swift).
     let quickPanel = QuickPanelModel()
     var onGatewayStarted: (() -> Void)?
+    /// Chat should reload its model list (see modelsChanged).
+    var onModelsChanged: (() -> Void)?
+    /// The providers Chat's working turns use, nil when unknown (AppDelegate).
+    var workingChatProviders: (() -> Set<String>?)?
+    var chatProviders: Set<String>? { workingChatProviders?() }
     /// Chat is open in the window's Code half (AppDelegate.chatOpen).
     @Published var chatWindowOpen = false
     @Published var chatWorking = false
@@ -659,6 +664,7 @@ final class BridgeModel: ObservableObject {
                 let refreshedCount = ((result["catalogue_lifecycle"] as? [String: Any])?["refreshed_provider_ids"] as? [String])?.count ?? 0
                 if !startup || refreshedCount > 0 {
                     if let info = try? await self.command("inspect") { self.readCatalogue(info, modelsKey: "catalog") }
+                    self.modelsChanged()
                 }
                 if userInitiated { self.tell(self.catalogueNotice + ". Each provider card shows any refresh issue.") }
             } catch {
@@ -684,7 +690,8 @@ final class BridgeModel: ObservableObject {
             let result = try await command("discover", provider: providerID)
             readCatalogue(result, modelsKey: "models")
             providerRefreshIssues.removeValue(forKey: providerID)
-            tell("Models refreshed. The latest catalogue is ready for your next desktop launch.")
+            modelsChanged()
+            tell("Models refreshed. Chat has them now; desktop apps from their next launch.")
         } catch {
             providerRefreshIssues[providerID] = error.localizedDescription
             tell(error.localizedDescription, error: true)
@@ -697,89 +704,11 @@ final class BridgeModel: ObservableObject {
         if settings.claude_catalogue?.contains(where: { entry in
             entry.compact_limit.map { !(1000...15000000).contains($0) } ?? false
         }) == true { return "Claude compaction thresholds must be 1,000–15,000,000 tokens, or blank for automatic." }
-        if changeKind == .prefs { return nil }
-        if chatBusy { return "Stop the Chat turn before saving model or provider changes here. Launching an app saves them when its gateway can keep serving Chat." }
-        let claudeLive = claudeRunning && profileActive
-        let codexLive = codexRunning && codexRecoveryNeeded
-        if activeRequests > 0 { return "Wait for the current requests to finish before applying model changes." }
-        switch changeKind {
-        case .codexOnly where codexLive:
-            return "Quit Codex / ChatGPT to apply its catalogue or configuration changes."
-        case .antigravityOnly where antigravityLive:
-            return "Quit Antigravity to apply its catalogue or configuration changes."
-        case .claudeRouting where claudeLive:
-            return "Quit Claude to apply its model or provider changes."
-        case .mixed where claudeLive || codexLive || vibeLive || antigravityLive,
-             .shared where claudeLive || codexLive || vibeLive || antigravityLive:
-            return "Quit the desktop sessions using this gateway to apply these changes."
-        default: return nil
-        }
+        return saveRefusal()
     }
 
     func save() async throws {
-        await waitForCatalogueRefresh()
-        updateClaudeRunning()
-        updateCodexRunning()
-        updateVibeRunning()
-        updateAntigravityRunning()
-        let kind = changeKind
-        if kind == .unchanged { return }
-        if chatBusy && kind != .prefs {
-            throw WorkerError(message: "Stop the Chat turn before changing model or provider settings.")
-        }
-        let claudeLive = claudeRunning && profileActive
-        let codexLive = codexRunning && codexRecoveryNeeded
-        if activeRequests > 0 || claudeLive || codexLive || vibeLive || antigravityLive {
-            // While one desktop session is live, only changes scoped to the
-            // idle harness's selection are writable; the launch flow offers a
-            // live gateway refresh when the new selection needs a fresh snapshot.
-            switch kind {
-            case .prefs:
-                try await writeSettings()
-                return
-            case .codexOnly:
-                guard !codexLive else {
-                    throw WorkerError(message: "Quit Codex / ChatGPT before changing its model catalogue or default.")
-                }
-            case .vibeOnly:
-                guard !vibeLive else {
-                    throw WorkerError(message: "Quit Mistral Vibe before changing its model catalogue or default.")
-                }
-            case .antigravityOnly:
-                guard !antigravityLive else {
-                    throw WorkerError(message: "Quit Antigravity before changing its model catalogue or default.")
-                }
-            case .claudeRouting:
-                guard !claudeLive else {
-                    throw WorkerError(message: "Quit Claude before changing its provider settings.")
-                }
-            case .mixed:
-                guard !claudeLive && !codexLive && !vibeLive && !antigravityLive else {
-                    throw WorkerError(message: "Quit the desktop sessions using this gateway before changing both apps' model settings.")
-                }
-            case .shared:
-                // The running gateway listens on the saved port and serves
-                // these connections; it must stop before they are written.
-                guard !claudeLive && !codexLive && !vibeLive && !antigravityLive else {
-                    throw WorkerError(message: "Quit the desktop sessions using this gateway before changing its port or provider connections.")
-                }
-                throw WorkerError(message: "Wait for the gateway's requests to finish before changing its port or provider connections.")
-            case .unchanged:
-                return
-            }
-            try await saveScoped()
-            return
-        }
-        if running { try await checkIdleGateway() }
-        if gatewayProcess != nil || gatewayDetached { await stopGateway() }
-        try await writeSettings()
-    }
-
-    func saveScoped() async throws {
-        // Persist a change scoped to the idle harness without disturbing the
-        // gateway owned by the live one.
-        if running { try await checkIdleGateway() }
-        try await writeSettings()
+        try await saveSettings()
     }
 
     func writeSettings() async throws {
@@ -788,7 +717,13 @@ final class BridgeModel: ObservableObject {
         readCatalogue(result, modelsKey: "models")
         if let raw = result["settings"], let bytes = try? JSONSerialization.data(withJSONObject: raw), let normalized = try? JSONDecoder().decode(RouteSettings.self, from: bytes) { settings = normalized }
         savedSettings = settings
+        modelsChanged()
     }
+
+    /// The saved settings or catalogues changed: Chat's list is read live from
+    /// them, so tell it to ask again. A stopped gateway has no list to give;
+    /// starting one makes Chat ask.
+    func modelsChanged() { if running { onModelsChanged?() } }
 
     func gatewayStatus() async throws -> GatewayStatus? {
         var request = try authorizedRequest(path: "/_bridge/status")
@@ -821,6 +756,16 @@ final class BridgeModel: ObservableObject {
                              antigravityDigest: value["antigravity_catalogue_digest"] as? String)
     }
 
+    func reloadGateway() async throws {
+        let request = try authorizedRequest(path: "/_bridge/refresh", method: "POST", body: ["reload": true])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw WorkerError(message: (value?["error"] as? [String: Any])?["message"] as? String ?? "The gateway did not answer.")
+        }
+        if let active = value?["active"] as? Int { activeRequests = active }
+    }
+
     func refreshDesktopState() {
         let runningApps = Set(NSWorkspace.shared.runningApplications.lazy.filter { !$0.isTerminated }.compactMap(\.bundleIdentifier))
         if claudeRunning != runningApps.contains("com.anthropic.claudefordesktop") { claudeRunning.toggle() }
@@ -842,8 +787,18 @@ final class BridgeModel: ObservableObject {
     func saveFromUI() async {
         guard !busy else { return }
         busy = true; defer { busy = false }
-        do { try await save(); tell("Settings saved. They will be used for your next desktop session.") }
-        catch { tell(error.localizedDescription, error: true) }
+        let preferences = changeKind == .prefs
+        let reconnected = !changedConnections(settings, from: savedSettings).isEmpty
+        do {
+            let warning = try await saveSettings()
+            if let warning { tell("Settings saved. Chat has the changes now. " + warning, error: true) }
+            else if preferences { tell("Settings saved. App preferences apply on the next launch.") }
+            else if running { tell("Settings saved. Chat has the changes now; desktop apps use them from their next launch.") }
+            else { tell("Settings saved. Chat uses them once the gateway starts; desktop apps from their next launch.") }
+            // A changed connection has no model list yet. Relaunching used to
+            // be what fetched it.
+            if reconnected { beginCatalogueRefresh(startup: true) }
+        } catch { tell(error.localizedDescription, error: true) }
     }
 
     func startGateway() async throws {
@@ -1506,6 +1461,7 @@ final class BridgeModel: ObservableObject {
                 throw WorkerError(message: "The key was saved, but settings could not be refreshed. Reconnect to reload them.")
             }
             secretDraft = ""; savedSettings = saved
+            defer { modelsChanged() }
             if providerID != "mistral" { settings.providers[providerID]?.credential_mode = connection.credential_mode }
             settings.providers[providerID]?.credential_revision = connection.credential_revision
             settings.providers[providerID]?.key_account = connection.key_account
@@ -1605,6 +1561,7 @@ final class BridgeModel: ObservableObject {
                 throw WorkerError(message: "Account settings were saved but could not be refreshed. Reconnect to reload them.")
             }
             savedSettings = persisted
+            defer { modelsChanged() }
             settings.providers[provider]?.key_account = connection.key_account
             settings.providers[provider]?.key_accounts = connection.key_accounts
             await checkKeyAccounts(provider)
@@ -1830,7 +1787,7 @@ struct BridgeWindow: View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(model.changed ? "Unsaved changes" : "All changes saved").font(.system(size: 12, weight: .medium))
-                Text(model.settingsSaveBlocker ?? "App preferences apply on the next launch.")
+                Text(model.settingsSaveBlocker ?? "Chat uses saved changes right away; desktop apps from their next launch.")
                     .font(.system(size: 11)).foregroundStyle(model.settingsSaveBlocker == nil ? Color.secondary : Color.orange)
             }.frame(maxWidth: .infinity, alignment: .leading)
             Button {
@@ -2005,6 +1962,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self.chatModel.autoStartRemoteIfConfigured()
             }
         }
+        // Every open picker shows a provider change as soon as it is saved.
+        model.onModelsChanged = { [weak self] in
+            guard let self else { return }
+            for chat in [self.chatModel!] + self.codeWindows.map(\.model) where chat.connected { chat.refresh() }
+        }
+        model.workingChatProviders = { [weak self] in self?.chatModel.workingProviders }
         tabs = HubWindowTabs()
         // Overlap persistent ChatHost socket attach and detached gateway probe with
         // AppKit/SwiftUI window setup when launching directly into a part that uses it.
