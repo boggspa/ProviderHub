@@ -511,7 +511,7 @@ public final class RemoteModel {
                 if wasAwaitingSnapshot { requestControls(chat) }
             }
             // The store saw a hole in the event sequence and will not guess.
-            if store.needsSnapshot { transport.snapshot() }
+            if store.takeSnapshotRequest() { transport.snapshot() }
             if selectedChatID != nil, selectedChat == nil,
                let replacement = store.selectedID, store.chats.contains(where: { $0.id == replacement }) {
                 selectedChatID = replacement

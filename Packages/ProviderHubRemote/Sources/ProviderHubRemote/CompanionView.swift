@@ -150,7 +150,7 @@ public final class CompanionModel: ObservableObject {
                     requestControls(next)
                 }
             }
-            if store.needsSnapshot { connection.snapshot() }
+            if store.takeSnapshotRequest() { connection.snapshot() }
             if selectedChatID != nil, selectedChat == nil,
                let replacement = store.selectedID, store.chats.contains(where: { $0.id == replacement }) {
                 selectedChatID = replacement

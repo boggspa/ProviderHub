@@ -186,6 +186,9 @@ final class ModelTests: XCTestCase {
         deliver(model, ["event": "notice", "chat": Fixtures.solo, "message": "late"], skipping: 4)
         XCTAssertTrue(model.store.needsSnapshot)
         XCTAssertEqual(transport.snapshots, 1)
+        // Whatever arrives before it lands finds the same gap.
+        deliver(model, ["event": "notice", "chat": Fixtures.solo, "message": "later"], skipping: 9)
+        XCTAssertEqual(transport.snapshots, 1)
     }
 
     func testPairingTextIsCheckedAndForgettingDropsIt() {

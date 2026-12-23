@@ -47,7 +47,11 @@ final class PresentationTests: XCTestCase {
         XCTAssertFalse(store.needsSnapshot)
         XCTAssertEqual(store.entries.count, 1)
         XCTAssertEqual(store.entries.first?.text, "Hello again")
+        // The finished row mends a hole in one row's text; a hole in the events needs a copy.
         try store.receive(delta(2, ["event":"delta", "chat":"a", "id":"a1", "offset":100, "text":"gap"]))
+        XCTAssertFalse(store.needsSnapshot)
+        XCTAssertEqual(store.entries.first?.text, "Hello again")
+        try store.receive(delta(4, ["event":"delta", "chat":"a", "id":"a1", "offset":11, "text":"!"]))
         XCTAssertTrue(store.needsSnapshot)
         try store.receive(snapshot([["role":"user", "text":"Legacy one"], ["role":"assistant", "text":"Legacy two"]]))
         XCTAssertEqual(Set(store.entries.map(\.id)).count, 2)

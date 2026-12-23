@@ -87,6 +87,13 @@ public struct RemoteEntry: Equatable, Identifiable {
         return fleet
     }
 
+    /// A reply known only by its text so far.
+    static func streaming(_ id: String, text: String) -> RemoteEntry {
+        var row = decode(["role": "assistant", "text": text], fallback: id)
+        row.isLive = true
+        return row
+    }
+
     static func decode(_ row: [String: Any], fallback: String) -> RemoteEntry {
         let identifier = row["id"] as? String
         var decoded = RemoteEntry(id: identifier == nil || identifier == "legacy" || identifier == "" ? fallback : identifier!, role: row["role"] as? String ?? "note",
@@ -166,12 +173,22 @@ public struct CompanionStore: Equatable {
     public private(set) var approval: RemoteApproval?
     public private(set) var selectedID: String?
     public private(set) var notices: [String] = []
+    /// The event sequence has a hole, and only a whole copy from the Mac mends it.
     public private(set) var needsSnapshot = false
+    private var askedForSnapshot = false
     public private(set) var acks: [String: Bool] = [:]
     /// The request the latest acknowledgement answered. A control's
     /// completion runs as its ack is received, so there it names that control.
     public private(set) var lastAcknowledged: String?
-    public private(set) var entries: [RemoteEntry] = []
+    /// Every row held, oldest first: the pages the user scrolled back to and
+    /// rows that have left the newest page, then that page.
+    public private(set) var visibleEntries: [RemoteEntry] = []
+    /// How many of them are the newest page, the part a snapshot sends whole.
+    private var newest = 0
+    static let page = 30
+    /// The newest page.
+    public var entries: [RemoteEntry] { Array(visibleEntries.suffix(newest)) }
+    private var older: Int { visibleEntries.count - newest }
     public private(set) var controls: [String: RemoteValue] = [:]
     /// The last request a panel answered, by panel (the Mac names it on a
     /// Team panel since options version 4), and the notice it came with:
@@ -180,7 +197,6 @@ public struct CompanionStore: Equatable {
     public private(set) var controlRequests: [String: String] = [:]
     public private(set) var controlNotices: [String: String] = [:]
     public private(set) var turnSummaries: [RemoteValue] = []
-    public private(set) var olderEntries: [RemoteEntry] = []
     public private(set) var hasOlder = false
     /// State events belong to this selected chat; recent-list summaries may
     /// arrive later and must not close a run that is still active.
@@ -189,10 +205,6 @@ public struct CompanionStore: Equatable {
     public private(set) var selectedStatus = ""
     /// The host's start time for the selected run, available even with an empty transcript tail.
     public private(set) var selectedTurnStartedAt: Date?
-    public var visibleEntries: [RemoteEntry] {
-        let latest = Set(entries.map(\.id))
-        return olderEntries.filter { !latest.contains($0.id) } + entries
-    }
     public var transcript: String { entries.map { "\($0.role): \($0.text)\n\n" }.joined() }
 
     public init() {}
@@ -212,23 +224,21 @@ public struct CompanionStore: Equatable {
             chats = try decode([RemoteChat].self, params["chats"] ?? [])
             approval = try (params["approval"] as? [String: Any]).map { try decode(RemoteApproval.self, $0) }
             let selected = params["selected"] as? [String: Any]
-            if selectedID != selected?["id"] as? String { olderEntries = []; turnSummaries = []; controlRequests = [:]; controlNotices = [:] }
+            if selectedID != selected?["id"] as? String { leaveChat() }
             selectedID = selected?["id"] as? String
             applySelectedRun(selected)
-            if olderEntries.isEmpty { hasOlder = selected?["hasMore"] as? Bool ?? false }
+            if older == 0 { hasOlder = selected?["hasMore"] as? Bool ?? false }
             controls = try decode([String: RemoteValue].self, params["controls"] ?? [:])
             setEntries(selected?["entries"])
             if let live = selected?["live"] as? String, !live.isEmpty {
-                let id = selected?["liveID"] as? String ?? "live"
-                if let index = entries.firstIndex(where: { $0.id == id }) {
-                    entries[index].text = live; entries[index].isLive = true
-                } else {
-                    var row = RemoteEntry.decode(["role":"assistant", "text":live], fallback:id)
-                    row.isLive = true; entries.append(row)
-                }
+                // An older Mac sends the latest part alone of a reply whose row
+                // the copy leaves out. What is held of that one is better.
+                let named = selected?["liveID"] as? String
+                if let index = row(named ?? "live"), index >= older {
+                    visibleEntries[index].text = Self.bounded(live); visibleEntries[index].isLive = true
+                } else if named == nil || newest == 0 { append(.streaming(named ?? "live", text: live)) }
             }
-            trimEntries()
-            needsSnapshot = false
+            needsSnapshot = false; askedForSnapshot = false
         } else if method == "session.delta" {
             guard let next = params["cursor"] as? Int, next > cursor else { return }
             guard next == cursor + 1 else { needsSnapshot = true; return }
@@ -244,7 +254,7 @@ public struct CompanionStore: Equatable {
                    event["before"] as? String == visibleEntries.first?.id {
                     let incoming = (event["entries"] as? [[String: Any]] ?? []).enumerated().map { RemoteEntry.decode($0.element, fallback: "history-\($0.offset)") }
                     let known = Set(visibleEntries.map(\.id))
-                    olderEntries = incoming.filter { !known.contains($0.id) } + olderEntries
+                    visibleEntries.insert(contentsOf: incoming.filter { !known.contains($0.id) }, at: 0)
                     hasOlder = event["hasMore"] as? Bool ?? false
                 }
             case "side_delta":
@@ -307,40 +317,19 @@ public struct CompanionStore: Equatable {
                 let next = (event["id"] as? String) ?? (event["chat"] as? String)
                 if next != selectedID {
                     controls = controls.filter { CompanionStore.keptControls.contains($0.key) }
-                    olderEntries = []; turnSummaries = []; controlRequests = [:]; controlNotices = [:]
+                    leaveChat()
                 }
                 selectedID = next
                 applySelectedRun(event)
-                if olderEntries.isEmpty { hasOlder = event["hasMore"] as? Bool ?? false }
+                if older == 0 { hasOlder = event["hasMore"] as? Bool ?? false }
                 setEntries(event["entries"])
-            case "delta":
-                if event["chat"] as? String == selectedID {
-                    let id = event["id"] as? String ?? "live"
-                    let addition = event["text"] as? String ?? ""
-                    if let index = entries.firstIndex(where: { $0.id == id }) {
-                        let current = entries[index].text
-                        if let offset = event["offset"] as? Int {
-                            let overlap = current.unicodeScalars.count - offset
-                            guard overlap >= 0 else { needsSnapshot = true; return }
-                            entries[index].text += String(String.UnicodeScalarView(addition.unicodeScalars.dropFirst(overlap)))
-                        } else { entries[index].text += addition }
-                        entries[index].isLive = true
-                    } else {
-                        guard (event["offset"] as? Int ?? 0) == 0 else { needsSnapshot = true; return }
-                        var entry = RemoteEntry.decode(["role":"assistant", "text":addition], fallback:id)
-                        entry.isLive = true; entries.append(entry)
-                    }
-                    trimEntries()
-                }
+            // "older_delta" is a piece of a row that has left the newest page,
+            // which clients before it could only answer with a request.
+            case "delta", "older_delta":
+                if event["chat"] as? String == selectedID { write(event) }
             case "entry":
                 if event["chat"] as? String == selectedID, let entry = event["entry"] as? [String: Any] {
-                    let row = RemoteEntry.decode(entry, fallback: "legacy-" + UUID().uuidString)
-                    if let index = entries.firstIndex(where: { $0.id == row.id && row.id != "legacy" }) {
-                        entries[index] = row
-                    } else if row.role == "assistant", let index = entries.firstIndex(where: { $0.id == "live" }) {
-                        entries[index] = row
-                    } else { entries.append(row) }
-                    trimEntries()
+                    place(RemoteEntry.decode(entry, fallback: "legacy-" + UUID().uuidString))
                 }
             default:
                 if let text = event["message"] as? String { note(text) }
@@ -376,30 +365,95 @@ public struct CompanionStore: Equatable {
         }
     }
 
+    private mutating func leaveChat() {
+        visibleEntries = []; newest = 0
+        turnSummaries = []; controlRequests = [:]; controlNotices = [:]
+    }
+
     private mutating func setEntries(_ value: Any?) {
-        let incoming = (value as? [[String: Any]] ?? []).enumerated().map { RemoteEntry.decode($0.element, fallback: "snapshot-\($0.offset)") }
+        var incoming = (value as? [[String: Any]] ?? []).enumerated().map { RemoteEntry.decode($0.element, fallback: "snapshot-\($0.offset)") }
+        for index in incoming.indices { incoming[index].text = Self.bounded(incoming[index].text) }
         // A fresh tail snapshot can advance while the user reads history.
         // Retain the overlapping prefix, but never bridge an unknown gap.
-        if let first = incoming.first, let overlap = entries.firstIndex(where: { $0.id == first.id }) {
-            let known = Set(olderEntries.map(\.id))
-            olderEntries += entries.prefix(overlap).filter { !known.contains($0.id) }
-        } else if !incoming.isEmpty && !entries.isEmpty && !olderEntries.isEmpty {
-            olderEntries = []
+        if let first = incoming.first, let overlap = visibleEntries[older...].firstIndex(where: { $0.id == first.id }) {
+            visibleEntries.removeSubrange(overlap...)
+        } else if !incoming.isEmpty && newest > 0 && older > 0 {
+            visibleEntries = []
             hasOlder = true
+        } else { visibleEntries.removeLast(newest) }
+        if !visibleEntries.isEmpty {
+            let fresh = Set(incoming.map(\.id))
+            visibleEntries.removeAll { fresh.contains($0.id) }
         }
-        entries = incoming
-        trimEntries()
+        visibleEntries += incoming
+        newest = min(incoming.count, Self.page)
     }
-    private mutating func trimEntries() {
-        if entries.count > 30 {
-            let dropped = Array(entries.prefix(entries.count - 30))
-            let known = Set(olderEntries.map(\.id))
-            olderEntries += dropped.filter { !known.contains($0.id) }
-            entries.removeFirst(entries.count - 30)
+
+    /// A row by id, wherever it is held; the newest are the likeliest.
+    private func row(_ id: String) -> Int? { visibleEntries.lastIndex { $0.id == id } }
+
+    private mutating func append(_ row: RemoteEntry) {
+        visibleEntries.append(row)
+        visibleEntries[visibleEntries.count - 1].text = Self.bounded(row.text)
+        newest = min(newest + 1, Self.page)
+    }
+
+    /// A piece of a reply goes to its row wherever that is held: in a Team one
+    /// member can still be writing after the others have added a page of rows.
+    /// Text for a row not held here, or that does not follow on from what is,
+    /// is left out. The finished row comes whole, so neither is worth a
+    /// request, and a copy taken then would not mend it.
+    private mutating func write(_ event: [String: Any]) {
+        let addition = event["text"] as? String ?? "", offset = event["offset"] as? Int
+        guard let index = row(event["id"] as? String ?? "live") else {
+            // Hosts that name no row send its text alone.
+            if event["id"] as? String == nil, (offset ?? 0) == 0 { append(.streaming("live", text: addition)) }
+            return
         }
-        for index in entries.indices where entries[index].text.unicodeScalars.count > 8000 {
-            entries[index].text = String(String.UnicodeScalarView(entries[index].text.unicodeScalars.prefix(8000)))
-        }
+        if let offset {
+            let overlap = Self.scalars(visibleEntries[index].text) - offset
+            guard overlap >= 0 else { return }
+            if overlap == 0 { visibleEntries[index].text += addition }
+            else { visibleEntries[index].text.unicodeScalars.append(contentsOf: addition.unicodeScalars.dropFirst(overlap)) }
+        } else { visibleEntries[index].text += addition }
+        visibleEntries[index].text = Self.bounded(visibleEntries[index].text)
+        visibleEntries[index].isLive = true
+    }
+
+    /// A row that is new, or one held here as it now stands. One older than
+    /// every row held, while the Mac has more before them, is history: it
+    /// comes with its page rather than out of order at the end.
+    private mutating func place(_ incoming: RemoteEntry) {
+        if let index = row(incoming.id) ?? (incoming.role == "assistant" ? row("live") : nil) {
+            visibleEntries[index] = incoming
+            visibleEntries[index].text = Self.bounded(incoming.text)
+        } else if hasOlder, let time = incoming.time, let first = visibleEntries.first(where: { $0.question == nil })?.time, time < first {
+            return
+        } else { append(incoming) }
+    }
+
+    /// The Mac sends at most this much of one row's text, in Unicode scalars.
+    private static let textLimit = 8000
+    private static func bounded(_ text: String) -> String {
+        guard text.utf8.count > textLimit, scalars(text) > textLimit else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.prefix(textLimit)))
+    }
+    /// Counted over the bytes: every streamed piece asks this of its row.
+    private static func scalars(_ text: String) -> Int {
+        text.utf8.withContiguousStorageIfAvailable { bytes in
+            var count = 0
+            for byte in bytes where byte & 0xC0 != 0x80 { count += 1 }
+            return count
+        } ?? text.unicodeScalars.count
+    }
+
+    /// Whether to ask the Mac for a whole copy now: once for each hole. Every
+    /// message until the copy lands finds the same hole, and a request for
+    /// each of them had the Mac send the chat over and over.
+    public mutating func takeSnapshotRequest() -> Bool {
+        guard needsSnapshot, !askedForSnapshot else { return false }
+        askedForSnapshot = true
+        return true
     }
 
     public mutating func apply(method: String, snapshot: RemoteSnapshot? = nil, delta: RemoteDelta? = nil, requestId: String? = nil, ok: Bool? = nil) {
@@ -411,7 +465,7 @@ public struct CompanionStore: Equatable {
             approval = snapshot.approval
             selectedID = snapshot.selectedID
             selectedTurnStartedAt = nil
-            needsSnapshot = false
+            needsSnapshot = false; askedForSnapshot = false
         case "session.delta":
             guard let delta else { return }
             if delta.cursor <= cursor { return }
