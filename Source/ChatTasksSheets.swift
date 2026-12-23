@@ -17,6 +17,8 @@ struct ChatTaskEditor: View {
     var isNew: Bool
     var teams: [ChatTasksTeam]
     var routes: [ChatRoute]
+    /// The project the task is in, for the footer.
+    var place: String?
     /// A task already given to a Team stays with it: only its words, its
     /// references and its member change here.
     var teamLocked: Bool
@@ -31,11 +33,11 @@ struct ChatTaskEditor: View {
     @State private var dropping = false
     @State private var localNotice = ""
 
-    init(task: ChatTaskItem, isNew: Bool, teams: [ChatTasksTeam], routes: [ChatRoute], teamLocked: Bool = false,
+    init(task: ChatTaskItem, isNew: Bool, teams: [ChatTasksTeam], routes: [ChatRoute], place: String? = nil, teamLocked: Bool = false,
          pending: Bool = false, notice: String = "", cancel: @escaping () -> Void, save: @escaping (ChatTaskItem) -> Void,
          delete: (() -> Void)? = nil) {
         _task = State(initialValue: task)
-        self.isNew = isNew; self.teams = teams; self.routes = routes; self.teamLocked = teamLocked
+        self.isNew = isNew; self.teams = teams; self.routes = routes; self.place = place; self.teamLocked = teamLocked
         self.pending = pending; self.notice = notice; self.cancel = cancel; self.save = save; self.delete = delete
     }
 
@@ -344,7 +346,7 @@ struct ChatTaskEditor: View {
                      + " · " + ChatTasksApprovalLabel.title(target.approvalMode))
                     .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.tail)
             } else if let folder = task.workspace {
-                Text("In " + ChatTasksTeam.folderName(folder)).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk)
+                Text("In " + (place ?? ChatTasksTeam.folderName(folder))).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk)
                     .lineLimit(1).truncationMode(.tail).help(folder)
             }
             Spacer(minLength: 8)

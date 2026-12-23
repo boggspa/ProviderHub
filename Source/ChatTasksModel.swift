@@ -151,6 +151,7 @@ final class ChatTasksModel: ObservableObject {
         guard let original else {
             var command: [String: Any] = ["command": "task_create", "title": title, "detail": task.detail, "references": references]
             if let workspace = task.workspace { command["workspace"] = workspace }
+            if let project = task.project { command["project"] = project }
             if let team = task.team { command["team"] = team; command["owner"] = task.owner }
             dispatch(command, .sheet)
             return
@@ -187,6 +188,13 @@ final class ChatTasksModel: ObservableObject {
     /// An Inbox task dropped on a Team card, or given from its menu.
     func give(_ task: String, to team: String, owner: String = "") {
         dispatch(["command": "task_give", "task": task, "team": team, "owner": owner], .board)
+    }
+
+    /// A to-do dropped on another project, or moved there from its menu: a
+    /// folder, one of the user's named projects, or neither.
+    func move(_ task: ChatTaskItem, folder: String?, project: String?) {
+        dispatch(["command": "task_update", "task": task.id, "expectedUpdated": task.stamp,
+                  "workspace": folder.map { $0 as Any } ?? NSNull(), "project": project.map { $0 as Any } ?? NSNull()], .board)
     }
 
     func runInWorktree(_ task: ChatTaskItem, workspace: String, baseBranch: String, approvalMode: String,
@@ -345,7 +353,7 @@ final class ChatTasksModel: ObservableObject {
     private struct WireReference: Decodable { var id: String; var kind: String; var name: String; var path: String?; var size: Int?; var url: String? }
     private struct WireDelivery: Decodable { var state: String }
     private struct WireTask: Decodable {
-        var id: String; var title: String; var detail: String?; var references: [WireReference]?; var workspace: String?
+        var id: String; var title: String; var detail: String?; var references: [WireReference]?; var workspace: String?; var project: String?
         var owner: String?; var ownerName: String?; var status: String?; var source: String?; var delivery: WireDelivery?
         var created: String?; var updated: String?; var completedAt: String?
     }
@@ -382,7 +390,7 @@ final class ChatTasksModel: ObservableObject {
 
     private static func task(_ wire: WireTask, team: String?) -> ChatTaskItem {
         ChatTaskItem(id: wire.id, title: wire.title, detail: wire.detail ?? "", references: (wire.references ?? []).map(reference),
-                     team: team, owner: wire.owner ?? "", status: wire.status ?? "pending", workspace: wire.workspace,
+                     team: team, owner: wire.owner ?? "", status: wire.status ?? "pending", workspace: wire.workspace, project: wire.project,
                      updated: date(wire.updated) ?? date(wire.created) ?? Date(), ownerName: wire.ownerName ?? "",
                      source: wire.source, delivery: wire.delivery?.state, stamp: wire.updated ?? "", created: date(wire.created),
                      completedAt: date(wire.completedAt))

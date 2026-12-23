@@ -881,7 +881,7 @@ before its entry exists, the marks are put back.
     def _task_create(self, command):
         title = _title(command.get("title"))
         detail = _detail(command.get("detail", ""))
-        workspace = _workspace(command.get("workspace"))
+        place = self._place(command)
         team = command.get("team")
         identifier = uuid.uuid4().hex
         if team is not None:
@@ -899,7 +899,7 @@ before its entry exists, the marks are put back.
                 row = {"id": identifier, "title": title, "detail": detail, "references": references}
                 self._add_row(service, row, owner, now)
             else:
-                task = {"id": identifier, "title": title, "detail": detail, "workspace": workspace,
+                task = {"id": identifier, "title": title, "detail": detail, **place,
                         "references": references, "created": now, "updated": now}
                 def change():
                     if len(self.inbox) >= MAX_INBOX: raise ValueError(INBOX_FULL)
@@ -910,6 +910,16 @@ before its entry exists, the marks are put back.
             raise
         if team is not None: self.feed()
         return identifier
+
+    def _place(self, command):
+        """Where an Inbox task belongs: a named project and its primary folder, or a folder alone.
+
+        A named project can share its folder with a plain one, so the folder does not say which was meant.
+        """
+        project = command.get("project")
+        if project is None: return {"workspace": _workspace(command.get("workspace"))}
+        folders = self.host.workspaces.project_folders(project if isinstance(project, str) else "")
+        return {"workspace": folders[0], "project": project}
 
     def _add_row(self, service, task, owner, now):
         """Append a held user row to a Team's task list and save the chat."""
@@ -995,6 +1005,7 @@ before its entry exists, the marks are put back.
         now = _now()
         task = {"id": row["id"], "title": row["title"], "detail": row.get("detail") or "",
                 "workspace": service.chat["workspace"], "references": references, "created": now, "updated": now}
+        if service.chat.get("projectID"): task["project"] = service.chat["projectID"]
         self._commit(lambda: self.inbox.insert(0, task))
 
     def _task_delete(self, command):
@@ -1030,7 +1041,10 @@ before its entry exists, the marks are put back.
             task = self._inbox_task(command.get("task"))
             if task is None: raise ValueError(GONE)
             if expected != task["updated"]: raise ValueError(CHANGED)
-            if "workspace" in command: fields["workspace"] = _workspace(command["workspace"])
+            # An edit that names the folder it already has moves nothing, so a
+            # client that does not know of projects keeps the task's.
+            place = self._place(command) if "workspace" in command or "project" in command else None
+            moves = place is not None and ("project" in command or place["workspace"] != task.get("workspace"))
             folder = self.inbox_folder(task["id"])
             references, made = (_references(command["references"], task["references"], folder)
                                 if "references" in command else (task["references"], []))
@@ -1038,6 +1052,9 @@ before its entry exists, the marks are put back.
                 current = next((item for item in self.inbox if item["id"] == task["id"]), None)
                 if current is None: raise ValueError(GONE)
                 if current["updated"] != expected: raise ValueError(CHANGED)
+                if moves:
+                    current.pop("project", None)
+                    current.update(place)
                 current.update(fields, references=references, updated=_now())
             try:
                 self._commit(change)
@@ -1091,6 +1108,7 @@ def _valid_inbox(task):
 def _inbox_out(task):
     return {"id": task["id"], "title": task["title"], "detail": task.get("detail") or "",
             "workspace": task.get("workspace"), "references": copy.deepcopy(task.get("references") or []),
+            **({"project": task["project"]} if isinstance(task.get("project"), str) else {}),
             "created": task["created"], "updated": task["updated"]}
 
 

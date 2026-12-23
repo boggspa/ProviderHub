@@ -152,6 +152,15 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- Private drags. SwiftUI refuses a drop whose type no app declares. -->
+  <key>UTExportedTypeDeclarations</key><array>
+    <dict><key>UTTypeIdentifier</key><string>com.mistralbridge.providerhub.team-task</string>
+      <key>UTTypeDescription</key><string>Provider Hub task</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string></array></dict>
+    <dict><key>UTTypeIdentifier</key><string>com.mistralbridge.providerhub.chat-id</string>
+      <key>UTTypeDescription</key><string>Provider Hub chat</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string></array></dict>
+  </array>
   <key>NSAppleEventsUsageDescription</key><string>Open Mistral Vibe in Terminal when you choose Open Vibe.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Connect your paired Provider Hub companion over your private network when Remote access is enabled.</string>
 </dict></plist>

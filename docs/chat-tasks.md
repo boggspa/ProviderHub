@@ -34,13 +34,19 @@ model and never reads a transcript to draw itself.
 The Mac draws the board as one section per project
 ([ChatTasksProjects.swift](../Source/ChatTasksProjects.swift)). The projects are
 Code's: the same folders and named projects, names and order. The grouping is
-worked out in the app from `tasks_board` and Code's chat list; the Host sends and
-stores nothing for it.
+worked out in the app from `tasks_board` and Code's chat list. The Host stores one
+thing for it: an Inbox task's optional `project`, the id of a named project,
+because two projects can share a folder. `task_create` and `task_update` take it
+and set `workspace` to that project's primary; `task_update` with `project: null`
+or another `workspace` clears it. Rows without one omit the key.
 
 - Each item is in one project, by the first of these that applies: the chat's
   named project, the repository its worktree was made from, its primary folder,
-  or **No Folder**. An Inbox task goes by its folder; a folder that Code lists
-  only as a named project's primary means that project.
+  or **No Folder**. An Inbox task goes by its `project`, then its folder; a folder
+  that Code lists only as a named project's primary means that project.
+- Drag a to-do onto another project's section or sidebar row to move it, or use
+  **Move to** in its menu. Holding the drag over **No recent tasks** opens that list.
+  Dropped on a Team's card, it goes to the Team instead.
 - A section has the cards that need the user, then those working, queued and
   ready; then **To do**, the project's Inbox tasks; then one folded line for idle
   chats and finished work. A Team that is only idle keeps its card, so a task can

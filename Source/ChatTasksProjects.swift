@@ -31,6 +31,8 @@ struct ChatTasksPlaces {
     /// Chats without a folder, and tasks that name none.
     static let noFolder = "providerhub:no-folder"
 
+    static let nowhere = Place(id: noFolder, name: "No Folder", folders: [])
+
     /// In the order of Code's sidebar.
     var order: [Place] = []
     /// Chat id to place id, for the chats Code lists.
@@ -49,9 +51,11 @@ struct ChatTasksPlaces {
         return resolve(folder)
     }
 
-    /// The place a task's folder is in. A folder Code lists only as a named
-    /// project's primary means that project.
-    fileprivate func place(folder: String?) -> String {
+    /// The place a task is in: the named project it was put in, while there
+    /// is one, or its folder's. A folder Code lists only as a named project's
+    /// primary means that project.
+    func place(folder: String?, project: String? = nil) -> String {
+        if let project, order.contains(where: { $0.id == project && $0.named }) { return project }
         guard let folder, !folder.isEmpty else { return Self.noFolder }
         let path = resolve(folder)
         if order.contains(where: { $0.id == path }) { return path }
@@ -59,7 +63,7 @@ struct ChatTasksPlaces {
     }
 
     fileprivate static func unlisted(_ id: String) -> Place {
-        guard id != noFolder else { return Place(id: id, name: "No Folder", folders: []) }
+        guard id != noFolder else { return nowhere }
         return Place(id: id, name: id == NSHomeDirectory() ? "Home" : ChatTasksTeam.folderName(id), folders: [id])
     }
 }
@@ -218,7 +222,7 @@ struct ChatTasksProject: Identifiable {
         for thread in snapshot.activity where !teams.contains(thread.id) {
             place(.thread(thread, standing(thread.id)), in: places.place(chat: thread.id, folder: thread.folders.first))
         }
-        for task in snapshot.inbox { add(places.place(folder: task.workspace)) { $0.inbox.append(task) } }
+        for task in snapshot.inbox { add(places.place(folder: task.workspace, project: task.project)) { $0.inbox.append(task) } }
 
         unlisted.sort { a, b in (a == ChatTasksPlaces.noFolder ? 1 : 0) < (b == ChatTasksPlaces.noFolder ? 1 : 0) }
         return (places.order.map(\.id) + unlisted).compactMap { found[$0] }.map { project in
@@ -246,7 +250,12 @@ struct ChatTasksRail: View {
     @Binding var scope: String
     var newTask: () -> Void
     var newTeam: () -> Void
+    /// Takes a to-do dropped on a project; nil where what can be dragged is
+    /// a Team's own task, which stays with its Team.
+    var drop: ((String, ChatTasksPlaces.Place) -> Void)?
     @State private var showsOthers = false
+    /// The project a drag is over.
+    @State private var dropTarget: String?
 
     var body: some View {
         let names = Dictionary(grouping: projects.map(\.place) + others, by: \.name)
@@ -262,18 +271,24 @@ struct ChatTasksRail: View {
                     ForEach(projects) { project in
                         row(id: project.id, icon: icon(project.place), name: project.place.name, count: project.count,
                             calls: project.calls.count, path: path(project.place, names))
+                            .modifier(target(project.place))
                     }
                     if !others.isEmpty {
                         othersHeader
                         // The chosen one shows even while the rest are folded.
                         ForEach(others.filter { showsOthers || $0.id == scope }) { place in
                             row(id: place.id, icon: icon(place), name: place.name, count: 0, path: path(place, names))
+                                .modifier(target(place))
                         }
                     }
                 }
                 .padding(.horizontal, 6).padding(.bottom, 8)
             }
         }
+    }
+
+    private func target(_ place: ChatTasksPlaces.Place) -> ChatTasksProjectDrop {
+        ChatTasksProjectDrop(place: place, over: $dropTarget, drop: drop)
     }
 
     private func icon(_ place: ChatTasksPlaces.Place) -> String {
@@ -333,7 +348,37 @@ struct ChatTasksRail: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, 12).padding(.trailing, 6).padding(.top, 14).padding(.bottom, 2)
+        // A drag held here opens the list, so it can go on to a project in it.
+        .onDrop(of: drop == nil ? [] : [.chatTeamTask],
+                isTargeted: Binding(get: { false }, set: { if $0 { showsOthers = true } })) { _ in false }
         .accessibilityLabel("Projects with no recent tasks").accessibilityValue(showsOthers ? "Expanded" : "Collapsed")
+    }
+}
+
+/// A project that takes a to-do: its sidebar row, and its section of the
+/// board, with a ring while the drag is over it.
+struct ChatTasksProjectDrop: ViewModifier {
+    var place: ChatTasksPlaces.Place
+    /// The project under the drag, shared so only one shows a ring.
+    @Binding var over: String?
+    var drop: ((String, ChatTasksPlaces.Place) -> Void)?
+    var inset: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if over == place.id, drop != nil {
+                    RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous)
+                        .strokeBorder(Semantic.ink.opacity(0.55), lineWidth: 1.5).padding(-inset).allowsHitTesting(false)
+                }
+            }
+            .onDrop(of: drop == nil ? [] : [.chatTeamTask], isTargeted: Binding(get: { over == place.id }, set: { on in
+                if on { over = place.id } else if over == place.id { over = nil }
+            })) { providers in
+                guard let drop else { return false }
+                // Only a to-do has no Team before its id.
+                return ChatTasksDrag.receive(providers) { team, task in if team.isEmpty { drop(task, place) } }
+            }
     }
 }
 

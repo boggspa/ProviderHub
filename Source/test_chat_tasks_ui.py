@@ -8,6 +8,7 @@ the Host publishes it and checks the commands the model sends.
 """
 from pathlib import Path
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -203,6 +204,31 @@ class TasksWiringTests(unittest.TestCase):
         # Shown alone, a project never hides what waits on the user in another.
         self.assertIn("ChatTasksCallStrip.Call.urgentFirst(projects.filter { $0.id != scope?.id }.flatMap { project in", window)
 
+    def test_the_app_declares_every_type_it_drags(self):
+        """SwiftUI refuses a drop of a type no installed app declares, so every
+        task drag did nothing until the bundle declared this one."""
+        text = between(read("build.sh"), "Contents/Info.plist\" <<'PLIST'\n", "\nPLIST\n")
+        declared = {row["UTTypeIdentifier"] for row in plistlib.loads(text.encode())["UTExportedTypeDeclarations"]}
+        used = set()
+        for path in SOURCE.glob("*.swift"):
+            used |= set(re.findall(r'UTType\(exportedAs: "([^"]+)"', path.read_text()))
+        self.assertIn("com.mistralbridge.providerhub.team-task", used)
+        self.assertEqual(declared, used)
+
+    def test_a_to_do_moves_to_another_project_by_drag_or_menu(self):
+        projects = read("ChatTasksProjects.swift")
+        rail = between(projects, "struct ChatTasksRail: View {", "\n}\n")
+        self.assertEqual(rail.count(".modifier(target("), 2, "projects with work, and those without")
+        self.assertIn("showsOthers = true", rail)
+        drop = between(projects, "struct ChatTasksProjectDrop: ViewModifier {", "\n}\n")
+        self.assertIn("if team.isEmpty { drop(task, place) }", drop)
+        window = between(self.board, "struct ChatTasksWindow: View {", "\n/// What the board says")
+        # A Team's own task can be dragged only while the Team is open; it stays with the Team.
+        self.assertIn("drop: focus == .board ? { id, place in move(id, to: place) } : nil)", window)
+        self.assertIn("places.place(folder: task.workspace, project: task.project) != place.id else { return }", window)
+        self.assertIn("ChatTasksProjectDrop(place: project.place, over: $dropTarget, drop: move, inset: 8)", self.board)
+        self.assertIn('Menu("Move to") {', self.board)
+
     def test_a_to_do_can_be_dragged_given_run_in_a_worktree_or_deleted(self):
         row = between(self.board, "private func todo(_ task: ChatTaskItem", "// MARK: Idle and finished")
         for action in ("ChatTasksDrag.provider(team: nil, task: task.id)", "model?.give(task.id, to: team.id)",
@@ -368,6 +394,15 @@ import SwiftUI
         model.consume(accepted)
         check(model.sheetDone == 1 && !model.sheetPending, "the sheet did not close on success")
 
+        // A to-do moved to another project: a named one, a folder, or neither.
+        model.move(snapshot.inbox[0], folder: "/suite", project: "providerhub:project:p")
+        check(sent.last?["command"] as? String == "task_update" && sent.last?["workspace"] as? String == "/suite"
+              && sent.last?["project"] as? String == "providerhub:project:p" && sent.last?["title"] == nil
+              && sent.last?["expectedUpdated"] as? String == snapshot.inbox[0].stamp, "a move to a named project")
+        model.move(snapshot.inbox[0], folder: nil, project: nil)
+        check(sent.last?["workspace"] is NSNull && sent.last?["project"] is NSNull, "a move to No Folder clears both")
+        check(!model.sheetPending, "a move is the board's command, not a sheet's")
+
         // The board's own commands.
         model.answer(kamino.approval!, team: "c1", allow: true)
         check(sent.last?["command"] as? String == "approve" && sent.last?["chat"] as? String == "c1" && sent.last?["id"] as? String == "ap1"
@@ -455,24 +490,27 @@ enum ChatStanding: Equatable { case asks(String), working(String), failed(String
         var board = ChatTasksSnapshot(teams: [team("tree", "/trees/abc", .idle, tree: "/work"), team("asks", "/link", .needsApproval),
                                               team("over", "/work", .idle)],
             tasks: [ChatTaskItem(id: "d", title: "d", team: "over", status: "completed"), ChatTaskItem(id: "i1", title: "i", workspace: "/work"),
-                    ChatTaskItem(id: "i2", title: "i"), ChatTaskItem(id: "i3", title: "i", workspace: "/suite")], limit: nil)
+                    ChatTaskItem(id: "i2", title: "i"), ChatTaskItem(id: "i3", title: "i", workspace: "/suite"),
+                    ChatTaskItem(id: "i4", title: "i", workspace: "/work", project: "providerhub:project:p"),
+                    ChatTaskItem(id: "i5", title: "i", workspace: "/empty", project: "providerhub:project:deleted")], limit: nil)
         board.activity = [thread("scratch", "/hidden/scratch"), thread("named", "/work"), thread("stray", "/elsewhere"), thread("asks", "/work"),
                           thread("run", "/work", [("in_progress", 0, 2)], active: true), thread("held", "/work", [("completed", 1, 1), ("blocked", 1, 3)]),
                           thread("rest", "/work", [("pending", 0, 2)])]
         let projects = ChatTasksProject.group(board, places: places) { $0 == "rest" ? .asks("Has a question") : .idle }
-        check(projects.map(\.id) == ["providerhub:project:p", "/work", "/elsewhere", ChatTasksPlaces.noFolder],
+        check(projects.map(\.id) == ["providerhub:project:p", "/work", "/empty", "/elsewhere", ChatTasksPlaces.noFolder],
               "Code's order, then what it does not list, then no folder: \(projects.map(\.id))")
         let all = projects.flatMap(\.cards).map(\.chat) + projects.flatMap(\.inbox).map(\.id)
-        check(all.count == Set(all).count && all.count == 12, "everything on the board is in exactly one project: \(all)")
+        check(all.count == Set(all).count && all.count == 14, "everything on the board is in exactly one project: \(all)")
         let work = projects[1]
         // A worktree is its repository's; a link is what it points to; a pinned Team that is idle keeps its card.
         check(work.live.map(\.chat) == ["asks", "rest", "held", "run", "tree"], "cards out of order: \(work.live.map(\.chat))")
         check(work.quiet.map(\.chat) == ["over"] && work.inbox.map(\.id) == ["i1"], "a finished Team folds and a to-do stays with its folder")
         check(work.calls.map(\.reason) == ["Has a question", "Has a question", "Blocked: Item"], "reasons: \(work.calls.map(\.reason))")
         check(work.summary == "3 need you · 1 working · 1 ready · 1 to do", work.summary)
-        check(projects[0].cards.map(\.chat) == ["named"] && projects[0].inbox.map(\.id) == ["i3"], "a named project keeps its chats and its folder's to-dos")
+        check(projects[0].cards.map(\.chat) == ["named"] && projects[0].inbox.map(\.id) == ["i3", "i4"], "a named project keeps its chats, its folder's to-dos and those put in it")
+        check(projects[2].inbox.map(\.id) == ["i5"], "a to-do whose project is gone goes by its folder")
         check(projects[0].place.teamFolders == ["/suite", "/shared"] && work.place.teamFolders == ["/work"], "a new Team's folders")
-        check(projects[3].place.name == "No Folder" && projects[3].quietSummary == "1 finished", "no folder: \(projects[3].quietSummary)")
+        check(projects[4].place.name == "No Folder" && projects[4].quietSummary == "1 finished", "no folder: \(projects[4].quietSummary)")
         print("TASKS_GROUPING_OK")
     }
 }

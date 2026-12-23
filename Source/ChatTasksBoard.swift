@@ -37,6 +37,8 @@ struct ChatTaskItem: Identifiable, Equatable {
     var status = "pending"
     /// The folder an Inbox task is about, which suggests the Team for it.
     var workspace: String?
+    /// The named project it was put in, which may share its folder with others.
+    var project: String?
     var updated = Date()
     /// The member's name, as the Host resolved it.
     var ownerName = ""
@@ -387,7 +389,8 @@ struct ChatTasksWindow: View {
                     if panes.rail > 0 {
                         HubSidebar(tabs: switchTabs) {
                             ChatTasksRail(projects: projects, others: others, scope: choice,
-                                          newTask: { newTask(in: scope) }, newTeam: { newTeam(in: scope) })
+                                          newTask: { newTask(in: scope) }, newTeam: { newTeam(in: scope) },
+                                          drop: focus == .board ? { id, place in move(id, to: place) } : nil)
                         }
                         .hubGlassPane(.sidebar).frame(width: panes.rail)
                         ChatPaneDivider(label: "Sidebar width", width: panes.rail, direction: 1,
@@ -402,7 +405,7 @@ struct ChatTasksWindow: View {
                                         setLimit: { model?.setLimit($0) }, openArchive: openArchive)
                         if let notice = model?.notice, !notice.isEmpty { noticeLine(notice) }
                         Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
-                        content(projects, scope: scope).frame(maxWidth: .infinity, maxHeight: .infinity).hubGlassPane(.transcript)
+                        content(projects, others: others, scope: scope).frame(maxWidth: .infinity, maxHeight: .infinity).hubGlassPane(.transcript)
                     }
                 }
             }
@@ -440,7 +443,14 @@ struct ChatTasksWindow: View {
         guard sheet == nil else { return }
         model?.closeSheet()
         sheet = .task(ChatTaskItem(id: "new-" + UUID().uuidString, title: "", team: team,
-                                   workspace: team == nil ? place?.folders.first : nil))
+                                   workspace: team == nil ? place?.folders.first : nil,
+                                   project: team == nil && place?.named == true ? place?.id : nil))
+    }
+    /// A to-do put in another project; dropped on its own it stays as it is.
+    private func move(_ id: String, to place: ChatTasksPlaces.Place) {
+        guard let task = snapshot.inbox.first(where: { $0.id == id }),
+              places.place(folder: task.workspace, project: task.project) != place.id else { return }
+        model?.move(task, folder: place.folders.first, project: place.named ? place.id : nil)
     }
     private func newTeam(in place: ChatTasksPlaces.Place?) {
         guard sheet == nil else { return }
@@ -466,7 +476,7 @@ struct ChatTasksWindow: View {
         .padding(.horizontal, HubTheme.Spacing.md).padding(.bottom, 6)
     }
 
-    @ViewBuilder private func content(_ projects: [ChatTasksProject], scope: ChatTasksPlaces.Place?) -> some View {
+    @ViewBuilder private func content(_ projects: [ChatTasksProject], others: [ChatTasksPlaces.Place], scope: ChatTasksPlaces.Place?) -> some View {
         switch focus {
         case .board:
             let shown = scope.map { scope in projects.filter { $0.id == scope.id } } ?? projects
@@ -479,7 +489,9 @@ struct ChatTasksWindow: View {
                 ChatTasksEmpty(text: connection ?? "Chats appear here when they have tasks or to-dos. Choose New Team to give work to a Team.")
             } else {
                 ChatTasksProjectSections(projects: shown, calls: calls, single: scope, teams: snapshot.teams, routes: routes, model: model,
-                                         show: show, open: { sheet = .task($0) },
+                                         places: (projects.map(\.place) + others).filter { $0.id != ChatTasksPlaces.noFolder }
+                                             + [ChatTasksPlaces.nowhere],
+                                         move: move, show: show, open: { sheet = .task($0) },
                                          runInWorktree: { model?.closeSheet(); sheet = .worktree($0) },
                                          newTask: { newTask(in: $0) }, newTeam: { newTeam(in: $0) })
             }
@@ -498,6 +510,11 @@ struct ChatTasksWindow: View {
         case .archive:
             ChatTasksArchive(rows: archive, loading: model?.archiveLoading ?? false, routes: routes, clear: { model?.clearArchive() })
         }
+    }
+
+    private func placeName(_ task: ChatTaskItem) -> String? {
+        let id = places.place(folder: task.workspace, project: task.project)
+        return places.order.first { $0.id == id }?.name
     }
 
     private func show(_ card: ChatTasksCard) {
@@ -526,7 +543,7 @@ struct ChatTasksWindow: View {
                 case .task(let task):
                     let original = snapshot.tasks.first { $0.id == task.id }
                     ChatTaskEditor(task: task, isNew: original == nil, teams: snapshot.teams,
-                                   routes: routes, teamLocked: original?.team != nil,
+                                   routes: routes, place: placeName(task), teamLocked: original?.team != nil,
                                    pending: model?.sheetPending ?? false, notice: model?.sheetNotice ?? "",
                                    cancel: dismissSheet,
                                    save: { edited in
@@ -795,6 +812,9 @@ private struct ChatTasksProjectSections: View {
     var teams: [ChatTasksTeam]
     var routes: [ChatRoute]
     var model: ChatTasksModel?
+    /// Every project a to-do can move to.
+    var places: [ChatTasksPlaces.Place]
+    var move: (String, ChatTasksPlaces.Place) -> Void
     var show: (ChatTasksCard) -> Void
     var open: (ChatTaskItem) -> Void
     var runInWorktree: (ChatTaskItem) -> Void
@@ -806,6 +826,8 @@ private struct ChatTasksProjectSections: View {
     /// the whole board, open where the project is shown alone.
     @State private var quietFlipped: Set<String> = []
     @State private var quietShowsAll: Set<String> = []
+    /// The project a dragged to-do is over.
+    @State private var dropTarget: String?
     /// Quiet rows shown before "Show more".
     private static let quietRows = 12
 
@@ -840,6 +862,10 @@ private struct ChatTasksProjectSections: View {
                 if !project.quiet.isEmpty { quiet(project, folds: single != nil || !onlyQuiet) }
             }
         }
+        // Anywhere in a section takes a to-do for its project; a Team's own
+        // card, on top, takes it for that Team.
+        .contentShape(Rectangle())
+        .modifier(ChatTasksProjectDrop(place: project.place, over: $dropTarget, drop: move, inset: 8))
         .accessibilityElement(children: .contain).accessibilityLabel(project.place.name)
     }
 
@@ -938,7 +964,7 @@ private struct ChatTasksProjectSections: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(task.title)
-            .accessibilityHint("Opens the task. Drag it onto a Team to give it to them.")
+            .accessibilityHint("Opens the task. Drag it onto a Team to give it to them, or onto another project to move it.")
             Menu { giveMenu(task, in: project) } label: {
                 HStack(spacing: 3) {
                     Text("Give to")
@@ -955,6 +981,9 @@ private struct ChatTasksProjectSections: View {
         .contextMenu {
             Button("Open") { open(task) }
             Menu("Give to") { giveMenu(task, in: project) }
+            Menu("Move to") {
+                ForEach(places.filter { $0.id != project.id }) { place in Button(place.name) { move(task.id, place) } }
+            }
             Divider()
             Button("Delete") { model?.delete(task) }
         }
