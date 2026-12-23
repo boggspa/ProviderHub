@@ -426,14 +426,15 @@ public struct CompanionStore: Equatable {
 
     /// A piece of a reply goes to its row wherever that is held: in a Team one
     /// member can still be writing after the others have added a page of rows.
-    /// Text for a row not held here, or that does not follow on from what is,
-    /// is left out. The finished row comes whole, so neither is worth a
-    /// request, and a copy taken then would not mend it.
+    /// Text from the middle of a row not held here, or that does not follow on
+    /// from what is, is left out. The finished row comes whole, so neither is
+    /// worth a request, and a copy taken then would not mend it.
     private mutating func write(_ event: [String: Any]) {
         let addition = event["text"] as? String ?? "", offset = event["offset"] as? Int
-        guard let index = row(event["id"] as? String ?? "live") else {
-            // Hosts that name no row send its text alone.
-            if event["id"] as? String == nil, (offset ?? 0) == 0 { append(.streaming("live", text: addition)) }
+        let id = event["id"] as? String ?? "live"
+        guard let index = row(id) else {
+            // The start of a reply makes its row, if nothing announced it.
+            if (offset ?? 0) == 0, event["event"] as? String == "delta" { append(.streaming(id, text: addition)) }
             return
         }
         if let offset {

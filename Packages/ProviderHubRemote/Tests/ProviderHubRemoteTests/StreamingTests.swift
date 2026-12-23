@@ -80,18 +80,34 @@ final class StreamingTests: XCTestCase {
         XCTAssertEqual(model.store.visibleEntries.last?.text, "The whole reply")
     }
 
-    /// Text for a row the phone has never had makes no row of its own. The
+    /// Text from the middle of a row the phone has never had makes no row. The
     /// finished row is older than what is held, so it comes with its page.
-    func testTextForARowNotHeldIsLeftOut() {
+    func testTextFromTheMiddleOfARowNotHeldIsLeftOut() {
         let (model, transport) = connected()
         model.receiveRemote(snapshot(0, [reply("first", "Shown", live: false, time: 100)], hasMore: true))
-        model.receiveRemote(delta(1, ["event": "delta", "id": "above", "offset": 0, "text": "Begins"]))
+        model.receiveRemote(delta(1, ["event": "older_delta", "id": "above", "offset": 0, "text": "Begins"]))
         model.receiveRemote(delta(2, ["event": "delta", "id": "above", "offset": 900, "text": "goes on"]))
         model.receiveRemote(delta(3, ["event": "entry", "entry": reply("above", "Ends", live: false, time: 40)]))
         XCTAssertEqual(model.store.visibleEntries.map(\.id), ["first"])
         model.receiveRemote(delta(4, ["event": "entry", "entry": reply("next", time: 101)]))
         XCTAssertEqual(model.store.visibleEntries.map(\.id), ["first", "next"])
         XCTAssertEqual(transport.snapshots, 0)
+    }
+
+    /// The start of a reply makes its row when nothing announced it, as the
+    /// Mac Remote's own check of itself does, and the finished row replaces it.
+    func testAReplyNobodyAnnouncedMakesItsRow() {
+        for hasMore in [false, true] {
+            let (model, transport) = connected()
+            model.receiveRemote(snapshot(0, [reply("first", "Shown", live: false, time: 100)], hasMore: hasMore))
+            model.receiveRemote(delta(1, ["event": "delta", "id": "new", "offset": 0, "text": "Begins"]))
+            model.receiveRemote(delta(2, ["event": "delta", "id": "new", "offset": 6, "text": " and goes on"]))
+            XCTAssertEqual(model.store.visibleEntries.map(\.text), ["Shown", "Begins and goes on"])
+            XCTAssertEqual(model.store.visibleEntries.last?.isLive, true)
+            model.receiveRemote(delta(3, ["event": "entry", "entry": reply("new", "Ends", live: false, time: 101)]))
+            XCTAssertEqual(model.store.visibleEntries.map(\.text), ["Shown", "Ends"])
+            XCTAssertEqual(transport.snapshots, 0)
+        }
     }
 
     /// A hole in the events is one request, however many messages find it
