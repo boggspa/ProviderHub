@@ -108,10 +108,18 @@ stopped on a question, an approval or a failure you have not seen, and
 
 ## How it is built
 
-- [ChatLanes.swift](../Source/ChatLanes.swift) is the model, with no views:
-  what a lane says, the order and columns, what needs the user, and a draft as a
-  task. `ChatLanes.build` reads rows, roster, tasks and to-dos already in memory,
-  back only to the start of the run.
+- [ChatLaneRules.swift](../Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/ChatLaneRules.swift)
+  holds the rules every client shares: how an agent stands, the task it has in
+  hand, the rows it is read from and the order of the list. The Mac app compiles
+  it through a link in `Source`.
+- [ChatLanes.swift](../Source/ChatLanes.swift) is the Mac's model, with no views:
+  what a lane says, the columns, what needs the user, and a draft as a task.
+  `ChatLanes.build` reads rows, roster, tasks and to-dos already in memory, back
+  only to the start of the run.
+- [CompanionLanes.swift](../Packages/ProviderHubRemoteCore/Sources/ProviderHubRemoteCore/CompanionLanes.swift)
+  reads the same lanes from what the Mac sends a phone or an iPad. It has a
+  chat's newest rows and pages in the rest, so a member that last spoke before
+  them shows its state and its task but no words.
 - [ChatLanesView.swift](../Source/ChatLanesView.swift) draws the lanes,
   [ChatLanesNeeds.swift](../Source/ChatLanesNeeds.swift) the cards, and
   [ChatLanesPart.swift](../Source/ChatLanesPart.swift) the part around them.

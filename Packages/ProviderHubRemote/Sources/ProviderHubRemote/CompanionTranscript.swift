@@ -3,30 +3,6 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Adapts the bounded wire entries to the exact outline used by macOS.
-struct RemoteTranscriptItem: ChatTranscriptItem {
-    let entry: RemoteEntry
-    var id: String { entry.id }
-    var time: Double? { entry.time }
-    var kind: String { entry.role }
-    var text: String { entry.text }
-    var hasAttachments: Bool { !entry.attachments.isEmpty }
-    var presentationRole: String? { entry.presentationRole }
-    var contributionID: String? { entry.contributionID.isEmpty ? nil : entry.contributionID }
-    var route: String { entry.route }
-    var tool: String? { entry.tool.isEmpty ? nil : entry.tool }
-    var summary: String? { entry.summary.isEmpty ? nil : entry.summary }
-    var detail: String? { entry.detail.isEmpty ? nil : entry.detail }
-    var isError: Bool { entry.isError }
-    var memberID: String? { entry.memberID.isEmpty ? (entry.memberName.isEmpty ? nil : entry.memberName) : entry.memberID }
-    var memberName: String? { entry.memberName.isEmpty ? nil : entry.memberName }
-    var agentID: String? { entry.agentID.isEmpty ? nil : entry.agentID }
-    /// A Fleet stand-in's members; the wire's rows carry none (docs/chat-fleet.md).
-    var agentIDs: [String]? { entry.fleetMembers.isEmpty ? nil : entry.fleetMembers }
-    var changedFiles: [String] { entry.changedFiles }
-    var dispatchID: String? { entry.dispatchID.isEmpty ? nil : entry.dispatchID }
-}
-
 /// A recorded streaming flag describes the row's transport state, not whether
 /// that model round is still active. Match desktop's current-entry selection
 /// so empty placeholders from previous rounds cannot split a tool fold.

@@ -1,28 +1,7 @@
 import AppKit
 import ProviderHubRemoteCore
 
-/// Adapts the bounded wire entries to the outline shared with macOS and iOS.
-struct TranscriptItem: ChatTranscriptItem {
-    let entry: RemoteEntry
-    var id: String { entry.id }
-    var time: Double? { entry.time }
-    var kind: String { entry.role }
-    var text: String { entry.text }
-    var hasAttachments: Bool { !entry.attachments.isEmpty }
-    var route: String { entry.route }
-    var tool: String? { entry.tool.isEmpty ? nil : entry.tool }
-    var summary: String? { entry.summary.isEmpty ? nil : entry.summary }
-    var detail: String? { entry.detail.isEmpty ? nil : entry.detail }
-    var isError: Bool { entry.isError }
-    var presentationRole: String? { entry.presentationRole }
-    var contributionID: String? { entry.contributionID.isEmpty ? nil : entry.contributionID }
-    var memberID: String? { entry.memberID.isEmpty ? (entry.memberName.isEmpty ? nil : entry.memberName) : entry.memberID }
-    var memberName: String? { entry.memberName.isEmpty ? nil : entry.memberName }
-    var agentID: String? { entry.agentID.isEmpty ? nil : entry.agentID }
-    var agentIDs: [String]? { entry.fleetMembers.isEmpty ? nil : entry.fleetMembers }
-    var dispatchID: String? { entry.dispatchID.isEmpty ? nil : entry.dispatchID }
-    var changedFiles: [String] { entry.changedFiles }
-}
+typealias TranscriptItem = RemoteTranscriptItem
 
 /// What the transcript draws from: the selected chat as the store holds it.
 struct TranscriptSnapshot {

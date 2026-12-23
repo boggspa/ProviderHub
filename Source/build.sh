@@ -31,7 +31,7 @@ SWIFT_SOURCES=(
   "$SOURCE_DIR/HubModelUsage.swift" "$SOURCE_DIR/HubModelUsageReader.swift" "$SOURCE_DIR/HubModelUsageLocal.swift" "$SOURCE_DIR/HubPlanLimits.swift" "$SOURCE_DIR/HubPlanRings.swift"
   "$SOURCE_DIR/HubModelUsageView.swift" "$SOURCE_DIR/HubSettingsView.swift" "$SOURCE_DIR/ChatNewThread.swift"
   "$SOURCE_DIR/ChatTasksModel.swift" "$SOURCE_DIR/ChatTasksBoard.swift" "$SOURCE_DIR/ChatTasksProjects.swift" "$SOURCE_DIR/ChatTasksSheets.swift" "$SOURCE_DIR/ChatTasksFixtures.swift"
-  "$SOURCE_DIR/ChatLanes.swift" "$SOURCE_DIR/ChatLanesView.swift" "$SOURCE_DIR/ChatLanesNeeds.swift" "$SOURCE_DIR/ChatLanesPart.swift"
+  "$SOURCE_DIR/ChatLaneRules.swift" "$SOURCE_DIR/ChatLanes.swift" "$SOURCE_DIR/ChatLanesView.swift" "$SOURCE_DIR/ChatLanesNeeds.swift" "$SOURCE_DIR/ChatLanesPart.swift"
   "$SOURCE_DIR/ChatWorkspaceLayout.swift" "$SOURCE_DIR/ChatSplitWorkspace.swift" "$SOURCE_DIR/ChatWorkspaceUI.swift"
   "$SOURCE_DIR/ChatFolderPicker.swift" "$SOURCE_DIR/ChatEnvironmentPicker.swift" "$SOURCE_DIR/ChatProviderActivity.swift"
   "$SOURCE_DIR/ChatCapabilities.swift" "$SOURCE_DIR/ChatBrowser.swift"

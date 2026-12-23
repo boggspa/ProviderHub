@@ -39,7 +39,7 @@ class LanesSourceTests(unittest.TestCase):
 
     def test_every_lanes_file_is_built(self):
         sources = read("build.sh")
-        for name in ("ChatLanes.swift", *VIEWS):
+        for name in ("ChatLaneRules.swift", "ChatLanes.swift", *VIEWS):
             self.assertIn(name, sources)
 
     def test_lanes_has_no_transcript_of_its_own(self):
@@ -118,7 +118,7 @@ class LanesSourceTests(unittest.TestCase):
 
 
 # The app's own files, and the few views they name that a lane never draws.
-FILES = ("ChatLanes", "ChatPaneSizing", "ChatModel", "ChatOutboundWriter", "ChatMentions", "ChatInspectorModel", "ChatWorkspaces", "ChatFolderPicker",
+FILES = ("ChatLaneRules", "ChatLanes", "ChatPaneSizing", "ChatModel", "ChatOutboundWriter", "ChatMentions", "ChatInspectorModel", "ChatWorkspaces", "ChatFolderPicker",
          "ChatSharedTime", "ChatBlackboardModel", "ChatGitOverview", "ChatTeamControls", "ChatNotifications", "ChatPickerRules", "ChatTranscriptLayout",
          "ChatActivityStrip", "ChatQuestions", "ChatSharedActivity", "ChatToolGlyph", "HubTheme", "ChatProviderActivity", "ChatFonts")
 

@@ -127,6 +127,15 @@ public struct RemoteApproval: Codable, Equatable {
     public var id: String
     public var summary: String
     public var detail: String
+    /// The Team member that asks (extension 11). An older Mac names it in the
+    /// summary alone (`CompanionApprovalWords`).
+    public var memberID: String?
+    public var memberName: String?
+    /// The Mac cut the action's words to fit (extension 11).
+    public var truncated: Bool?
+    /// Part of the action is not here. An older Mac cut its words at 500
+    /// characters, and the details at 2,000, without saying so.
+    public var isCut: Bool { truncated ?? (summary.unicodeScalars.count == 500 || detail.unicodeScalars.count == 2000) }
     public init(id: String, summary: String, detail: String) {
         self.id = id
         self.summary = summary
