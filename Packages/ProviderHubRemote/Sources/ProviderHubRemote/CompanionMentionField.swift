@@ -52,6 +52,19 @@ enum MentionPaint {
     typealias Color = NSColor
     #endif
 
+    /// What a draft was last painted from. Each key arrives twice, from the
+    /// text view and back through SwiftUI, and painting a long draft sets
+    /// every line of it again; the second time there is nothing new to paint.
+    struct Painted: Equatable {
+        private let text: NSString
+        private let members: [CompanionMentionTarget]
+        private let accents: [String]
+        private let font: Font
+        init(_ text: String, members: [CompanionMentionTarget], font: Font) {
+            self.text = text as NSString; self.members = members; accents = members.map(\.accentHex); self.font = font
+        }
+    }
+
     static func plain(_ font: Font) -> [NSAttributedString.Key: Any] {
         #if os(iOS)
         [.font: font, .foregroundColor: UIColor.label]
@@ -127,7 +140,7 @@ enum MentionPaint {
 
 #if os(iOS)
 final class MentionUITextView: UITextView {
-    var placeholder = "" { didSet { setNeedsDisplay() } }
+    var placeholder = "" { didSet { if placeholder != oldValue { setNeedsDisplay() } } }
     var onEscape: (() -> Bool)?
     var onMove: ((Int) -> Bool)?
     var onAccept: (() -> Bool)?
@@ -312,23 +325,28 @@ struct MentionTextEditor: UIViewRepresentable {
         var parent: MentionTextEditor
         weak var view: MentionUITextView?
         var applying = false
+        private var painted: MentionPaint.Painted?
         init(_ parent: MentionTextEditor) { self.parent = parent }
 
         func apply(_ view: MentionUITextView) {
             guard !applying else { return }
             applying = true
+            defer { applying = false }
             if view.text != parent.text {
                 view.text = parent.text
+                painted = nil
             }
+            defer { refresh(view) }
+            let next = view.markedTextRange == nil ? view.font.map { MentionPaint.Painted(view.text, members: parent.mentions, font: $0) } : nil
+            guard next == nil || next != painted else { return }
             if let font = view.font, view.markedTextRange == nil {
                 let selected = view.selectedRange
                 let colors = MentionPaint.paint(view.textStorage, members: parent.mentions, font: font)
                 view.swatches = (view.text, colors)
                 view.selectedRange = selected
+                painted = next
             }
             view.setNeedsDisplay()
-            refresh(view)
-            applying = false
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -454,20 +472,24 @@ struct MentionTextEditor: NSViewRepresentable {
         var parent: MentionTextEditor
         weak var view: MentionNSTextView?
         var applying = false
+        private var painted: MentionPaint.Painted?
         init(_ parent: MentionTextEditor) { self.parent = parent }
 
         func apply(_ view: MentionNSTextView) {
             guard !applying else { return }
             applying = true
-            if view.string != parent.text { view.string = parent.text }
+            defer { applying = false }
+            if view.string != parent.text { view.string = parent.text; painted = nil }
+            defer { refresh(view) }
+            let next = view.hasMarkedText() ? nil : view.font.map { MentionPaint.Painted(view.string, members: parent.mentions, font: $0) }
+            guard next == nil || next != painted else { return }
             if let font = view.font, !view.hasMarkedText(), let storage = view.textStorage {
                 let selected = view.selectedRange()
                 MentionPaint.paint(storage, members: parent.mentions, font: font)
                 view.setSelectedRange(selected)
+                painted = next
             }
             view.needsDisplay = true
-            refresh(view)
-            applying = false
         }
 
         func textDidChange(_ notification: Notification) {
