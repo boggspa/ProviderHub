@@ -88,24 +88,62 @@ struct HubInfoButton: View {
         return firm.withAlphaComponent(alpha + max(0, 0.85 - alpha) * share * (alpha < 1 ? 1 : 0))
     }
 
-    /// Coloured text keeps its hue and gives up only what it must to stay
-    /// apart from the paper at this level's darkest or lightest.
-    static func tint(_ color: NSColor, dark: Bool, level: Int) -> NSColor {
+    /// How far a coloured mark stands off the paper, at the least. Even white
+    /// has only 4.58:1 against the grey of the turn, so a mark that asked for
+    /// much more than this would end white or black: its colour comes first,
+    /// except for someone who asked macOS for more contrast.
+    static var standing: Double { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 3 : 1.6 }
+
+    /// A coloured mark at a level: its own hue, and as much of its colour as
+    /// the screen has. Only its lightness gives way, as far as it takes to
+    /// stand off every grey the paper passes through before the next level.
+    /// Kept, since every colour on screen asks again at each level.
+    static func tint(_ color: NSColor, dark: Bool, level: Int, standing: Double = HubDaylight.standing) -> NSColor {
         guard level > 0 else { return color }
         let own = resolved(color, dark: dark)
-        let nearness = level < starts.count ? starts[level] : 1
-        let paper = surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper,
-                            daylight: dark ? nearness / 2 : 1 - nearness / 2)
-        let steady = contrast(own, dark ? HubTheme.Glass.darkPaper : HubTheme.Glass.lightPaper)
-        // A colour already faint on its own paper, as green is on white, is
-        // brought up to 3:1 by the turn.
-        let wanted = steady < 3 ? steady + (3 - steady) * Double(level) / Double(starts.count) : min(steady, 3.5)
-        var low = 0.0, high = 1.0
-        for _ in 0..<10 {
-            let middle = (low + high) / 2
-            if contrast(mix(own, dark ? .white : .black, middle), paper) < wanted { low = middle } else { high = middle }
+        let asked = Tint(red: own.redComponent, green: own.greenComponent, blue: own.blueComponent, dark: dark, level: level, standing: standing)
+        if let known = tints.withLockUnchecked({ $0[asked] }) { return known.withAlphaComponent(own.alphaComponent) }
+        let made = toned(own, dark: dark, level: level, standing: standing)
+        tints.withLockUnchecked {
+            if $0.count > 512 { $0.removeAll() }
+            $0[asked] = made
         }
-        return mix(own, dark ? .white : .black, contrast(own, paper) >= wanted ? 0 : high)
+        return made.withAlphaComponent(own.alphaComponent)
+    }
+    private struct Tint: Hashable { let red, green, blue: CGFloat, dark: Bool, level: Int, standing: Double }
+    private static let tints = OSAllocatedUnfairLock<[Tint: NSColor]>(uncheckedState: [:])
+
+    private static func toned(_ own: NSColor, dark: Bool, level: Int, standing: Double) -> NSColor {
+        let greys = [starts[level - 1], level < starts.count ? starts[level] : 1].map { nearness in
+            luminance(surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper,
+                              daylight: dark ? nearness / 2 : 1 - nearness / 2))
+        }
+        // A grey mark has no colour to be seen by, or to lose: it asks for 3:1.
+        let tone = HubTone(own), asked = standing + max(0, 3 - standing) * max(0, 1 - tone.colourfulness / 0.1)
+        let wanted = min(contrast(own, dark ? HubTheme.Glass.darkPaper : HubTheme.Glass.lightPaper), asked)
+        // The text's side of the grey is the darker one by day and the lighter
+        // by night. A mark across from it gains as the turn nears, so there a
+        // little less will do, but crossing counts double below: only what is
+        // bright by itself does, and a deep colour never turns pastel.
+        let across = max(1, wanted * 0.85)
+        let above = (max(greys[0], greys[1]) + 0.05) * (dark ? wanted : across) - 0.05
+        let below = (min(greys[0], greys[1]) + 0.05) / (dark ? across : wanted) - 0.05
+        guard tone.luminance < above, tone.luminance > below else { return own }
+        /// The least change of lightness toward one end that gets there, and
+        /// how far that is from the usual look, where lost colour counts double.
+        func moved(to end: Double, reaching goal: Double) -> (tone: HubTone, cost: Double)? {
+            guard (0...1).contains(goal) else { return nil }
+            var near = 0.0, far = 1.0
+            for _ in 0..<12 {
+                let middle = (near + far) / 2
+                let luminance = tone.at(tone.lightness + (end - tone.lightness) * middle).luminance
+                if end == 1 ? luminance >= goal : luminance <= goal { far = middle } else { near = middle }
+            }
+            let made = tone.at(tone.lightness + (end - tone.lightness) * far)
+            return (made, hypot((made.lightness - tone.lightness) * ((end == 1) == dark ? 1 : 2), 2 * (made.colourfulness - tone.colourfulness)))
+        }
+        return [moved(to: 1, reaching: above), moved(to: 0, reaching: below)].compactMap { $0 }
+            .min { $0.cost < $1.cost }?.tone.color ?? own
     }
 
     static func contrast(_ a: NSColor, _ b: NSColor) -> Double {
@@ -115,9 +153,9 @@ struct HubInfoButton: View {
 
     static func luminance(_ color: NSColor) -> Double {
         let rgb = color.usingColorSpace(.sRGB) ?? .gray
-        func linear(_ c: CGFloat) -> Double { c <= 0.04045 ? Double(c) / 12.92 : pow((Double(c) + 0.055) / 1.055, 2.4) }
         return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
     }
+    static func linear(_ c: CGFloat) -> Double { c <= 0.04045 ? Double(c) / 12.92 : pow((Double(c) + 0.055) / 1.055, 2.4) }
 
     static func mix(_ a: NSColor, _ b: NSColor, _ share: Double) -> NSColor {
         guard let a = a.usingColorSpace(.sRGB), let b = b.usingColorSpace(.sRGB) else { return a }
@@ -133,6 +171,55 @@ struct HubInfoButton: View {
             own = color.usingColorSpace(.sRGB) ?? color
         }
         return own
+    }
+}
+
+/// A colour by how it looks (OKLab): a lightness, and colour on two axes. Its
+/// lightness can move with the hue held, where mixing with white or black
+/// turns red pink and washes the rest out.
+struct HubTone {
+    var lightness: Double, a: Double, b: Double
+    var colourfulness: Double { hypot(a, b) }
+    var luminance: Double { let c = linear; return 0.2126 * c.red + 0.7152 * c.green + 0.0722 * c.blue }
+
+    init(_ color: NSColor) {
+        let rgb = color.usingColorSpace(.sRGB) ?? .gray
+        let red = HubDaylight.linear(rgb.redComponent), green = HubDaylight.linear(rgb.greenComponent), blue = HubDaylight.linear(rgb.blueComponent)
+        let l = cbrt(0.4122214708 * red + 0.5363325363 * green + 0.0514459929 * blue)
+        let m = cbrt(0.2119034982 * red + 0.6806995451 * green + 0.1073969566 * blue)
+        let s = cbrt(0.0883024619 * red + 0.2817188376 * green + 0.6299787005 * blue)
+        lightness = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    }
+
+    private var linear: (red: Double, green: Double, blue: Double) {
+        let l = pow(lightness + 0.3963377774 * a + 0.2158037573 * b, 3)
+        let m = pow(lightness - 0.1055613458 * a - 0.0638541728 * b, 3)
+        let s = pow(lightness - 0.0894841775 * a - 1.2914855480 * b, 3)
+        return (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+                -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+                -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
+    }
+    private var fits: Bool { let c = linear, range = -0.0001...1.0001; return range.contains(c.red) && range.contains(c.green) && range.contains(c.blue) }
+
+    /// The same hue at another lightness, with as much of the colour as the
+    /// screen can show there.
+    func at(_ lightness: Double) -> HubTone {
+        func with(_ share: Double) -> HubTone { var tone = self; tone.lightness = lightness; tone.a *= share; tone.b *= share; return tone }
+        guard !with(1).fits else { return with(1) }
+        var low = 0.0, high = 1.0
+        for _ in 0..<12 {
+            let middle = (low + high) / 2
+            if with(middle).fits { low = middle } else { high = middle }
+        }
+        return with(low)
+    }
+
+    var color: NSColor {
+        func coded(_ c: Double) -> CGFloat { let v = min(max(c, 0), 1); return CGFloat(v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1 / 2.4) - 0.055) }
+        let c = linear
+        return NSColor(srgbRed: coded(c.red), green: coded(c.green), blue: coded(c.blue), alpha: 1)
     }
 }
 
@@ -318,8 +405,8 @@ enum HubTheme {
             Color(nsColor: dynamicNS(light: light, dark: dark))
         }
 
-        /// An opaque colour here is a mark on a surface, so it firms with the
-        /// text near Dynamic's turn; a wash changes with the appearance.
+        /// An opaque colour here is a mark on a surface, so near Dynamic's turn
+        /// it is kept off the grey; a wash changes with the appearance.
         static func dynamicNS(light: NSColor, dark: NSColor) -> NSColor {
             NSColor(name: nil) { appearance in
                 let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -330,7 +417,7 @@ enum HubTheme {
         }
 
         /// A provider's or a status's own colour, the same in either appearance,
-        /// firmed near Dynamic's turn. Kept per colour: views compare the
+        /// kept off the grey near Dynamic's turn. Kept per colour: views compare the
         /// colours they are given, and a new instance never equals the last.
         static func mark(_ color: Color) -> Color {
             marks.withLock { known in

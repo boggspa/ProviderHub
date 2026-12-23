@@ -166,7 +166,21 @@ import SwiftUI
             ("paper", HubTheme.Glass.paper), ("composer", HubTheme.Semantic.composer),
             ("window", HubSurface(light: .windowBackgroundColor, dark: .windowBackgroundColor))]
         let secondary = HubTheme.Semantic.firming(HubTheme.Semantic.stillInk.withAlphaComponent(0.6))
-        let orange = NSColor(HubTheme.Semantic.accentOnSurface)
+        // What each mark looks like the rest of the day, by day and by night.
+        _ = HubDaylight.shared.set(nil)
+        var marks: [(String, Color)] = [
+            ("green", .green), ("red", .red), ("orange", .orange), ("blue", .blue),
+            ("the accent", HubTheme.Semantic.accentOnSurface), ("context", HubTheme.Semantic.contextWarn),
+            ("Manual", HubTheme.Semantic.approvalManual), ("YOLO", HubTheme.Semantic.approvalYolo)]
+        for (name, red, green, blue) in [("Claude", 217.0, 119.0, 87.0), ("Codex", 112.0, 90.0, 255.0), ("Mistral", 250.0, 82.0, 15.0),
+                                         ("Grok", 117.0, 117.0, 117.0), ("Pi", 104.0, 118.0, 140.0)] {
+            marks.append((name, HubTheme.Semantic.mark(Color(red: red / 255, green: green / 255, blue: blue / 255))))
+        }
+        var usual: [(name: String, colour: NSColor, day: HubTone, night: HubTone)] = []
+        for (name, mark) in marks {
+            let colour = NSColor(mark)
+            usual.append((name, colour, HubTone(shown(colour, false)), HubTone(shown(colour, true))))
+        }
         for step in 0...240 {
             let t = Double(step) / 240, daylight = t * t * (3 - 2 * t), dark = daylight < 0.5
             _ = HubDaylight.shared.set(daylight)
@@ -179,17 +193,25 @@ import SwiftUI
                 check(quiet < ink, "Quiet text stays quieter on \(name)")
             }
             let paper = HubDaylight.surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper, daylight: daylight)
-            let accent = HubDaylight.contrast(shown(orange, dark), paper)
-            check(accent >= 3, "The accent falls to \(accent) at \(daylight)")
-        }
-        // Status colours have to stand out at the turn itself, from both sides.
-        for (daylight, dark) in [(0.4999, true), (0.5, false)] {
-            _ = HubDaylight.shared.set(daylight)
-            let paper = HubDaylight.surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper, daylight: daylight)
-            for (name, colour) in [("green", Color.green), ("red", .red), ("orange", .orange), ("blue", .blue)] {
-                let ratio = HubDaylight.contrast(shown(NSColor(colour), dark), paper)
-                check(ratio >= 2.95, "\(name) falls to \(ratio) at the turn")
+            // A mark never sinks into the grey, and never turns black, white
+            // or pastel to stay off it: it keeps its hue and most of its colour.
+            for (name, colour, day, night) in usual {
+                let seen = shown(colour, dark), tone = HubTone(seen), before = dark ? night : day
+                let ratio = HubDaylight.contrast(seen, paper)
+                // A grey one has only contrast to be seen by.
+                let least = before.colourfulness < 0.01 ? 2.95 : before.colourfulness < 0.05 ? 2.2 : 1.33
+                check(ratio >= least, "\(name) falls to \(ratio) at \(daylight)")
+                guard before.colourfulness > 0.05 else { continue }
+                check(tone.colourfulness >= 0.6 * before.colourfulness, "\(name) keeps \(tone.colourfulness / before.colourfulness) of its colour at \(daylight)")
+                let turned = abs(atan2(tone.b, tone.a) - atan2(before.b, before.a)) * 180 / .pi
+                check(min(turned, 360 - turned) < 2, "\(name) turns by \(turned) degrees at \(daylight)")
             }
+        }
+        // Text the user coloured is read, so it asks for more and gets it.
+        for (daylight, dark) in [(0.4999, true), (0.5, false), (0.3, true), (0.7, false)] {
+            let paper = HubDaylight.surface(light: HubTheme.Glass.lightPaper, dark: HubTheme.Glass.darkPaper, daylight: daylight)
+            let text = HubDaylight.tint(dark ? .systemTeal : .systemIndigo, dark: dark, level: HubDaylight.level(for: daylight), standing: 3.5)
+            check(HubDaylight.contrast(text, paper) >= 3.45, "Coloured text falls to \(HubDaylight.contrast(text, paper)) at \(daylight)")
         }
         // Outside the hour nothing is different from the tokens themselves.
         _ = HubDaylight.shared.set(nil)

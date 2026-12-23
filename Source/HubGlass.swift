@@ -76,7 +76,8 @@ extension ChatHueSurface {
         fadedFill = { light, dark in
             HubDaylight.shared.daylight.map { Color(nsColor: HubDaylight.surface(light: light, dark: dark, daylight: $0)) }
         }
-        firmedText = { HubDaylight.tint($0, dark: $1, level: HubDaylight.shared.level) }
+        // Read, not glanced at: it asks for more than a mark does.
+        firmedText = { HubDaylight.tint($0, dark: $1, level: HubDaylight.shared.level, standing: 3.5) }
     }
 }
 
