@@ -525,7 +525,7 @@ final class BridgeModel: ObservableObject {
                     try process.run()
                     if let input { try stdin.fileHandleForWriting.write(contentsOf: input) }
                     try stdin.fileHandleForWriting.close()
-                    let timeout: Double = ["refresh-all", "refresh-stale", "prepare-launch", "discover", "activate", "codex-prepare", "codex-activate", "cli-accounts"].contains(command) ? 120 : 45
+                    let timeout: Double = ["refresh-all", "refresh-stale", "prepare-launch", "discover", "activate", "codex-prepare", "codex-activate", "cli-accounts", "plan-limits"].contains(command) ? 120 : 45
                     DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                         if process.isRunning { process.terminate() }
                     }
