@@ -287,8 +287,8 @@ struct HubModelUsageBranding {
 /// Limit Counter's meter colours: the provider's own up to 60% used, then a
 /// blend into orange by 90% and into red after it.
 enum HubPlanSeverity {
-    private static let orange = Color(red: 0xF5 / 255, green: 0x9E / 255, blue: 0x0B / 255)
-    private static let red = Color(red: 0xDC / 255, green: 0x26 / 255, blue: 0x26 / 255)
+    private static let orange = HubTheme.Semantic.mark(Color(red: 0xF5 / 255, green: 0x9E / 255, blue: 0x0B / 255))
+    private static let red = HubTheme.Semantic.mark(Color(red: 0xDC / 255, green: 0x26 / 255, blue: 0x26 / 255))
 
     /// The colour a meter filled to `used` (0...1) ends in.
     static func colour(_ used: Double, _ accent: Color) -> Color { used <= 0.6 ? accent : used <= 0.9 ? orange : red }

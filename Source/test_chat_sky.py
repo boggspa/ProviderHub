@@ -1,6 +1,7 @@
 """Verify the New Thread sky: astronomy math, scene palettes/arcs against
 TaskWraith's computeSkyScene reference values, moon path, starfield, wiring."""
 from pathlib import Path
+import json
 import platform
 import shutil
 import subprocess
@@ -172,9 +173,10 @@ import SwiftUI
             ("green", .green), ("red", .red), ("orange", .orange), ("blue", .blue),
             ("the accent", HubTheme.Semantic.accentOnSurface), ("context", HubTheme.Semantic.contextWarn),
             ("Manual", HubTheme.Semantic.approvalManual), ("YOLO", HubTheme.Semantic.approvalYolo)]
-        for (name, red, green, blue) in [("Claude", 217.0, 119.0, 87.0), ("Codex", 112.0, 90.0, 255.0), ("Mistral", 250.0, 82.0, 15.0),
-                                         ("Grok", 117.0, 117.0, 117.0), ("Pi", 104.0, 118.0, 140.0)] {
-            marks.append((name, HubTheme.Semantic.mark(Color(red: red / 255, green: green / 255, blue: blue / 255))))
+        // Every provider's accent, and the orange and red a meter fills into.
+        let providers: [(String, Int)] = [("a filling meter", 0xF59E0B), ("a full meter", 0xDC2626), PROVIDER_ACCENTS]
+        for (name, hex) in providers {
+            marks.append((name, HubTheme.Semantic.mark(Color(red: Double(hex >> 16) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255))))
         }
         var usual: [(name: String, colour: NSColor, day: HubTone, night: HubTone)] = []
         for (name, mark) in marks {
@@ -296,7 +298,11 @@ class ChatSkyNativeTests(unittest.TestCase):
     def test_astronomy_scene_and_starfield_match_taskwraith(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "Cases.swift").write_text(CASES)
+            # Every provider the hub can colour, so a new one is checked too.
+            accents = json.loads((SOURCE / "provider_branding.json").read_text(encoding="utf-8"))["accents"]
+            self.assertIn("claude", accents)
+            (root / "Cases.swift").write_text(CASES.replace(
+                "PROVIDER_ACCENTS", ", ".join(f'("{name}", 0x{value[1:]})' for name, value in sorted(accents.items()))))
             binary = root / "sky-tests"
             compiled = subprocess.run([
                 "xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
