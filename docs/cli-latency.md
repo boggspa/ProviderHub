@@ -14,10 +14,19 @@ still respond to upstream rate limits.
 | --- | --- | --- |
 | Codex | Text streams immediately; native host calls remain validated | Initialized app-server processes are reused. A pending native call retains its thread and receives the real host result on the next matching request. |
 | Muse Code | First complete, validated structured response on the Messages surface; terminal completion on other requests | Fresh exec process per request. The four-step allowance remains; later speculative structured output is not consumed. |
-| Claude Code | Native host handoff or successful terminal result | Lean Chat keeps a scoped streaming conversation across matching tools, user steering and completed contributions on CLI 2.1.290+. Other surfaces retain tool-handoff continuity. Changed history reconstructs portable context. |
+| Claude Code | Text streams immediately; native host handoff or successful terminal result | Lean Chat keeps a scoped streaming conversation across matching tools, user steering and completed contributions on CLI 2.1.290+. Other surfaces retain tool-handoff continuity. Changed history reconstructs portable context. |
 | Grok | Successful terminal event or validated native host handoff | Matching tool calls keep the process. Scoped lean Chat follow-ups after a completed turn use that lease's explicit native session ID and send only new input. |
 | AntiGravity | Successful result or confirmed pre-execution denial receipt | Scoped lean Chat retains a stream-json process after a successful result when the installed CLI advertises that protocol. Early denied native handoffs still retire the process. |
-| Mistral Vibe CLI | Native host handoff or completed turn | Runs on Vibe's own `vibe-app-server`, or over ACP when that is missing or refuses the handshake. Chat keeps the process for matching host results: a call waits at its approval, which stops the 60 s clock on Vibe's `run_typescript` programs, until the host has its result. Team peer previews travel as reference text with the result. User text after a pending call's results (a steer, a teammate's call, the next Team contribution) steers the running turn before the results go in. ACP has no steer, so there it cancels the waiting prompt and goes to the same process as a new one, results first; a prompt whose program ran out of time takes the results the same way instead of a cold replay. |
+| Mistral Vibe CLI | Text streams immediately; native host handoff or completed turn | Runs on Vibe's own `vibe-app-server`, or over ACP when that is missing or refuses the handshake. Chat keeps the process for matching host results: a call waits at its approval, which stops the 60 s clock on Vibe's `run_typescript` programs, until the host has its result. Team peer previews travel as reference text with the result. User text after a pending call's results (a steer, a teammate's call, the next Team contribution) steers the running turn before the results go in. ACP has no steer, so there it cancels the waiting prompt and goes to the same process as a new one, results first; a prompt whose program ran out of time takes the results the same way instead of a cold replay. |
+
+Text a client has seen cannot be taken back. When a Claude Code or Vibe step has
+to be asked again, the model is told what was shown, and the new text waits until
+the step is validated and then starts a new paragraph. A host call written as
+prose waits for the end of the step, which tells whether the reply stands. Each
+message Vibe writes in one step starts its own paragraph, as does one it starts
+again after a broken stream, and text that only repeats a short unit waits until
+something else is written, so a reply that degenerates shows a few copies of it
+before it is stopped.
 
 Codex retains up to eight idle processes. Ordinary idle leases expire after two
 minutes; pending host calls expire after ten minutes. Dead, cancelled, invalid or

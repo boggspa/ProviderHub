@@ -34,7 +34,7 @@ import cli_structured_reply
 from cli_lifecycle import ManagedTurn, TurnTiming, observe_events, is_context_overflow
 from cli_image_history import compact_image_history
 from cli_tool_call import (HOST_EXECUTION_NOTE, MAX_CALLS_PER_TURN, TOOL_RESULTS_KEY, ToolCallError,
-                           ToolCallParser, bracket_call_name, hosted_search_note, normalize_tools,
+                           ToolCallParser, before_bracket_call, bracket_call_name, hosted_search_note, normalize_tools,
                            render_history_call, render_tool_anchor, render_tool_manifest,
                            validate_host_call)
 from effort_map import EFFORT_ORDER
@@ -848,7 +848,7 @@ def _tool_turn(adapter, request, *, timeout):
                         tools=request.get("tools"), tool_choice=request.get("tool_choice"), **options)
         restart = None
         searches = set()
-        paragraph = False
+        paragraph = shown
         narrated = False
         hold = not live_narration or current is not request
         pending_text = []
@@ -989,7 +989,9 @@ def _parse_tool_stream(events, *, tools=None, tool_choice=None, native=False):
     produced any call stops with stop_reason "tool_use" so the harness runs
     its loop. Calls are released only after a successful terminal event, so a
     later malformed envelope or cancellation cannot execute a partial batch.
-    Malformed envelopes become explicit errors without leaking arguments. The inner
+    Malformed envelopes become explicit errors without leaking arguments. A call
+    written as transcript prose waits, with what follows it, for the terminal
+    event, which tells whether the reply stands. The inner
     generator is always closed with the wrapper - that is what kills the
     child CLI when a turn is abandoned.
     """
@@ -997,13 +999,16 @@ def _parse_tool_stream(events, *, tools=None, tool_choice=None, native=False):
     calls = []
     # Plain text kept only to spot a call written as transcript prose.
     written = []
+    waiting = ""
 
     def flush(chunks):
+        nonlocal waiting
         for ptype, payload in chunks:
             if ptype == "text":
                 if payload:
                     written.append(payload)
-                    yield {"type": "text_delta", "text": payload}
+                    text, waiting = before_bracket_call(waiting + payload)
+                    yield {"type": "text_delta", "text": text} if text else {"type": "ping"}
             else:
                 add_call(payload)
 
@@ -1036,6 +1041,8 @@ def _parse_tool_stream(events, *, tools=None, tool_choice=None, native=False):
                     # Nothing ran. _tool_turn retries once with a correction;
                     # past that the reply stands, since it may be quoting one.
                     yield {"type": "bracket_tool_call", "name": named}
+                if waiting:
+                    yield {"type": "text_delta", "text": waiting}
                 if choice.get("type") in {"any", "required", "tool"} and not calls:
                     raise ToolCallError("the model did not make the required host tool call")
                 if choice.get("type") == "tool" and any(

@@ -216,6 +216,26 @@ class LiveTurnTests(AppServerTurnTests):
         self.assertEqual(child.asked("turn/start")[1]["message"], [{"type": "text", "text": "Say it again"}])
         self.assertEqual(len(self.children), 1)
 
+    def test_each_message_in_a_step_is_a_paragraph_and_so_is_one_started_again(self):
+        def script(wire):
+            wire.say("Let me check", " the setup.")
+            wire.say("Now the file.")
+            broken = "assistant-broken"
+            wire.news("history/entryAdded", entry={"id": broken, "type": "message", "role": "assistant",
+                                                   "content": [{"type": "text", "text": "It says for"}]})
+            wire.news("history/entryUpdated", entryId=broken, patch=[{"op": "replace", "path": "/content/0/text", "value": ""}])
+            wire.news("turn/retrying", category="connection", detail="RemoteProtocolError")
+            wire.news("history/entryUpdated", entryId=broken, patch=[{"op": "append", "path": "/content/0/text", "value": "It says"}])
+            wire.news("history/entryUpdated", entryId=broken, patch=[
+                {"op": "replace", "path": "/content", "value": [{"type": "text", "text": "It says 42."}]}])
+            wire.end()
+
+        self.scripts += [script, lambda wire: (wire.say("Yes."), wire.end())]
+        self.assertEqual(self.text(self.leg("Read it")),
+                         "Let me check the setup.\n\nNow the file.\n\nIt says for\n\nIt says 42.")
+        # The breaks are part of the reply a follow-up is matched on.
+        self.assertEqual((self.text(self.leg("Sure?")), len(self.children)), ("Yes.", 1))
+
     def test_a_programs_second_call_costs_no_tokens(self):
         def script(wire):
             wire.counted(1000, 30)

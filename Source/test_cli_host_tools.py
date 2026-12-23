@@ -6,6 +6,7 @@ temporary file. No credentials or external services are used by this suite.
 from contextlib import ExitStack
 from functools import partial
 import io
+import itertools
 import json
 from pathlib import Path
 import tempfile
@@ -515,27 +516,28 @@ class FailedHandoffTests(unittest.TestCase):
 
     def test_a_call_written_as_bracket_text_gets_one_correction_then_stands(self):
         bracket = '[tool call: read_file (vibe_1) with {"path": "a.txt"}]'
-        for second in (envelope(), bracket):
-            with self.subTest(second=second[:12]):
+        for second, live in itertools.product((envelope(), bracket), (False, True)):
+            with self.subTest(second=second[:12], live=live):
                 requests = []
                 def run(request, **kwargs):
                     requests.append(request)
                     yield {"type": "text_delta", "text": "Checking.\n" + (bracket if len(requests) == 1 else second)}
                     yield {"type": "message_stop", "stop_reason": "end_turn"}
                 request = {"tools": TOOLS, "messages": [{"role": "user", "content": "Read file"}]}
-                events = [event for event in cli_routes._tool_turn(SimpleNamespace(run_turn=run), request, timeout=10)
-                          if event["type"] != "ping"]
+                events = [event for event in cli_routes._tool_turn(SimpleNamespace(run_turn=run, LIVE_NARRATION=live),
+                                                                   request, timeout=10) if event["type"] != "ping"]
                 self.assertEqual(len(requests), 2)
+                # Shown as it is written or not, the rejected call never reaches the client.
+                self.assertEqual("".join(event.get("text", "") for event in events),
+                                 ("Checking.\n\n\n" if live else "") + "Checking.\n" + (bracket if second == bracket else ""))
                 correction = requests[1]["messages"][-1]["content"]
                 self.assertIn("read_file call was written as bracketed transcript text", correction)
                 self.assertIn("tool-call delimiters", correction)
                 if second == bracket:
                     # Out of corrections: the reply stands rather than failing the turn.
-                    self.assertEqual([event["type"] for event in events], ["text_delta", "message_stop"])
-                    self.assertEqual(events[-1]["stop_reason"], "end_turn")
+                    self.assertEqual(events[-1], {"type": "message_stop", "stop_reason": "end_turn"})
                 else:
-                    self.assertEqual([event["type"] for event in events],
-                                     ["text_delta", "tool_call", "message_stop"])
+                    self.assertEqual([event["type"] for event in events][-2:], ["tool_call", "message_stop"])
         # Prose naming a tool the host did not offer is left alone.
         def unoffered(request, **kwargs):
             yield {"type": "text_delta", "text": '[tool call: delete_all (x) with {}]'}
@@ -578,16 +580,18 @@ class FailedHandoffTests(unittest.TestCase):
         events = [event for event in cli_routes._tool_turn(SimpleNamespace(run_turn=run, LIVE_NARRATION=True),
                                                           request, timeout=10) if event["type"] != "ping"]
         self.assertEqual([(event["type"], event.get("text")) for event in events],
-                         [("text_delta", "I'll list the files first.\n"), ("text_delta", "Listing now.\n"),
+                         [("text_delta", "I'll list the files first.\n"), ("text_delta", "\n\nListing now.\n"),
                           ("tool_call", None), ("message_stop", None)])
         self.assertEqual(len(requests), 2)
         correction = requests[1]["messages"][-1]["content"]
         self.assertIn("nothing in it was executed", correction)
         self.assertIn("already been shown to the user; do not repeat it", correction)
 
-    def test_claude_route_streams_its_narration(self):
+    def test_routes_with_native_host_calls_stream_their_narration(self):
         import claude_cli_agent
+        import vibe_cli_agent
         self.assertIs(claude_cli_agent.LIVE_NARRATION, True)
+        self.assertIs(vibe_cli_agent.LIVE_NARRATION, True)
 
     def test_repeated_invalid_calls_stop_after_one_retry_and_cancellation_never_retries(self):
         for cancelled in (False, True):

@@ -48,9 +48,6 @@ _NEXT_SECONDS, _QUIET_SECONDS = 0.02, 0.25
 _ARRIVE_SECONDS = 15
 #: How long to wait for the tool servers to attach; Vibe itself gives one 30 s.
 _ATTACH_SECONDS = 35
-#: A repeated short text at the end of a reply means it has degenerated; see
-#: vibe_cli_agent._runaway, which the leg is given.
-_RUNAWAY_STEP = 256
 
 
 class VibeError(RuntimeError):
@@ -330,8 +327,9 @@ class AppServer:
     def updates(self, *, timeout):
         """This session's news as plain events, until ``timeout`` passes quietly.
 
-        ``("text", s)`` and ``("thought", s)`` are the reply and the reasoning
-        as written; ``("call", id, name, arguments)`` a tool call Vibe
+        ``("text", s, id)`` and ``("thought", s, id)`` are the reply and the
+        reasoning as written, with the id of the message they belong to;
+        ``("call", id, name, arguments)`` a tool call Vibe
         announced, ``("ask", id, name)`` its request for permission and
         ``("settled", id)`` its end; ``("search", id, action, results)`` Vibe's
         own web search, with None for results while it runs; ``("status", s)``
@@ -405,7 +403,7 @@ class AppServer:
         kind, written = self._texts[identifier]
         if text:
             written.append(text)
-            yield ("thought" if kind == "reasoning" else "text"), text
+            yield ("thought" if kind == "reasoning" else "text"), text, identifier
 
     def _updated(self, identifier, patch):
         if identifier in self._texts:
@@ -443,6 +441,8 @@ class AppServer:
             return ("\n\n" if written else "") + str(value.get("text") or "")
         else:
             return ""
+        if not whole:
+            self._texts[identifier][1].clear()  # Vibe starts the message again
         return whole[len(written):] if whole.startswith(written) else ""
 
     # -- tokens ---------------------------------------------------------
@@ -544,9 +544,10 @@ def _note(server, event, names, calls, *, search=False) -> None:
         server.answer(identifier, search and str(name).startswith(_SEARCH_GROUP))
 
 
-def read_leg(server, names, deadline, *, runaway, bridge=None, hold=None, state=None, search=False, chat=False):
+def read_leg(server, names, deadline, *, bridge=None, hold=None, state=None, search=False, chat=False):
     """Stream one leg of the running turn as adapter events.
 
+    A text event names the message it belongs to, for vibe_cli_agent._as_written.
     ``names`` maps the qualified names Vibe uses to host tools. Without
     ``bridge`` the first host call ends the step and the next step replays the
     conversation. With one the leg ends when Vibe waits for the host: on a
@@ -555,22 +556,16 @@ def read_leg(server, names, deadline, *, runaway, bridge=None, hold=None, state=
     """
     calls = dict(state.queued) if bridge is not None else {}
     last_call = time.monotonic()
-    tail, unchecked = "", 0
+    retries = 0
     while (remaining := deadline - time.monotonic()) > 0 and not getattr(server.session, "_eof", False):
         for event in server.updates(timeout=min(1 if bridge is None else _NEXT_SECONDS if calls else 0.2, remaining)):
             kind = event[0]
             if kind == "text":
-                tail = (tail + event[1])[-2048:]
-                unchecked += len(event[1])
-                if unchecked >= _RUNAWAY_STEP:
-                    unchecked = 0
-                    if message := runaway(tail):
-                        yield {"type": "error", "code": "vibe_runaway_output", "message": message}
-                        return
-                yield {"type": "text_delta", "text": event[1]}
+                yield {"type": "text_delta", "text": event[1], "message": (event[2], retries)}
             elif kind == "thought":
                 yield {"type": "thinking_delta", "text": event[1]}
             elif kind == "status":
+                retries += 1  # Vibe writes the message it was in again from the start
                 yield {"type": "status", "text": event[1]}
             elif kind == "search":
                 _, identifier, action, results = event

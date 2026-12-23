@@ -68,6 +68,7 @@ HISTORY_ARGUMENT_CHARS = 600
 #: The transcript spelling of a past call before 7 Dec 2026. Text-envelope
 #: models (Mistral through Vibe) copied it from their own earlier turns, so
 #: the host saw prose and the turn ended with no call.
+_BRACKET_OPEN = "[tool call: "
 _BRACKET_CALL = re.compile(r"\[tool call: ([A-Za-z0-9_-]{1,64}) \([^)\n]{0,128}\) with \{")
 
 
@@ -105,6 +106,14 @@ def bracket_call_name(text, tools=None):
         if match.group(1) in names:
             return match.group(1)
     return None
+
+
+def before_bracket_call(text):
+    """``text`` split where a call written as transcript prose starts, or may be starting."""
+    at = text.find(_BRACKET_OPEN)
+    if at < 0:
+        at = len(text) - _longest_sentinel_prefix_tail(text, _BRACKET_OPEN)
+    return text[:at], text[at:]
 
 
 HOST_EXECUTION_NOTE = (

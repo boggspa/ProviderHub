@@ -61,6 +61,9 @@ IMAGE_TRANSPORT = "acp"
 #: Host tools reach Vibe as native MCP tools, never as a rendered call protocol.
 HOST_TOOL_TRANSPORT = "mcp"
 LIVE_HOST_CALLS = True
+#: Narration streams as the model writes it, as on the Claude route: host calls
+#: are native MCP calls here too, so a step rarely has to be asked again.
+LIVE_NARRATION = True
 #: Mistral's own web search connector, on the app-server only.
 WEB_SEARCH = True
 _LIVE_QUIET_SECONDS = 0.5
@@ -142,6 +145,9 @@ _AGENT_PROMPT = (
 # "</br>\n" 5,431 times in one Team contribution (5 Dec 2026).
 _RUNAWAY_SPAN = 2048
 _RUNAWAY_PERIOD = 32
+# Four copies of such a unit, over at least this many characters, may be the
+# start of that or a ruled line: they wait until something else is written.
+_FILLER_SPAN = 48
 _PERMISSION = "session/request_permission"
 #: vibe-acp retries a failed model stream itself and says so only in its log
 #: (vibe 3.1.4 sends nothing over ACP), so a Team member showed a silent
@@ -620,12 +626,50 @@ def _runaway(tail):
     return unit
 
 
-def _degenerate(tail):
-    """What to tell the model when its reply has degenerated into one repeated unit, else ""."""
-    unit = _runaway(tail)
-    return ("Vibe's reply degenerated into the same short text repeated "
-            f"({json.dumps(unit.strip() or unit)}), so Provider Hub stopped it before any of it was "
-            "used. Write the reply normally, without repeated filler.") if unit else ""
+def _repeats(tail):
+    """Whether ``tail`` ends in several copies of one short unit."""
+    for period in range(1, _RUNAWAY_PERIOD + 1):
+        span = max(_FILLER_SPAN, 4 * period)
+        end = tail[-span:]
+        if len(end) == span and end[period:] == end[:-period]:
+            return True
+    return False
+
+
+def _as_written(events):
+    """A leg's events, with its reply fit to show while it is being written.
+
+    Each message Vibe writes in the leg starts its own paragraph, and so does
+    one it starts again after a broken stream. Text that only repeats waits
+    until something else is written, so of a reply that degenerates a client
+    sees a few copies of the filler before the reply is stopped.
+    """
+    message, tail, held = None, "", []
+    try:
+        for event in events:
+            if event["type"] == "status":
+                yield event
+                continue
+            written = event["type"] == "text_delta"
+            if written:
+                text = event["text"]
+                if tail and event["message"] != message and not text[:1].isspace():
+                    text = "\n\n" + text
+                message, tail = event["message"], (tail + text)[-_RUNAWAY_SPAN:]
+                event = {"type": "text_delta", "text": text}
+            held.append(event)
+            if written and _repeats(tail):
+                if unit := _runaway(tail):
+                    yield {"type": "error", "code": "vibe_runaway_output", "message": (
+                        "Vibe's reply degenerated into the same short text repeated "
+                        f"({json.dumps(unit.strip() or unit)}), so Provider Hub stopped it. "
+                        "Write the reply normally, without repeated filler.")}
+                    return
+                continue
+            yield from held
+            held.clear()
+    finally:
+        events.close()
 
 
 def _acp_totals(counts, names):
@@ -653,7 +697,7 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
     host_calls = dict(state.queued) if bridge and state is not None else {}
     executing = []
     last_call = 0.0
-    tail, checked = "", 0
+    retries = 0
     # Vibe counts tokens over the whole session, a live one's earlier turns
     # included, and says nothing new after a leg that asked the model nothing.
     totals, context = state.reported if state is not None and any(state.reported) else None, 0
@@ -688,6 +732,8 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                     state.queued = {}
                 yield {"type": "message_stop", "stop_reason": "max_tokens" if reason == "max_tokens" else "end_turn"}
                 return
+            elif item.get("method") == "_session/retrying":
+                retries += 1  # Vibe writes the message it was in again from the start
             elif item.get("method") == "session/update":
                 params = item.get("params") or {}
                 if params.get("sessionId") != session_id:
@@ -725,15 +771,8 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                 text = block.get("text") if kind and isinstance(block, dict) else None
                 if not isinstance(text, str) or not text:
                     continue
-                if kind == "text_delta":
-                    tail = (tail + text)[-_RUNAWAY_SPAN:]
-                    checked += len(text)
-                    if checked >= 256:
-                        checked = 0
-                        if message := _degenerate(tail):
-                            yield {"type": "error", "code": "vibe_runaway_output", "message": message}
-                            return
-                yield {"type": kind, "text": text}
+                yield {"type": kind, "text": text, **(
+                    {"message": (update.get("messageId"), retries)} if kind == "text_delta" else {})}
         if watch is not None:
             for text in watch.poll():
                 yield {"type": "status", "text": text}
@@ -1181,8 +1220,8 @@ def _live_turn(request, plan, pool, *, timeout, spawner):
 
         receipt = Receipt()
         state = live.state
-        events = (vibe_app_server.read_leg(
-            state.server, _vibe_names(plan["toolset"]), deadline, runaway=_degenerate, bridge=live.bridge, hold=hold,
+        events = _as_written(vibe_app_server.read_leg(
+            state.server, _vibe_names(plan["toolset"]), deadline, bridge=live.bridge, hold=hold,
             state=state, search=plan["search"], chat=plan["chat"]) if state.server is not None else
             _read_prompt(live.session, state.session_id, state.prompt_id, plan, deadline,
                          bridge=live.bridge, hold=hold, state=state, watch=state.retry_watch))
@@ -1227,12 +1266,12 @@ def run_turn(request, *, timeout=300, spawner=None, pool=None):
                 session, server, session_id, root):
             if server is not None:
                 server.prompt(plan["prompt"])
-                yield from vibe_app_server.read_leg(server, _vibe_names(plan["toolset"]), deadline, runaway=_degenerate,
-                                                    search=plan["search"], chat=plan["chat"])
+                yield from _as_written(vibe_app_server.read_leg(
+                    server, _vibe_names(plan["toolset"]), deadline, search=plan["search"], chat=plan["chat"]))
             else:
                 prompt_id = _send(session, session_id, plan["prompt"])
-                yield from _read_prompt(session, session_id, prompt_id, plan, deadline,
-                                        watch=_RetryWatch(root) if plan["chat"] else None)
+                yield from _as_written(_read_prompt(session, session_id, prompt_id, plan, deadline,
+                                                    watch=_RetryWatch(root) if plan["chat"] else None))
     except (CliSessionError, VibeError, OSError, UnicodeError) as exc:
         yield {"type": "error", "message": str(exc) if isinstance(exc, VibeError)
                else "The Vibe session closed before completing the request.",

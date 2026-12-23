@@ -81,8 +81,9 @@ def native(name, raw):
                    "rawInput": raw, "_meta": {"tool_name": name, "effect_kind": "tool"}})
 
 
-def chunk(text):
-    return update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+def chunk(text, message=None):
+    return update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
+                   **({"messageId": message} if message else {})})
 
 
 def denial(tool_id="effect-1"):
@@ -230,14 +231,45 @@ class VibeCliTests(unittest.TestCase):
             chunk("done"), {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
         self.assertEqual([event["type"] for event in events], ["text_delta", "message_stop"])
 
-    def test_runaway_repetition_stops_the_reply(self):
+    def test_each_message_in_a_step_is_a_paragraph_and_so_is_one_started_again(self):
+        events = self.scripted_turn(lambda prompt_id: [
+            chunk("Let me check", "m1"), chunk(" the setup.", "m1"), chunk("Now the file.", "m2"), chunk("It says for", "m3"),
+            {"method": "_session/retrying", "params": {"category": "connection"}}, chunk("It says", "m3"), chunk(" 42.", "m3"),
+            {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
+        self.assertEqual("".join(event.get("text", "") for event in events),
+                         "Let me check the setup.\n\nNow the file.\n\nIt says for\n\nIt says 42.")
+
+    def test_text_is_passed_on_as_it_is_written(self):
+        progress = []
+
+        def leg():
+            yield {"type": "text_delta", "text": "One. ", "message": "m1"}
+            progress.append("went on")
+            yield {"type": "text_delta", "text": "Two.", "message": "m1"}
+
+        stream = vibe._as_written(leg())
+        self.assertEqual((next(stream), progress), ({"type": "text_delta", "text": "One. "}, []))
+        self.assertEqual(next(stream), {"type": "text_delta", "text": "Two."})
+
+    def test_a_ruled_line_waits_for_its_end_and_is_shown_in_full(self):
+        for after in ("", "\nAfter it."):
+            with self.subTest(after=after):
+                events = self.scripted_turn(lambda prompt_id: [
+                    chunk("Before it.\n"), *(chunk("-" * 20) for _ in range(12)), *([chunk(after)] if after else []),
+                    {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
+                self.assertEqual("".join(event.get("text", "") for event in events), "Before it.\n" + "-" * 240 + after)
+                self.assertEqual(events[-1], {"type": "message_stop", "stop_reason": "end_turn"})
+
+    def test_runaway_repetition_stops_the_reply_after_a_few_copies(self):
         events = self.scripted_turn(lambda prompt_id: [
             chunk("I'll start by reading the Provider Hub implementation.\n\n\n"),
             *(chunk("</br>\n") for _ in range(2000)),
             {"id": prompt_id, "result": {"stopReason": "end_turn"}}])
         self.assertEqual(events[-1]["code"], "vibe_runaway_output")
         self.assertIn('"</br>', events[-1]["message"])
-        self.assertLess(sum(len(event.get("text", "")) for event in events), 3000)
+        shown = "".join(event.get("text", "") for event in events)
+        self.assertTrue(shown.startswith("I'll start by reading the Provider Hub implementation.\n\n\n</br>"))
+        self.assertLess(shown.count("</br>"), 10)
 
     def test_ordinary_long_replies_are_not_runaway(self):
         prose = "".join(f"Line {index}: the ordering differs in segment {index * 7 % 13}.\n" for index in range(400))
