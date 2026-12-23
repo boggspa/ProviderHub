@@ -306,6 +306,18 @@ class ChatCatalogueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no longer configured"):
             chat_connection(self.settings, "mistral", "removed")
 
+    def test_a_vibe_login_searches_when_the_installed_vibe_can(self):
+        # Vibe runs the search for any model, and a catalogue saved before it could does not say so.
+        route = "mistral/mistral-large-latest"
+        spec = {"id": route, "provider_id": "mistral", "model_id": "mistral-large-latest", "context": 200000, "tools": True}
+        self.settings.update(_model_specs={route: spec}, mappings={slot[0]: route for slot in SLOTS}, codex_catalogue=[route],
+                             _chat_source_specs={"mistral": {"keychain": {route: spec}}})
+        self.settings["providers"]["mistral"].update(credential_mode="vibe", chat_both_sources=True)
+        for able in (True, False):
+            with self.subTest(able=able), patch("vibe_cli_agent.searches", return_value=able):
+                offered = {row["source"]: row["supportsWebSearch"] for row in chat_choices(self.settings)}
+                self.assertEqual(offered, {"vibe": able, "keychain": False})
+
     def test_mistral_and_codex_list_api_keys_alongside_installed_accounts(self):
         from bridge_core import credentials
 

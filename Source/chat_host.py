@@ -75,6 +75,7 @@ RUNTIME_MODULES = (
     "chat_inspector", "chat_peers", "chat_remote", "chat_remote_actions",
     "chat_remote_controls", "chat_remote_files", "chat_subagents", "cli_images",
     "claude_context", "codex_cli_agent", "openai_persistent", "provider_requests",
+    "vibe_cli_agent",
 )
 
 

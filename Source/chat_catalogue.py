@@ -26,6 +26,11 @@ from openai_persistent import EFFORT as PERSISTENT_EFFORT, supported as persiste
 
 
 def native_search_available(spec, connection, provider):
+    if provider == "mistral" and connection.get("credential_mode") == "vibe":
+        # Vibe runs the search, whichever model asks, and a catalogue saved
+        # before it could (23 Dec 2026) does not say so.
+        from vibe_cli_agent import searches
+        return searches()
     return spec.get("web_search") is True and (connection.get("credential_mode") == "cli" or provider == "openrouter")
 
 

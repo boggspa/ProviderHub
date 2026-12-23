@@ -245,9 +245,11 @@ reply is executed or saved to the member's history.
 A plan or usage limit is not transient, so it is not retried. The member makes
 one request and is parked with the limit, its model and account, and the reset
 time when the provider states one (`failureKind` and `retryAt` in the Team
-record). Throttling, such as a bare HTTP 429 or an overloaded server, still
-gets the five attempts. With a known reset time the Team also holds that exact
-route and account, never the whole provider, since some limits cover one model:
+record). A refusal only the user can settle (a Vibe login that is signed out,
+has a failed payment or lost the model) is not retried either. Throttling, such
+as a bare HTTP 429 or an overloaded server, still gets the five attempts. With
+a known reset time the Team also holds that exact route and account, never the
+whole provider, since some limits cover one model:
 
 - A queued member on it is parked without a request, and a working one stops
   before its next request. Their reasons name the member that met the limit.

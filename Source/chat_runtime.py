@@ -440,6 +440,7 @@ _USAGE_LIMIT = re.compile(
     r"(?:usage|hourly|daily|weekly|monthly|\d+[- ]?hour) (?:[\w-]+ ){0,2}(?:limit|quota|allowance)\b"
     r"|\b(?:quota|budget) (?:has been |is |was )?(?:reached|exhausted|used up)\b"
     r"|(?<!rate )\blimit reached\W{1,4}resets\b|\bout of (?:extra )?usage\b"
+    r"|\bused your (?:[\w-]+ ){0,2}included (?:[\w-]+ ){0,2}usage\b|\bout of (?:[\w-]+ )?allowance\b"
     r"|\binsufficient_quota\b|\bfree-models-per-day\b", re.I)
 #: A burst limit can borrow the same words; these mark it as one that clears itself.
 _BURST_LIMIT = re.compile(r"\bper[- ](?:second|minute)\b|\b[rt]pm\b|\bconcurren|\bretry(?:ing)? (?:in|after) [\d.]+ ?(?:ms|s|sec\w*)\b", re.I)
@@ -453,6 +454,10 @@ _RESET_CLOCK = re.compile(
     r"(?i:(?P<month>" + "|".join(_MONTHS) + r")[a-z]* (?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,? (?P<year>\d{4}))?,?(?: at)? )?"
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d\d))?(?: ?(?P<half>[AaPp])\.?[Mm])?(?![\w:])"
     r"(?: ?\((?P<zone>[\w+/-]+)\)| (?P<short>[A-Z]{2,5})\b)?")
+#: "Mon 09:00 UTC", as Mistral dates a weekly allowance. Without a zone a weekday is not trusted.
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_RESET_WEEKDAY = re.compile(r"(?i:(?P<weekday>" + "|".join(_WEEKDAYS) + r")[a-z]*),? (?:at )?(?P<hour>\d{1,2}):(?P<minute>\d\d)"
+                            r"(?: ?(?:\((?P<zone>[\w+/-]+)\)|(?P<short>[A-Z]{2,5})\b))")
 #: A clock time this far behind is the reset the message meant, not tomorrow's.
 RESET_GRACE = 600
 MAX_RESET = 40 * 86400
@@ -475,6 +480,12 @@ def _reset_time(text, now):
         try:
             stamp = _RESET_ISO.match(rest)
             if stamp: return datetime.fromisoformat(stamp[0]).timestamp()
+            if day := _RESET_WEEKDAY.match(rest):
+                name = day["zone"] or day["short"]
+                base = datetime.fromtimestamp(now, timezone.utc if name.upper() in {"UTC", "GMT", "Z"} else ZoneInfo(name))
+                target = base.replace(hour=int(day["hour"]), minute=int(day["minute"]), second=0, microsecond=0)
+                target += timedelta(days=(_WEEKDAYS.index(day["weekday"].lower()) - base.weekday()) % 7)
+                return target.timestamp() + (7 * 86400 if target.timestamp() < now - RESET_GRACE else 0)
             clock = _RESET_CLOCK.match(rest)
             if not clock or not (clock["half"] or clock["minute"]): continue
             name = clock["zone"] or clock["short"]
@@ -3313,7 +3324,12 @@ class ChatService:
                     chat.pop("persistentPrevious", None)
                 counts = message.get("usage") or {}
                 chat_execution.record(self, counts)
-                chat["usage"] = (counts.get("input_tokens") or 0) + (counts.get("cache_read_input_tokens") or 0) + (counts.get("cache_creation_input_tokens") or 0)
+                # A step that asked the model nothing (a Vibe program's second
+                # call) reports no tokens; the window is as full as it was.
+                chat["usage"] = (counts.get("provider_hub_context_tokens")
+                                 or (counts.get("input_tokens") or 0) + (counts.get("cache_read_input_tokens") or 0)
+                                 + (counts.get("cache_creation_input_tokens") or 0)
+                                 or chat.get("usage") or 0)
                 # A Team final reply and its queue outcome share one durable
                 # boundary in finally; do not first persist it as unfinished.
                 if self.role != "team" or calls: self.save()

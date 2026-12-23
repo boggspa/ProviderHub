@@ -88,6 +88,26 @@ class ChatRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(service.approval)
         return service.approval["id"]
 
+    def test_the_context_meter_shows_the_window_and_not_what_a_step_cost(self):
+        import chat_execution
+        (self.root / "a.txt").write_text("alpha")
+
+        def read(identifier, usage):
+            return {"role": "assistant", "stop_reason": "tool_use", "usage": usage, "content": [
+                {"type": "tool_use", "id": identifier, "name": "read_file", "input": {"path": "a.txt"}}]}
+
+        # One Vibe step can make several model requests, whose input adds up,
+        # and the next can make none.
+        service, _ = self.service([
+            read("c1", {"input_tokens": 9000, "output_tokens": 10, "provider_hub_context_tokens": 4000}),
+            read("c2", {"input_tokens": 0, "output_tokens": 0}),
+            {**response(), "usage": {"input_tokens": 500, "cache_read_input_tokens": 4100, "output_tokens": 5}}])
+        before = []
+        with mock.patch.object(chat_execution, "record", side_effect=lambda chat, _: before.append(chat.chat.get("usage"))):
+            self.send(service)
+            self.finish(service)
+        self.assertEqual((before, service.chat["usage"]), ([None, 4000, 4000], 4600))
+
     def test_claude_cli_output_budget_matches_the_cli_default(self):
         service, _ = self.service([])
         service.chat["messages"] = [{"role": "user", "content": [{"type": "text", "text": "Write the file"}]}]

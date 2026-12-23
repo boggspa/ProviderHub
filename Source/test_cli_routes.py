@@ -520,6 +520,7 @@ class ParseToolStreamTest(unittest.TestCase):
         self.assertIs(cli_routes._hub_row("codex", {"id": "gpt-6-sol", "web_search": True})["web_search"], True)
         self.assertNotIn("web_search", cli_routes._hub_row("codex", {"id": "gpt-6-sol"}))
         self.assertIs(cli_routes._hub_row("grok", {"id": "grok-4.6", "web_search": True})["web_search"], True)
+        self.assertIs(cli_routes._hub_row("mistral", {"id": "mistral-large-4-0", "web_search": True})["web_search"], True)
         self.assertNotIn("web_search", cli_routes._hub_row("muse", {"id": "muse-spark-1.3", "web_search": True}))
         search = {"context_size": None, "allowed_domains": [], "live": True}
         payload = {"messages": [{"role": "user", "content": "latest codex tag?"}], "_web_search": search}
@@ -784,6 +785,19 @@ class ParseToolStreamTest(unittest.TestCase):
                     lambda event: None, model="m", input_tokens=42)
                 self.assertEqual(result["usage"]["input_tokens"], expected)
                 self.assertEqual(result["usage"].get("provider_hub_usage_source"), "estimate" if reported in (None, {}) else None)
+
+    def test_relay_passes_the_window_size_beside_what_the_step_cost(self):
+        result = relay_cli_turn(iter([
+            {"type": "usage", "usage": {"input_tokens": 9000, "output_tokens": 10, "context_tokens": 4000}},
+            {"type": "message_stop", "stop_reason": "end_turn"}]), lambda event: None, model="m", input_tokens=42)
+        self.assertEqual(result["usage"], {"input_tokens": 9000, "output_tokens": 10, "provider_hub_context_tokens": 4000})
+
+    def test_relay_passes_only_the_codes_a_client_acts_on(self):
+        for code, passed in (("authentication_error", True), ("permission_error", True), ("not_found_error", True),
+                             ("invalid_cli_tool_call", True), ("vibe_runaway_output", False)):
+            with self.subTest(code=code):
+                result = relay_cli_turn(iter([{"type": "error", "message": "no", "code": code}]), lambda event: None, model="m")
+                self.assertEqual(result["error_code"], code if passed else None)
 
     def test_later_uncached_snapshot_clears_cache_already_sent_at_message_start(self):
         from responses_bridge import MessagesResponsesAdapter

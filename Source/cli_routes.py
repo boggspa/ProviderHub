@@ -805,6 +805,10 @@ def _without_thinking(events):
 #: grok-4.7-build-fast spent 22.7M input tokens that way on 24 Sep 2026 and
 #: ended without a host call. The same session's other steps ran 5 to 21.
 CLI_SEARCH_BUDGET = 8
+#: Adapter error codes a client acts on. The first is raised only before any
+#: host call is released, so the same round may be asked again; after the
+#: others asking again cannot help until the user has seen to the login.
+_CLIENT_ERROR_CODES = frozenset({"invalid_cli_tool_call", "authentication_error", "permission_error", "not_found_error"})
 
 #: Least turn time a restart (correction, redirect or search stop) must have
 #: left, capped at a quarter of the turn's budget. A retry handed the last
@@ -1287,6 +1291,10 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
                     for key in ("cache_creation_5m_tokens", "cache_creation_1h_tokens"):
                         if type(reported.get(key)) is int and reported[key] >= 0:
                             usage[key] = reported[key]
+                    if type(reported.get("context_tokens")) is int and reported["context_tokens"] > 0:
+                        # Chat only: how full the window is, where a step made
+                        # several model requests and its input is their sum.
+                        usage["provider_hub_context_tokens"] = reported["context_tokens"]
                 continue
             if kind == "error":
                 error = str(event.get("message") or "The CLI turn failed.")
@@ -1295,9 +1303,7 @@ def relay_cli_turn(events, emit, *, model, input_tokens=0) -> dict:
                     error_status = 400
                 elif event.get("http_status") == 400:
                     error_status = 400
-                if event.get("code") == "invalid_cli_tool_call":
-                    # Raised only before any host call is released, so a
-                    # client may request the same round again.
+                if event.get("code") in _CLIENT_ERROR_CODES:
                     error_code = event["code"]
                 break
             if kind == "message_stop":

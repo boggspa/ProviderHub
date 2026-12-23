@@ -27,6 +27,7 @@ AGY = "AntiGravity CLI route failed: agy reported ERROR: "
 FABLE = "Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue."
 KIMI = "To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota"
 DEVIN = "Devin CLI CLI route failed: the devin CLI rejected 'session/prompt': Your "
+VIBE = "Mistral CLI route failed: "
 DEVIN_BUY = " usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload."
 
 
@@ -77,6 +78,14 @@ PHRASES = [
     ("Mistral returned HTTP 402: Vibe budget exhausted.", "usage limit", None),
     ("OpenRouter returned HTTP 429: Rate limit exceeded: free-models-per-day. Add 3 credits to unlock 1000 free model requests per "
      "day: https://openrouter.ai/settings/credits", "usage limit", None),
+    # A Vibe login, as vibe_app_server.failure words it: Vibe 3.1.4, then 3.2.8.
+    (VIBE + "Vibe budget exhausted \u00b7 resets Jan 1, 2027 at 12:00 AM (UTC).", "usage limit",
+     datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()),
+    (VIBE + "You've used your weekly included Vibe usage \u00b7 resets Mon 09:00 UTC. Enable pay-as-you-go at admin.mistral.ai to "
+     "keep going.", "weekly usage limit", datetime(2026, 12, 14, 9, tzinfo=timezone.utc).timestamp()),
+    (VIBE + "You're out of Vibe allowance \u00b7 resets Dec 20, 2026 at 6:30 PM (UTC).", "usage limit",
+     datetime(2026, 12, 20, 18, 30, tzinfo=timezone.utc).timestamp()),
+    (VIBE + "You're out of Vibe allowance.", "usage limit", None),
 ]
 # Throttling, and other failures whose words come close: (error, retried as before).
 OTHERS = [
@@ -92,6 +101,8 @@ OTHERS = [
     ("the claude CLI did not finish before its deadline; last output: usage limit reached", False),
     ("You've reached your output token limit", False), ("the prompt is above the 1,000,000-token context limit", False),
     (CLAUDE + "Failed to authenticate: this login reached its time limit and cannot be renewed.", False),
+    (VIBE + "this login was refused. Please resolve your last payment failure to restore access.", False),
+    (VIBE + "Rate limit exceeded for mistral (model: mistral-large-4-0).", True),
 ]
 
 
@@ -121,12 +132,17 @@ class UsageLimitTextTests(unittest.TestCase):
         self.assertEqual(reset("resets 11:30pm (Europe/London)", NOW - 60), NOW)
         self.assertEqual(reset("resets at 23:45 UTC"), NOW + 900)
         self.assertEqual(reset("resets 2026-12-09T01:30:00+01:00"), NOW + 3600)
+        # A weekday is the next one, or today's when it has only just passed.
+        self.assertEqual(reset("resets Wed 09:00 UTC"), NOW + 9.5 * 3600)
+        self.assertEqual(reset("resets Tue 23:25 UTC"), NOW - 300)
+        self.assertEqual(reset("resets Tue 09:00 UTC"), NOW + 7 * 86400 - 14.5 * 3600)
+        self.assertEqual(reset("resets Thursday, 09:00 (Europe/London)"), london(10, 9))
         # A new year, and a reply that arrives just after the reset it names.
         self.assertEqual(reset("resets Jan 2 at 7am (Europe/London)"), datetime(2027, 1, 2, 7, tzinfo=LONDON).timestamp())
         self.assertEqual(reset("resets 11:25pm (Europe/London)"), NOW - 300)
         self.assertEqual(reset("resets Dec 8 at 11pm (Europe/London)"), NOW - 1800)
         # Unreadable or implausible: no time rather than a wrong one.
-        for words in ("resets 3pm (Mars/Olympus)", "resets 3:15 PM PST", "resets 25:10", "resets Thursday at 3pm", "resets Feb 31 at 3pm",
+        for words in ("resets 3pm (Mars/Olympus)", "resets 3:15 PM PST", "resets 25:10", "resets Thursday at 3pm", "resets Thursday 15:00", "resets Feb 31 at 3pm",
                       "resets 2026-12-09 03:00", "resets in 3 months", "resets soon", "resets in 90 days", "try again shortly"):
             with self.subTest(words=words): self.assertIsNone(reset(words))
 

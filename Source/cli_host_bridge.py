@@ -216,6 +216,11 @@ class HostCallBridge:
             self._bound = bound
             return "ready", frozenset(bound)
 
+    def wait(self, timeout) -> None:
+        """Sleep until another forwarded call arrives, or ``timeout`` seconds pass."""
+        with self._condition:
+            self._condition.wait(timeout)
+
     def deliver(self, identifier, result) -> bool:
         """Answer the bound call ``identifier`` with an MCP tool result; False if it cannot be."""
         with self._condition:

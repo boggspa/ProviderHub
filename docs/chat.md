@@ -373,10 +373,12 @@ disc on a dark window, a dark disc on a light one.
 
 **Allow web search** is on by default and saved across app launches. It enables
 the provider's native search on routes that advertise support: eligible Codex,
-Claude and Grok CLI models, and eligible OpenRouter API routes. Models without
-native search continue to work; Settings shows that search is unavailable for
-the selected model. OpenRouter uses its native engine without a third-party
-search fallback. No separate search account or API key is needed.
+Claude and Grok CLI models, every model on a Mistral Vibe login (Vibe runs the
+search, so it needs a Vibe with `vibe-app-server`), and eligible OpenRouter API
+routes. Models without native search continue to work; Settings shows that
+search is unavailable for the selected model. OpenRouter uses its native engine
+without a third-party search fallback. No separate search account or API key is
+needed.
 
 The preference also applies to Team members, helpers, read-only lanes and Side Chats, using
 each agent's own model capabilities. A change takes effect on the next model

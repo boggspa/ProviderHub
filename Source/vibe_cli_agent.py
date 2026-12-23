@@ -1,7 +1,12 @@
-"""Run Mistral Vibe model routes through the installed ACP client.
+"""Run Mistral Vibe model routes through the installed Vibe.
+
+A turn runs on Mistral's own app-server (vibe_app_server), which can steer a
+running turn and says why one failed. A Vibe without a usable app-server
+serves the turn over ACP instead (``vibe-acp``), as every turn was before 23
+Dec 2026; discovery always asks over ACP.
 
 Host tools reach the model as native functions. Each request's tools are
-served by cli_host_mcp's stdio server, attached to the ACP session as the MCP
+served by cli_host_mcp's stdio server, attached to the session as the MCP
 server ``host``, so Vibe lists them as ``mcp_host.<tool>`` and the model calls
 them the way it was trained to. Vibe's own file, shell, skill and scratchpad
 functions are disabled by qualified name: a bare name or a catch-all pattern
@@ -11,9 +16,10 @@ vibe-acp 3.1.4 on 8 Dec 2026.
 
 In Chat the session stays alive across host calls: the MCP server forwards
 each call to the hub over cli_host_bridge, the adapter hands it to the host and
-holds the ACP prompt open, and the host's result answers the waiting call in
-the same Vibe process. Elsewhere a host call ends the step and the next step
-replays the transcript into a fresh process.
+holds the turn open, and the host's result answers the waiting call in the
+same Vibe process. Words the user or a teammate adds meanwhile steer that same
+turn. Elsewhere a host call ends the step and the next step replays the
+transcript into a fresh process.
 
 This replaced a text tool-call envelope (removed 8 Dec 2026). Mistral Large 4
 spent about half its messages on that protocol and restarted its work on most
@@ -38,21 +44,25 @@ from typing import Any
 from cli_conversation import Receipt, completed_delta, scope as conversation_scope, without_reasoning
 from cli_host_bridge import HostBridgeError, HostCallBridge
 from cli_host_mcp import SERVER_NAME, HostToolset, server_command
-from cli_images import prompt_content
+from cli_images import normalize_image, prompt_content
 from cli_lifecycle import cleanup_after_exit
 import cli_live_session
 from cli_session import CliSessionError, StdioSession, minimal_env, resolve_binary
 from cli_tool_call import (HOST_EXECUTION_NOTE, MAX_CALLS_PER_TURN, TRANSCRIPT_HEADER,
                            TRANSCRIPT_HEADER_WITHOUT_NOTE, normalize_tools, transcript_footer)
 from codex_session_pool import SessionPool, digest, history_blocks
+import vibe_app_server
+from vibe_app_server import AppServer, AppServerUnavailable, ToolsMissing, VibeError
 
 PROVIDER_ID = "mistral"
-TRANSPORT = "acp_stdio"
+TRANSPORT = "app_server"
 SYSTEM_PROMPT_TRANSPORT = "prompt"
 IMAGE_TRANSPORT = "acp"
 #: Host tools reach Vibe as native MCP tools, never as a rendered call protocol.
 HOST_TOOL_TRANSPORT = "mcp"
 LIVE_HOST_CALLS = True
+#: Mistral's own web search connector, on the app-server only.
+WEB_SEARCH = True
 _LIVE_QUIET_SECONDS = 0.5
 _INIT = {"protocolVersion": 1, "clientCapabilities": {},
          "clientInfo": {"name": "provider-hub", "version": "1.0.0"}}
@@ -94,6 +104,9 @@ _NATIVE_TOOLS_OFF = json.dumps([
     r"re:(file_system|self|vibe|agents|process|connector_.*)\..*",
     r"re:(agents|process|connector)_.*", "skill",
 ])
+#: The same without the connectors, for a turn that enables Mistral's web search and names it.
+_NATIVE_TOOLS_OFF_FOR_SEARCH = json.dumps([r"re:(file_system|self|vibe|agents|process)\..*", r"re:(agents|process)_.*",
+                                           "skill"])
 #: A turn without host tools needs no MCP server and no Vibe function.
 _ALL_TOOLS_OFF = '["*"]'
 #: Vibe gives an MCP call 60 s by default, and a server attached through ACP
@@ -159,12 +172,47 @@ class _RetryWatch:
                 if (match := _RETRY_LINE.search(line))]
 
 
-class VibeError(RuntimeError):
-    """Vibe could not serve the selected model with the selected account."""
-
-
 def _binary():
     return resolve_binary(("vibe-acp",), (Path.home() / ".local/bin", Path("/opt/homebrew/bin")))
+
+
+#: App-servers that failed Provider Hub's handshake, by path and modification time: an update gets a new try.
+_UNUSABLE = set()
+
+
+def _stamp(binary):
+    try:
+        return binary, os.stat(binary).st_mtime_ns
+    except OSError:
+        return binary, None
+
+
+def _app_server():
+    """The app-server installed beside this Vibe's ACP program, or None."""
+    binary = _binary()
+    if not binary:
+        return None
+    path = str(Path(binary).with_name(vibe_app_server.BINARY))
+    return path if os.access(path, os.X_OK) and os.path.isfile(path) and _stamp(path) not in _UNUSABLE else None
+
+
+def searches() -> bool:
+    """Whether this Vibe can run Mistral's web search for any of its models."""
+    return _app_server() is not None
+
+
+def search_enabled(value) -> bool:
+    """Whether the hosted search can run here without widening it.
+
+    Mistral's search is always live and takes no domain filter, so a
+    cached-only or domain-limited request runs without search."""
+    return isinstance(value, dict) and value.get("live") is not False and not value.get("allowed_domains")
+
+
+def _enabled_tools(toolset, search):
+    """The tools a turn leaves on: the host's, and Mistral's web search when asked for."""
+    names = ([vibe_app_server.HOST_TOOLS] if toolset is not None else []) + ([vibe_app_server.SEARCH_TOOLS] if search else [])
+    return names or [vibe_app_server.NO_TOOLS]
 
 
 def _home(config_dir):
@@ -223,10 +271,12 @@ def _copy_dotenv_key(home, profile, key):
 
 
 
-def _prepare(config_dir, root, *, tools_path=None, max_tokens=None):
+def _prepare(config_dir, root, *, tools_path=None, max_tokens=None, search=False):
     """Write the isolated Vibe profile under ``root``; the child's env and its working directory.
 
     ``tools_path`` (a cli_host_mcp tools file) declares the host MCP server.
+    ``search`` lets Vibe load Mistral's connectors, of which a turn enables
+    only the web search.
     """
     mcp = tools_path is not None
     home, key = _profile(config_dir)
@@ -257,9 +307,14 @@ def _prepare(config_dir, root, *, tools_path=None, max_tokens=None):
         "VIBE_HOME": str(profile), "TMPDIR": str(root),
         "VIBE_PROVIDERS": json.dumps([{"name": "mistral", "api_base": _BASE,
                                        "api_key_env_var": key, "backend": "mistral"}]),
-        "VIBE_DISABLED_TOOLS": _NATIVE_TOOLS_OFF if mcp else _ALL_TOOLS_OFF,
+        "VIBE_DISABLED_TOOLS": (_NATIVE_TOOLS_OFF_FOR_SEARCH if search else _NATIVE_TOOLS_OFF if mcp
+                                else _ALL_TOOLS_OFF),
+        # vibe-acp replaces the disabled list with its own (3.1.4), which left
+        # Vibe's file and shell tools asking for permission: naming what stays
+        # on puts them out of reach by policy.
+        "VIBE_ENABLED_TOOLS": json.dumps([vibe_app_server.HOST_TOOLS if mcp else vibe_app_server.NO_TOOLS]),
         "VIBE_ENABLE_MCP": "true" if mcp else "false",
-        "VIBE_ENABLE_CONNECTORS": "false", "VIBE_ENABLE_SUBAGENTS": "false",
+        "VIBE_ENABLE_CONNECTORS": "true" if search else "false", "VIBE_ENABLE_SUBAGENTS": "false",
         "VIBE_ENABLE_BACKGROUND_PROCESSES": "false", "VIBE_ENABLE_AUTO_APPROVE": "false",
         "VIBE_SESSION_LOGGING": '{"enabled":false}', "VIBE_ENABLE_UPDATE_CHECKS": "false",
         "VIBE_ENABLE_AUTO_UPDATE": "false", "VIBE_ENABLE_TELEMETRY": "false",
@@ -290,8 +345,8 @@ def _open(session, workspace):
 
 
 @contextmanager
-def _session(config_dir, timeout, spawner=None, *, max_tokens=None, toolset=None):
-    """One Vibe ACP child for a single prompt; ``toolset`` attaches the list-only host server."""
+def _session(config_dir, timeout, spawner=None):
+    """One ACP session with no tools and no prompt, for what Vibe says about an account."""
     binary = _binary()
     if not binary:
         raise VibeError("Install Mistral Vibe (vibe-acp), then sign in and refresh Mistral's models.")
@@ -299,8 +354,7 @@ def _session(config_dir, timeout, spawner=None, *, max_tokens=None, toolset=None
     session = None
     try:
         root = Path(scratch.name)
-        env, workspace = _prepare(config_dir, root, max_tokens=max_tokens,
-                                  tools_path=toolset.write(root) if toolset is not None else None)
+        env, workspace = _prepare(config_dir, root)
         session = StdioSession([binary], cwd=str(workspace), env=env, timeout=timeout, spawner=spawner)
         yield session, _open(session, workspace), root
     finally:
@@ -311,17 +365,46 @@ def _session(config_dir, timeout, spawner=None, *, max_tokens=None, toolset=None
             cleanup_after_exit(session, scratch.cleanup)
 
 
-def _result(response):
+#: vibe-acp's own error codes (vibe/acp/exceptions.py), as the app-server names the same failures.
+_ACP_ERRORS = {-32000: "unauthorized", -31001: "rate_limit", -31004: "context_too_long"}
+
+
+def _result(response, *, budget=None):
     error = response.get("error")
     if isinstance(error, dict):
-        if error.get("code") == -32000:
-            raise VibeError("Vibe requires sign-in for this model. Open the selected Vibe profile and sign in.")
-        # The vendor can echo configuration or credential details in errors.
-        raise VibeError("Vibe rejected the session request. Check the selected model and sign-in in Vibe.")
+        details = error.get("data") if isinstance(error.get("data"), dict) else {}
+        message = str(error.get("message") or "")
+        code = _ACP_ERRORS.get(error.get("code"))
+        # 3.1.4 reports a refused payment (HTTP 402) as an internal error that carries Mistral's words.
+        if code is None and re.search(r"\bbudget (?:is )?exhausted\b|\bpayment\b|\ballowance\b|\bincluded .*usage\b", message, re.I):
+            code = "usage_limit"
+        raise vibe_app_server.failure(message, code=code, reason=details.get("reason"),
+                                      reset_at=details.get("resetAt"), budget=budget)
     result = response.get("result")
     if not isinstance(result, dict):
         raise VibeError("Vibe returned an invalid ACP response.")
     return result
+
+
+def _acp_budget(session, session_id):
+    """The plan's budget over ACP's account extension, or None."""
+    try:
+        return (session.request("_account/read", {"sessionId": session_id}).get("result") or {}).get("budget")
+    except (CliSessionError, OSError, AttributeError):
+        return None
+
+
+def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> list[tuple]:
+    """The login's Vibe allowance, as Vibe's own /usage screen shows it: the month and any shorter window in it.
+
+    No prompt runs. Rows are plan_limits': ``(minutes, used percent, reset, model)``.
+    """
+    with _session(config_dir, timeout, spawner) as (session, opened, _root):
+        budget = _acp_budget(session, opened["sessionId"]) or {}
+    # Vibe 3.2 adds the shorter ones, under billing's own names ("week").
+    return [(43200, budget.get("usagePercentage"), budget.get("resetAt"), None)] + [
+        ({"week": 10080, "day": 1440}.get(row.get("name")), row.get("usagePercentage"), row.get("resetsAt"), None)
+        for row in budget.get("windows") or () if isinstance(row, dict)]
 
 
 def _option(result, name):
@@ -337,6 +420,7 @@ def _choices(result, name):
 
 def _rows(result):
     current = _option(result, "model").get("currentValue")
+    searching = searches()
     for alias, option in _choices(result, "model").items():
         if not _MODEL.fullmatch(alias) or alias == "local":
             continue
@@ -346,6 +430,8 @@ def _rows(result):
         levels = (_choices(result, "thinking") if alias == current else None) or row.get("thinking_levels", [])
         levels = [level for level in levels if isinstance(level, str) and level in _LEVELS]
         yield {"id": alias, "aliases": [wire], "vibe_alias": alias,
+               # Vibe runs the search, so every model it offers has it.
+               **({"web_search": True} if searching else {}),
                "display_name": option.get("name") or alias,
                "context": row.get("max_context_length"), "max_output": row.get("max_output_tokens"),
                "vision": row.get("supports_images"),
@@ -374,28 +460,33 @@ def auth_state(*, config_dir=None):
 # ---------------------------------------------------------------------------
 
 
+def _effort(request):
+    """The thinking level a request asks Vibe for, in Vibe's own words."""
+    if (request.get("thinking") or {}).get("type") == "disabled":
+        return "off"
+    return {"none": "off", "minimal": "off", "xhigh": "max", "ultra": "max"}.get(request.get("effort"), request.get("effort"))
+
+
 def _configure(session, opened, request):
-    """Activate the request's model and thinking level on a freshly opened session."""
+    """Activate the request's model and thinking level on a freshly opened ACP session."""
     model = request["model"]
     if model not in _choices(opened, "model"):
-        raise VibeError(f"The selected Vibe profile no longer offers {model}. Refresh Mistral's models.")
+        raise VibeError(f"The selected Vibe profile no longer offers {model}. Refresh Mistral's models.",
+                        code="not_found_error")
     session_id = opened["sessionId"]
     if _option(opened, "model").get("currentValue") != model:
         opened = _result(session.request("session/set_config_option", {
             "sessionId": session_id, "configId": "model", "value": model}))
         if _option(opened, "model").get("currentValue") != model:
             raise VibeError("Vibe did not activate the selected model. Refresh Mistral's models.")
-    effort = {"none": "off", "minimal": "off", "xhigh": "max", "ultra": "max"}.get(
-        request.get("effort"), request.get("effort"))
-    if (request.get("thinking") or {}).get("type") == "disabled":
-        effort = "off"
+    effort = _effort(request)
     if effort in _choices(opened, "thinking") and effort != _option(opened, "thinking").get("currentValue"):
         _result(session.request("session/set_config_option", {
             "sessionId": session_id, "configId": "thinking", "value": effort}))
     return session_id
 
 
-def _tools_note(toolset, tool_choice=None, *, live=False) -> str:
+def _tools_note(toolset, tool_choice=None, *, live=False, search=False) -> str:
     """System text naming the attached host tools as Vibe shows them."""
     example = toolset.tools[0]["name"]
     lines = [
@@ -408,6 +499,8 @@ def _tools_note(toolset, tool_choice=None, *, live=False) -> str:
         ("Wait for each host result and continue the task in this session." if live else
          "Each host call ends this step. The host runs the call and returns its result in the next prompt."),
     ]
+    if search:
+        lines.append(_SEARCH_NOTE)
     if isinstance(tool_choice, dict):
         kind = tool_choice.get("type")
         if kind in {"any", "required"}:
@@ -418,6 +511,11 @@ def _tools_note(toolset, tool_choice=None, *, live=False) -> str:
             except KeyError:
                 pass
     return " ".join(lines)
+
+
+#: Vibe finds its connectors' functions the way it finds the host's.
+_SEARCH_NOTE = ("Mistral's web search is attached as `connector_web_search.web_search`, and "
+                "`connector_web_search.open_url` reads one result.")
 
 
 def render_prompt(messages, *, system=None, header=True) -> str:
@@ -444,12 +542,15 @@ def _plan(request, *, live=False) -> dict:
     tools = normalize_tools(request.get("tools"))
     toolset = HostToolset(tools, prefix=_HOST_PREFIX, pattern=_SERVED_NAME) if tools else None
     system = request.get("system") or ""
-    if toolset is not None:
-        system = _tools_note(toolset, request.get("tool_choice"), live=live) + ("\n\n" + system if system else "")
-    return {"tools": tools, "tool_choice": request.get("tool_choice"), "toolset": toolset,
+    search = search_enabled(request.get("web_search")) and searches()
+    note = (_tools_note(toolset, request.get("tool_choice"), live=live, search=search) if toolset is not None
+            else _SEARCH_NOTE if search else "")
+    if note:
+        system = note + ("\n\n" + system if system else "")
+    return {"tools": tools, "tool_choice": request.get("tool_choice"), "toolset": toolset, "search": search,
             "prompt": prompt_content(render_prompt(request["messages"], system=system),
                                      request.get("images") or [], acp=True),
-            "timing": request.get("_cli_timing")}
+            "timing": request.get("_cli_timing"), "chat": bool(request.get("chat_status_events"))}
 
 
 def _send(session, session_id, content):
@@ -519,16 +620,21 @@ def _runaway(tail):
     return unit
 
 
-def _usage(result):
-    usage = result.get("usage") or {}
-    if type(usage.get("inputTokens")) is not int or type(usage.get("outputTokens")) is not int:
+def _degenerate(tail):
+    """What to tell the model when its reply has degenerated into one repeated unit, else ""."""
+    unit = _runaway(tail)
+    return ("Vibe's reply degenerated into the same short text repeated "
+            f"({json.dumps(unit.strip() or unit)}), so Provider Hub stopped it before any of it was "
+            "used. Write the reply normally, without repeated filler.") if unit else ""
+
+
+def _acp_totals(counts, names):
+    """The session's (prompt, completion, cached) totals from an ACP message, or None."""
+    counts = counts if isinstance(counts, dict) else {}
+    prompt, completion, cached = (counts.get(name) for name in names)
+    if type(prompt) is not int or type(completion) is not int:
         return None
-    counts = {"input_tokens": usage["inputTokens"], "output_tokens": usage["outputTokens"]}
-    cached = usage.get("cachedReadTokens")
-    if type(cached) is int and 0 <= cached <= counts["input_tokens"]:
-        counts["input_tokens"] -= cached
-        counts["cache_read_input_tokens"] = cached
-    return {"type": "usage", "usage": counts}
+    return prompt, completion, cached if type(cached) is int and 0 <= cached <= prompt else 0
 
 
 def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None, hold=None, state=None, watch=None):
@@ -548,6 +654,18 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
     executing = []
     last_call = 0.0
     tail, checked = "", 0
+    # Vibe counts tokens over the whole session, a live one's earlier turns
+    # included, and says nothing new after a leg that asked the model nothing.
+    totals, context = state.reported if state is not None and any(state.reported) else None, 0
+
+    def used():
+        if totals is None:
+            return []
+        reported = state.reported if state is not None else (0, 0, 0)
+        if state is not None:
+            state.reported = totals
+        return [vibe_app_server.spent(totals, reported, context if plan.get("chat") else 0)]
+
     while (remaining := deadline - time.monotonic()) > 0 and not session._eof:
         for item in session.events(timeout=min(0.2 if bridge else 1, remaining)):
             if not isinstance(item, dict):
@@ -557,9 +675,9 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                     last_call = time.monotonic()
                 _answer_inbound(session, item, host_calls)
             elif item.get("id") == prompt_id:
-                result = _result(item)
-                if usage := _usage(result):
-                    yield usage
+                result = _result(item, budget=lambda: _acp_budget(session, session_id))
+                totals = _acp_totals(result.get("usage"), ("inputTokens", "outputTokens", "cachedReadTokens")) or totals
+                yield from used()
                 reason = result.get("stopReason")
                 if reason == "cancelled":
                     raise VibeError("Vibe cancelled the request.")
@@ -577,6 +695,10 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                 update = params.get("update") or {}
                 kind = update.get("sessionUpdate")
                 identifier = update.get("toolCallId")
+                if kind == "usage_update":
+                    totals = _acp_totals(update.get("_meta"), ("promptTokens", "completionTokens", "cachedTokens")) or totals
+                    context = update["used"] if type(update.get("used")) is int else context
+                    continue
                 if bridge and kind == "tool_call_update" and identifier in host_calls:
                     if update.get("status") == "in_progress":
                         executing.append(identifier)
@@ -588,6 +710,7 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                     if call is None:
                         continue  # search_tool_functions, compaction, checkpoints, a denied native
                     if not bridge:
+                        yield from used()
                         yield call
                         yield {"type": "message_stop", "stop_reason": "tool_use"}
                         return
@@ -607,11 +730,8 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                     checked += len(text)
                     if checked >= 256:
                         checked = 0
-                        if unit := _runaway(tail):
-                            yield {"type": "error", "code": "vibe_runaway_output", "message": (
-                                "Vibe's reply degenerated into the same short text repeated "
-                                f"({json.dumps(unit.strip() or unit)}), so Provider Hub stopped it before any of it was "
-                                "used. Write the reply normally, without repeated filler.")}
+                        if message := _degenerate(tail):
+                            yield {"type": "error", "code": "vibe_runaway_output", "message": message}
                             return
                 yield {"type": kind, "text": text}
         if watch is not None:
@@ -629,6 +749,7 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                     state.queued = {identifier: call for identifier, call in host_calls.items()
                                     if identifier not in arrived}
                 hold(handed)
+                yield from used()
                 yield from handed.values()
                 yield {"type": "message_stop", "stop_reason": "tool_use"}
                 return
@@ -655,6 +776,10 @@ class _PromptState:
     retry_watch: Any = None
     #: The outstanding prompt already answered (seen while checking for a moved-on prompt).
     settled: bool = False
+    #: The app-server connection; None when the session runs over ACP.
+    server: Any = None
+    #: ACP only: the session's token totals already reported.
+    reported: tuple = (0, 0, 0)
 
     def next_leg(self):
         # ACP keeps the same outstanding prompt id through each result batch.
@@ -673,26 +798,81 @@ _POOL = SessionPool(cli_live_session.dispose, capacity=16, idle_ttl=0, pending_t
 atexit.register(_POOL.close)
 
 
+def _start(request, plan, root, *, timeout, spawner, tools_path=None, stderr=None):
+    """A Vibe child with its session open on the request's model: (process, app-server or None, ACP session ID).
+
+    A Vibe whose app-server speaks another protocol is remembered, and its
+    turns run over ACP until it is updated.
+    """
+    env, workspace = _prepare(request.get("config_dir"), root, max_tokens=request.get("max_tokens"),
+                              tools_path=tools_path, search=plan["search"])
+
+    def spawn(binary):
+        return StdioSession([binary], cwd=str(workspace), env=env, spawner=spawner, stderr=stderr, timeout=timeout)
+
+    if binary := _app_server():
+        session = spawn(binary)
+        try:
+            server = AppServer(session)
+            server.open(workspace, model=request["model"], effort=_effort(request),
+                        tools=_enabled_tools(plan["toolset"], plan["search"]))
+            return session, server, ""
+        except AppServerUnavailable as exc:
+            if exc.lasting:
+                _UNUSABLE.add(_stamp(binary))
+            session.close()
+        except BaseException:
+            session.close()
+            raise
+    session = spawn(_binary())
+    try:
+        return session, None, _configure(session, _open(session, workspace), request)
+    except BaseException:
+        session.close()
+        raise
+
+
+@contextmanager
+def _one_shot(request, plan, timeout, spawner):
+    """One Vibe child for a single prompt; host tools are attached list-only."""
+    if not _binary():
+        raise VibeError("Install Mistral Vibe (vibe-acp), then sign in and refresh Mistral's models.")
+    scratch = tempfile.TemporaryDirectory(prefix="provider-hub-vibe-")
+    session = None
+    try:
+        root = Path(scratch.name)
+        toolset = plan["toolset"]
+        session, server, session_id = _start(request, plan, root, timeout=timeout, spawner=spawner,
+                                             tools_path=toolset.write(root) if toolset is not None else None)
+        yield session, server, session_id, root
+    finally:
+        if session is None:
+            scratch.cleanup()
+        else:
+            session.close()
+            cleanup_after_exit(session, scratch.cleanup)
+
+
 def _spawn_live(request, plan, deadline, spawner):
-    binary = _binary()
-    if not binary:
+    if not _binary():
         raise VibeError("Install Mistral Vibe (vibe-acp), then sign in and refresh Mistral's models.")
     # Short explicit root because macOS's default TMPDIR can exhaust sun_path.
     root = Path(tempfile.mkdtemp(prefix="ph-vibe-", dir="/tmp"))
     toolset = plan["toolset"]
-    bridge = live = None
+    bridge = live = state = None
     try:
         bridge = HostCallBridge(root, lambda served: toolset.host_name(_HOST_PREFIX + served))
-        env, workspace = _prepare(request.get("config_dir"), root, max_tokens=request.get("max_tokens"),
-                                  tools_path=toolset.write(root, bridge=bridge))
-        state = _PromptState(tempfile.TemporaryFile(mode="w+", encoding="utf-8"),
-                             retry_watch=_RetryWatch(root) if request.get("chat_status_events") else None)
-        session = StdioSession([binary], cwd=str(workspace), env=env, spawner=spawner, stderr=state.stderr_handle,
-                               timeout=min(20, max(0.01, deadline - time.monotonic())))
+        state = _PromptState(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+        session, state.server, state.session_id = _start(
+            request, plan, root, spawner=spawner, stderr=state.stderr_handle,
+            timeout=min(20, max(0.01, deadline - time.monotonic())), tools_path=toolset.write(root, bridge=bridge))
         live = cli_live_session.LiveSession(session, str(root), bridge, state, interrupt=_interrupt)
-        opened = _open(session, workspace)
-        state.session_id = _configure(session, opened, request)
-        state.prompt_id = _send(session, state.session_id, plan["prompt"])
+        if state.server is not None:
+            state.server.prompt(plan["prompt"])
+        else:
+            # Over ACP Vibe says it is retrying the provider only in its log.
+            state.retry_watch = _RetryWatch(root) if request.get("chat_status_events") else None
+            state.prompt_id = _send(session, state.session_id, plan["prompt"])
         return live
     except BaseException:
         if live is not None:
@@ -700,6 +880,8 @@ def _spawn_live(request, plan, deadline, spawner):
         else:
             if bridge is not None:
                 bridge.close()
+            if state is not None:
+                state.stderr_handle.close()
             shutil.rmtree(root, ignore_errors=True)
         raise
 
@@ -743,31 +925,52 @@ def _moved_on(live) -> bool:
     return bool(getattr(live.session, "_eof", False))
 
 
+def _server(lease):
+    """The app-server connection a lease holds, or None (an ACP session, or none yet)."""
+    return getattr(getattr(getattr(lease, "session", None), "state", None), "server", None)
+
+
+def _visible(history):
+    """``history`` as a live session recorded it: no reasoning, and none of the searches Vibe ran itself."""
+    shown = []
+    for message in without_reasoning(history):
+        content = message.get("content") if isinstance(message, dict) else None
+        if message.get("role") == "assistant" and isinstance(content, list):
+            message = {**message, "content": [block for block in content if not (
+                isinstance(block, dict) and block.get("type") in {"server_tool_use", "web_search_tool_result"})]}
+        shown.append(message)
+    return shown
+
+
 def _delta(lease, history):
     """How ``history`` continues the lease's Vibe process, or None.
 
     A completed prompt takes a follow-up prompt; a pending handoff takes its
-    results (a dict), or, when new user text follows them, a redirect (a list
-    of messages, see :func:`_steered`).
+    results (a dict), or, when new user input follows them, both (a list of
+    messages, see :func:`_steered`).
     """
     if lease.pending.get("completed"):
         return completed_delta(lease, history)
-    return cli_live_session.continuation(lease, history, images=False) or _steered(lease, history)
+    return cli_live_session.continuation(lease, history, images=False) or _steered(
+        lease, history, images=_server(lease) is not None)
 
 
-def _steered(lease, history, *, need_text=True):
-    """The handoff's results plus the user text after them, as messages for a new prompt.
+def _steered(lease, history, *, need_text=True, images=False):
+    """The handoff's results plus the user input after them, as messages.
 
-    vibe-acp 3.1.4 has no ACP steer, and a second session/prompt while one is
-    open fails ("A turn is already running"). Team input after a waiting call
-    is routine: a user steer, a teammate's team_call, or the next
-    contribution's lead after team_status(waiting) all arrive as user text
-    behind the results. Refusing them started a fresh Vibe process that
-    re-read the transcript and re-discovered its tools between every peer
-    contribution (Team chat 5777a47c, 15 Dec 2026). The caller instead
-    cancels the waiting prompt and sends these messages, results first, as
-    the next prompt to the same process. The results travel as text, so the
-    user's words never become a tool result. Images fall back to a replay.
+    Team input after a waiting call is routine: a user steer, a teammate's
+    team_call, or the next contribution's lead after team_status(waiting) all
+    arrive as user text behind the results. Refusing them started a fresh Vibe
+    process that re-read the transcript and re-discovered its tools between
+    every peer contribution (Team chat 5777a47c, 15 Dec 2026).
+
+    The app-server takes the input as a steer and the results as the waiting
+    calls' own (:func:`_resume_turn`). vibe-acp 3.1.4 has no steer, and a
+    second session/prompt while one is open fails ("A turn is already
+    running"), so over ACP the caller cancels the waiting prompt and sends
+    these messages, results first, as the next prompt to the same process.
+    Either way the user's words never become a tool result. ``images`` allows
+    pictures in the input, which only a steer can carry.
     """
     pending = lease.pending
     if not pending or "prefix" not in pending or not isinstance(history, list):
@@ -805,7 +1008,7 @@ def _steered(lease, history, *, need_text=True):
             results.add(identifier)
         elif kind == "text" and isinstance(block.get("text"), str):
             text = text or bool(block["text"].strip())
-        else:
+        elif kind != "image" or not images:
             return None
         suffix.append({"role": "user", "content": [block]})
     if made != set(calls) or results != set(calls) or need_text and not text:
@@ -855,54 +1058,114 @@ def _redirect(live, calls, deadline) -> bool:
     return live.bridge.check({}) == "ready" and live.returncode is None
 
 
+def _as_prompt(messages):
+    """New messages for a session that already holds the conversation, as one prompt."""
+    from cli_routes import _messages_for_cli
+    rendered, _ = _messages_for_cli(messages, None)
+    return [{"type": "text", "text": render_prompt(rendered, header=False)}]
+
+
+def _split(messages):
+    """A steered handoff as the MCP results its calls take, and the input that follows them as prompt content."""
+    results, text, pictures = {}, [], []
+    for message in messages:
+        block = message["content"][0]
+        if block["type"] == "tool_result":
+            results[block["tool_use_id"]] = cli_live_session.mcp_result(block, images=False)
+        elif block["type"] == "image":
+            pictures.append(normalize_image(block))
+        elif block["text"].strip():
+            text.append(block["text"])
+    return results, prompt_content("\n\n".join(text), pictures, acp=True)
+
+
+def _resume_turn(live, lease, history, plan, deadline, timing):
+    """Continue a waiting app-server session with ``history``: how, or None when it cannot take it.
+
+    The user's words steer the running turn and the results answer its
+    waiting calls, so nothing the model is doing is cancelled. Only a turn
+    that ended or went on without the results is settled first and told as a
+    new prompt to the same session.
+    """
+    state, server = live.state, live.state.server
+    pending, delta = lease.pending, _delta(lease, history)
+    calls = pending.get("calls") or {}
+    steer = isinstance(delta, list)
+    told = delta if steer else None if pending.get("completed") else _steered(lease, history, need_text=False)
+    lease.pending = None
+    if pending.get("completed"):
+        server.prompt(_as_prompt(delta))
+        return "native_session"
+    results, words = _split(delta) if steer else (delta, None)
+    kind = "steer" if steer else "tool_result"
+    if not vibe_app_server.moved_on(server, _vibe_names(plan["toolset"]), calls, state, search=plan["search"]) \
+            and (not steer or server.steer(words)):
+        return kind if vibe_app_server.deliver(server, live.bridge, calls, results, deadline, queued=state.queued) else None
+    if told is None or state.queued or live.returncode is not None \
+            or any(message["content"][0]["type"] == "image" for message in told) \
+            or not server.interrupt(min(_REDIRECT_SECONDS, max(0.01, deadline - time.monotonic()))):
+        return None
+    # The interrupted program dropped its calls; release their sockets.
+    for identifier in calls:
+        live.bridge.deliver(identifier, _SUPERSEDED)
+    if live.bridge.check({}) != "ready" or live.returncode is not None:
+        return None
+    if timing:
+        timing.increment("vibe_live_redirects")
+    server.prompt(_as_prompt(told))
+    return kind
+
+
+def _resume_prompt(live, lease, history, plan, deadline, timing):
+    """Continue a waiting ACP session with ``history``: how, or None when it cannot take it."""
+    completed = lease.pending.get("completed")
+    calls = lease.pending.get("calls") or {}
+    delta = _delta(lease, history)
+    handoff = None if completed or isinstance(delta, list) else _steered(lease, history, need_text=False)
+    lease.pending = None
+    steered = not completed and isinstance(delta, list)
+    if not completed and not steered and _moved_on(live):
+        # Vibe gave up on the call (its 60 s program budget) while the
+        # host still ran it, often behind a teammate's long command in
+        # the workspace's tool gate. The same process takes the real
+        # results as its next prompt rather than a cold replay.
+        delta = handoff
+        steered = delta is not None
+        if not steered:
+            return None
+        if timing:
+            timing.increment("vibe_live_redirects")
+    if steered and not _redirect(live, calls, deadline):
+        return None
+    if completed or steered:
+        live.state.prompt_id = _send(live.session, live.state.session_id, _as_prompt(delta))
+    elif not live.resume(delta):
+        return None
+    return "native_session" if completed else "steer" if steered else "tool_result"
+
+
 def _live_turn(request, plan, pool, *, timeout, spawner):
-    history = without_reasoning(request["history"])
+    history = _visible(request["history"])
     prefix = history_blocks(history)
     key = digest((conversation_scope(request), request.get("connection"), request.get("config_dir"),
                   request["model"], request.get("effort"), request.get("thinking"), request.get("max_tokens"),
-                  request.get("system"), plan["tools"], plan["tool_choice"]))
+                  request.get("system"), plan["tools"], plan["tool_choice"], plan["search"]))
     deadline = time.monotonic() + timeout
     lease, reuse = pool.acquire(key, match=lambda entry: _delta(entry, history) is not None,
                                 timeout=timeout, request_key=digest((key, prefix)))
     timing = plan.get("timing")
+    wrote = False
     try:
         if reuse == "resumed":
             live = lease.session
-            completed = lease.pending.get("completed")
-            calls = lease.pending.get("calls") or {}
-            delta = _delta(lease, history)
-            handoff = None if completed or isinstance(delta, list) else _steered(lease, history, need_text=False)
-            lease.pending = None
-            steered = not completed and isinstance(delta, list)
-            if not completed and not steered and _moved_on(live):
-                # Vibe gave up on the call (its 60 s program budget) while the
-                # host still ran it, often behind a teammate's long command in
-                # the workspace's tool gate. The same process takes the real
-                # results as its next prompt rather than a cold replay.
-                delta = handoff
-                steered = delta is not None
-                if not steered:
-                    if timing:
-                        timing.increment("vibe_live_replays")
-                    return "replay"
-                if timing:
-                    timing.increment("vibe_live_redirects")
-            if steered and not _redirect(live, calls, deadline):
-                if timing:
-                    timing.increment("vibe_live_replays")
-                return "replay"
-            if completed or steered:
-                from cli_routes import _messages_for_cli
-                messages, _ = _messages_for_cli(delta, None)
-                live.state.prompt_id = _send(live.session, live.state.session_id,
-                                             [{"type": "text", "text": render_prompt(messages, header=False)}])
-            elif not live.resume(delta):
+            resume = _resume_turn if live.state.server is not None else _resume_prompt
+            kind = resume(live, lease, history, plan, deadline, timing)
+            if kind is None:
                 if timing:
                     timing.increment("vibe_live_replays")
                 return "replay"
             if timing:
-                timing.label(reuse="resumed", continuation_kind=(
-                                 "native_session" if completed else "steer" if steered else "tool_result"),
+                timing.label(reuse="resumed", continuation_kind=kind,
                              cli_pid=getattr(live.session.process, "pid", None))
         else:
             try:
@@ -917,15 +1180,25 @@ def _live_turn(request, plan, pool, *, timeout, spawner):
             lease.pending = {"calls": calls, "prefix": digest(prefix), "prefix_count": len(prefix)}
 
         receipt = Receipt()
-        events = _read_prompt(live.session, live.state.session_id, live.state.prompt_id, plan, deadline,
-                              bridge=live.bridge, hold=hold, state=live.state, watch=live.state.retry_watch)
+        state = live.state
+        events = (vibe_app_server.read_leg(
+            state.server, _vibe_names(plan["toolset"]), deadline, runaway=_degenerate, bridge=live.bridge, hold=hold,
+            state=state, search=plan["search"], chat=plan["chat"]) if state.server is not None else
+            _read_prompt(live.session, state.session_id, state.prompt_id, plan, deadline,
+                         bridge=live.bridge, hold=hold, state=state, watch=state.retry_watch))
         try:
             for event in events:
-                if event.get("type") != "thinking_delta":
+                # Neither comes back in the history a follow-up is matched on; see _visible.
+                if event.get("type") not in {"thinking_delta", "web_search"}:
                     receipt.observe(event)
                 if event.get("type") == "message_stop" and event.get("stop_reason") == "end_turn":
                     lease.pending = receipt.completed(history)
+                wrote = wrote or event.get("type") != "status"
                 yield event
+        except ToolsMissing:
+            if wrote:
+                raise
+            return "replay"
         finally:
             events.close()
     finally:
@@ -950,12 +1223,17 @@ def run_turn(request, *, timeout=300, spawner=None, pool=None):
                 if (yield from _live_turn(request, plan, owner, timeout=remaining, spawner=spawner)) != "replay":
                     return
         plan = _plan(request)
-        with _session(request.get("config_dir"), min(max(0.01, deadline - time.monotonic()), 20), spawner,
-                      max_tokens=request.get("max_tokens"), toolset=plan["toolset"]) as (session, opened, _root):
-            session_id = _configure(session, opened, request)
-            prompt_id = _send(session, session_id, plan["prompt"])
-            yield from _read_prompt(session, session_id, prompt_id, plan, deadline,
-                                    watch=_RetryWatch(_root) if request.get("chat_status_events") else None)
+        with _one_shot(request, plan, min(max(0.01, deadline - time.monotonic()), 20), spawner) as (
+                session, server, session_id, root):
+            if server is not None:
+                server.prompt(plan["prompt"])
+                yield from vibe_app_server.read_leg(server, _vibe_names(plan["toolset"]), deadline, runaway=_degenerate,
+                                                    search=plan["search"], chat=plan["chat"])
+            else:
+                prompt_id = _send(session, session_id, plan["prompt"])
+                yield from _read_prompt(session, session_id, prompt_id, plan, deadline,
+                                        watch=_RetryWatch(root) if plan["chat"] else None)
     except (CliSessionError, VibeError, OSError, UnicodeError) as exc:
         yield {"type": "error", "message": str(exc) if isinstance(exc, VibeError)
-               else "The Vibe ACP session closed before completing the request."}
+               else "The Vibe session closed before completing the request.",
+               **({"code": exc.code} if getattr(exc, "code", None) else {})}

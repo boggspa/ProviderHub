@@ -288,6 +288,44 @@ class VibeCliTests(unittest.TestCase):
             {"type": "message_stop", "stop_reason": "end_turn"},
         ])
 
+    def test_acp_reports_what_each_step_used_from_vibes_running_totals(self):
+        def counted(prompt, completion, cached, used):
+            return update({"sessionUpdate": "usage_update", "used": used, "size": 1048576, "_meta": {
+                "promptTokens": prompt, "completionTokens": completion, "cachedTokens": cached}})
+
+        state = vibe._PromptState(None, session_id="vibe-session", prompt_id=100)
+        plan = {"toolset": None, "chat": True}
+
+        def step(*lines):
+            fake = LiveFake()
+            fake.lines.extend([*lines, {"id": 100, "result": {"stopReason": "end_turn"}}])
+            events = vibe._read_prompt(fake, "vibe-session", 100, plan, vibe.time.monotonic() + 5, state=state)
+            return next(event["usage"] for event in events if event["type"] == "usage")
+
+        self.assertEqual(step(counted(1000, 30, 0, 1030), counted(2100, 50, 900, 1150)),
+                         {"input_tokens": 1200, "output_tokens": 50, "cache_read_input_tokens": 900, "context_tokens": 1150})
+        self.assertEqual(step(counted(3300, 60, 2000, 1210)),
+                         {"input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 1100, "context_tokens": 1210})
+        self.assertEqual(step(), {"input_tokens": 0, "output_tokens": 0})
+
+    def test_acp_failures_keep_mistrals_reason(self):
+        budget = {"usagePercentage": 100, "resetAt": "2027-01-01T00:00:00Z"}
+        reset = " \u00b7 resets Jan 1, 2027 at 12:00 AM (UTC)."
+        for error, words, code in (
+                ({"code": -32000, "message": "Missing API key"}, "requires sign-in", "authentication_error"),
+                ({"code": -32603, "message": "Vibe budget exhausted."}, "Vibe budget exhausted" + reset, None),
+                ({"code": -31001, "message": "You're out of Vibe allowance. It resets on January 1, 2027.",
+                  "data": {"reason": "usage_limit", "resetAt": budget["resetAt"]}}, "You're out of Vibe allowance" + reset, None),
+                ({"code": -32603, "message": "Please resolve your last payment failure to restore access."},
+                 "this login was refused. Please resolve", "permission_error"),
+                ({"code": -31001, "message": "Rate limit exceeded for mistral (model: x)."}, "Rate limit exceeded", None),
+                ({"code": -31004, "message": "too long"}, "longer than this Mistral model", "context_length_exceeded"),
+                ({"code": -32603, "message": "stream broke"}, "could not be finished: stream broke", None)):
+            with self.subTest(words=words), self.assertRaises(vibe.VibeError) as caught:
+                vibe._result({"error": error}, budget=lambda: budget)
+            self.assertIn(words, str(caught.exception))
+            self.assertEqual(caught.exception.code, code)
+
     def test_unavailable_model_stops_before_prompt(self):
         events = list(vibe.run_turn({"model": "api-only", "messages": []}))
         self.assertEqual(events[0]["type"], "error")
