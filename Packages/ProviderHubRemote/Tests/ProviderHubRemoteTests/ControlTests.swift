@@ -188,6 +188,21 @@ final class ControlTests: XCTestCase {
         XCTAssertTrue(store.notices.isEmpty)
     }
 
+    /// The clock ticks over a hidden label that keeps its room, which must be
+    /// the room its digits need, however long ago the turn began.
+    @MainActor
+    func testTheTurnClockTakesTheRoomOfItsDigits() {
+        func width(_ view: some View) -> CGFloat {
+            let host = NSHostingView(rootView: view)
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize.width
+        }
+        for (elapsed, code) in [(5.0, "00:05"), (3500, "58:20"), (3723, "01:02:03"), (400_000, "111:06:40")] {
+            XCTAssertEqual(width(CompanionTurnTime(startedAt: Date().addingTimeInterval(-elapsed))),
+                           width(Text(code).monospacedDigit().fixedSize()), accuracy: 0.5, code)
+        }
+    }
+
     @MainActor
     func testTurnClockResumesFromTheOpeningMessageAndRestartsLive() throws {
         let model = CompanionModel()

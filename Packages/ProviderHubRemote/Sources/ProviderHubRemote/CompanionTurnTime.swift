@@ -9,9 +9,10 @@ import SwiftUI
 struct CompanionTurnTime: View {
     var startedAt: Date
     var body: some View {
-        // The room grows once, when an hour adds its digits.
-        TimelineView(.explicit([startedAt, startedAt.addingTimeInterval(3600)])) { room in
-            Text(Self.timecode(room.date.timeIntervalSince(startedAt))).monospacedDigit().fixedSize().hidden()
+        // The room grows when an hour adds its digits, and at a hundred. A view
+        // that first appears after them is given an earlier date than the last.
+        TimelineView(.explicit([0, 3600, 360_000].map { startedAt.addingTimeInterval($0) })) { room in
+            Text(Self.timecode(max(room.date, .now).timeIntervalSince(startedAt))).monospacedDigit().fixedSize().hidden()
                 .overlay {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         let code = Self.timecode(context.date.timeIntervalSince(startedAt))
