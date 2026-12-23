@@ -4,61 +4,79 @@ import UniformTypeIdentifiers
 import PhotosUI
 #endif
 
-public final class CompanionModel: ObservableObject {
-    @Published public var store = CompanionStore()
-    @Published public var draft = ""
-    @Published public var confirmCode: String?
-    @Published public var status = "Not paired"
+/// A remote session, on the main thread. Views observe what they read of it,
+/// so a view that reads the draft or the rows redraws with every key or every
+/// piece of a reply: read those where they are shown and nowhere above.
+/// (`ObservableObject` publishes nothing here; it lets a view hold the model
+/// as `@ObservedObject`.)
+@Observable public final class CompanionModel: ObservableObject {
+    public let store = CompanionFeed()
+    public var draft = "" { didSet { weighDraft() } }
+    public var confirmCode: String?
+    public var status = "Not paired"
     /// The Mac address the connection reached; nil while it tries them all.
-    @Published public private(set) var address: String?
-    @Published public var selectedChatID: String? {
+    public private(set) var address: String?
+    public var selectedChatID: String? {
         didSet {
             if let oldValue { drafts[oldValue] = draft }
             draft = selectedChatID.flatMap { drafts[$0] } ?? ""
+            findSelectedChat(); weighDraft()
             if oldValue != selectedChatID, !selectionBound { updateTurnClock(resumed: false) }
         }
     }
-    private var drafts: [String: String] = [:]
-    private var pendingDrafts: [String: (String, String)] = [:]
-    var pendingControls: [String: CheckedContinuation<RemoteValue, Error>] = [:]
-    @Published public var attachmentDrafts: [String: [RemoteDraftAttachment]] = [:]
-    @Published public var attachmentSending = false
-    @Published public var uploadProgress = ""
-    @Published public var composeNotice = ""
-    @Published public var historyLoading = false
-    @Published public var downloadedFiles: [String: URL] = [:]
-    @Published public var fullModelCatalogue: [RemoteValue] = []
-    @Published public var attachmentThumbnails: [String: Data] = [:]
-    @Published var activityJumpID: String?
-    @Published var activityJumpToken = 0
+    /// The selected chat's row in the Mac's list, which changes as the chat
+    /// works, and whether there is one, which seldom does.
+    public private(set) var selectedChat: RemoteChat?
+    public private(set) var hasSelectedChat = false
+    @ObservationIgnored private var drafts: [String: String] = [:]
+    @ObservationIgnored private var pendingDrafts: [String: (String, String)] = [:] { didSet { weighDraft() } }
+    @ObservationIgnored var pendingControls: [String: CheckedContinuation<RemoteValue, Error>] = [:]
+    public var attachmentDrafts: [String: [RemoteDraftAttachment]] = [:] { didSet { weighDraft() } }
+    public var attachmentSending = false { didSet { weighDraft() } }
+    /// Text or files in the composer.
+    public private(set) var hasDraft = false
+    /// Something to send that is not already on its way to the Mac.
+    private var draftReady = false
+    public var uploadProgress = ""
+    public var composeNotice = ""
+    public var historyLoading = false
+    public var downloadedFiles: [String: URL] = [:]
+    public var fullModelCatalogue: [RemoteValue] = []
+    public var attachmentThumbnails: [String: Data] = [:]
+    var activityJumpID: String?
+    var activityJumpToken = 0
     /// When the selected chat's open run began, for the composer's turn clock.
-    @Published public private(set) var turnStartedAt: Date?
-    private var turnChatID: String?
+    public private(set) var turnStartedAt: Date?
+    @ObservationIgnored private var turnChatID: String?
     /// Snapshots received, so a refresh can tell when the one it asked for lands.
-    private var snapshots = 0
-    var fileDownloads = Set<String>()
-    var loadingThumbnails = Set<String>()
-    public weak var link: CompanionLink?
-    @Published public var pairingText = ""
+    @ObservationIgnored private var snapshots = 0
+    @ObservationIgnored var fileDownloads = Set<String>()
+    @ObservationIgnored var loadingThumbnails = Set<String>()
+    @ObservationIgnored public weak var link: CompanionLink?
+    public var pairingText = ""
     private let connection: CompanionTransport
     private let preferences: UserDefaults
-    private var resumeEnabled = true
-    public var selectedChat: RemoteChat? { store.chatForCode(selectedChatID) }
+    @ObservationIgnored private var resumeEnabled = true
     public var isConnected: Bool { status == "Connected" }
-    public var canSend: Bool { isConnected && selectedChat != nil && !runIsOpen && draftReady }
+    public var canSend: Bool { isConnected && hasSelectedChat && !runIsOpen && draftReady }
     /// A draft typed during a run is an update that steers it, as the Mac's
     /// composer sends it. Hosts before extension 5 take sends between turns only.
-    public var steeringAvailable: Bool { (store.controls["extensionVersion"]?.int ?? 0) >= 5 }
+    public var steeringAvailable: Bool { store.panel("extensionVersion").int >= 5 }
     public var canSteer: Bool {
-        isConnected && selectedChat != nil && runIsOpen && steeringAvailable && selectionBound && !store.selectedInterrupting && draftReady
+        isConnected && hasSelectedChat && runIsOpen && steeringAvailable && selectionBound && !store.selectedInterrupting && draftReady
     }
-    /// Text or files in the composer.
-    public var hasDraft: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(attachmentDrafts[selectedChatID ?? ""] ?? []).isEmpty
+    /// Every key passes here. The composer's buttons read the two answers and
+    /// not the draft, so they redraw when an answer changes and not with each key.
+    private func weighDraft() {
+        let some = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(attachmentDrafts[selectedChatID ?? ""] ?? []).isEmpty
+        let ready = some && !attachmentSending && !pendingDrafts.values.contains(where: { $0.0 == selectedChatID && $0.1 == draft })
+        if hasDraft != some { hasDraft = some }
+        if draftReady != ready { draftReady = ready }
     }
-    /// Something to send that is not already on its way to the Mac.
-    private var draftReady: Bool {
-        hasDraft && !attachmentSending && !pendingDrafts.values.contains(where: { $0.0 == selectedChatID && $0.1 == draft })
+    private func findSelectedChat() {
+        let chat = store.chat(selectedChatID)
+        if selectedChat != chat { selectedChat = chat }
+        if hasSelectedChat != (chat != nil) { hasSelectedChat = chat != nil }
     }
 
     public init(preferences: UserDefaults = .standard, transport: CompanionTransport? = nil) {
@@ -68,7 +86,9 @@ public final class CompanionModel: ObservableObject {
         link = connection
         native?.onStatus = { [weak self] status, code in
             DispatchQueue.main.async {
-                self?.status = status; self?.confirmCode = code
+                // Said again after every message.
+                if self?.status != status { self?.status = status }
+                if self?.confirmCode != code { self?.confirmCode = code }
                 if status.hasPrefix("Disconnected") || status.hasPrefix("Command failed") {
                     self?.pendingDrafts.removeAll()
                     if let self {
@@ -82,7 +102,7 @@ public final class CompanionModel: ObservableObject {
             DispatchQueue.main.async { self?.receiveRemote(message) }
         }
         native?.onAddress = { [weak self] address in
-            DispatchQueue.main.async { self?.address = address }
+            DispatchQueue.main.async { if self?.address != address { self?.address = address } }
         }
         native?.onPairing = { [weak self] text in
             DispatchQueue.main.async { self?.keep(pairing: text) }
@@ -110,16 +130,18 @@ public final class CompanionModel: ObservableObject {
             .addresses.joined(separator: ", ")
     }
 
+    private func take(_ message: [String: Any]) throws {
+        defer { findSelectedChat() }
+        try store.receive(message)
+    }
+
     func receiveRemote(_ message: [String: Any]) {
         do {
-            try store.receive(message)
+            try take(message)
             if message["method"] as? String == "session.ack", let params = message["params"] as? [String: Any],
                let id = params["requestId"] as? String, let continuation = pendingControls.removeValue(forKey: id) {
                 if params["ok"] as? Bool == true {
-                    do {
-                        let data = try JSONSerialization.data(withJSONObject: params["result"] ?? [:], options: [.fragmentsAllowed])
-                        continuation.resume(returning: try JSONDecoder().decode(RemoteValue.self, from: data))
-                    } catch { continuation.resume(throwing: error) }
+                    continuation.resume(returning: RemoteValue(json: params["result"] ?? [String: Any]()))
                 } else { continuation.resume(throwing: RemoteControlFailure.rejected(params["error"] as? String ?? "The Mac rejected this action")) }
             }
             if message["method"] as? String == "session.ack",
@@ -254,6 +276,7 @@ public final class CompanionModel: ObservableObject {
 
     public func apply(method: String, snapshot: RemoteSnapshot? = nil, delta: RemoteDelta? = nil, requestId: String? = nil, ok: Bool? = nil) {
         store.apply(method: method, snapshot: snapshot, delta: delta, requestId: requestId, ok: ok)
+        findSelectedChat()
         if selectedChatID == nil { selectedChatID = store.chats.first?.id }
     }
 
@@ -293,9 +316,12 @@ public final class CompanionModel: ObservableObject {
     }
 }
 
+/// The whole screen. It reads what decides which panes there are; each pane
+/// reads its own part of the model, so a reply streaming into the transcript
+/// or a key typed in the composer redraws that pane alone.
 @MainActor
 public struct CompanionView: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     @State private var scanning = false
     @State private var settings = false
     @State private var scanAfterSettings = false
@@ -304,20 +330,15 @@ public struct CompanionView: View {
     @State private var inspector = false
     @State private var inspectorTab: RemoteInspectorTab = .agents
     @State private var showingPermissionConfirmation = false
-    @State private var rosterOpen = false
-    @State private var scheduleOpen = false
     @State private var creatingChat = false
     @State private var tasksOpen = false
     @State private var tasksChat: String?
     @State private var importingFiles = false
-    @State private var dropTargeted = false
-    @StateObject private var mentionMenu = CompanionMentionMenu()
     #if os(iOS)
     @State private var photos: [PhotosPickerItem] = []
-    @State private var showingPhotos = false
     #endif
+    @State private var showingPhotos = false
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var viewWidth: CGFloat = 0
     @AppStorage("companionAppearance") private var appearance = "system"
     @AppStorage("companionSurface") private var surfaceStyle = "solid"
@@ -325,32 +346,37 @@ public struct CompanionView: View {
 
     var computerName: String?
     var openComputers: (() -> Void)?
-    @State private var choosingWorkspace = false
     public init(model: CompanionModel, computerName: String? = nil, openComputers: (() -> Void)? = nil) {
         self.model = model; self.computerName = computerName; self.openComputers = openComputers
     }
     private var hostName: String {
-        let name = model.store.controls["options"]?["host"]["name"].text ?? ""
+        let name = model.store.panel("options")["host"]["name"].text
         return computerName ?? (name.isEmpty ? "Paired Mac" : name)
     }
 
     public var body: some View {
+        // Read here rather than in the closures below, so this view follows
+        // them whichever way a release of SwiftUI tracks a closure.
+        let hasChats = model.store.hasChats, chatOpen = model.hasSelectedChat, phase = model.connectionPhase
+        let outdated = model.isConnected && !model.extendedControlsAvailable, host = hostName
         GeometryReader { geometry in
             let wide = geometry.size.width >= 800
             HStack(spacing: 0) {
-                if wide && railVisible && !model.store.chats.isEmpty {
+                if wide && railVisible && hasChats {
                     sidebar.frame(width: 250)
                     CompanionTheme.hairline.frame(width: 1)
                 }
                 VStack(spacing: 0) {
-                    header(wide: wide)
-                    if model.isConnected && !model.extendedControlsAvailable {
+                    CompanionHeader(model: model, wide: wide, railVisible: $railVisible, inspector: $inspector,
+                                    showChats: { chatList = true }, newChat: { creatingChat = true }, openTasks: { tasksOpen = true },
+                                    openSettings: { settings = true })
+                    if outdated {
                         Text("Update the Mac host to enable older messages, attachments, new chats and Blackboard.")
                             .font(.caption).foregroundStyle(.orange).padding(.horizontal, 18).padding(.bottom, 8)
                     }
                     // The connection only shows when it is missing, and then
                     // as one quiet line: the chat stays readable under it.
-                    if model.selectedChat != nil, let phase = model.connectionPhase {
+                    if chatOpen, let phase {
                         HStack(spacing: 6) {
                             if phase == "Connecting" { ProgressView().controlSize(.mini) }
                             else { Circle().fill(CompanionTheme.secondary).frame(width: 6, height: 6) }
@@ -362,31 +388,18 @@ public struct CompanionView: View {
                     // One sheet of paper from the header rule to the bottom
                     // edge, as on the Mac: the live strip and the composer sit
                     // on the transcript rather than on a band under a hard edge.
-                    VStack(spacing: 0) {
-                        if let chat = model.selectedChat {
-                            if model.store.selectedID == chat.id {
-                                CompanionTranscript(model: model, entries: model.store.visibleEntries, chat: chat, connected: model.isConnected,
-                                    models: model.models, members: model.members, fallbackRoute: String(model.configuration["choice"].text.split(separator: "|").first ?? ""),
-                                    hasOlder: model.store.hasOlder && model.extendedControlsAvailable, loadingOlder: model.historyLoading,
-                                    loadOlder: { Task { @MainActor in await model.loadOlder() } }, turnSummaries: model.store.turnSummaries,
-                                    runIsOpen: model.runIsOpen, activities: model.liveActivities, jumpEntryID: model.activityJumpID,
-                                    jumpToken: model.activityJumpToken, workspace: model.configuration["workspace"].text,
-                                    teamEnabled: model.team["enabled"].flag, dispatches: model.team["dispatches"].rows) { question, answers, dismiss in
-                                    model.answerQuestion(question, chat: chat.id, answers: answers, dismiss: dismiss)
-                                }
-                                .id(chat.id)
-                            } else {
-                                VStack(spacing: 10) { ProgressView(); Text("Opening conversation…").font(.caption).foregroundStyle(CompanionTheme.secondary) }
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            }
-                            CompanionActivityStrip(model: model)
-                            if let approval = model.store.approval { approvalStrip(approval) }
-                            composer(chat)
-                        } else { welcome }
+                    Group {
+                        if chatOpen {
+                            CompanionChatColumn(model: model, hostName: host, computers: openComputers,
+                                attachFiles: { importingFiles = true }, attachPhotos: { showingPhotos = true },
+                                choosePermission: choosePermission, showChanges: { inspectorTab = .changes; inspector = true })
+                        } else {
+                            CompanionWelcome(model: model, newChat: { creatingChat = true }, openTasks: { tasksOpen = true }, scan: scan)
+                        }
                     }
                     .background(CompanionTheme.pane(.transcript, surfaceStyle: surfaceStyle).ignoresSafeArea(edges: .bottom))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                if !horizontalInspectorIsSheet && inspector, model.selectedChat != nil {
+                if !horizontalInspectorIsSheet && inspector, chatOpen {
                     CompanionTheme.hairline.frame(width: 1)
                     CompanionInspector(model: model, tab: $inspectorTab, viewInTasks: viewInTasks).frame(width: min(370, geometry.size.width * 0.32))
                 }
@@ -402,7 +415,7 @@ public struct CompanionView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active { model.resumeSavedConnection() }
         }
-        .task(id: "\(model.isConnected)-\(model.store.controls["extensionVersion"]?.int ?? 0)") {
+        .task(id: "\(model.isConnected)-\(model.store.panel("extensionVersion").int)") {
             if model.isConnected && model.controlSurfaceAvailable { await model.refreshRemoteOptions() }
             // The board's panel follows every change once subscribed (extension 7).
             model.subscribeTasks()
@@ -447,7 +460,11 @@ public struct CompanionView: View {
         .sheet(isPresented: $settings, onDismiss: {
             if scanAfterSettings { scanAfterSettings = false; scanning = true }
             else if computersAfterSettings { computersAfterSettings = false; openComputers?() }
-        }) { settingsSheet }
+        }) {
+            CompanionSettings(model: model, appearance: $appearance, surfaceStyle: $surfaceStyle, scan: scan,
+                              manageComputers: openComputers == nil ? nil : { computersAfterSettings = true; settings = false },
+                              done: { settings = false })
+        }
         .sheet(isPresented: Binding(get: { inspector && horizontalInspectorIsSheet }, set: { inspector = $0 }), onDismiss: {
             if tasksChat != nil { tasksOpen = true }
         }) {
@@ -472,47 +489,11 @@ public struct CompanionView: View {
         #endif
     }
 
-    /// One row of controls with the chat's title between them, then the
-    /// chat's model (or Team) beneath. An open, connected app needs no label
-    /// saying so; a missing connection has its own line under this one.
-    private func header(wide: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
-                if !model.store.chats.isEmpty {
-                    Button { if wide { railVisible.toggle() } else { chatList = true } } label: { Image(systemName: "sidebar.left").frame(width: 40, height: 40) }
-                        .companionHover().accessibilityLabel(wide && railVisible ? "Hide chats" : "Show chats")
-                        .keyboardShortcut("s", modifiers: [.command, .control])
-                }
-                if model.isConnected {
-                    Button { creatingChat = true } label: { Image(systemName: "square.and.pencil").frame(width: 40, height: 40) }
-                        .companionHover().accessibilityLabel("New chat").keyboardShortcut("n", modifiers: .command)
-                }
-                if model.tasksAvailable {
-                    Button { tasksOpen = true } label: {
-                        Image(systemName: "checklist").frame(width: 40, height: 40)
-                            .overlay(alignment: .topTrailing) {
-                                // A Team waiting on an approval is the board's one alert.
-                                if !(model.store.tasksBoard?.approvals.isEmpty ?? true) {
-                                    Circle().fill(CompanionTheme.manual).frame(width: 7, height: 7).padding(8)
-                                }
-                            }
-                    }.companionHover().accessibilityLabel("Tasks board").keyboardShortcut("t", modifiers: [.command, .shift])
-                }
-                Text(model.selectedChat?.title ?? "")
-                    .font(.headline).lineLimit(1).truncationMode(.tail)
-                    .padding(.horizontal, 6).frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityAddTraits(.isHeader)
-                if model.selectedChat != nil {
-                    Button { inspector.toggle() } label: { Image(systemName: "sidebar.right").frame(width: 40, height: 40) }
-                        .companionHover().accessibilityLabel(inspector ? "Hide inspector" : "Show inspector")
-                        .keyboardShortcut("i", modifiers: [.command, .control])
-                }
-                Button { settings = true } label: { Image(systemName: "gearshape").frame(width: 40, height: 40) }
-                    .companionHover().accessibilityLabel("Connection and appearance settings")
-            }.buttonStyle(.plain)
-        }.padding(.horizontal, 10)
+    /// The scanner cannot open over the settings sheet, so it waits for that to close.
+    private func scan() {
+        if settings { scanAfterSettings = true; settings = false }
+        else { scanning = true }
     }
-
     private func viewInTasks(_ chat: String) {
         tasksChat = chat
         if horizontalInspectorIsSheet { inspector = false } else { tasksOpen = true }
@@ -533,8 +514,16 @@ public struct CompanionView: View {
             CompanionChatList(model: model).navigationTitle("Recents").companionInlineTitle()
         }.background(CompanionTheme.pane(.sidebar, surfaceStyle: surfaceStyle)).foregroundStyle(CompanionTheme.ink)
     }
+}
 
-    private var welcome: some View {
+/// The start of the app: how to pair, or what to open once paired.
+struct CompanionWelcome: View {
+    var model: CompanionModel
+    var newChat: () -> Void
+    var openTasks: () -> Void
+    var scan: () -> Void
+
+    var body: some View {
         ScrollView {
             VStack(spacing: 22) {
                 CompanionBrandMark().padding(.top, 36)
@@ -543,9 +532,9 @@ public struct CompanionView: View {
                     Text(model.isConnected ? "Start a chat here or on your Mac. It appears in both." : "Continue a conversation, check on work and answer approvals from your phone.")
                         .font(.callout).foregroundStyle(CompanionTheme.secondary).multilineTextAlignment(.center)
                 }
-                if model.isConnected { Button("New chat") { creatingChat = true }.buttonStyle(.borderedProminent) }
-                if model.tasksAvailable { Button("Tasks board") { tasksOpen = true }.buttonStyle(.bordered) }
-                if !model.isConnected { pairingSteps; pairingControls }
+                if model.isConnected { Button("New chat", action: newChat).buttonStyle(.borderedProminent) }
+                if model.tasksAvailable { Button("Tasks board", action: openTasks).buttonStyle(.bordered) }
+                if !model.isConnected { pairingSteps; CompanionPairingControls(model: model, scan: scan) }
                 if !model.isConnected && !["Not paired", "Disconnected"].contains(model.status) {
                     Text(model.status + (model.addressSummary.map { "\n" + $0 } ?? ""))
                         .font(.caption).foregroundStyle(CompanionTheme.secondary).multilineTextAlignment(.center)
@@ -575,14 +564,17 @@ public struct CompanionView: View {
             }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
     }
+}
 
-    private var pairingControls: some View {
+/// Scan or paste the Mac's code, and the code to compare once it answers.
+private struct CompanionPairingControls: View {
+    var model: CompanionModel
+    var scan: () -> Void
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             #if os(iOS)
-            Button {
-                if settings { scanAfterSettings = true; settings = false }
-                else { scanning = true }
-            } label: {
+            Button(action: scan) {
                 Label("Scan your Mac’s QR code", systemImage: "qrcode.viewfinder")
                     .font(.subheadline.weight(.semibold)).foregroundStyle(CompanionTheme.surface)
                     .frame(maxWidth: .infinity, minHeight: 48).background(CompanionTheme.ink, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -590,7 +582,7 @@ public struct CompanionView: View {
             #endif
             DisclosureGroup("Use pairing text") {
                 VStack(spacing: 10) {
-                    TextField("Paste from Devices on your Mac", text: $model.pairingText, axis: .vertical)
+                    TextField("Paste from Devices on your Mac", text: Binding(get: { model.pairingText }, set: { model.pairingText = $0 }), axis: .vertical)
                         .lineLimit(2...4).font(.system(.caption, design: .monospaced)).textFieldStyle(.plain)
                         .padding(12).background(CompanionTheme.raised, in: RoundedRectangle(cornerRadius: 8))
                     Button("Connect", action: model.connect).buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .trailing)
@@ -607,11 +599,152 @@ public struct CompanionView: View {
                 .font(.caption).foregroundStyle(CompanionTheme.secondary)
         }.padding(16).companionCard(cornerRadius: CompanionTheme.panelRadius)
     }
+}
 
-    /// The runtime frames an action as a line ending in a colon ("Run in
-    /// /folder:") and then the action itself. The frame reads as a caption and
-    /// the action sits in a well that hugs it, scrolling only when it is long.
-    private func approvalStrip(_ approval: RemoteApproval) -> some View {
+/// The connection, and how the app looks.
+private struct CompanionSettings: View {
+    var model: CompanionModel
+    @Binding var appearance: String
+    @Binding var surfaceStyle: String
+    var scan: () -> Void
+    var manageComputers: (() -> Void)?
+    var done: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Your Mac") {
+                    if let manageComputers { Button("Manage computers…", action: manageComputers) }
+                    LabeledContent("Connection", value: model.isConnected ? "Connected" : model.connectionPhase ?? "Not paired")
+                    // The address in use, or every one being tried while none is.
+                    if let address = model.addressSummary { LabeledContent("Address", value: address) }
+                    let host = model.store.panel("options")["host"]
+                    LabeledContent("Mac host", value: host["version"].text.isEmpty ? "Older host — update required for all controls" : host["version"].text + " (" + host["build"].text + ")")
+                    LabeledContent("iOS companion", value: (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development") + " (" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "source") + ")")
+                    if !model.extendedControlsAvailable { Text("Update the Mac host to use older messages, attachments, New Chat and Blackboard. Pairing is already saved; an update does not require pairing again.").font(.caption).foregroundStyle(.orange) }
+                    if model.isConnected { Button("Disconnect", action: model.disconnect) }
+                    else { CompanionPairingControls(model: model, scan: scan) }
+                    Text("Provider keys and execution stay on your Mac. Remote actions use the chat’s existing approval mode.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Appearance") {
+                    Picker("Theme", selection: $appearance) { Text("System").tag("system"); Text("Light").tag("light"); Text("Dark").tag("dark") }
+                    Picker("Surface", selection: $surfaceStyle) { Text("Solid").tag("solid"); Text("Glass").tag("glass") }
+                }
+            }.navigationTitle("Settings").companionInlineTitle()
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done", action: done) } }
+        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+    }
+}
+
+/// One row of controls with the chat's title between them, then the
+/// chat's model (or Team) beneath. An open, connected app needs no label
+/// saying so; a missing connection has its own line under this one.
+struct CompanionHeader: View {
+    var model: CompanionModel
+    var wide: Bool
+    @Binding var railVisible: Bool
+    @Binding var inspector: Bool
+    var showChats: () -> Void
+    var newChat: () -> Void
+    var openTasks: () -> Void
+    var openSettings: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                if model.store.hasChats {
+                    Button { if wide { railVisible.toggle() } else { showChats() } } label: { Image(systemName: "sidebar.left").frame(width: 40, height: 40) }
+                        .companionHover().accessibilityLabel(wide && railVisible ? "Hide chats" : "Show chats")
+                        .keyboardShortcut("s", modifiers: [.command, .control])
+                }
+                if model.isConnected {
+                    Button(action: newChat) { Image(systemName: "square.and.pencil").frame(width: 40, height: 40) }
+                        .companionHover().accessibilityLabel("New chat").keyboardShortcut("n", modifiers: .command)
+                }
+                if model.tasksAvailable {
+                    Button(action: openTasks) {
+                        Image(systemName: "checklist").frame(width: 40, height: 40)
+                            .overlay(alignment: .topTrailing) {
+                                // A Team waiting on an approval is the board's one alert.
+                                if !(model.store.tasksBoard?.approvals.isEmpty ?? true) {
+                                    Circle().fill(CompanionTheme.manual).frame(width: 7, height: 7).padding(8)
+                                }
+                            }
+                    }.companionHover().accessibilityLabel("Tasks board").keyboardShortcut("t", modifiers: [.command, .shift])
+                }
+                Text(model.selectedChat?.title ?? "")
+                    .font(.headline).lineLimit(1).truncationMode(.tail)
+                    .padding(.horizontal, 6).frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityAddTraits(.isHeader)
+                if model.selectedChat != nil {
+                    Button { inspector.toggle() } label: { Image(systemName: "sidebar.right").frame(width: 40, height: 40) }
+                        .companionHover().accessibilityLabel(inspector ? "Hide inspector" : "Show inspector")
+                        .keyboardShortcut("i", modifiers: [.command, .control])
+                }
+                Button(action: openSettings) { Image(systemName: "gearshape").frame(width: 40, height: 40) }
+                    .companionHover().accessibilityLabel("Connection and appearance settings")
+            }.buttonStyle(.plain)
+        }.padding(.horizontal, 10)
+    }
+}
+
+/// One chat from its transcript to its composer: one sheet of paper, with the
+/// live strip and the composer on the transcript rather than on a band under a
+/// hard edge.
+struct CompanionChatColumn: View {
+    var model: CompanionModel
+    var hostName: String
+    var computers: (() -> Void)?
+    var attachFiles: () -> Void
+    var attachPhotos: () -> Void
+    var choosePermission: (String) -> Void
+    var showChanges: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let chat = model.selectedChat {
+                if model.store.selectedID == chat.id {
+                    CompanionChatTranscript(model: model, chat: chat).id(chat.id)
+                } else {
+                    VStack(spacing: 10) { ProgressView(); Text("Opening conversation…").font(.caption).foregroundStyle(CompanionTheme.secondary) }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                CompanionActivityStrip(model: model)
+                if let approval = model.store.approval { CompanionApprovalStrip(model: model, approval: approval) }
+                CompanionComposer(model: model, chat: chat, hostName: hostName, computers: computers, attachFiles: attachFiles,
+                                  attachPhotos: attachPhotos, choosePermission: choosePermission, showChanges: showChanges)
+            }
+        }
+    }
+}
+
+/// The one view that reads the rows, so a piece of a reply redraws the
+/// transcript and nothing round it.
+private struct CompanionChatTranscript: View {
+    var model: CompanionModel
+    var chat: RemoteChat
+
+    var body: some View {
+        CompanionTranscript(model: model, entries: model.store.visibleEntries, chat: chat, connected: model.isConnected,
+            models: model.models, members: model.members, fallbackRoute: String(model.configuration["choice"].text.split(separator: "|").first ?? ""),
+            hasOlder: model.store.hasOlder && model.extendedControlsAvailable, loadingOlder: model.historyLoading,
+            loadOlder: { Task { @MainActor in await model.loadOlder() } }, turnSummaries: model.store.turnSummaries,
+            runIsOpen: model.runIsOpen, activities: model.liveActivities, jumpEntryID: model.activityJumpID,
+            jumpToken: model.activityJumpToken, workspace: model.configuration["workspace"].text,
+            teamEnabled: model.team["enabled"].flag, dispatches: model.team["dispatches"].rows) { question, answers, dismiss in
+            model.answerQuestion(question, chat: chat.id, answers: answers, dismiss: dismiss)
+        }
+    }
+}
+
+/// The runtime frames an action as a line ending in a colon ("Run in
+/// /folder:") and then the action itself. The frame reads as a caption and
+/// the action sits in a well that hugs it, scrolling only when it is long.
+struct CompanionApprovalStrip: View {
+    var model: CompanionModel
+    var approval: RemoteApproval
+
+    var body: some View {
         let parts = approval.summary.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
         let framed = parts.count == 2 && parts[0].hasSuffix(":")
         let well = RoundedRectangle(cornerRadius: CompanionTheme.blockRadius, style: .continuous)
@@ -650,9 +783,32 @@ public struct CompanionView: View {
         }.padding(14).modifier(CompanionElevation(cornerRadius: CompanionTheme.panelRadius, rim: CompanionTheme.manual.opacity(0.4)))
             .modifier(CompanionColumn()).padding(.bottom, 4)
     }
+}
 
-    private func composer(_ chat: RemoteChat) -> some View {
-        let git = model.selectionBound ? CompanionGitSummary(model.store.controls["git"] ?? .null) : nil
+/// The draft and the tools that act on it. It reads no row of the transcript,
+/// only its field reads the draft (CompanionDraftField), and what a working
+/// Team changes all the time is read by the small views that show it.
+struct CompanionComposer: View {
+    var model: CompanionModel
+    var chat: RemoteChat
+    var hostName: String
+    var computers: (() -> Void)?
+    var attachFiles: () -> Void
+    var attachPhotos: () -> Void
+    var choosePermission: (String) -> Void
+    var showChanges: () -> Void
+    @State private var rosterOpen = false
+    @State private var scheduleOpen = false
+    @State private var choosingWorkspace = false
+    @State private var dropTargeted = false
+    /// Observed by the field and the list, not here.
+    @State private var mentionMenu = CompanionMentionMenu()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    var body: some View {
+        let git = model.selectionBound ? CompanionGitSummary(model.store.panel("git")) : nil
+        let folders = model.remoteWorkspaces
         return VStack(alignment: .leading, spacing: 8) {
             Group {
                 if !model.composeNotice.isEmpty { Text(model.composeNotice).foregroundStyle(CompanionTheme.yolo).textSelection(.enabled) }
@@ -670,10 +826,7 @@ public struct CompanionView: View {
                 CompanionScheduledLine(model: model, accent: chat.providerAccent) { scheduleOpen = true }
             }
             if let git {
-                CompanionGitPill(git: git) {
-                    inspectorTab = .changes
-                    inspector = true
-                }
+                CompanionGitPill(git: git, showChanges: showChanges)
             }
             // One card: the draft, then the tools that act on it. Nothing in
             // it comes or goes with the keyboard, so raising it moves the card
@@ -694,22 +847,25 @@ public struct CompanionView: View {
                         }.padding(.horizontal, 12)
                     }.padding(.top, 12)
                 }
-                CompanionMentionField(text: $model.draft, placeholder: placeholder(chat),
-                    enabled: model.isConnected && !model.store.needsSnapshot,
-                    mentions: model.mentionTargets, menu: mentionMenu,
-                    onAttachmentDrop: model.extendedControlsAvailable && !model.attachmentSending ? { model.acceptAttachmentDrop($0, chat: chat.id) } : nil)
+                CompanionDraftField(model: model, chat: chat, menu: mentionMenu)
                     .accessibilityLabel("Message to \(chat.title)")
                     .padding(.horizontal, 14).padding(.top, 12)
                 // On a narrow phone the solo model's effort and name give way first,
                 // then the turn time and approval name. The Team stack fits its
-                // marks to the remaining width in the compact row.
+                // marks to the remaining width in the compact row, and looks the
+                // same whatever the solo model may show, so a Team leaves out the
+                // two rows that would only be measured again. The row's height is
+                // its own whatever is on offer; asked for at every height the
+                // column tries, every row above would be measured each time.
                 ViewThatFits(in: .horizontal) {
                     toolRow(chat, chip: .full, turnTime: true)
-                    toolRow(chat, chip: .name, turnTime: true)
-                    toolRow(chat, chip: .mark, turnTime: true)
+                    if !(model.selectionBound && model.store.hasTeam) {
+                        toolRow(chat, chip: .name, turnTime: true)
+                        toolRow(chat, chip: .mark, turnTime: true)
+                    }
                     toolRow(chat, chip: .mark, turnTime: false)
                     toolRow(chat, chip: .mark, turnTime: false, approvalName: false)
-                }
+                }.fixedSize(horizontal: false, vertical: true)
             }
                 .overlay(alignment: .topLeading) {
                     CompanionMentionList(menu: mentionMenu, models: model.models, accent: chat.providerAccent)
@@ -720,7 +876,7 @@ public struct CompanionView: View {
                     rim: dropTargeted ? chat.providerAccent : CompanionTheme.composerRim, lineWidth: dropTargeted ? 2 : 0.5))
                 .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted) { model.acceptAttachmentDrop($0, chat: chat.id) }
             if model.selectionBound {
-                CompanionWorkspaceFooter(hostName: hostName, computers: openComputers,
+                CompanionWorkspaceFooter(hostName: hostName, computers: computers,
                                          chooseWorkspace: model.canPickWorkspace ? { choosingWorkspace = true } : nil,
                                          workspace: model.configuration["workspace"].text, git: git)
             }
@@ -729,7 +885,7 @@ public struct CompanionView: View {
             if scenePhase == .active, model.gitRefreshKey != nil { model.control("git_status") }
         }
         .sheet(isPresented: $choosingWorkspace) {
-            CompanionWorkspacePicker(rows: model.remoteWorkspaces, selected: model.configuration["workspace"].text) { path in
+            CompanionWorkspacePicker(rows: folders, selected: model.configuration["workspace"].text) { path in
                 let owner = chat.id, expected = model.configuration["workspace"].text
                 guard path != expected, model.selectedChatID == owner else { return }
                 Task { @MainActor in
@@ -751,28 +907,19 @@ public struct CompanionView: View {
         HStack(spacing: 0) {
             if model.extendedControlsAvailable {
                 Menu {
-                    Button("Attach files…") { importingFiles = true }
+                    Button("Attach files…", action: attachFiles)
                     #if os(iOS)
-                    Button { showingPhotos = true } label: { Label("Photo library", systemImage: "photo") }
+                    Button(action: attachPhotos) { Label("Photo library", systemImage: "photo") }
                     #endif
                 } label: { Image(systemName: "plus").font(.system(size: 17, weight: .medium)).frame(width: 38, height: 38).contentShape(Rectangle()) }
                     .companionHover().disabled(model.attachmentSending).accessibilityLabel("Add attachment")
             }
-            if !model.mentionTargets.isEmpty {
-                Button { mentionMenu.begin?() } label: {
-                    Image(systemName: "at").font(.system(size: 16, weight: .medium)).frame(width: 38, height: 38).contentShape(Rectangle())
-                }.companionHover().disabled(!model.isConnected).accessibilityLabel("Mention a Team member")
-            }
+            CompanionMentionButton(model: model, menu: mentionMenu)
             approvalMenu(named: approvalName)
-            if let status = restingStatus(chat) {
-                Text(status).font(.footnote).foregroundStyle(status == "Request failed" ? CompanionTheme.yolo : CompanionTheme.secondary)
-                    .lineLimit(1).padding(.leading, 4)
-            }
+            CompanionRestingStatus(model: model)
             Spacer(minLength: 8)
             CompanionRosterChip(model: model, detail: chip) { rosterOpen = true }
-            if let context = model.composerContext, !context.seats.isEmpty {
-                CompanionContextButton(context: context, models: model.models).id(chat.id)
-            }
+            CompanionComposerContext(model: model).id(chat.id)
             if turnTime, let started = model.turnStartedAt { CompanionTurnTime(startedAt: started).font(.footnote).padding(.horizontal, 6) }
             if model.scheduleAvailable {
                 CompanionScheduleButton(model: model, accent: chat.providerAccent) { scheduleOpen = true }.padding(.trailing, 4)
@@ -806,21 +953,6 @@ public struct CompanionView: View {
             .frame(width: 44, height: 44).contentShape(Rectangle()).padding(-6)
     }
 
-    private func placeholder(_ chat: RemoteChat) -> String {
-        if let phase = model.connectionPhase { return phase == "Connecting" ? "Connecting…" : "Offline" }
-        if model.team["enabled"].flag { return model.mentionTargets.isEmpty ? "Message the Team…" : "Message the Team, or @ a member…" }
-        return "Message " + chat.displayModel + "…"
-    }
-
-    /// How the last turn of a solo chat ended, when it did not simply finish.
-    /// A run is the activity strip's to describe, in a Team and a solo chat
-    /// alike, and Ready is the absence of news.
-    private func restingStatus(_ chat: RemoteChat) -> String? {
-        guard !model.team["enabled"].flag, !model.runIsOpen, model.selectionBound else { return nil }
-        let status = model.store.selectedStatus
-        return status.isEmpty || status == "Ready" ? nil : status
-    }
-
     /// The approval mode in its state colour, as the Mac's composer shows it.
     /// It stays adjustable during a turn and falls back to a plain label while
     /// disconnected or interrupting.
@@ -844,37 +976,94 @@ public struct CompanionView: View {
             label.accessibilityElement(children: .ignore).accessibilityLabel("Approval mode: " + CompanionTheme.approvalLabel(mode))
         }
     }
+}
 
-    private var settingsSheet: some View {
-        NavigationStack {
-            Form {
-                Section("Your Mac") {
-                    if openComputers != nil { Button("Manage computers…") { computersAfterSettings = true; settings = false } }
-                    LabeledContent("Connection", value: model.isConnected ? "Connected" : model.connectionPhase ?? "Not paired")
-                    // The address in use, or every one being tried while none is.
-                    if let address = model.addressSummary { LabeledContent("Address", value: address) }
-                    let host = model.store.controls["options"]?["host"] ?? .null
-                    LabeledContent("Mac host", value: host["version"].text.isEmpty ? "Older host — update required for all controls" : host["version"].text + " (" + host["build"].text + ")")
-                    LabeledContent("iOS companion", value: (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Development") + " (" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "source") + ")")
-                    if !model.extendedControlsAvailable { Text("Update the Mac host to use older messages, attachments, New Chat and Blackboard. Pairing is already saved; an update does not require pairing again.").font(.caption).foregroundStyle(.orange) }
-                    if model.isConnected { Button("Disconnect", action: model.disconnect) }
-                    else { pairingControls }
-                    Text("Provider keys and execution stay on your Mac. Remote actions use the chat’s existing approval mode.").font(.caption).foregroundStyle(.secondary)
-                }
-                Section("Appearance") {
-                    Picker("Theme", selection: $appearance) { Text("System").tag("system"); Text("Light").tag("light"); Text("Dark").tag("dark") }
-                    Picker("Surface", selection: $surfaceStyle) { Text("Solid").tag("solid"); Text("Glass").tag("glass") }
-                }
-            }.navigationTitle("Settings").companionInlineTitle()
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { settings = false } } }
-        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+/// The one view that reads the draft, so a key redraws the field and leaves
+/// the composer round it as it is.
+private struct CompanionDraftField: View {
+    var model: CompanionModel
+    var chat: RemoteChat
+    var menu: CompanionMentionMenu
+
+    var body: some View {
+        // Read here so this view follows it; the field reads it through the binding.
+        let _ = model.draft
+        CompanionMentionField(text: Binding(get: { model.draft }, set: { model.draft = $0 }), placeholder: placeholder,
+            enabled: model.isConnected && !model.store.needsSnapshot,
+            mentions: model.mentionTargets, menu: menu,
+            onAttachmentDrop: model.extendedControlsAvailable && !model.attachmentSending ? { model.acceptAttachmentDrop($0, chat: chat.id) } : nil)
+    }
+
+    private var placeholder: String {
+        if let phase = model.connectionPhase { return phase == "Connecting" ? "Connecting…" : "Offline" }
+        if model.team["enabled"].flag { return model.mentionTargets.isEmpty ? "Message the Team…" : "Message the Team, or @ a member…" }
+        return "Message " + chat.displayModel + "…"
+    }
+}
+
+/// Starts a tag at the caret, in a Team whose Mac takes them.
+private struct CompanionMentionButton: View {
+    var model: CompanionModel
+    var menu: CompanionMentionMenu
+
+    var body: some View {
+        if !model.mentionTargets.isEmpty {
+            Button { menu.begin?() } label: {
+                Image(systemName: "at").font(.system(size: 16, weight: .medium)).frame(width: 38, height: 38).contentShape(Rectangle())
+            }.companionHover().disabled(!model.isConnected).accessibilityLabel("Mention a Team member")
+        }
+    }
+}
+
+/// How the last turn of a solo chat ended, when it did not simply finish.
+/// A run is the activity strip's to describe, in a Team and a solo chat
+/// alike, and Ready is the absence of news.
+private struct CompanionRestingStatus: View {
+    var model: CompanionModel
+
+    var body: some View {
+        if let status {
+            Text(status).font(.footnote).foregroundStyle(status == "Request failed" ? CompanionTheme.yolo : CompanionTheme.secondary)
+                .lineLimit(1).padding(.leading, 4)
+        }
+    }
+
+    private var status: String? {
+        guard !model.team["enabled"].flag, !model.runIsOpen, model.selectionBound else { return nil }
+        let status = model.store.selectedStatus
+        return status.isEmpty || status == "Ready" ? nil : status
+    }
+}
+
+/// The ring that shows how full the model's context is, or each member's.
+private struct CompanionComposerContext: View {
+    var model: CompanionModel
+
+    var body: some View {
+        if let context = model.composerContext, !context.seats.isEmpty {
+            CompanionContextButton(context: context, models: model.models)
+        }
+    }
+}
+
+/// A chat's schedule opened from the list, once the Mac has the chat open too.
+private struct CompanionOpenedSchedule: View {
+    var model: CompanionModel
+    var owner: RemoteChat
+
+    var body: some View {
+        if model.selectedChatID == owner.id, model.selectionBound {
+            CompanionScheduleSheet(model: model, accent: owner.providerAccent)
+        } else {
+            ProgressView("Opening schedule…").presentationDetents([.medium])
+        }
     }
 }
 
 /// The Mac's chats as its rail lists them: the provider's mark, the title, the
 /// model and how the chat stands, and one mark for a run, a wait or a failure.
 struct CompanionChatList: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     /// Called once a chat has been chosen, so a sheet can close.
     var chosen: () -> Void = {}
     @State private var query = ""
@@ -910,13 +1099,7 @@ struct CompanionChatList: View {
         .searchable(text: $query, prompt: "Search chats")
         #endif
         .refreshable { await model.refreshSnapshot() }
-        .sheet(item: $scheduleChat) { owner in
-            if model.selectedChatID == owner.id, model.selectionBound {
-                CompanionScheduleSheet(model: model, accent: owner.providerAccent)
-            } else {
-                ProgressView("Opening schedule…").presentationDetents([.medium])
-            }
-        }
+        .sheet(item: $scheduleChat) { CompanionOpenedSchedule(model: model, owner: $0) }
         .onChange(of: model.selectedChatID) { _, chat in
             if let owner = scheduleChat, owner.id != chat { scheduleChat = nil }
         }

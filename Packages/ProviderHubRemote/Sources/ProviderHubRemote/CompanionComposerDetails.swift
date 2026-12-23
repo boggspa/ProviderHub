@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension CompanionModel {
-    var canPickWorkspace: Bool { configurable && store.controls["options"]?["workspaceSelection"].flag == true }
+    var canPickWorkspace: Bool { configurable && store.panel("options")["workspaceSelection"].flag }
 
     var composerContext: CompanionContext? {
         guard selectionBound, let chat = selectedChat else { return nil }
@@ -12,7 +12,7 @@ extension CompanionModel {
     /// Look up Git only for the subscribed chat. Refresh when its turn ends,
     /// the host reconnects or the app returns to the foreground.
     var gitRefreshKey: String? {
-        guard isConnected, selectionBound, (store.controls["options"]?["version"].int ?? 0) >= 4,
+        guard isConnected, selectionBound, store.panel("options")["version"].int >= 4,
               let chat = selectedChatID else { return nil }
         return chat + (runIsOpen ? "/working" : "/idle")
     }

@@ -2,12 +2,22 @@ import SwiftUI
 
 /// The Mac footer's turn clock, shown beside the stop button while a turn
 /// runs. A one-second refresh scoped to this label, never the transcript.
+///
+/// The label ticks over a hidden one that keeps its room. A Text that changes
+/// makes everything it is laid out with be measured again, and here that is
+/// every form of the composer's bottom row.
 struct CompanionTurnTime: View {
     var startedAt: Date
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let code = Self.timecode(context.date.timeIntervalSince(startedAt))
-            Text(code).monospacedDigit().fixedSize().accessibilityLabel("Turn time " + code)
+        // The room grows once, when an hour adds its digits.
+        TimelineView(.explicit([startedAt, startedAt.addingTimeInterval(3600)])) { room in
+            Text(Self.timecode(room.date.timeIntervalSince(startedAt))).monospacedDigit().fixedSize().hidden()
+                .overlay {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let code = Self.timecode(context.date.timeIntervalSince(startedAt))
+                        Text(code).monospacedDigit().fixedSize().accessibilityLabel("Turn time " + code)
+                    }
+                }
         }.foregroundStyle(CompanionTheme.secondary)
     }
     static func timecode(_ elapsed: TimeInterval) -> String {

@@ -32,7 +32,7 @@ struct CompanionGiveToFields: View {
 /// A new task: title, description, photos from the camera or the library,
 /// links, the folder it is about, and where it goes.
 struct CompanionNewTaskSheet: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     /// Give it straight to this Team (a Team's page sets it).
     var team: String? = nil
     @Environment(\.dismiss) private var dismiss
@@ -198,7 +198,7 @@ struct CompanionCameraPicker: UIViewControllerRepresentable {
 
 /// An Inbox task: edit it, give it to a Team, or delete it.
 struct CompanionInboxTaskSheet: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var task: RemoteTaskItem
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
@@ -281,7 +281,7 @@ struct CompanionInboxTaskSheet: View {
 /// A new Team: its name, folders, approval mode, then its members in the
 /// shared roster picker, whose button creates it.
 struct CompanionNewTeamSheet: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     /// Chosen folders, the primary first.
@@ -389,7 +389,7 @@ struct CompanionNewTeamSheet: View {
 
 /// Finished tasks, newest first.
 struct CompanionTasksArchive: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     @Environment(\.dismiss) private var dismiss
     @State private var rows: [RemoteArchivedTask] = []
     @State private var loading = true

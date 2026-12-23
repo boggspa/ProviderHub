@@ -7,7 +7,9 @@ struct CompanionActivity: Identifiable, Equatable {
     var entryID: String
     var description: ChatActivityDescription
 
-    static func current(entries: [RemoteEntry], members: [RemoteValue], teamEnabled: Bool,
+    /// `entries` is asked for only when the host sends no activity of its own:
+    /// a view that reads the rows redraws with every piece of a reply.
+    static func current(entries: @autoclosure () -> [RemoteEntry], members: [RemoteValue], teamEnabled: Bool,
                         busy: Bool, transition: String? = nil, authoritative: RemoteValue = .null,
                         soloName: String = "Assistant", soloRoute: String = "") -> [Self] {
         guard busy else { return [] }
@@ -22,6 +24,7 @@ struct CompanionActivity: Identifiable, Equatable {
         }
         // Older hosts already send enough of the newest tool row for useful
         // fallback activity. New hosts supply rows even outside the tail.
+        let entries = entries()
         if teamEnabled {
             return members.compactMap { member in
                 let status = member["status"].text
@@ -61,14 +64,14 @@ extension CompanionModel {
         let transition = store.selectedInterrupting
             ? (["Stopping…", "Interrupting for your update…"].contains(store.selectedStatus) ? store.selectedStatus : "Stopping…") : nil
         return CompanionActivity.current(entries: store.visibleEntries, members: members, teamEnabled: team["enabled"].flag,
-            busy: runIsOpen, transition: transition, authoritative: store.controls["activity"] ?? .null,
+            busy: runIsOpen, transition: transition, authoritative: store.panel("activity"),
             soloName: selectedChat?.displayModel ?? "Assistant", soloRoute: selectedChat?.route ?? "")
     }
     func jumpToActivity(_ id: String) { activityJumpID = id; activityJumpToken += 1 }
 }
 
 struct CompanionActivityStrip: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
     @State private var expanded = false
@@ -102,6 +105,10 @@ struct CompanionActivityStrip: View {
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).modifier(CompanionColumn()).padding(.vertical, 6 * scale)
+                // Its lines are as tall as they are whatever is on offer. Asked
+                // at every height the column tries, the summary fits its marks
+                // to the width again each time, for a key typed below it too.
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityElement(children: .contain).accessibilityLabel("Live activity")
         }
     }

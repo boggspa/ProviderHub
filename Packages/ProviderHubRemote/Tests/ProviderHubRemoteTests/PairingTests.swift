@@ -87,7 +87,7 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(link.commands.last?.method, "chat.select")
         model.receiveRemote(["method":"session.delta", "params":["cursor":3, "event":["event":"snapshot", "chat":"fixture", "entries":[["role":"assistant", "text":"Connected"]]]]])
         XCTAssertEqual(link.commands.count, 3, "A subscription response must not send another subscription")
-        XCTAssertTrue(model.store.transcript.contains("Connected"))
+        XCTAssertTrue(model.store.visibleEntries.contains { $0.text.contains("Connected") })
         XCTAssertEqual(model.draft, "Keep this draft")
     }
 

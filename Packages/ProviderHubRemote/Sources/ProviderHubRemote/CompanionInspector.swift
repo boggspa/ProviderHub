@@ -7,7 +7,7 @@ import AppKit
 
 /// Same inspector sections and command semantics as the Mac, adapted to touch.
 struct CompanionInspector: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     @Binding var tab: RemoteInspectorTab
     var viewInTasks: (String) -> Void
     @State private var sideDraft = ""
@@ -33,7 +33,7 @@ struct CompanionInspector: View {
     @State private var blackboard = false
     @AppStorage("companionSurface") private var surfaceStyle = "solid"
 
-    private var side: RemoteValue { model.store.controls["side"] ?? .null }
+    private var side: RemoteValue { model.store.panel("side") }
     private var browser: RemoteValue { browserResult }
     private var connected: Bool { model.isConnected && model.controlSurfaceAvailable }
 
@@ -41,7 +41,7 @@ struct CompanionInspector: View {
         VStack(spacing: 0) {
             ChatSharedInspectorTabs(items: RemoteInspectorTab.allCases.map {
                 .init(id: $0.rawValue, label: $0.title, title: $0.title, icon: $0.icon,
-                      count: $0 == .processes ? (model.store.controls["processes"]?.rows.filter { ["running", "stopping"].contains($0["status"].text) }.count ?? 0) : 0)
+                      count: $0 == .processes ? model.store.panel("processes").rows.filter { ["running", "stopping"].contains($0["status"].text) }.count : 0)
             }, selected: tab.rawValue, accent: activeAccent) { if let next = RemoteInspectorTab(rawValue: $0) { tab = next } }
             CompanionTheme.hairline.frame(height: 1)
             HStack {
@@ -122,10 +122,10 @@ struct CompanionInspector: View {
             }
             if tab == .browser { refreshBrowserTabsWhenReady() }
         }
-        .onChange(of: model.store.controls["browserTabs"]) { _, value in receiveBrowserTabs(value) }
-        .onChange(of: model.store.controls["browser"]) { _, value in receiveBrowserResult(value) }
-        .onChange(of: model.store.controls["browserPreview"]) { _, value in
-            guard let value, value["request"].text == browserRequest,
+        .onChange(of: model.store.panel("browserTabs")) { _, value in receiveBrowserTabs(value) }
+        .onChange(of: model.store.panel("browser")) { _, value in receiveBrowserResult(value) }
+        .onChange(of: model.store.panel("browserPreview")) { _, value in
+            guard value["request"].text == browserRequest,
                   value["tab_id"].text == browserTab, browserTool == "browser_remote_preview" else { return }
             browserImage = value["image"].text
         }
@@ -172,8 +172,8 @@ struct CompanionInspector: View {
                 }
             }
             if let tasks = model.store.teamTasks { CompanionTeamTaskBoard(model: model, board: tasks) }
-            if let todos = CompanionTodoLists(model.store.controls["todos"]) { CompanionTodos(model: model, lists: todos) }
-            ForEach(model.store.controls["agents"]?.rows ?? [], id: \.self) { agent in
+            if let todos = CompanionTodoLists(model.store.panel("todos")) { CompanionTodos(model: model, lists: todos) }
+            ForEach(model.store.panel("agents").rows, id: \.self) { agent in
                 DisclosureGroup("\(agent["label"].text) · \(agent["status"].text)") { entries(agent["entries"]) }
             }
             if model.extendedControlsAvailable { CompanionBlackboardSummary(model: model) { blackboard = true } }
@@ -181,7 +181,7 @@ struct CompanionInspector: View {
     }
 
     private var changesPane: some View {
-        let changes = model.store.controls["changes"] ?? .null
+        let changes = model.store.panel("changes")
         return VStack(alignment: .leading, spacing: 12) {
             if changes["files"].rows.isEmpty { empty("No file changes", "Refresh to inspect the selected chat’s checkout.") }
             ForEach(changes["files"].rows, id: \.self) { file in fileRow(file) }
@@ -204,7 +204,7 @@ struct CompanionInspector: View {
     }
 
     private var processesPane: some View {
-        let rows = model.store.controls["processes"]?.rows ?? []
+        let rows = model.store.panel("processes").rows
         return VStack(alignment: .leading, spacing: 12) {
             if rows.isEmpty { empty("No background processes", "Processes started by this chat and its Team appear here.") }
             ForEach(rows, id: \.self) { process in
@@ -284,7 +284,7 @@ struct CompanionInspector: View {
                 browserImage = ""
                 browserAction("browser_remote_preview", ["tab_id": .string(browserTab)])
             }.disabled(browserTab.isEmpty || browserRequest != nil)
-            if model.store.controls["browserEnabled"]?.flag != true {
+            if !model.store.panel("browserEnabled").flag {
                 Text("Enable Browser Use in the Mac’s Plugins settings and keep its Chat window open.").font(.callout)
             }
             HStack {
@@ -360,8 +360,8 @@ struct CompanionInspector: View {
         refreshBrowserTabs()
     }
 
-    private func receiveBrowserTabs(_ value: RemoteValue?) {
-        guard let value, value["request"].text == browserRequest, browserTool == "browser_list" else { return }
+    private func receiveBrowserTabs(_ value: RemoteValue) {
+        guard value["request"].text == browserRequest, browserTool == "browser_list" else { return }
         browserRequest = nil
         let selected = value["details"]["selected_tab_id"].text
         if selected != browserTab { clearBrowserPage() }
@@ -373,8 +373,8 @@ struct CompanionInspector: View {
         }
     }
 
-    private func receiveBrowserResult(_ value: RemoteValue?) {
-        guard let value, value["request"].text == browserRequest else { return }
+    private func receiveBrowserResult(_ value: RemoteValue) {
+        guard value["request"].text == browserRequest else { return }
         let tool = browserTool
         browserRequest = nil
         if value["isError"].flag {
@@ -419,7 +419,7 @@ struct CompanionInspector: View {
         CompanionBranding.presentation(route: String(model.configuration["choice"].text.split(separator: "|").first ?? ""), models: model.models).accent
     }
     private var changesSummary: String {
-        let changes = model.store.controls["changes"] ?? .null
+        let changes = model.store.panel("changes")
         let count = changes["files"].rows.count
         var text = "\(count) changed \(count == 1 ? "file" : "files")"
         let commits = changes["commits"].rows.count

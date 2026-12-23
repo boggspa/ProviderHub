@@ -19,7 +19,7 @@ extension CompanionPickerChoice: ChatPickerChoice {
 /// The plain model picker, for a new chat and the Side Chat; the composer's
 /// roster chip opens the roster picker (CompanionRoster.swift).
 struct CompanionRoutePicker: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var initialChoiceID: String? = nil
     var initialEffort: String? = nil
     var choose: (RemoteValue, String) -> Void

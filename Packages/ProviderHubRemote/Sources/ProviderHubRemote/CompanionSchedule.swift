@@ -8,10 +8,10 @@ import SwiftUI
 
 extension CompanionModel {
     /// The Mac banks messages for later from companion extension 6.
-    var scheduleAvailable: Bool { (store.controls["extensionVersion"]?.int ?? 0) >= 6 }
+    var scheduleAvailable: Bool { store.panel("extensionVersion").int >= 6 }
     /// The selected chat's banked messages in delivery order, as the Mac's
     /// `scheduled` panel lists them.
-    var scheduled: [RemoteValue] { selectionBound ? store.controls["scheduled"]?.rows ?? [] : [] }
+    var scheduled: [RemoteValue] { selectionBound ? store.panel("scheduled").rows : [] }
 
     /// Banks the draft (text, tags and files) to go at `date` exactly as Send
     /// would send it then, and clears the composer once the Mac has it. A
@@ -73,7 +73,7 @@ extension CompanionModel {
 /// messages are banked it takes the chat's accent and their count, and opens
 /// the list.
 struct CompanionScheduleButton: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var accent: Color
     var open: () -> Void
 
@@ -99,7 +99,7 @@ struct CompanionScheduleButton: View {
 /// opening words with a control to cancel it, or how many wait and when the
 /// next goes. A tap opens the list.
 struct CompanionScheduledLine: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var accent: Color
     var open: () -> Void
 
@@ -152,7 +152,7 @@ struct CompanionScheduledLine: View {
 /// a draft to bank, then each banked message and what can be done with it.
 /// Changing a message's time uses the same choices in place of Send later.
 struct CompanionScheduleSheet: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var accent: Color
     @Environment(\.dismiss) private var dismiss
     /// The banked message whose time is being changed.

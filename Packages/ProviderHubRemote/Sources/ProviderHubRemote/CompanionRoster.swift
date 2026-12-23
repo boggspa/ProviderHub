@@ -13,7 +13,7 @@ extension CompanionModel {
     }
 
     /// The Mac's Host runs Panels and takes ranks (remote options version 6).
-    var panelHost: Bool { (store.controls["options"]?["version"].int ?? 0) >= CompanionRoster.panelVersion }
+    var panelHost: Bool { store.panel("options")["version"].int >= CompanionRoster.panelVersion }
 
     /// One seat without a Team is the chat's own model, effort and speed.
     /// Anything else configures the Team, whose first member's model becomes
@@ -41,7 +41,7 @@ extension CompanionModel {
 /// row of marks. A tap opens the roster sheet. Working Teams and working solo
 /// chats both stay adjustable mid-turn.
 struct CompanionRosterChip: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     /// How much of a solo model's name and effort the composer's row can show.
     enum Detail { case full, name, mark }
     var detail: Detail
@@ -94,8 +94,12 @@ struct CompanionRosterChip: View {
                 ChatComposerRosterMarks(count: seats.count, limit: ChatRosterMark.phoneLimit, size: 20) { index in
                     let seat = seats[index]
                     let brand = composerBrand(route: seat.route, label: seat.model)
-                    ChatRosterStatusIcon(status: seat.status, accent: brand.accent, size: 20) {
-                        mark(brand)
+                    // A box of the icon's own size, with the icon over it: the rows
+                    // that are tried for width place boxes and never look inside.
+                    Color.clear.frame(width: 20, height: 25).overlay {
+                        ChatRosterStatusIcon(status: seat.status, accent: brand.accent, size: 20) {
+                            mark(brand)
+                        }
                     }
                 }
             }
@@ -120,7 +124,7 @@ struct CompanionRosterChip: View {
 /// Apply did: a solo choice is the chat's configuration and a Team change goes
 /// to the Mac's Team host, whose refusal arrives as the composer's notice.
 struct CompanionRosterSheet: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     @Environment(\.dismiss) private var dismiss
     @State private var owner: String?
 

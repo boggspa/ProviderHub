@@ -53,26 +53,32 @@ extension CompanionModel {
 }
 
 struct CompanionFileTile: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var file: RemoteValue
     var chat: String
     @State private var url: URL?
     @State private var loading = false
     @State private var notice = ""
     @State private var previewing = false
-    @State private var thumbnail: Data?
+    /// Kept as a picture: made again in `body`, it is decoded again too.
+    @State private var thumbnail: Picture?
+    #if os(iOS)
+    private typealias Picture = UIImage
+    #else
+    private typealias Picture = NSImage
+    #endif
     var body: some View {
         Button { Task { @MainActor in await load(open: true) } } label: {
             VStack(alignment: .leading, spacing: 3) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 5).fill(CompanionTheme.raised)
                     #if os(iOS)
-                    if let thumbnail, let image = UIImage(data: thumbnail) {
-                        Image(uiImage: image).resizable().scaledToFill().frame(width: 108, height: 64).clipped()
+                    if let thumbnail {
+                        Image(uiImage: thumbnail).resizable().scaledToFill().frame(width: 108, height: 64).clipped()
                     } else { Image(systemName: glyph).foregroundStyle(CompanionTheme.secondary) }
                     #else
-                    if let thumbnail, let image = NSImage(data: thumbnail) {
-                        Image(nsImage: image).resizable().scaledToFill().frame(width: 108, height: 64).clipped()
+                    if let thumbnail {
+                        Image(nsImage: thumbnail).resizable().scaledToFill().frame(width: 108, height: 64).clipped()
                     } else { Image(systemName: glyph).foregroundStyle(CompanionTheme.secondary) }
                     #endif
                     if loading { ProgressView().controlSize(.small) }
@@ -84,7 +90,7 @@ struct CompanionFileTile: View {
         }.buttonStyle(.plain).disabled(loading).accessibilityLabel("Preview " + file["name"].text)
         .task(id: chat + file["id"].text + String(model.isConnected)) {
             if model.isConnected, file["kind"].text == "image", file["size"].int <= 8 * 1024 * 1024 {
-                thumbnail = try? await model.fetchThumbnail(file, chat: chat)
+                thumbnail = (try? await model.fetchThumbnail(file, chat: chat)).flatMap { Picture(data: $0) }
             }
         }
         #if os(iOS)

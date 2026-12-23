@@ -119,7 +119,7 @@ struct CompanionTaskChip: View {
 
 /// A Team's seats as one row of provider marks, working seats ringed.
 struct CompanionTeamMarks: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var members: [RemoteBoardSeat]
     var size: CGFloat = 22
     var body: some View {
@@ -133,7 +133,7 @@ struct CompanionTeamMarks: View {
 
 /// A Team's pending approval, answered from the board.
 struct CompanionBoardApproval: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var team: RemoteBoardTeam
     var approval: RemoteBoardApproval
     @Binding var notice: String
@@ -178,7 +178,7 @@ struct CompanionBoardApproval: View {
 /// with the board's limit in its header. A Mac that sends no projects gets
 /// the Inbox, then one list of Teams and chats.
 public struct CompanionTasksView: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     /// Open a Team's chat in Code: the caller selects it and shows the chat.
     var openInCode: (String) -> Void
     @Environment(\.dismiss) private var dismiss

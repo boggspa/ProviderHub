@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct CompanionBlackboard: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     @Environment(\.dismiss) private var dismiss
     @State private var editing = false
     @State private var key = ""
@@ -14,7 +14,7 @@ struct CompanionBlackboard: View {
     @State private var busy = false
     @State private var notice = ""
     @State private var importing = false
-    private var board: RemoteValue { model.store.controls["blackboard"] ?? .null }
+    private var board: RemoteValue { model.store.panel("blackboard") }
     private var categories: [String] { ["decision", "fact", "risk", "do-not-repeat", "note"] }
 
     var body: some View {

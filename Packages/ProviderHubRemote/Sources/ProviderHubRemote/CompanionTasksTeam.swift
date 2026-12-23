@@ -4,7 +4,7 @@ import SwiftUI
 /// tasks (Unassigned, then each member's), Send now for held tasks, and Open
 /// in Code. Drawn from the `tasks` panel, so it follows the board live.
 struct CompanionTasksTeam: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var chat: String
     var openInCode: () -> Void
     @State private var notice = ""
@@ -172,7 +172,7 @@ extension CompanionModel {
 /// panel): Unassigned, then each member's tasks; add, assign and finish.
 /// Nothing added here is posted to the Team: only the Tasks board posts.
 struct CompanionTeamTaskBoard: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var board: RemoteTeamTasks
     @State private var title = ""
 

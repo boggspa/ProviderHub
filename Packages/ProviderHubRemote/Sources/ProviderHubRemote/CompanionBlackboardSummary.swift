@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct CompanionPostCard: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var post: RemoteValue
     var body: some View {
         let brand = CompanionBranding.presentation(route: post["route"].text, models: model.models)
@@ -18,13 +18,13 @@ struct CompanionPostCard: View {
 }
 
 struct CompanionBlackboardSummary: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var expand: () -> Void
     @State private var bodyText = ""
     @State private var category = "note"
     @State private var posting = false
     @State private var notice = ""
-    private var board: RemoteValue { model.store.controls["blackboard"] ?? .null }
+    private var board: RemoteValue { model.store.panel("blackboard") }
     /// Files open from the Mac, so they need a chat; links need a web address.
     private var attachments: [RemoteValue] {
         board["attachments"].rows.filter { Self.link($0) != nil || ($0["url"].text.isEmpty && model.selectedChatID != nil) }

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct CompanionTodos: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     var lists: CompanionTodoLists
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

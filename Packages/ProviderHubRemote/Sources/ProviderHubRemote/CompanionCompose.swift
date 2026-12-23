@@ -19,8 +19,8 @@ enum RemoteControlFailure: LocalizedError {
 }
 
 extension CompanionModel {
-    public var extendedControlsAvailable: Bool { (store.controls["extensionVersion"]?.int ?? 0) >= 2 }
-    public var remoteWorkspaces: [RemoteValue] { store.controls["options"]?["workspaces"].rows ?? [] }
+    public var extendedControlsAvailable: Bool { store.panel("extensionVersion").int >= 2 }
+    public var remoteWorkspaces: [RemoteValue] { store.panel("options")["workspaces"].rows }
 
     @MainActor
     public func performControl(_ action: String, _ arguments: [String: RemoteValue] = [:], chat: String? = nil) async throws -> RemoteValue {
@@ -40,7 +40,7 @@ extension CompanionModel {
 
     @MainActor
     public func refreshRemoteOptions() async {
-        guard (store.controls["extensionVersion"]?.int ?? 0) >= 2 else { return }
+        guard store.panel("extensionVersion").int >= 2 else { return }
         do {
             let options = try await performControl("remote_options")
             if options["version"].int >= 3 {
@@ -53,7 +53,7 @@ extension CompanionModel {
                     guard page["nextOffset"].int > offset else { throw RemoteControlFailure.rejected("Model catalogue changed; refresh again") }
                     offset = page["nextOffset"].int
                 }
-                fullModelCatalogue = rows
+                if fullModelCatalogue != rows { fullModelCatalogue = rows }
             }
         } catch { composeNotice = error.localizedDescription }
     }
@@ -249,7 +249,7 @@ struct CompanionWorkspacePicker: View {
 }
 
 struct CompanionNewChat: View {
-    @ObservedObject var model: CompanionModel
+    var model: CompanionModel
     @Environment(\.dismiss) private var dismiss
     @State private var choice = ""
     @State private var workspace = ""
@@ -259,6 +259,7 @@ struct CompanionNewChat: View {
     @State private var pickingModel = false
     @State private var pickingFolder = false
     var body: some View {
+        let folders = model.remoteWorkspaces
         NavigationStack {
             Form {
                 Section("Model and account") {
@@ -275,7 +276,7 @@ struct CompanionNewChat: View {
                     Button { pickingFolder = true } label: {
                         Label(workspace.isEmpty ? "Choose folder" : RemoteWorkspaceChoice.name(workspace), systemImage: "folder")
                     }.sheet(isPresented: $pickingFolder) {
-                        CompanionWorkspacePicker(rows: model.remoteWorkspaces, selected: workspace) { workspace = $0 }
+                        CompanionWorkspacePicker(rows: folders, selected: workspace) { workspace = $0 }
                     }
                     if !workspace.isEmpty, workspace != RemoteWorkspaceChoice.noFolder { Text(workspace).font(.caption).textSelection(.enabled) }
                     Text("The new chat starts with Manual approvals. Execution and files stay on your Mac.").font(.caption)

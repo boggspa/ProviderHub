@@ -366,7 +366,7 @@ struct CompanionMentionText: View {
 extension CompanionModel {
     /// Members an `@Name` tag can address. Older Mac hosts ignore chips, so the
     /// list stays closed until the host advertises mention routing.
-    var mentionsAvailable: Bool { (store.controls["extensionVersion"]?.int ?? 0) >= 4 }
+    var mentionsAvailable: Bool { store.panel("extensionVersion").int >= 4 }
     var mentionTargets: [CompanionMentionTarget] {
         guard mentionsAvailable, team["enabled"].flag else { return [] }
         return members.compactMap { row in
