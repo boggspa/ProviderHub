@@ -91,7 +91,9 @@ public final class ChatNativeWorkspaceController: NSViewController {
     private var onScreen: Bool { view.window != nil && !view.isHiddenOrHasHiddenAncestor }
     public override func loadView() {
         let ground = ChatWorkspaceGround()
-        ground.wantsLayer = true; ground.shown = { [weak self] in self?.tellRoom() }
+        // The other view's room was the last one told, so this one's is told
+        // again whether it has changed or not.
+        ground.wantsLayer = true; ground.shown = { [weak self] in self?.room = nil; self?.tellRoom() }
         view = ground
     }
     public override func viewDidLayout() { super.viewDidLayout(); tellRoom() }

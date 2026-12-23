@@ -240,6 +240,8 @@ import SwiftUI
   check(lanes.rooms.count == 1,"a hidden view keeps its size to itself")
   code.host.isHidden = true; lanes.host.isHidden = false; pump()
   check(lanes.rooms.last == CGSize(width:1200,height:700),"until it is back: \(lanes.rooms)")
+  lanes.host.isHidden = true; code.host.isHidden = false; pump()
+  check(code.rooms == [CGSize(width:900,height:700),CGSize(width:900,height:700)],"and tells it again though it is the same: \(code.rooms)")
   print(failures.isEmpty ? "one arrangement, two views passed" : failures.joined(separator:"\n")); exit(failures.isEmpty ? 0 : 1)
  }
 }
