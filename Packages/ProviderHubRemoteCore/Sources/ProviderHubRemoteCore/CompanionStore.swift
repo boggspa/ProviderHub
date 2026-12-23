@@ -38,6 +38,29 @@ public struct RemoteChat: Codable, Equatable, Identifiable {
         self.busy = busy
         self.pendingApproval = pendingApproval
     }
+
+    /// A row of the Mac's list as JSONSerialization hands it over; nil without
+    /// what every Mac sends.
+    init?(json row: [String: Any]) {
+        guard let id = row["id"] as? String, let title = row["title"] as? String, let status = row["status"] as? String,
+              let busy = row["busy"] as? Bool, let pendingApproval = row["pendingApproval"] as? Bool else { return nil }
+        self.init(id: id.native, title: title.native, status: status.native, busy: busy, pendingApproval: pendingApproval)
+        func text(_ key: String) -> String? { (row[key] as? String)?.native }
+        func number(_ key: String) -> NSNumber? { row[key] as? NSNumber }
+        modelLabel = text("modelLabel"); providerLabel = text("providerLabel"); accent = text("accent")
+        approvalMode = text("approvalMode"); route = text("route"); workspace = text("workspace")
+        active = row["active"] as? Bool
+        updated = number("updated")?.doubleValue; lastUserMessage = number("lastUserMessage")?.doubleValue
+        scheduledCount = number("scheduledCount")?.intValue; scheduledAfter = number("scheduledAfter")?.intValue
+        scheduledNext = number("scheduledNext")?.doubleValue
+    }
+    static func list(json value: Any?) throws -> [RemoteChat] {
+        guard let rows = (value ?? []) as? [Any] else { throw RemoteProtocolError.rejected }
+        return try rows.map { row in
+            guard let row = row as? [String: Any], let chat = RemoteChat(json: row) else { throw RemoteProtocolError.rejected }
+            return chat
+        }
+    }
 }
 
 public struct RemoteEntry: Equatable, Identifiable {
@@ -95,21 +118,20 @@ public struct RemoteEntry: Equatable, Identifiable {
     }
 
     static func decode(_ row: [String: Any], fallback: String) -> RemoteEntry {
-        let identifier = row["id"] as? String
-        var decoded = RemoteEntry(id: identifier == nil || identifier == "legacy" || identifier == "" ? fallback : identifier!, role: row["role"] as? String ?? "note",
-                    text: row["text"] as? String ?? "", summary: row["summary"] as? String ?? "",
-                    detail: row["detail"] as? String ?? "", tool: row["tool"] as? String ?? "",
-                    memberName: row["memberName"] as? String ?? "", isError: row["isError"] as? Bool ?? false,
-                    isLive: row["isLive"] as? Bool ?? false)
+        func text(_ key: String) -> String { (row[key] as? String)?.native ?? "" }
+        let identifier = text("id")
+        var decoded = RemoteEntry(id: identifier == "legacy" || identifier == "" ? fallback : identifier, role: row["role"] is String ? text("role") : "note",
+                    text: text("text"), summary: text("summary"), detail: text("detail"), tool: text("tool"),
+                    memberName: text("memberName"), isError: row["isError"] as? Bool ?? false, isLive: row["isLive"] as? Bool ?? false)
         if let question = row["question"], let data = try? JSONSerialization.data(withJSONObject: question) {
             decoded.question = try? JSONDecoder().decode(RemoteQuestion.self, from: data)
         }
-        decoded.route = row["route"] as? String ?? ""
-        decoded.memberID = row["memberID"] as? String ?? ""
-        decoded.contributionID = row["contributionID"] as? String ?? ""
-        decoded.dispatchID = row["dispatchID"] as? String ?? ""
-        decoded.presentationRole = row["presentationRole"] as? String
-        decoded.agentID = row["agentID"] as? String ?? ""
+        decoded.route = text("route")
+        decoded.memberID = text("memberID")
+        decoded.contributionID = text("contributionID")
+        decoded.dispatchID = text("dispatchID")
+        decoded.presentationRole = (row["presentationRole"] as? String)?.native
+        decoded.agentID = text("agentID")
         decoded.time = row["time"] as? Double
         decoded.scheduledFor = row["scheduledFor"] as? Double
         decoded.fromTasks = row["fromTasks"] as? Bool ?? false
@@ -182,7 +204,10 @@ public struct CompanionStore: Equatable {
     public private(set) var lastAcknowledged: String?
     /// Every row held, oldest first: the pages the user scrolled back to and
     /// rows that have left the newest page, then that page.
-    public private(set) var visibleEntries: [RemoteEntry] = []
+    public private(set) var visibleEntries: [RemoteEntry] = [] { didSet { rowChanges &+= 1 } }
+    /// Moves on with every change to the rows, for a reader that would
+    /// otherwise compare them all to find out.
+    public private(set) var rowChanges = 0
     /// How many of them are the newest page, the part a snapshot sends whole.
     private var newest = 0
     static let page = 30
@@ -221,14 +246,14 @@ public struct CompanionStore: Equatable {
         }
         if method == "session.snapshot" {
             cursor = params["cursor"] as? Int ?? 0
-            chats = try decode([RemoteChat].self, params["chats"] ?? [])
+            chats = try RemoteChat.list(json: params["chats"])
             approval = try (params["approval"] as? [String: Any]).map { try decode(RemoteApproval.self, $0) }
             let selected = params["selected"] as? [String: Any]
             if selectedID != selected?["id"] as? String { leaveChat() }
             selectedID = selected?["id"] as? String
             applySelectedRun(selected)
             if older == 0 { hasOlder = selected?["hasMore"] as? Bool ?? false }
-            controls = try decode([String: RemoteValue].self, params["controls"] ?? [:])
+            controls = RemoteValue(json: params["controls"] ?? [String: Any]()).object
             setEntries(selected?["entries"])
             if let live = selected?["live"] as? String, !live.isEmpty {
                 // An older Mac sends the latest part alone of a reply whose row
@@ -276,14 +301,15 @@ public struct CompanionStore: Equatable {
             case "control":
                 let owner = event["chat"] as? String
                 if owner == nil || owner == selectedID, let panel = event["panel"] as? String {
-                    controls[panel] = try decode(RemoteValue.self, event["value"] ?? NSNull())
+                    let value = RemoteValue(json: event["value"] ?? NSNull())
+                    // A panel that comes again unchanged keeps the one held, so
+                    // whoever compares it later finds the same storage.
+                    if controls[panel] != value { controls[panel] = value }
                     if let request = event["request"] as? String, !request.isEmpty {
                         controlRequests[panel] = request
                         controlNotices[panel] = event["notice"] as? String ?? ""
                     }
-                    if let additional = event["alsoPanel"] as? String {
-                        controls[additional] = try decode(RemoteValue.self, event["value"] ?? NSNull())
-                    }
+                    if let additional = event["alsoPanel"] as? String { controls[additional] = value }
                     if panel == "activity" || panel == "configuration", let value = controls[panel] {
                         let busy = panel == "configuration" ? value["runBusy"] : value["busy"]
                         if case .bool(let running) = busy {
@@ -303,12 +329,12 @@ public struct CompanionStore: Equatable {
                         turnSummaries.append(value)
                         if turnSummaries.count > 32 { turnSummaries.removeFirst(turnSummaries.count - 32) }
                     }
-                    controls["version"] = .number(1)
+                    if controls["version"] != .number(1) { controls["version"] = .number(1) }
                     // The board's notice answers whichever client refused (the
                     // Mac's own sheets too); a companion's refusals reach it as acks.
                     if panel != "tasks", let notice = event["notice"] as? String, !notice.isEmpty { note(notice) }
                 }
-            case "chats": chats = try decode([RemoteChat].self, event["chats"] ?? [])
+            case "chats": chats = try RemoteChat.list(json: event["chats"])
             case "approval":
                 var value = event["approval"] as? [String: Any]
                 value?["chat"] = event["chat"]

@@ -11,6 +11,17 @@ public protocol CompanionTransport: CompanionLink {
     func snapshot()
 }
 
+extension String {
+    /// The same text in Swift's own storage. Text from JSONSerialization is
+    /// Foundation's, and every later comparison, search or walk over it goes
+    /// through Foundation a character at a time.
+    var native: String {
+        var text = self
+        text.makeContiguousUTF8()
+        return text
+    }
+}
+
 /// JSON values for the versioned, presentation-only inspector protocol.
 public enum RemoteValue: Codable, Equatable, Hashable {
     case object([String: RemoteValue]), array([RemoteValue]), string(String), number(Double), bool(Bool), null
@@ -22,6 +33,18 @@ public enum RemoteValue: Codable, Equatable, Hashable {
         else if let v = try? c.decode(Double.self) { self = .number(v) }
         else if let v = try? c.decode([RemoteValue].self) { self = .array(v) }
         else { self = .object(try c.decode([String: RemoteValue].self)) }
+    }
+    /// A value as JSONSerialization hands it over. A message is parsed once,
+    /// off the main thread; this only takes its parts, where writing it out
+    /// for JSONDecoder to parse again tried each type in turn for every value.
+    public init(json value: Any) {
+        switch value {
+        case let text as String: self = .string(text.native)
+        case let number as NSNumber: self = CFGetTypeID(number) == CFBooleanGetTypeID() ? .bool(number.boolValue) : .number(number.doubleValue)
+        case let fields as [String: Any]: self = .object(fields.mapValues(RemoteValue.init(json:)))
+        case let rows as [Any]: self = .array(rows.map(RemoteValue.init(json:)))
+        default: self = .null
+        }
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.singleValueContainer()

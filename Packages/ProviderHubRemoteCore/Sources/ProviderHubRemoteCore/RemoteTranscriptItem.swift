@@ -2,7 +2,7 @@ import Foundation
 
 /// The bounded wire rows as the outline, the Panel cards and the lanes read
 /// them, on the iOS companion and the Mac remote alike.
-public struct RemoteTranscriptItem: ChatTranscriptItem {
+public struct RemoteTranscriptItem: ChatTranscriptItem, Equatable {
     public let entry: RemoteEntry
     public init(entry: RemoteEntry) { self.entry = entry }
     public var id: String { entry.id }
