@@ -82,6 +82,52 @@ struct HubModelUsageQuota: Identifiable, Sendable {
     }
 }
 
+/// One login's plan windows, as its own client reports them. The worker asks
+/// (plan_limits.py) and keeps the answers in a file beside the settings.
+struct HubPlanReading: Decodable, Equatable, Sendable {
+    struct Window: Decodable, Equatable, Sendable {
+        let id: String
+        let label: String
+        let minutes: Int
+        /// The model this window is for; nil for the whole plan's.
+        let model: String?
+        var used: Double
+        var resetsAt: Date?
+    }
+
+    let provider: String
+    let account: String
+    let label: String
+    /// Whether this is the login the provider's requests run on.
+    let active: Bool
+    let readAt: Date?
+    let windows: [Window]
+
+    /// The windows as they stand at `now`: a day-old answer says nothing any
+    /// more, and a window past its reset has nothing used in it yet.
+    func windows(at now: Date) -> [Window] {
+        guard let readAt, now.timeIntervalSince(readAt) < 86_400 else { return [] }
+        return windows.map { window in
+            guard let reset = window.resetsAt, reset <= now else { return window }
+            var window = window
+            (window.used, window.resetsAt) = (0, nil)
+            return window
+        }
+    }
+
+    static func file(root: URL) -> URL { root.appendingPathComponent("plan-limits.json") }
+
+    static func load(root: URL) -> [HubPlanReading] {
+        struct Document: Decodable { let schema: Int; let readings: [HubPlanReading] }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .secondsSince1970
+        guard let data = try? Data(contentsOf: file(root: root)),
+              let document = try? decoder.decode(Document.self, from: data), document.schema == 1 else { return [] }
+        return document.readings
+    }
+}
+
 struct HubQuotaMeterVisibility {
     private var hidden: Set<String>
 
@@ -109,6 +155,8 @@ struct HubModelUsageSnapshot: Sendable {
     var last90Days: [HubModelUsageBucket] = []
     var rows: [HubModelUsageRow] = []
     var quotas: [HubModelUsageQuota] = []
+    /// Providers whose plan nothing else measures: their logins are worth asking.
+    var unmeasured: Set<String> = []
 
     init() {}
 
@@ -212,12 +260,16 @@ struct HubModelUsagePoint: Sendable {
 /// reads across Settings, New Thread, split panes and windows in the same process.
 @MainActor final class HubModelUsageStore: ObservableObject {
     @Published private(set) var snapshot = HubModelUsageSnapshot()
+    /// Asks every login of these providers what is left of its plan
+    /// (HubPlanLimits); true when there is something new to read.
+    static var askPlans: ((Set<String>) async -> Bool)?
 
     func observe(root: URL) async {
         while !Task.isCancelled {
             let next = await HubModelUsageReader.shared.snapshot(root: root)
             guard !Task.isCancelled else { return }
             snapshot = next
+            if !next.unmeasured.isEmpty, await Self.askPlans?(next.unmeasured) == true { continue }
             try? await Task.sleep(for: .seconds(120))
         }
     }

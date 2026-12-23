@@ -232,6 +232,9 @@ struct HubModelUsageLocal {
                 if (limits["limit_id"] as? String ?? "codex") == "codex" {
                     for (slot, label) in [("primary", "5-hour limit"), ("secondary", "Weekly limit")] {
                         let quota = Self.object(limits[slot])
+                        // A plan without a 5-hour window has its weekly one first.
+                        let minutes = Self.optionalNumber(quota, "window_minutes")
+                        let label = minutes.map { $0 <= 1_440 ? "5-hour limit" : $0 <= 10_080 ? "Weekly limit" : "Monthly limit" } ?? label
                         if let used = Self.optionalNumber(quota, "used_percent") {
                             rememberQuota(date: at, label: label, used: used, reset: date(quota["resets_at"]))
                         }

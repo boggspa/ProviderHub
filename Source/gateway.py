@@ -2165,7 +2165,7 @@ def catalogue_command_result(settings, root, lifecycle):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["inspect", "validate", "save", "save-key-metadata", "save-key-accounts", "discover", "refresh-all", "refresh-stale", "prepare-launch", "activate", "restore", "serve", "codex-status", "codex-projects", "codex-prepare", "codex-activate", "codex-restore", "codex-accent", "vibe-accent", "antigravity-accent", "vibe-status", "vibe-prepare", "vibe-activate", "vibe-restore", "antigravity-status", "antigravity-prepare", "antigravity-activate", "antigravity-register", "antigravity-restore", "cli-accounts", "prepare-vibe-account", "prepare-antigravity-account", "key-accounts"])
+    parser.add_argument("command", choices=["inspect", "validate", "save", "save-key-metadata", "save-key-accounts", "discover", "refresh-all", "refresh-stale", "prepare-launch", "activate", "restore", "serve", "codex-status", "codex-projects", "codex-prepare", "codex-activate", "codex-restore", "codex-accent", "vibe-accent", "antigravity-accent", "vibe-status", "vibe-prepare", "vibe-activate", "vibe-restore", "antigravity-status", "antigravity-prepare", "antigravity-activate", "antigravity-register", "antigravity-restore", "cli-accounts", "prepare-vibe-account", "prepare-antigravity-account", "key-accounts", "plan-limits"])
     parser.add_argument("--provider", choices=list(PROVIDERS), default="mistral")
     parser.add_argument("--parent-pipe", action="store_true")
     parser.add_argument("--detach", action="store_true", help="serve: run as a detached service, stopped only on request")
@@ -2389,6 +2389,11 @@ def main():
         # just-added account can be checked before it is saved.
         settings = validate_settings(json.load(sys.stdin))
         result = {"accounts": cli_routes.account_states(settings, args.provider)}
+    elif args.command == "plan-limits":
+        # The app names the providers whose every login it wants: those
+        # Limit Counter is not measuring. The rest are asked for the login in use.
+        import plan_limits
+        result = plan_limits.refresh(root, load_settings(root), every=json.load(sys.stdin).get("every") or ())
     elif args.command == "key-accounts":
         # Same contract as cli-accounts: unsaved settings on stdin, one row
         # per key slot saying whether Keychain holds a key for it.

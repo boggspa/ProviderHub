@@ -47,7 +47,7 @@ class ModelUsageTests(unittest.TestCase):
             counts = dict(input_tokens=150, output_tokens=20, cached_input_tokens=50, total_tokens=170)
             token_count = {"type": "event_msg", "timestamp": before.isoformat(), "payload": {
                 "type": "token_count", "info": {"total_token_usage": counts, "last_token_usage": counts},
-                "rate_limits": {"primary": {"used_percent": 37, "resets_at": now.timestamp() + 3600}},
+                "rate_limits": {"primary": {"used_percent": 37, "window_minutes": 10080, "resets_at": now.timestamp() + 3600}},
             }}
             write("hub/settings.json", json.dumps({"providers": {"codex": {"cli_accounts": [
                 {"id": "work", "label": "Work", "config_dir": str(root / "codex-work")},
@@ -97,6 +97,28 @@ class ModelUsageTests(unittest.TestCase):
                                  k={"input": 10}, n=1, c=0.01, p=10, q=1)],
             }))
 
+            # The plans' own answers, for what Limit Counter is not measuring.
+            def reading(provider, label, windows, read=now, active=True):
+                return {"provider": provider, "account": label.lower(), "label": label, "active": active,
+                        "tried_at": now.timestamp(), "read_at": read.timestamp(), "windows": [
+                            {"id": f"{minutes}m", "label": name, "minutes": minutes, "model": None, "used": used,
+                             "resets_at": (now + timedelta(hours=reset)).timestamp()} for name, minutes, used, reset in windows]}
+
+            answers = [reading("claude", "Work", [("5-hour", 300, 30, -1), ("Weekly", 10080, 68, 24)]),
+                       reading("codex", "Default", [("Weekly", 10080, 12, 24)]),
+                       reading("mistral", "Default", [("Monthly", 43200, 20, 200)], read=now - timedelta(days=2))]
+            write("plans-hub/plan-limits.json", json.dumps({"schema": 1, "readings": answers}))
+            answers[2] = reading("mistral", "Default", [("Monthly", 43200, 21, 200)])
+            write("plans-next.json", json.dumps({"schema": 1, "readings": answers}))
+            write("counted/Library/Preferences/group.com.chrisizatt.LLMUsageCounter.plist", plistlib.dumps({
+                "cachedQuotaSnapshots": json.dumps([
+                    {"providerID": "anthropic", "fetchedAt": (now - timedelta(days=2)).isoformat(),
+                     "windows": [{"label": "Weekly", "used": 99, "total": 100, "unit": "%"}]},
+                    {"providerID": "openai", "fetchedAt": before.isoformat(),
+                     "windows": [{"label": "Weekly", "used": 50, "total": 100, "unit": "%"}]},
+                    {"providerID": "minimax", "fetchedAt": (now - timedelta(days=9)).isoformat(),
+                     "windows": [{"label": "Weekly", "used": 5, "total": 100, "unit": "%"}]}]).encode()}))
+
             def codex_count(total, last=None):
                 return {"type": "event_msg", "timestamp": (now - timedelta(days=10)).isoformat(), "payload": {
                     "type": "token_count", "info": {
@@ -128,7 +150,7 @@ class ModelUsageTests(unittest.TestCase):
                       frame(original.replace(b'"id": "compressed"', b'"id": "truncated"'))[:-1])
 
             fixture = root / "Check.swift"
-            fixture.write_text('''
+            fixture.write_text(r'''
 import Foundation
 
 @main struct Check {
@@ -160,7 +182,7 @@ import Foundation
                 precondition(snapshot.quotas.first { $0.label == "Credits" }?.used == 42)
             } else {
                 precondition(snapshot.source == "Provider Hub and local logs")
-                precondition(quota.usedPercent == 37)
+                precondition(quota.usedPercent == 37 && quota.label == "Weekly limit")
                 let fork = snapshot.rows.first { $0.model == "fork-model" }!.windows[.year]!
                 #if HUB_ZSTD
                 precondition(fork.tokens == 32 && fork.requests == 4)
@@ -181,12 +203,69 @@ import Foundation
         let recovered = snapshot.rows.first { $0.model == "Recovered history" && $0.providerID == "claude" }!
         precondition(recovered.windows[.day] == nil && recovered.windows[.week]!.inferredTokens == 75)
         precondition(recovered.windows[.week]!.requests == 0 && recovered.windows[.week]!.estimatedUSD == nil)
+        await limits(directory, rates: rates, now: now)
+        await asking(directory.appendingPathComponent("plans-hub"), now: now)
+    }
+
+    static func meters(_ snapshot: HubModelUsageSnapshot) -> [String] {
+        snapshot.quotas.map { "\($0.providerID) \($0.account) \($0.label) \(Int($0.usedPercent ?? -1))" }
+    }
+
+    static func limits(_ directory: URL, rates: URL, now: Date) async {
+        let hub = directory.appendingPathComponent("plans-hub")
+        let alone = HubModelUsageReader(home: directory.appendingPathComponent("plans"), ratesURL: rates)
+        var snapshot = await alone.snapshot(root: hub, now: now)
+        // A window past its reset is empty again; a two-day-old answer says nothing.
+        precondition(meters(snapshot) == ["claude Work 5-hour 0", "claude Work Weekly 68", "codex Default Weekly 12"], "\(meters(snapshot))")
+        precondition(snapshot.quotas[0].resetsAt == nil && snapshot.quotas[1].resetsAt == now.addingTimeInterval(86_400))
+        precondition(snapshot.unmeasured == ["claude", "codex", "mistral"])
+        // Limit Counter's reading wins while it is measuring a provider, and only then.
+        let counted = HubModelUsageReader(home: directory.appendingPathComponent("counted"), ratesURL: rates)
+        let both = await counted.snapshot(root: hub, now: now)
+        precondition(meters(both) == ["claude Work 5-hour 0", "claude Work Weekly 68", "codex Default Weekly 50",
+                                      "minimax Default Weekly 5"], "\(meters(both))")
+        precondition(both.unmeasured == ["claude", "mistral"])
+        // New answers show in the snapshot already read.
+        let file = HubPlanReading.file(root: hub)
+        try! FileManager.default.removeItem(at: file)
+        try! FileManager.default.copyItem(at: directory.appendingPathComponent("plans-next.json"), to: file)
+        try! FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000)], ofItemAtPath: file.path)
+        snapshot = await alone.snapshot(root: hub, now: now.addingTimeInterval(5))
+        precondition(meters(snapshot).last == "mistral Default Monthly 21" && snapshot.refreshedAt == now)
+    }
+
+    @MainActor static func asking(_ hub: URL, now: Date) async {
+        let limits = HubPlanLimits()
+        var showing = false, inputs: [String] = [], answer: String?
+        limits.connect(root: hub, showing: { showing }) { input in
+            inputs.append(String(decoding: input, as: UTF8.self))
+            if let answer { try answer.write(to: HubPlanReading.file(root: hub), atomically: true, encoding: .utf8) }
+        }
+        var news = await HubModelUsageStore.askPlans!(["claude"])
+        precondition(!news && inputs.isEmpty, "a hidden window asks nothing")
+        showing = true
+        answer = "{\"schema\": 1, \"readings\": []}"
+        news = await limits.ask(every: ["mistral", "claude"], now: now)
+        precondition(news && inputs == ["{\"every\":[\"claude\",\"mistral\"]}"], "\(inputs)")
+        news = await limits.ask(every: ["mistral", "claude"], now: now.addingTimeInterval(120))
+        precondition(!news && inputs.count == 1)
+        news = await limits.ask(every: ["codex", "claude"], now: now.addingTimeInterval(120))
+        precondition(!news && inputs.last == "{\"every\":[\"codex\"]}")
+        // Every ten minutes while requests run through the hub, else hourly.
+        let asked = now, later = now.addingTimeInterval(700)
+        precondition(!HubPlanLimits.isDue(asked: asked, request: nil, now: later))
+        precondition(!HubPlanLimits.isDue(asked: asked, request: now.addingTimeInterval(-5), now: later))
+        precondition(HubPlanLimits.isDue(asked: asked, request: now.addingTimeInterval(5), now: later))
+        precondition(!HubPlanLimits.isDue(asked: asked, request: now.addingTimeInterval(5), now: now.addingTimeInterval(500)))
+        precondition(HubPlanLimits.isDue(asked: asked, request: nil, now: now.addingTimeInterval(3_700)))
+        precondition(HubPlanLimits.lastRequest(root: hub.deletingLastPathComponent().appendingPathComponent("hub")) != nil)
+        precondition(HubPlanLimits.lastRequest(root: hub) == nil)
     }
 }
 ''')
             exe = root / "check"
             swift = [str(SOURCE / name) for name in (
-                "HubModelUsage.swift", "HubModelUsageReader.swift", "HubModelUsageLocal.swift")]
+                "HubModelUsage.swift", "HubModelUsageReader.swift", "HubModelUsageLocal.swift", "HubPlanLimits.swift")]
             compiled = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
                                        *zstd_flags, *swift, str(fixture), "-o", str(exe)], capture_output=True, text=True, timeout=60)
             self.assertEqual(compiled.returncode, 0, compiled.stderr)

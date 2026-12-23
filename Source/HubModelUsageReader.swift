@@ -3,6 +3,10 @@ import Foundation
 actor HubModelUsageReader {
     static let shared = HubModelUsageReader()
     private var cached: [URL: HubModelUsageSnapshot] = [:]
+    /// When the plans last answered, for the snapshot cached beside it.
+    private var answered: [URL: Date] = [:]
+    /// The limits the local logs mention, when those are read at all.
+    private var logged: [HubModelUsageQuota] = []
     private let home: URL
     private var local: HubModelUsageLocal
     private var archiveCache: (url: URL, modified: Date, bytes: Int, value: Archive)?
@@ -14,9 +18,17 @@ actor HubModelUsageReader {
 
     func snapshot(root: URL, now: Date = Date()) -> HubModelUsageSnapshot {
         let root = root.standardizedFileURL
-        if let result = cached[root], let refreshed = result.refreshedAt,
-           (0..<30).contains(now.timeIntervalSince(refreshed)) { return result }
         let counter = Self.counterDirectories(home: home)
+        let latest = (try? FileManager.default.attributesOfItem(atPath: HubPlanReading.file(root: root).path))?[.modificationDate] as? Date
+        defer { answered[root] = latest }
+        if var result = cached[root], let refreshed = result.refreshedAt,
+           (0..<30).contains(now.timeIntervalSince(refreshed)) {
+            if latest != answered[root] {
+                (result.quotas, result.unmeasured, _) = limits(root: root, counter: counter, now: now)
+                cached[root] = result
+            }
+            return result
+        }
         let archive = readArchive(directories: counter)
         let history = History.read(root: root)
         let ledger = local.ledger(root: root, now: now)
@@ -44,19 +56,49 @@ actor HubModelUsageReader {
         let recovered = history?.missingDays(in: points, now: now) ?? []
         points += recovered
 
-        let importedQuotas = Self.readQuotas(directories: counter, home: home)
-        let localQuotas = (usesArchive ? [] : local.quotas).filter { item in
-            !importedQuotas.contains { $0.providerID == item.providerID && $0.account == item.account && $0.label == item.label }
-        }
-        let quotas = (importedQuotas + localQuotas).sorted {
-            ($0.providerID, $0.account, $0.label) < ($1.providerID, $1.account, $1.label)
-        }
-        var source = usesArchive || !importedQuotas.isEmpty ? "Limit Counter + Provider Hub" : "Provider Hub and local logs"
+        logged = usesArchive ? [] : local.quotas
+        let (quotas, unmeasured, imported) = limits(root: root, counter: counter, now: now)
+        var source = usesArchive || imported ? "Limit Counter + Provider Hub" : "Provider Hub and local logs"
         if correctedArchive || !recovered.isEmpty { source += " + Usage reconciliation" }
-        let result = HubModelUsageSnapshot(points: points, quotas: quotas, source: source, now: now)
+        var result = HubModelUsageSnapshot(points: points, quotas: quotas, source: source, now: now)
+        result.unmeasured = unmeasured
         cached[root] = result
         return result
     }
+
+    /// The meters, from one source per provider: Limit Counter while it is
+    /// measuring that provider, else what its own client last answered, else
+    /// Limit Counter's old reading with whatever the local logs mention. Also
+    /// which askable providers Limit Counter is not measuring, and whether it
+    /// has any reading at all.
+    private func limits(root: URL, counter: [URL], now: Date) -> ([HubModelUsageQuota], Set<String>, Bool) {
+        let imported = Self.readQuotas(directories: counter, home: home)
+        let measured = Set(imported.filter { $0.usedPercent != nil && now.timeIntervalSince($0.fetchedAt) < Self.counterLapse }.map(\.providerID))
+        let answers = HubPlanReading.load(root: root).flatMap { reading in
+            reading.windows(at: now).map { window in
+                HubModelUsageQuota(providerID: reading.provider, account: reading.label, label: window.label,
+                                   usedPercent: window.used, resetsAt: window.resetsAt, fetchedAt: reading.readAt ?? now,
+                                   used: window.used, total: 100, unit: "%", accountID: "hub/" + reading.account, windowID: window.id)
+            }
+        }.filter { !measured.contains($0.providerID) }
+        let answering = Set(answers.map(\.providerID))
+        let kept = imported.filter { !answering.contains($0.providerID) }
+        let mentioned = logged.filter { item in
+            !answering.contains(item.providerID) && !kept.contains {
+                $0.providerID == item.providerID && $0.account == item.account && $0.label == item.label
+            }
+        }
+        let quotas = (kept + answers + mentioned).sorted {
+            ($0.providerID, $0.account, $0.label) < ($1.providerID, $1.account, $1.label)
+        }
+        return (quotas, Self.askable.subtracting(measured), !imported.isEmpty)
+    }
+
+    /// The providers whose clients say what is left of a plan (plan_limits.py).
+    private static let askable: Set<String> = ["claude", "codex", "mistral"]
+    /// Limit Counter samples every few minutes. A provider it has not read for
+    /// this long, it is not measuring: it was quit, or that login ended there.
+    private static let counterLapse: TimeInterval = 1_800
 
     static func counterDirectories(home: URL) -> [URL] {
         [home.appendingPathComponent("Library/Group Containers/group.com.chrisizatt.LLMUsageCounter", isDirectory: true),

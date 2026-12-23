@@ -1281,6 +1281,29 @@ def _result(response, *, context):
     raise CodexCliAgentError(f"{context}: the Codex runtime returned a malformed response.")
 
 
+def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> list[tuple]:
+    """The login's own plan windows, from the request behind Codex's status screen.
+
+    No turn runs and nothing is spent. Rows are plan_limits': ``(minutes, used
+    percent, reset, model)``.
+    """
+    workspace = CodexTurnWorkspace(codex_home=config_dir)
+    session = None
+    try:
+        workspace.open()
+        argv = _app_server_argv(binary=_pinned_binary(), codex_home=config_dir)
+        session = _open_session(argv, workspace, spawner=spawner, timeout=timeout)
+        _handshake(session, timeout=timeout)
+        limits = _result(session.request("account/rateLimits/read", {}), context="account/rateLimits/read").get("rateLimits")
+    finally:
+        if session is not None:
+            session.close()
+        workspace.close()
+    # Which window is "primary" depends on the plan, so only its length names it.
+    windows = [(limits or {}).get(slot) or {} for slot in ("primary", "secondary")]
+    return [(window.get("windowDurationMins"), window.get("usedPercent"), window.get("resetsAt"), None) for window in windows]
+
+
 def fetch_models(*, binary=None, spawner=None, timeout=30, codex_home=None):
     """Drive ``model/list`` over the app-server, paging cursors to exhaustion.
 

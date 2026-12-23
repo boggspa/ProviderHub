@@ -519,6 +519,8 @@ final class BridgeModel: ObservableObject {
                 process.environment = environment
                 let output = Pipe(), errors = Pipe(), stdin = Pipe()
                 process.standardOutput = output; process.standardError = errors; process.standardInput = stdin
+                // Nobody waits for this one; it keeps to the efficiency cores.
+                if command == "plan-limits" { process.qualityOfService = .utility }
                 do {
                     try process.run()
                     if let input { try stdin.fileHandleForWriting.write(contentsOf: input) }
@@ -2041,6 +2043,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         window.setFrameAutosaveName(Self.frameName)
         growToMinimum()
         present()
+        HubPlanLimits.shared.connect(root: model.root, showing: { [weak self] in
+            self?.window?.occlusionState.contains(.visible) == true
+        }, run: { [weak self] input in _ = try await self?.model.command("plan-limits", input: input) })
         HubUpdater.shared.start(python: model.python, worker: model.helper.deletingLastPathComponent(), root: model.root) { [weak self] in
             guard let self else { return "Provider Hub is closing." }
             return self.updateRestartBlocker()

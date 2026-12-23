@@ -494,6 +494,39 @@ def auth_state(*, capture=None, config_dir=None) -> dict:
             "detail": "claude auth status did not report a loggedIn field"}
 
 
+def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> list[tuple]:
+    """The login's own plan windows, as the CLI's /usage screen shows them.
+
+    The Agent SDK's ``get_usage`` request, which Anthropic marks experimental:
+    no prompt runs and nothing is spent. An API-key login or a CLI without
+    the request has no windows. Rows are plan_limits': ``(minutes, used
+    percent, reset, model)``.
+    """
+    binary = _resolve_binary()
+    if not binary:
+        return []
+    argv = [binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            *READ_ONLY_FLAGS, "--tools", ""]
+    with tempfile.TemporaryDirectory(prefix="provider-hub-limits-") as folder, \
+            StdioSession(argv, env=minimal_env(_account_env(config_dir)), cwd=folder, timeout=timeout,
+                         spawner=spawner) as session:
+        session.send(json.dumps({"type": "control_request", "request_id": "plan-limits",
+                                 "request": {"subtype": "get_usage", "skip_behaviors": True}}))
+        answer = next((item for item in session.events(timeout=timeout)
+                       if isinstance(item, dict) and item.get("type") == "control_response"), {})
+    limits = ((answer.get("response") or {}).get("response") or {}).get("rate_limits") or {}
+    week = limits.get("seven_day") or {}
+    # Null between two 5-hour windows: the next one starts with the next message.
+    hours = limits.get("five_hour") or ({"utilization": 0} if week else {})
+    rows = [(300, hours.get("utilization"), hours.get("resets_at"), None),
+            (10080, week.get("utilization"), week.get("resets_at"), None)]
+    for limit in limits.get("limits") or ():
+        model = ((limit.get("scope") or {}).get("model") or {}).get("display_name")
+        if limit.get("kind") == "weekly_scoped" and model:
+            rows.append((10080, limit.get("percent"), limit.get("resets_at"), model))
+    return rows
+
+
 def catalogue(*, capture=None, timeout=30, config_dir=None) -> tuple[list[dict], list[str]]:
     """No discovery is possible: Claude Code has no read-only model list.
 
