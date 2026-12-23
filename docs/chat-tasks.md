@@ -29,9 +29,38 @@ model and never reads a transcript to draw itself.
   live in that line, so a starting Host draws the whole board from
   `ChatStore.headers()`.
 
+## By project on the Mac
+
+The Mac draws the board as one section per project
+([ChatTasksProjects.swift](../Source/ChatTasksProjects.swift)). The projects are
+Code's: the same folders and named projects, names and order. The grouping is
+worked out in the app from `tasks_board` and Code's chat list; the Host sends and
+stores nothing for it.
+
+- Each item is in one project, by the first of these that applies: the chat's
+  named project, the repository its worktree was made from, its primary folder,
+  or **No Folder**. An Inbox task goes by its folder; a folder that Code lists
+  only as a named project's primary means that project.
+- A section has the cards that need the user, then those working, queued and
+  ready; then **To do**, the project's Inbox tasks; then one folded line for idle
+  chats and finished work. A Team that is only idle keeps its card, so a task can
+  be dropped on it. Sections never change order as work moves.
+- The strip at the top lists what waits on the user in any project: an approval
+  or question first, then a failed run, then a blocked or paused item. For a chat that is not
+  a board Team this comes from Code (`ChatModel.standing`), because
+  `tasks_board.activity` does not carry it. With one project shown, the strip
+  lists only the other projects' calls.
+- The sidebar lists the projects with work, then the rest under **No recent
+  tasks**. A click shows one project. That choice (`tasksWorkspaceFilter`) and the
+  folded sections (`tasksFoldedProjects`) are saved on this Mac only.
+
+The archive is not grouped: its rows do not record a folder. A worktree chat
+taken off the board goes by its checkout's folder, because activity rows do not
+carry `taskWorktree`.
+
 ## Run an Inbox task in a worktree
 
-On the host Mac, right-click an Inbox task and choose **Run in New Worktree…**.
+On the host Mac, open a to-do's **Give to** menu and choose **A New Worktree…**.
 Choose the Git repository, a local base branch or the current HEAD, and a model
 or Team roster. Provider Hub pins the base commit, creates a branch and linked
 worktree under its data directory, then posts the task and its references to a

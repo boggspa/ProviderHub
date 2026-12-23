@@ -234,9 +234,9 @@ struct ChatTaskEditor: View {
                 heading("Give to").frame(width: 58, alignment: .leading).padding(.top, 8)
                 ChatTasksFlow(spacing: 6) {
                     if !teamLocked {
-                        chip(selected: task.team == nil, accent: nil, label: "Inbox") { task.team = nil; task.owner = "" } face: {
+                        chip(selected: task.team == nil, accent: nil, label: "To do") { task.team = nil; task.owner = "" } face: {
                             Image(systemName: "tray").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
-                            Text("Inbox")
+                            Text("To do")
                         }
                     }
                     ForEach(suggested) { team in
@@ -343,6 +343,9 @@ struct ChatTaskEditor: View {
                 Text("In " + target.workspaces.map(ChatTasksTeam.folderName).joined(separator: ", ")
                      + " · " + ChatTasksApprovalLabel.title(target.approvalMode))
                     .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.tail)
+            } else if let folder = task.workspace {
+                Text("In " + ChatTasksTeam.folderName(folder)).font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk)
+                    .lineLimit(1).truncationMode(.tail).help(folder)
             }
             Spacer(minLength: 8)
             if pending { ChatSharedSpinner(accent: Semantic.secondaryInk, size: 10) }
@@ -357,7 +360,7 @@ struct ChatTaskEditor: View {
     /// A new task is added or sent; an edit is saved, and an Inbox task
     /// given a Team is sent to it.
     private var saveTitle: String {
-        if isNew { return target == nil ? "Add to Inbox" : "Send to Team" }
+        if isNew { return target == nil ? "Add Task" : "Send to Team" }
         return target != nil && !teamLocked ? "Send to Team" : "Save"
     }
 }

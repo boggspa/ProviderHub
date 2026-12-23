@@ -267,10 +267,10 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         self.assertIn("ViewThatFits(in: .horizontal)", band)
         self.assertLess(band.index("HubModeSwitch(tabs: tabs)"), band.index("HubModeSwitch(tabs: tabs, compact: true)"))
         self.assertIn(".padding(.leading, HubWindowMetrics.switchInset)", band)
-        # Tasks keeps its Inbox where Code keeps its rail, with the same band
+        # Tasks keeps its projects where Code keeps its rail, with the same band
         # at its head and the same 150-point minimum.
         tasks = read("ChatTasksBoard.swift")
-        self.assertLess(tasks.index("HubSidebar(tabs: switchTabs) {"), tasks.index("ChatTasksInbox("))
+        self.assertLess(tasks.index("HubSidebar(tabs: switchTabs) {"), tasks.index("ChatTasksRail("))
         # Lanes keeps Code's own rail there, or the band alone without one.
         lanes = read("ChatLanesPart.swift")
         self.assertIn("HubSidebar(tabs: hubWindow?.tabs) { ChatWorkspaceRail(model: model, lanes: true) }", lanes)

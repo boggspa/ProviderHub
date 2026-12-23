@@ -87,7 +87,7 @@ class TasksViewDesignTests(unittest.TestCase):
                        "struct ChatTasksApprovalLabel: View {", "private struct ChatTasksOpenInCode: View {",
                        "private struct ChatTasksTaskCard: View {", "private struct ChatTasksApprovalWell: View {"):
             self.assertIn(".accessibilityLabel(", between(self.board, struct, "\n}\n"), struct)
-        self.assertIn('.accessibilityHint("Drop an Inbox task here to give it to this Team.")', self.board)
+        self.assertIn('.accessibilityHint("Drop a to-do here to give it to this Team.")', self.board)
 
     def test_each_card_ends_with_a_progress_strip_and_a_consequence(self):
         """A card reports the shape of its work and what happens next, as a
@@ -119,7 +119,7 @@ class TasksViewDesignTests(unittest.TestCase):
         for status in ('"completed"', '"in_progress"', '"blocked"', '"pending"'):
             self.assertIn(status, key)
         self.assertIn("ChatTasksTaskGlyph(status: item.id, accent: Semantic.approvalManual)", key)
-        self.assertIn("ChatTasksKey().padding(.horizontal, 20)", self.board)
+        self.assertIn("ChatTasksKey()", self.board)
         # Roles are read from the responsibility line, and the chip shows only for Teams.
         roles = between(self.board, "enum ChatTasksRoles {", "\n}\n")
         self.assertIn("split(whereSeparator: { !$0.isLetter })", roles)
@@ -173,13 +173,13 @@ class TasksWiringTests(unittest.TestCase):
     def test_held_tasks_have_send_now_take_back_and_delete(self):
         lanes = between(self.board, "private struct ChatTasksTeamBoard: View {", "\n/// A Team's menu")
         menu = between(lanes, ".contextMenu {", "\n            }\n    }")
-        for item in ('Button("Send now") { model?.sendNow(team: team.id) }', 'Button("Take back to the Inbox") { model?.takeBack(task) }',
+        for item in ('Button("Send now") { model?.sendNow(team: team.id) }', 'Button("Take back to To do") { model?.takeBack(task) }',
                      'Button("Delete") { model?.delete(task) }'):
             self.assertIn(item, menu)
         self.assertIn("if task.isHeld {", menu)
 
     def test_limit_menu_offers_no_limit_and_one_to_the_ceiling(self):
-        header = between(self.board, "private struct ChatTasksHeader: View {", "\n// MARK: - Inbox")
+        header = between(self.board, "private struct ChatTasksHeader: View {", "\n// MARK: - Tasks")
         self.assertIn("Button { setLimit(nil) }", header)
         self.assertIn("ForEach(Array(1...max(1, snapshot.hostCeiling)), id: \\.self)", header)
         self.assertIn("Button { setLimit(count) }", header)
@@ -187,9 +187,30 @@ class TasksWiringTests(unittest.TestCase):
         limit = between(self.model, "func setLimit(_ limit: Int?) {", "\n    }\n")
         self.assertIn('"command": "board_limit", "limit": limit.map { $0 as Any } ?? NSNull()', limit)
 
-    def test_workspace_filter_is_the_viewer_s_own(self):
-        self.assertIn('@AppStorage("tasksWorkspaceFilter") private var filterFolder = ""', self.board)
-        self.assertNotIn("tasksWorkspaceFilter", self.model)
+    def test_the_project_shown_and_the_folds_are_the_viewer_s_own(self):
+        self.assertIn('@AppStorage("tasksWorkspaceFilter") private var chosenProject = ""', self.board)
+        self.assertIn('@AppStorage("tasksFoldedProjects") private var folded = ""', self.board)
+        for key in ("tasksWorkspaceFilter", "tasksFoldedProjects"):
+            self.assertNotIn(key, self.model)
+
+    def test_the_board_is_grouped_by_code_s_own_projects(self):
+        part = between(self.board, "struct ChatTasksPart: View {", "\n}\n")
+        # The same groups, names and order as Code's sidebar, and the same word on what a chat waits for.
+        self.assertIn("ChatWorkspaceGroup.rail(chats: [], folders: chat.recentFolders, projects: chat.workspaceProjects,", part)
+        self.assertIn("standing: chat.standing)", part)
+        window = between(self.board, "struct ChatTasksWindow: View {", "\n/// What the board says")
+        self.assertIn("ChatTasksProject.group(snapshot, places: places, standing: standing)", window)
+        # Shown alone, a project never hides what waits on the user in another.
+        self.assertIn("ChatTasksCallStrip.Call.urgentFirst(projects.filter { $0.id != scope?.id }.flatMap { project in", window)
+
+    def test_a_to_do_can_be_dragged_given_run_in_a_worktree_or_deleted(self):
+        row = between(self.board, "private func todo(_ task: ChatTaskItem", "// MARK: Idle and finished")
+        for action in ("ChatTasksDrag.provider(team: nil, task: task.id)", "model?.give(task.id, to: team.id)",
+                       "runInWorktree(task)", "model?.delete(task)"):
+            self.assertIn(action, row)
+        # A folded Team still takes a task.
+        quiet = between(self.board, "private struct ChatTasksQuietRow: View {", "\n}\n")
+        self.assertIn("if source.isEmpty { model?.give(task, to: team.id) }", quiet)
 
     def test_queued_cards_say_why(self):
         card = between(self.board, "private struct ChatTasksTeamCard: View {", "\n}\n")
@@ -198,8 +219,8 @@ class TasksWiringTests(unittest.TestCase):
 
     def test_new_task_and_new_team_keys_belong_to_the_tasks_part(self):
         window = between(self.board, "struct ChatTasksWindow: View {", "\n/// What the board says")
-        self.assertIn('Button("New task") { newTask() }.keyboardShortcut("n", modifiers: .command)', window)
-        self.assertIn('Button("New Team", action: newTeam).keyboardShortcut("n", modifiers: [.command, .shift])', window)
+        self.assertIn('Button("New task") { newTask(in: scope) }.keyboardShortcut("n", modifiers: .command)', window)
+        self.assertIn('Button("New Team") { newTeam(in: scope) }.keyboardShortcut("n", modifiers: [.command, .shift])', window)
         # Code's own ⌘N is untouched.
         self.assertIn('KeyboardShortcut("n", modifiers: .command)', read("ChatWindow.swift"))
 
@@ -406,6 +427,79 @@ struct ChatTeamExecution {
 }
 '''
 
+
+GROUPING = r'''
+import SwiftUI
+
+enum ChatStanding: Equatable { case asks(String), working(String), failed(String), idle }
+
+@main struct Cases {
+    static func thread(_ id: String, _ folder: String, _ lanes: [(String, Int, Int)] = [("completed", 1, 1)], active: Bool = false) -> ChatTaskThread {
+        let value: [String: Any] = ["chat": id, "title": id, "updated": "", "active": active, "folders": folder.isEmpty ? [] : [folder],
+            "lanes": lanes.enumerated().map { ["owner": "\($0.offset)", "name": "A", "kind": "tasks", "title": "Item", "status": $0.element.0,
+                                               "done": $0.element.1, "total": $0.element.2] }]
+        return try! JSONDecoder().decode(ChatTaskThread.self, from: JSONSerialization.data(withJSONObject: value))
+    }
+    static func main() {
+        func check(_ condition: Bool, _ message: String) { if !condition { fatalError(message) } }
+        typealias Place = ChatTasksPlaces.Place
+        let places = ChatTasksPlaces(
+            order: [Place(id: "providerhub:project:p", name: "Suite", folders: ["/suite", "/shared"], named: true),
+                    Place(id: "/work", name: "work", folders: ["/work", "/attached"]), Place(id: "/empty", name: "empty", folders: ["/empty"])],
+            chats: ["named": "providerhub:project:p", "scratch": ChatTasksPlaces.noFolder, "tree": "/trees/abc"],
+            resolve: { $0 == "/link" ? "/work" : $0 })
+        func team(_ id: String, _ folder: String, _ state: ChatTasksTeam.State, tree: String? = nil) -> ChatTasksTeam {
+            ChatTasksTeam(id: id, name: id, seats: [], workspaces: [folder, "/shared"], approvalMode: "manual", state: state,
+                          taskWorktree: tree.map { .init(repository: $0, branch: "ph/task", baseBranch: "", baseCommit: "1") })
+        }
+        var board = ChatTasksSnapshot(teams: [team("tree", "/trees/abc", .idle, tree: "/work"), team("asks", "/link", .needsApproval),
+                                              team("over", "/work", .idle)],
+            tasks: [ChatTaskItem(id: "d", title: "d", team: "over", status: "completed"), ChatTaskItem(id: "i1", title: "i", workspace: "/work"),
+                    ChatTaskItem(id: "i2", title: "i"), ChatTaskItem(id: "i3", title: "i", workspace: "/suite")], limit: nil)
+        board.activity = [thread("scratch", "/hidden/scratch"), thread("named", "/work"), thread("stray", "/elsewhere"), thread("asks", "/work"),
+                          thread("run", "/work", [("in_progress", 0, 2)], active: true), thread("held", "/work", [("completed", 1, 1), ("blocked", 1, 3)]),
+                          thread("rest", "/work", [("pending", 0, 2)])]
+        let projects = ChatTasksProject.group(board, places: places) { $0 == "rest" ? .asks("Has a question") : .idle }
+        check(projects.map(\.id) == ["providerhub:project:p", "/work", "/elsewhere", ChatTasksPlaces.noFolder],
+              "Code's order, then what it does not list, then no folder: \(projects.map(\.id))")
+        let all = projects.flatMap(\.cards).map(\.chat) + projects.flatMap(\.inbox).map(\.id)
+        check(all.count == Set(all).count && all.count == 12, "everything on the board is in exactly one project: \(all)")
+        let work = projects[1]
+        // A worktree is its repository's; a link is what it points to; a pinned Team that is idle keeps its card.
+        check(work.live.map(\.chat) == ["asks", "rest", "held", "run", "tree"], "cards out of order: \(work.live.map(\.chat))")
+        check(work.quiet.map(\.chat) == ["over"] && work.inbox.map(\.id) == ["i1"], "a finished Team folds and a to-do stays with its folder")
+        check(work.calls.map(\.reason) == ["Has a question", "Has a question", "Blocked: Item"], "reasons: \(work.calls.map(\.reason))")
+        check(work.summary == "3 need you · 1 working · 1 ready · 1 to do", work.summary)
+        check(projects[0].cards.map(\.chat) == ["named"] && projects[0].inbox.map(\.id) == ["i3"], "a named project keeps its chats and its folder's to-dos")
+        check(projects[0].place.teamFolders == ["/suite", "/shared"] && work.place.teamFolders == ["/work"], "a new Team's folders")
+        check(projects[3].place.name == "No Folder" && projects[3].quietSummary == "1 finished", "no folder: \(projects[3].quietSummary)")
+        print("TASKS_GROUPING_OK")
+    }
+}
+'''
+
+
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "the grouping test compiles Swift")
+class TasksGroupingCompiledTests(unittest.TestCase):
+    def test_everything_lands_in_one_project(self):
+        board = read("ChatTasksBoard.swift")
+        values = board[board.index("// MARK: - What the board draws"):board.index("/// The words, glyphs and tones")]
+        grouping = between(read("ChatTasksProjects.swift"), "// MARK: - Projects", "// MARK: - Views")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Values.swift").write_text("import AppKit\nimport SwiftUI\n" + values)
+            (root / "Projects.swift").write_text("import SwiftUI\n" + grouping)
+            (root / "Stubs.swift").write_text("import Foundation\nstruct ChatApproval { var id: String }\n")
+            (root / "Cases.swift").write_text(GROUPING)
+            binary = root / "tasks-grouping-tests"
+            compiled = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
+                "-target", platform.machine() + "-apple-macosx14.0", "-module-cache-path", str(root / "cache"),
+                *(str(root / name) for name in ("Values.swift", "Projects.swift", "Stubs.swift", "Cases.swift")), "-o", str(binary)],
+                capture_output=True, text=True, timeout=300)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+            self.assertIn("TASKS_GROUPING_OK", ran.stdout)
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "the model test compiles Swift")

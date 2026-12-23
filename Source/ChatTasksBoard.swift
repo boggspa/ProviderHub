@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 // The Tasks part of the window: every Team on one open board, the tasks the
-// user writes for them, and an Inbox for tasks not yet given to a Team.
+// user writes for them, and those not yet given to a Team, all by project.
 //
 // A Team is a Code chat with a roster, chosen in the roster picker the
 // composer opens: one seat is a single agent, two or more a Team. Its tasks
@@ -271,7 +271,29 @@ struct ChatTasksPart: View {
     var body: some View {
         ChatTasksWindow(snapshot: model.snapshot, routes: chat.models, roster: roster, model: model, archive: model.archive,
                         defaultFolder: chat.selected?.workspace ?? chat.recentFolders.first,
-                        connection: connection, attached: chat.workspaceProjects)
+                        connection: connection, attached: chat.workspaceProjects, places: places, standing: chat.standing)
+    }
+
+    /// Code's own sidebar groups, without its sorting of every chat.
+    private var places: ChatTasksPlaces {
+        let groups = ChatWorkspaceGroup.rail(chats: [], folders: chat.recentFolders, projects: chat.workspaceProjects,
+                                             namedProjects: chat.namedProjects).groups
+        let named = Set(chat.namedProjects.map(\.id))
+        return ChatTasksPlaces(
+            order: groups.map { ChatTasksPlaces.Place(id: $0.id, name: $0.name, folders: $0.id == ChatTasksPlaces.noFolder ? [] : $0.folders,
+                                                      named: $0.project != nil) },
+            chats: Dictionary(chat.chats.map { row in
+                (row.id, row.projectID.flatMap { named.contains($0) ? $0 : nil } ?? Self.resolved(row.workspace))
+            }, uniquingKeysWith: { first, _ in first }),
+            resolve: Self.resolved)
+    }
+    /// Links are followed on disk, so each path is looked up once.
+    private static var paths: [String: String] = [:]
+    private static func resolved(_ path: String) -> String {
+        if let known = paths[path] { return known }
+        let value = ChatWorkspaceGroup.identity(path)
+        paths[path] = value
+        return value
     }
 
     /// A new Team starts as one seat on Code's current model (or the first
@@ -289,9 +311,9 @@ struct ChatTasksPart: View {
     }
 }
 
-/// The Tasks part, laid out as Code is: the title row, the Inbox where Code
+/// The Tasks part, laid out as Code is: the title row, the projects where Code
 /// keeps its rail (the window's switch at its head), and the board on the
-/// paper Code's transcript uses.
+/// paper Code's transcript uses, one section per project.
 struct ChatTasksWindow: View {
     var snapshot: ChatTasksSnapshot
     var routes: [ChatRoute]
@@ -309,46 +331,51 @@ struct ChatTasksWindow: View {
     /// Code's projects: a primary folder's attached folders, which a Team
     /// shares with every chat there (as opposed to its own folders).
     var attached: [String: [String]]
+    /// Code's projects, which the board is grouped by.
+    var places: ChatTasksPlaces
+    /// What a chat is doing now, as Code's and Lanes' lists say it.
+    var standing: (String) -> ChatStanding
     @State private var focus: ChatTasksFocus
     @State private var sheet: ChatTasksSheet?
     /// The sidebar is Code's: one width and one shown/hidden choice for both.
     @AppStorage(HubSidebarMetrics.visibleKey) private var railPreferred = true
     @AppStorage(HubSidebarMetrics.widthKey) private var railWidth = Double(ChatPaneSizing.railDefault)
-    /// The workspace filter: this viewer's own choice, never the Host's.
-    @AppStorage("tasksWorkspaceFilter") private var filterFolder = ""
+    /// The one project shown, "" for all: this viewer's own choice, never the Host's.
+    @AppStorage("tasksWorkspaceFilter") private var chosenProject = ""
     @AppStorage(HubTheme.WindowStyle.defaultsKey) private var windowStyle = HubTheme.WindowStyle.Mode.glass
     @Environment(\.hubWindow) private var hubWindow
 
     init(snapshot: ChatTasksSnapshot, routes: [ChatRoute], roster: ChatRosterState, tabs: HubWindowTabs? = nil,
          focus: ChatTasksFocus = .board, sheet: ChatTasksSheet? = nil, model: ChatTasksModel? = nil,
          archive: [ChatArchivedTask] = [], defaultFolder: String? = nil, connection: String? = nil,
-         attached: [String: [String]] = [:]) {
+         attached: [String: [String]] = [:], places: ChatTasksPlaces = ChatTasksPlaces(),
+         standing: @escaping (String) -> ChatStanding = { _ in .idle }) {
         self.snapshot = snapshot; self.routes = routes; self.roster = roster; self.tabs = tabs
         self.model = model; self.archive = archive; self.defaultFolder = defaultFolder
-        self.connection = connection; self.attached = attached
+        self.connection = connection; self.attached = attached; self.places = places; self.standing = standing
         _focus = State(initialValue: focus); _sheet = State(initialValue: sheet)
     }
 
     private var switchTabs: HubWindowTabs? { tabs ?? hubWindow?.tabs }
-    private var newTeamDraft: ChatTasksTeamDraft {
-        ChatTasksTeamDraft(folders: (filterFolder.isEmpty ? nil : filterFolder).map { [$0] }
-                           ?? snapshot.teams.first?.workspaces.first.map { [$0] } ?? defaultFolder.map { [$0] } ?? [])
+
+    /// A new Team works in the project it is made from, or the one shown.
+    private func teamDraft(_ place: ChatTasksPlaces.Place?) -> ChatTasksTeamDraft {
+        if let folders = place?.teamFolders, !folders.isEmpty { return ChatTasksTeamDraft(folders: folders) }
+        return ChatTasksTeamDraft(folders: snapshot.teams.first?.workspaces.first.map { [$0] } ?? defaultFolder.map { [$0] } ?? [])
     }
 
-    /// The board narrowed to the chosen workspace: Teams that work in it and
-    /// Inbox tasks about it. A folder no Team or task names any more shows all.
-    private var shown: ChatTasksSnapshot {
-        guard !filterFolder.isEmpty, ChatTasksHeader.folders(snapshot).contains(filterFolder) else { return snapshot }
-        var board = snapshot
-        board.teams = snapshot.teams.filter { $0.workspaces.contains(filterFolder) || $0.taskWorktree?.repository == filterFolder }
-        board.activity = snapshot.activity.filter { $0.folders.contains(filterFolder) }
-        let kept = Set(board.teams.map(\.id))
-        board.tasks = snapshot.tasks.filter { $0.team.map(kept.contains) ?? ($0.workspace == filterFolder) }
-        return board
+    /// The project shown alone, if it is still one: on the board, or in Code.
+    private func scope(_ projects: [ChatTasksProject]) -> ChatTasksPlaces.Place? {
+        chosenProject.isEmpty ? nil : projects.first { $0.id == chosenProject }?.place ?? places.order.first { $0.id == chosenProject }
     }
 
     var body: some View {
-        let shown = shown
+        let projects = ChatTasksProject.group(snapshot, places: places, standing: standing)
+        let scope = scope(projects)
+        let onBoard = Set(projects.map(\.id))
+        let others = places.order.filter { !onBoard.contains($0.id) }
+        // Choosing a project always leads back to the board.
+        let choice = Binding(get: { scope?.id ?? "" }, set: { chosenProject = $0; focus = .board })
         VStack(spacing: 0) {
             HubTitleRow {
                 if let hubWindow { HubQuickControls(model: hubWindow.hub, attention: hubWindow.attention) }
@@ -359,25 +386,23 @@ struct ChatTasksWindow: View {
                 HStack(spacing: 0) {
                     if panes.rail > 0 {
                         HubSidebar(tabs: switchTabs) {
-                            ChatTasksInbox(tasks: shown.inbox, teams: snapshot.teams, newTask: { newTask() },
-                                           newTeam: newTeam, open: { sheet = .task($0) },
-                                           runInWorktree: { model?.closeSheet(); sheet = .worktree($0) },
-                                           give: { task, team in model?.give(task.id, to: team) },
-                                           delete: { model?.delete($0) })
+                            ChatTasksRail(projects: projects, others: others, scope: choice,
+                                          newTask: { newTask(in: scope) }, newTeam: { newTeam(in: scope) })
                         }
                         .hubGlassPane(.sidebar).frame(width: panes.rail)
-                        ChatPaneDivider(label: "Inbox width", width: panes.rail, direction: 1,
+                        ChatPaneDivider(label: "Sidebar width", width: panes.rail, direction: 1,
                             resize: { railWidth = Double(ChatPaneSizing.clamp($0, 150, 360)) },
                             reset: { railWidth = Double(ChatPaneSizing.railDefault) })
                     }
                     VStack(spacing: 0) {
                         if panes.rail == 0, let switchTabs { HubModeSwitchBand(tabs: switchTabs) }
-                        ChatTasksHeader(snapshot: snapshot, shown: shown, focus: $focus, filter: $filterFolder, railVisible: panes.rail > 0,
-                                        toggleRail: { railPreferred.toggle() }, newTask: { newTask() },
+                        ChatTasksHeader(snapshot: snapshot, cards: projects.flatMap(\.cards), places: projects.map(\.place) + others,
+                                        focus: $focus, scope: choice, railVisible: panes.rail > 0,
+                                        toggleRail: { railPreferred.toggle() }, newTask: { newTask(in: scope) },
                                         setLimit: { model?.setLimit($0) }, openArchive: openArchive)
                         if let notice = model?.notice, !notice.isEmpty { noticeLine(notice) }
                         Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
-                        content(shown).frame(maxWidth: .infinity, maxHeight: .infinity).hubGlassPane(.transcript)
+                        content(projects, scope: scope).frame(maxWidth: .infinity, maxHeight: .infinity).hubGlassPane(.transcript)
                     }
                 }
             }
@@ -386,12 +411,12 @@ struct ChatTasksWindow: View {
         }
         .frame(minWidth: 720, minHeight: 500)
         .overlay { sheetLayer }
-        // ⌘N and ⇧⌘N stay with the part whether or not the Inbox shows; the
+        // ⌘N and ⇧⌘N stay with the part whether or not the sidebar shows; the
         // hidden part never gets them (HubWindowContent).
         .background {
-            Button("New task") { newTask() }.keyboardShortcut("n", modifiers: .command)
+            Button("New task") { newTask(in: scope) }.keyboardShortcut("n", modifiers: .command)
                 .disabled(sheet != nil).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
-            Button("New Team", action: newTeam).keyboardShortcut("n", modifiers: [.command, .shift])
+            Button("New Team") { newTeam(in: scope) }.keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(sheet != nil).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
         }
         .onChange(of: model?.sheetDone) { _, _ in sheet = nil }
@@ -409,18 +434,18 @@ struct ChatTasksWindow: View {
         .ignoresSafeArea()
     }
 
-    /// A new task: given to `team` when written from one, otherwise for the
-    /// Inbox, about the folder the board is filtered to.
-    private func newTask(team: String? = nil) {
+    /// A new task: given to `team` when written from one, otherwise one of
+    /// its project's to-dos.
+    private func newTask(team: String? = nil, in place: ChatTasksPlaces.Place? = nil) {
         guard sheet == nil else { return }
         model?.closeSheet()
         sheet = .task(ChatTaskItem(id: "new-" + UUID().uuidString, title: "", team: team,
-                                   workspace: team == nil && !filterFolder.isEmpty ? filterFolder : nil))
+                                   workspace: team == nil ? place?.folders.first : nil))
     }
-    private func newTeam() {
+    private func newTeam(in place: ChatTasksPlaces.Place?) {
         guard sheet == nil else { return }
         model?.closeSheet()
-        sheet = .team(newTeamDraft)
+        sheet = .team(teamDraft(place))
     }
     private func openArchive() {
         focus = .archive
@@ -441,21 +466,22 @@ struct ChatTasksWindow: View {
         .padding(.horizontal, HubTheme.Spacing.md).padding(.bottom, 6)
     }
 
-    @ViewBuilder private func content(_ shown: ChatTasksSnapshot) -> some View {
+    @ViewBuilder private func content(_ projects: [ChatTasksProject], scope: ChatTasksPlaces.Place?) -> some View {
         switch focus {
         case .board:
-            if let connection, shown.teams.isEmpty && shown.activity.isEmpty {
-                ChatTasksEmpty(text: connection)
-            } else if shown.teams.isEmpty && shown.activity.isEmpty {
-                ChatTasksEmpty(text: filterFolder.isEmpty
-                    ? "Chats appear here when they have tasks or to-dos. Choose New Team to give work to a Team."
-                    : "No Teams or recent task activity in this folder.")
+            let shown = scope.map { scope in projects.filter { $0.id == scope.id } } ?? projects
+            // Shown alone, a project's own cards say what needs the user; the
+            // strip then has only what the other projects would hide.
+            let calls = ChatTasksCallStrip.Call.urgentFirst(projects.filter { $0.id != scope?.id }.flatMap { project in
+                project.calls.map { ChatTasksCallStrip.Call(card: $0, project: project.place.name) }
+            })
+            if projects.isEmpty {
+                ChatTasksEmpty(text: connection ?? "Chats appear here when they have tasks or to-dos. Choose New Team to give work to a Team.")
             } else {
-                VStack(spacing: 0) {
-                    ChatTasksKey().padding(.horizontal, 20).padding(.top, 10)
-                    ChatTasksBoardGrid(snapshot: shown, routes: routes, model: model, expand: { focus = .team($0) },
-                                       showThread: { focus = .thread($0) })
-                }
+                ChatTasksProjectSections(projects: shown, calls: calls, single: scope, teams: snapshot.teams, routes: routes, model: model,
+                                         show: show, open: { sheet = .task($0) },
+                                         runInWorktree: { model?.closeSheet(); sheet = .worktree($0) },
+                                         newTask: { newTask(in: $0) }, newTeam: { newTeam(in: $0) })
             }
         case .team(let id), .thread(let id):
             if let team = snapshot.team(id) {
@@ -464,13 +490,20 @@ struct ChatTasksWindow: View {
                                    open: { sheet = .task($0) })
             } else if let thread = snapshot.activity.first(where: { $0.id == id }) {
                 ScrollView {
-                    ChatTaskActivityCard(thread: thread, expanded: true, details: {}, open: { model?.open(id) }).padding(20)
+                    ChatTaskActivityCard(thread: thread, standing: standing(thread.id), expanded: true, details: {}, open: { model?.open(id) }).padding(20)
                 }
             } else {
                 ChatTasksEmpty(text: "This chat no longer has work on the board.")
             }
         case .archive:
             ChatTasksArchive(rows: archive, loading: model?.archiveLoading ?? false, routes: routes, clear: { model?.clearArchive() })
+        }
+    }
+
+    private func show(_ card: ChatTasksCard) {
+        switch card {
+        case .team(let team, _): focus = .team(team.id)
+        case .thread(let thread, _): focus = .thread(thread.id)
         }
     }
 
@@ -512,7 +545,7 @@ struct ChatTasksWindow: View {
                                      problem: { model?.sheetNotice = $0 })
                         .padding(.top, HubWindowMetrics.titleHeight + 14)
                 case .worktree(let task):
-                    let folder = task.workspace ?? newTeamDraft.folders.first
+                    let folder = task.workspace ?? teamDraft(nil).folders.first
                     ChatTasksNewTeam(draft: ChatTasksTeamDraft(folders: folder.map { [$0] } ?? []),
                                      routes: routes, roster: roster, pending: model?.sheetPending ?? false,
                                      notice: model?.sheetNotice ?? "", refresh: { model?.refresh() }, cancel: dismissSheet,
@@ -539,16 +572,18 @@ private struct ChatTasksEmpty: View {
 
 // MARK: - Header
 
-/// The board's header, as Code's chat header: the rail control, the title
-/// and a quiet filter on the left; on the right what needs the user, what is
-/// working, and how many Teams may work at once.
+/// The board's header, as Code's chat header: the rail control and the
+/// project shown on the left; on the right the archive, what is working, and
+/// how many Teams may work at once. Away from the board, whose strip and
+/// sections say it, the header also counts what needs the user.
 private struct ChatTasksHeader: View {
     var snapshot: ChatTasksSnapshot
-    /// The board as the filter leaves it.
-    var shown: ChatTasksSnapshot
+    var cards: [ChatTasksCard]
+    /// Every project the board can show alone.
+    var places: [ChatTasksPlaces.Place]
     @Binding var focus: ChatTasksFocus
-    /// The chosen workspace, "" for every one.
-    @Binding var filter: String
+    /// The project shown, "" for all of them.
+    @Binding var scope: String
     var railVisible: Bool
     var toggleRail: () -> Void
     var newTask: () -> Void
@@ -557,14 +592,13 @@ private struct ChatTasksHeader: View {
 
     var body: some View {
         HStack(spacing: HubTheme.Spacing.sm) {
-            iconButton("sidebar.left", label: railVisible ? "Hide the Inbox" : "Show the Inbox", help: "Inbox (⌃⌘S)", action: toggleRail)
+            iconButton("sidebar.left", label: railVisible ? "Hide the sidebar" : "Show the sidebar", help: "Projects (⌃⌘S)", action: toggleRail)
                 .keyboardShortcut("s", modifiers: [.command, .control])
             if !railVisible { iconButton("square.and.pencil", label: "New task", help: "New task (⌘N)", action: newTask) }
             switch focus {
             case .board:
-                Text("Tasks").font(.system(size: 13, weight: .semibold)).foregroundStyle(Semantic.ink)
-                    .accessibilityAddTraits(.isHeader)
-                filterMenu.padding(.leading, 4)
+                // The sidebar picks the project; with it hidden the title does.
+                if railVisible { title } else { projectMenu }
             case .team, .thread:
                 back
             case .archive:
@@ -573,7 +607,6 @@ private struct ChatTasksHeader: View {
                     .accessibilityAddTraits(.isHeader)
             }
             Spacer(minLength: 8)
-            if !railVisible, !shown.inbox.isEmpty { inboxPill }
             if focus != .archive, snapshot.archived > 0 { archiveButton }
             summary
         }
@@ -596,45 +629,36 @@ private struct ChatTasksHeader: View {
                 Text("Tasks").font(.system(size: 13, weight: .medium))
             }.foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 6).frame(height: 24).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).modifier(ChatHoverFill()).help("Back to every Team").accessibilityLabel("Back to the board")
+        .buttonStyle(.plain).modifier(ChatHoverFill()).help("Back to the board").accessibilityLabel("Back to the board")
     }
 
-    /// Every folder a Team works in or an Inbox task is about, once each, in
-    /// board order.
-    static func folders(_ snapshot: ChatTasksSnapshot) -> [String] {
-        var seen = Set<String>(), out: [String] = []
-        for folder in snapshot.teams.flatMap(\.workspaces) + snapshot.teams.compactMap({ $0.taskWorktree?.repository })
-            + snapshot.activity.flatMap(\.folders) + snapshot.inbox.compactMap(\.workspace)
-        where seen.insert(folder).inserted { out.append(folder) }
-        return out
+    private var title: some View {
+        Text(places.first { $0.id == scope }?.name ?? "All projects").font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Semantic.ink).lineLimit(1).accessibilityAddTraits(.isHeader)
     }
 
-    private var filterMenu: some View {
-        let folders = Self.folders(snapshot)
-        let chosen = folders.contains(filter) ? filter : ""
-        return Menu {
-            Button { filter = "" } label: {
-                if chosen.isEmpty { Label("All workspaces", systemImage: "checkmark") } else { Text("All workspaces") }
+    private var projectMenu: some View {
+        Menu {
+            Button { scope = "" } label: {
+                if scope.isEmpty { Label("All projects", systemImage: "checkmark") } else { Text("All projects") }
             }
             Divider()
-            ForEach(folders, id: \.self) { folder in
-                Button { filter = folder } label: {
-                    if folder == chosen { Label(ChatTasksTeam.folderName(folder), systemImage: "checkmark") }
-                    else { Text(ChatTasksTeam.folderName(folder)) }
+            ForEach(places) { place in
+                Button { scope = place.id } label: {
+                    if place.id == scope { Label(place.name, systemImage: "checkmark") } else { Text(place.name) }
                 }
-                .help(folder)
+                .help(place.folders.first ?? place.name)
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "folder").font(.system(size: 11))
-                Text(chosen.isEmpty ? "All workspaces" : ChatTasksTeam.folderName(chosen)).font(HubTheme.Typography.detail)
-                Image(systemName: "chevron.down").font(.system(size: 8))
+                title
+                Image(systemName: "chevron.down").font(.system(size: 8)).foregroundStyle(Semantic.secondaryInk)
             }
-            .foregroundStyle(Semantic.secondaryInk).contentShape(Rectangle())
+            .contentShape(Rectangle())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-        .accessibilityLabel("Show Teams working in").accessibilityValue(chosen.isEmpty ? "All workspaces" : ChatTasksTeam.folderName(chosen))
-        .help("Show only the Teams that work in one folder")
+        .accessibilityLabel("Project").accessibilityValue(places.first { $0.id == scope }?.name ?? "All projects")
+        .help("Show one project or all of them")
     }
 
     /// The archive of finished tasks, one click from the board.
@@ -652,21 +676,6 @@ private struct ChatTasksHeader: View {
         .help("Tasks the board's Teams finished").accessibilityLabel("Done, \(snapshot.archived) finished tasks")
     }
 
-    /// With the rail hidden the Inbox is one click away from here.
-    private var inboxPill: some View {
-        Button(action: toggleRail) {
-            HStack(spacing: 4) {
-                Image(systemName: "tray").font(.system(size: 10.5))
-                Text("Inbox")
-                Text("\(shown.inbox.count)").monospacedDigit()
-            }
-            .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
-            .padding(.horizontal, 7).frame(height: 22).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).modifier(ChatHoverFill())
-        .accessibilityLabel("Inbox, \(shown.inbox.count) tasks")
-    }
-
     /// What needs the user, what failed, what works and what waits; a narrow
     /// header keeps the marks and their numbers.
     private var summary: some View {
@@ -678,18 +687,20 @@ private struct ChatTasksHeader: View {
 
     private func summaryRow(words: Bool) -> some View {
         let count = { (state: ChatTasksTeam.State) in snapshot.teams.filter { $0.state == state }.count }
-        let needs = count(.needsApproval), failed = count(.failed), working = count(.working), waiting = count(.waiting)
+        let working = count(.working), waiting = count(.waiting)
+        let failed = focus == .board ? 0 : cards.filter { $0.phase == .failed }.count
+        let needs = focus == .board ? 0 : cards.filter(\.callsForUser).count - failed
         // Without a limit the menu's own label says how many run; with one it
         // names the limit, so the working count goes beside it.
         let counts = [working > 0 && snapshot.limit != nil ? "\(working) working" : nil, waiting > 0 ? "\(waiting) queued" : nil].compactMap { $0 }
         return HStack(spacing: 10) {
             if needs > 0 {
                 mark("hand.raised.fill", Semantic.approvalManual, words ? (needs == 1 ? "1 needs you" : "\(needs) need you") : "\(needs)")
-                    .help(needs == 1 ? "1 Team needs you" : "\(needs) Teams need you")
+                    .help(needs == 1 ? "1 chat or Team needs you" : "\(needs) chats or Teams need you")
             }
             if failed > 0 {
                 mark("exclamationmark.triangle.fill", Semantic.approvalYolo, words ? "\(failed) failed" : "\(failed)")
-                    .help(failed == 1 ? "1 Team failed" : "\(failed) Teams failed")
+                    .help(failed == 1 ? "1 chat or Team failed" : "\(failed) chats or Teams failed")
             }
             if words, !counts.isEmpty { Text(counts.joined(separator: " · ")) }
             limitMenu(words: words)
@@ -740,80 +751,7 @@ private struct ChatTasksHeader: View {
     }
 }
 
-// MARK: - Inbox
-
-/// The Inbox in the sidebar Tasks shares with Code: New task and New Team as
-/// Code's New chat and Search rows, then the tasks no Team has yet. Dragging
-/// one onto a Team gives it to them; a click opens it.
-private struct ChatTasksInbox: View {
-    var tasks: [ChatTaskItem]
-    /// The board's Teams, for "Give to" in a task's menu.
-    var teams: [ChatTasksTeam]
-    var newTask: () -> Void
-    var newTeam: () -> Void
-    var open: (ChatTaskItem) -> Void
-    var runInWorktree: (ChatTaskItem) -> Void
-    var give: (ChatTaskItem, String) -> Void
-    var delete: (ChatTaskItem) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HubSidebarActions {
-                HubSidebarAction(icon: "square.and.pencil", title: "New task", hint: "⌘N", action: newTask)
-                HubSidebarAction(icon: "person.2", title: "New Team", hint: "⇧⌘N", action: newTeam)
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    HubSidebarSectionHeader(title: "Inbox", count: tasks.count)
-                    ForEach(tasks) { row($0) }
-                    if tasks.isEmpty {
-                        Text("Tasks you write wait here until you give them to a Team.")
-                            .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                    }
-                }
-                .padding(.horizontal, 6).padding(.bottom, 8)
-            }
-            if !tasks.isEmpty {
-                Text("Drag a task onto a Team to give it to them.")
-                    .font(.system(size: 10.5)).foregroundStyle(Semantic.secondaryInk.opacity(0.8))
-                    .padding(.horizontal, 18).padding(.vertical, 12)
-            }
-        }
-    }
-
-    private func row(_ task: ChatTaskItem) -> some View {
-        Button { open(task) } label: {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "circle").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
-                    .frame(width: 16, height: 16)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(task.title).font(.system(size: 13, weight: .medium)).foregroundStyle(Semantic.ink)
-                        .lineLimit(2).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                    ChatTaskMeta(task: task, showsWorkspace: true)
-                }
-            }
-            .padding(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 8)).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).modifier(ChatHoverFill())
-        .onDrag { ChatTasksDrag.provider(team: nil, task: task.id) }
-        .contextMenu {
-            Button("Open") { open(task) }
-            Button("Run in New Worktree…") { runInWorktree(task) }
-            if !teams.isEmpty {
-                Menu("Give to") {
-                    ForEach(teams) { team in Button(team.name) { give(task, team.id) } }
-                }
-            }
-            Divider()
-            Button("Delete") { delete(task) }
-        }
-        .accessibilityLabel(task.title)
-        .accessibilityHint("Opens the task. Drag it onto a Team to give it to them.")
-        .accessibilityAction(named: Text("Run in New Worktree")) { runInWorktree(task) }
-        .accessibilityAction(named: Text("Delete")) { delete(task) }
-    }
-}
+// MARK: - Tasks
 
 /// A task's references as quiet counts, then the folder it is about and its age.
 struct ChatTaskMeta: View {
@@ -845,88 +783,302 @@ struct ChatTaskMeta: View {
 
 // MARK: - Board
 
-/// One card per Team, and one per chat with tasks or to-dos, in even columns
-/// across the pane: cards waiting on the user first, then working ones, then
-/// the queued, the idle and the finished.
-private struct ChatTasksBoardGrid: View {
-    var snapshot: ChatTasksSnapshot
+/// The board: what needs the user, then a section for each project, in Code's
+/// order whatever they are doing, so a project is always where it was.
+private struct ChatTasksProjectSections: View {
+    var projects: [ChatTasksProject]
+    /// What needs the user and the sections below would not show at once.
+    var calls: [ChatTasksCallStrip.Call]
+    /// The one project shown, if the board is not showing them all.
+    var single: ChatTasksPlaces.Place?
+    /// Every Team on the board, for "Give to".
+    var teams: [ChatTasksTeam]
     var routes: [ChatRoute]
     var model: ChatTasksModel?
-    var expand: (String) -> Void
-    var showThread: (String) -> Void
-
-    private enum Card: Identifiable {
-        case team(ChatTasksTeam)
-        case thread(ChatTaskThread)
-        var id: String {
-            switch self {
-            case .team(let team): return "team/" + team.id
-            case .thread(let thread): return "chat/" + thread.id
-            }
-        }
-    }
+    var show: (ChatTasksCard) -> Void
+    var open: (ChatTaskItem) -> Void
+    var runInWorktree: (ChatTaskItem) -> Void
+    var newTask: (ChatTasksPlaces.Place) -> Void
+    var newTeam: (ChatTasksPlaces.Place) -> Void
+    /// Folded projects by id, a line each: this viewer's own, like the choice of project.
+    @AppStorage("tasksFoldedProjects") private var folded = ""
+    /// Projects whose idle and finished work is not as it starts: folded on
+    /// the whole board, open where the project is shown alone.
+    @State private var quietFlipped: Set<String> = []
+    @State private var quietShowsAll: Set<String> = []
+    /// Quiet rows shown before "Show more".
+    private static let quietRows = 12
 
     var body: some View {
         GeometryReader { proxy in
             let columns = max(1, min(4, Int((proxy.size.width - 40 + 16) / (300 + 16))))
             ScrollView {
-                ChatTasksColumns(items: ordered, columns: columns, gap: 16, weight: weight) { card in
-                    switch card {
-                    case .team(let team):
-                        ChatTasksTeamCard(team: team, tasks: snapshot.tasks(of: team.id), routes: routes, model: model) { expand(team.id) }
-                    case .thread(let thread):
-                        ChatTaskActivityCard(thread: thread, expanded: false,
-                                             details: { showThread(thread.id) }, open: { model?.open(thread.id) })
-                    }
+                VStack(alignment: .leading, spacing: 22) {
+                    if !calls.isEmpty { ChatTasksCallStrip(calls: calls, open: show) }
+                    if projects.contains(where: { !$0.live.isEmpty }) { ChatTasksKey().padding(.bottom, -8) }
+                    ForEach(projects) { section($0, columns: columns) }
+                    if let single, projects.isEmpty { nothing(in: single) }
                 }
                 .padding(20)
             }
         }
     }
 
-    private var ordered: [Card] {
-        func rank(_ card: Card) -> Int {
-            switch card {
-            case .team(let team):
-                switch team.state {
-                case .needsApproval: return 0
-                case .failed: return 1
-                case .working: return 2
-                case .waiting: return 3
-                case .idle: return 4
-                }
-            case .thread(let thread):
-                switch thread.state {
-                case .attention: return 1
-                case .running: return 2
-                case .idle: return 4
-                case .done: return 5
-                }
+    // MARK: A project
+
+    private func section(_ project: ChatTasksProject, columns: Int) -> some View {
+        // With nothing but idle and finished work the header folds that.
+        let onlyQuiet = project.live.isEmpty && project.inbox.isEmpty
+        let open = single != nil || (onlyQuiet ? quietOpen(project) : !foldedIDs.contains(project.id))
+        return VStack(alignment: .leading, spacing: 12) {
+            if single == nil {
+                header(project, open: open) { if onlyQuiet { flipQuiet(project) } else { fold(project.id, open) } }
+            }
+            if open {
+                if !project.live.isEmpty { cards(project, columns: columns) }
+                if !project.inbox.isEmpty { todos(project) }
+                if !project.quiet.isEmpty { quiet(project, folds: single != nil || !onlyQuiet) }
             }
         }
-        // A chat the board already has as a Team draws once, as its Team.
-        let cards = snapshot.teams.map(Card.team)
-            + snapshot.activity.filter { snapshot.team($0.id) == nil }.map(Card.thread)
-        return cards.enumerated().sorted {
-            rank($0.element) == rank($1.element) ? $0.offset < $1.offset : rank($0.element) < rank($1.element)
-        }.map(\.element)
+        .accessibilityElement(children: .contain).accessibilityLabel(project.place.name)
+    }
+
+    private func header(_ project: ChatTasksProject, open: Bool, toggle: @escaping () -> Void) -> some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Button(action: toggle) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Semantic.secondaryInk)
+                            .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 12, height: 16)
+                        Text(project.place.name).font(.system(size: 15, weight: .semibold)).foregroundStyle(Semantic.ink).layoutPriority(1)
+                        Text(project.summary).font(.system(size: 11.5)).monospacedDigit().foregroundStyle(Semantic.secondaryInk)
+                        Spacer(minLength: 0)
+                    }
+                    .lineLimit(1).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help(project.place.folders.first ?? project.place.name)
+                .accessibilityLabel(project.place.name + ", " + project.summary).accessibilityValue(open ? "Expanded" : "Collapsed")
+                .accessibilityAddTraits(.isHeader)
+                addMenu(project.place)
+            }
+            Rectangle().fill(Semantic.hairline).frame(height: HubTheme.Separator.width)
+        }
+    }
+
+    private func addMenu(_ place: ChatTasksPlaces.Place) -> some View {
+        Menu {
+            Button("New Task…") { newTask(place) }
+            Button("New Team…") { newTeam(place) }
+        } label: {
+            Image(systemName: "plus").font(.system(size: 11, weight: .medium)).foregroundStyle(Semantic.secondaryInk)
+                .frame(width: 22, height: 22).contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().modifier(ChatHoverFill())
+        .help("New task or Team in \(place.name)").accessibilityLabel("New task or Team in \(place.name)")
+    }
+
+    private func nothing(in place: ChatTasksPlaces.Place) -> some View {
+        VStack(spacing: 10) {
+            Text("Nothing on the board for \(place.name) from the last week.").font(.system(size: 12)).foregroundStyle(Semantic.secondaryInk)
+            Button("New Task…") { newTask(place) }.buttonStyle(ChatButtonStyle())
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 60)
+    }
+
+    // MARK: Live work
+
+    private func cards(_ project: ChatTasksProject, columns: Int) -> some View {
+        let hiding = Set(project.place.folders)
+        return ChatTasksColumns(items: project.live, columns: columns, gap: 16, weight: weight) { card in
+            switch card {
+            case .team(let team, let tasks):
+                ChatTasksTeamCard(team: team, tasks: tasks, routes: routes, model: model, hiding: hiding) { show(card) }
+            case .thread(let thread, let standing):
+                ChatTaskActivityCard(thread: thread, standing: standing, hiding: hiding, expanded: false,
+                                     details: { show(card) }, open: { model?.open(thread.id) })
+            }
+        }
     }
 
     /// A card's rough height, so the columns come out even.
-    private func weight(_ card: Card) -> CGFloat {
+    private func weight(_ card: ChatTasksCard) -> CGFloat {
         switch card {
-        case .team(let team): return weight(team)
-        case .thread(let thread):
-            return 132 + CGFloat(min(thread.lanes.count, ChatTaskActivityCard.compactLanes)) * 26
+        case .team(let team, let tasks):
+            let unassigned = tasks.filter { $0.owner.isEmpty && $0.status != "completed" }.count
+            // The footer is a progress bar and two lines (about 36pt).
+            return 156 + CGFloat(team.seats.count) * 26 + (unassigned > 0 ? 30 + CGFloat(min(unassigned, 2)) * 22 : 0)
+                + (team.state == .needsApproval ? 110 : 0) + (team.state == .waiting && !team.waitReason.isEmpty ? 20 : 0)
+        case .thread(let thread, _):
+            return 110 + CGFloat(min(thread.lanes.count, ChatTaskActivityCard.compactLanes)) * 26
                 + (thread.lanes.count > ChatTaskActivityCard.compactLanes ? 20 : 0)
         }
     }
 
-    private func weight(_ team: ChatTasksTeam) -> CGFloat {
-        let unassigned = snapshot.tasks(of: team.id).filter { $0.owner.isEmpty && $0.status != "completed" }.count
-        // The footer is a progress bar and two lines (about 36pt).
-        return 156 + CGFloat(team.seats.count) * 26 + (unassigned > 0 ? 30 + CGFloat(min(unassigned, 2)) * 22 : 0)
-            + (team.state == .needsApproval ? 110 : 0) + (team.state == .waiting && !team.waitReason.isEmpty ? 20 : 0)
+    // MARK: To do
+
+    /// The project's tasks that no Team has yet: dragged onto a Team, or given
+    /// from the row's menu.
+    private func todos(_ project: ChatTasksProject) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("To do · \(project.inbox.count)").chatTasksCaption().padding(.horizontal, 10).padding(.bottom, 2)
+            ForEach(project.inbox) { todo($0, in: project) }
+        }
+    }
+
+    private func todo(_ task: ChatTaskItem, in project: ChatTasksProject) -> some View {
+        HStack(spacing: 4) {
+            Button { open(task) } label: {
+                HStack(spacing: 8) {
+                    ChatTasksTaskGlyph(status: task.status).frame(width: 14)
+                    Text(task.title).font(.system(size: 12.5)).foregroundStyle(Semantic.ink).lineLimit(1).truncationMode(.tail)
+                    ChatTaskMeta(task: task).fixedSize()
+                    Spacer(minLength: 8)
+                }
+                .padding(.leading, 10).frame(minHeight: 28).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(task.title)
+            .accessibilityHint("Opens the task. Drag it onto a Team to give it to them.")
+            Menu { giveMenu(task, in: project) } label: {
+                HStack(spacing: 3) {
+                    Text("Give to")
+                    Image(systemName: "chevron.down").font(.system(size: 7.5, weight: .semibold))
+                }
+                .font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                .padding(.horizontal, 6).frame(height: 22).contentShape(Rectangle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().modifier(ChatHoverFill())
+            .padding(.trailing, 6).accessibilityLabel("Give \(task.title) to")
+        }
+        .modifier(ChatHoverFill())
+        .onDrag { ChatTasksDrag.provider(team: nil, task: task.id) }
+        .contextMenu {
+            Button("Open") { open(task) }
+            Menu("Give to") { giveMenu(task, in: project) }
+            Divider()
+            Button("Delete") { model?.delete(task) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(named: Text("Delete")) { model?.delete(task) }
+    }
+
+    /// This project's Teams, then the others, then a worktree of its own.
+    @ViewBuilder private func giveMenu(_ task: ChatTaskItem, in project: ChatTasksProject) -> some View {
+        let here = Set(project.cards.map(\.chat))
+        ForEach(teams.filter { here.contains($0.id) }) { team in Button(team.name) { model?.give(task.id, to: team.id) } }
+        let rest = teams.filter { !here.contains($0.id) }
+        if !rest.isEmpty {
+            Section("Other projects") {
+                ForEach(rest) { team in Button(team.name) { model?.give(task.id, to: team.id) } }
+            }
+        }
+        Section { Button("A New Worktree…") { runInWorktree(task) } }
+    }
+
+    // MARK: Idle and finished
+
+    private func quiet(_ project: ChatTasksProject, folds: Bool) -> some View {
+        let open = !folds || quietOpen(project)
+        let all = quietShowsAll.contains(project.id) || project.quiet.count <= Self.quietRows + 1
+        return VStack(alignment: .leading, spacing: 2) {
+            if folds {
+                Button { flipQuiet(project) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                            .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 14, height: 14)
+                        Text(project.quietSummary).font(.system(size: 11.5)).monospacedDigit()
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(Semantic.secondaryInk).padding(.horizontal, 10).frame(minHeight: 26).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).modifier(ChatHoverFill())
+                .accessibilityLabel(project.quietSummary + " in \(project.place.name)").accessibilityValue(open ? "Expanded" : "Collapsed")
+            }
+            if open {
+                ForEach(all ? project.quiet : Array(project.quiet.prefix(Self.quietRows))) { card in
+                    ChatTasksQuietRow(card: card, model: model) { show(card) }
+                }
+                if !all {
+                    Button { quietShowsAll.insert(project.id) } label: {
+                        Text("Show \(project.quiet.count - Self.quietRows) more").font(.system(size: 11.5)).foregroundStyle(Semantic.secondaryInk)
+                            .padding(.leading, 32).frame(maxWidth: .infinity, minHeight: 26, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).modifier(ChatHoverFill())
+                }
+            }
+        }
+    }
+
+    private func quietKey(_ project: ChatTasksProject) -> String { (single == nil ? "board/" : "alone/") + project.id }
+    private func quietOpen(_ project: ChatTasksProject) -> Bool { quietFlipped.contains(quietKey(project)) != (single != nil) }
+    private func flipQuiet(_ project: ChatTasksProject) {
+        let key = quietKey(project)
+        if quietFlipped.remove(key) == nil { quietFlipped.insert(key) }
+    }
+
+    private var foldedIDs: Set<String> { Set(folded.split(separator: "\n").map(String.init)) }
+    private func fold(_ id: String, _ on: Bool) {
+        var ids = foldedIDs
+        if on { ids.insert(id) } else { ids.remove(id) }
+        folded = ids.sorted().joined(separator: "\n")
+    }
+}
+
+/// Idle or finished work in one line: its state, name, progress and age. It
+/// opens as its card would, and a Team here still takes a task dropped on it.
+private struct ChatTasksQuietRow: View {
+    var card: ChatTasksCard
+    var model: ChatTasksModel?
+    var show: () -> Void
+    @State private var targeted = false
+
+    private var progress: ChatTaskProgress {
+        switch card {
+        case .team(_, let tasks): return ChatTaskProgress(tasks)
+        case .thread(let thread, _): return thread.progress
+        }
+    }
+    private var updated: Date? {
+        switch card {
+        case .team(let team, _): return team.updated
+        case .thread(let thread, _): return ChatTasksModel.date(thread.updated)
+        }
+    }
+    private var team: ChatTasksTeam? { if case .team(let team, _) = card { return team } else { return nil } }
+
+    var body: some View {
+        let done = card.phase == .done
+        let detail = ["\(progress.done) of \(progress.total)", updated.map { ChatRailTime.short($0) }].compactMap { $0 }.joined(separator: " · ")
+        Button(action: show) {
+            HStack(spacing: 8) {
+                ChatTasksTaskGlyph(status: done ? "completed" : "pending").frame(width: 14)
+                Text(card.title).font(.system(size: 12.5)).foregroundStyle(done ? Semantic.secondaryInk : Semantic.ink)
+                    .lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 8)
+                Text(detail).font(.system(size: 11)).monospacedDigit().foregroundStyle(Semantic.secondaryInk).fixedSize()
+            }
+            .padding(.horizontal, 10).frame(minHeight: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).modifier(ChatHoverFill())
+        .overlay {
+            if targeted {
+                RoundedRectangle(cornerRadius: HubTheme.Radius.row, style: .continuous).strokeBorder(Semantic.ink.opacity(0.55), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: team == nil ? [] : [.chatTeamTask], isTargeted: $targeted) { providers in
+            guard let team else { return false }
+            return ChatTasksDrag.receive(providers) { source, task in
+                if source.isEmpty { model?.give(task, to: team.id) }
+            }
+        }
+        .contextMenu {
+            if let team { ChatTasksTeamMenu(team: team, model: model, expand: show) } else {
+                Button("Show Details", action: show)
+                Button("Open in Code") { model?.open(card.chat) }
+            }
+        }
+        .accessibilityLabel("\(card.title), \(done ? "finished" : "idle"), \(progress.summary)")
     }
 }
 
@@ -955,6 +1107,10 @@ struct ChatTaskInspectorLink: View {
 /// Opened out it shows every lane in full.
 private struct ChatTaskActivityCard: View {
     let thread: ChatTaskThread
+    /// What Code knows of the chat: an approval or a question it waits on.
+    var standing: ChatStanding = .idle
+    /// Folders the section above already names.
+    var hiding: Set<String> = []
     let expanded: Bool
     let details, open: () -> Void
     /// Lanes a board card shows before "N more".
@@ -962,8 +1118,18 @@ private struct ChatTaskActivityCard: View {
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: HubTheme.Radius.panel, style: .continuous) }
     private var lanes: [ChatTaskThread.Lane] { expanded ? thread.lanes : Array(thread.lanes.prefix(Self.compactLanes)) }
-    private var folders: [String] { thread.folders.filter { !$0.isEmpty } }
-    private var attention: Bool { thread.state == .attention }
+    private var folders: [String] { thread.folders.filter { !$0.isEmpty && !hiding.contains($0) } }
+    private var phase: ChatTasksCard.Phase { ChatTasksCard.thread(thread, standing).phase }
+    /// The tone of a card that waits on the user: the approval blue for
+    /// something to answer, red for a stop.
+    private var call: Color? {
+        switch phase {
+        case .needsYou: return Semantic.approvalManual
+        case .failed: return Semantic.approvalYolo
+        case .heldUp: return ChatSharedPatchText.removed
+        default: return nil
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -975,7 +1141,7 @@ private struct ChatTaskActivityCard: View {
                     Spacer(minLength: 6)
                     stateChip
                 }
-                place
+                if expanded || !folders.isEmpty { place }
             }
             VStack(alignment: .leading, spacing: 7) {
                 ForEach(lanes) { laneRow($0) }
@@ -992,8 +1158,7 @@ private struct ChatTaskActivityCard: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(Semantic.cardFill))
-        .overlay(shape.strokeBorder(attention ? ChatSharedPatchText.removed.opacity(0.45) : Semantic.hairline,
-                                    lineWidth: attention ? 1 : 0.5))
+        .overlay(shape.strokeBorder(call?.opacity(0.45) ?? Semantic.hairline, lineWidth: call == nil ? 0.5 : 1))
         .contentShape(shape)
         .onTapGesture { if !expanded { details() } }
         .contextMenu {
@@ -1020,9 +1185,11 @@ private struct ChatTaskActivityCard: View {
 
     /// The chat's one state, in the capsule a Team card uses.
     private var stateChip: ChatSharedStatusChip {
-        switch thread.state {
-        case .running: return chip("Working", .spinner, Semantic.accentOnSurface)
-        case .attention: return chip("Needs attention", .warning, ChatSharedPatchText.removed)
+        switch phase {
+        case .needsYou: return chip("Needs you", .hand, Semantic.approvalManual)
+        case .failed: return chip("Failed", .warning, Semantic.approvalYolo)
+        case .heldUp: return chip("Needs attention", .warning, ChatSharedPatchText.removed)
+        case .working, .queued: return chip("Working", .spinner, Semantic.accentOnSurface)
         case .done: return chip("Done", .check, ChatSharedPatchText.added, quiet: true)
         case .idle: return chip("Idle", .none, nil, quiet: true)
         }
@@ -1072,9 +1239,11 @@ private struct ChatTaskActivityCard: View {
     }
 
     private var consequence: String {
+        if case .asks(let note) = standing { return note }
+        if case .failed(let line) = standing { return line }
         switch thread.state {
         case .running: return "Running in Code · nothing needed from you"
-        case .attention: return "Held up. Open it in Code to see why"
+        case .attention: return "Held up · open it to see why"
         case .done: return "Work complete · nothing needed from you"
         case .idle: return "Idle · continue it in Code"
         }
@@ -1091,7 +1260,7 @@ private struct ChatTaskActivityCard: View {
                     Text(progress.summary).font(.system(size: 11)).monospacedDigit()
                         .foregroundStyle(Semantic.secondaryInk).lineLimit(1).help(progress.legend)
                     line.font(.system(size: 11))
-                        .foregroundStyle(attention ? ChatSharedPatchText.removed : Semantic.secondaryInk).lineLimit(1)
+                        .foregroundStyle(call ?? Semantic.secondaryInk).lineLimit(1)
                         .help(date.map { "Last task update or run end: \($0.formatted())" } ?? "")
                 }
                 Spacer(minLength: 8)
@@ -1139,8 +1308,10 @@ private struct ChatTasksTeamCard: View {
     var tasks: [ChatTaskItem]
     var routes: [ChatRoute]
     var model: ChatTasksModel?
+    /// Folders the section above already names.
+    var hiding: Set<String> = []
     var expand: () -> Void
-    /// An Inbox task is being dragged over this card.
+    /// A to-do is being dragged over this card.
     @State private var targeted = false
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: HubTheme.Radius.panel, style: .continuous) }
@@ -1158,7 +1329,7 @@ private struct ChatTasksTeamCard: View {
                     }
                     ChatTasksStateChip(team: team, tasks: tasks, routes: routes)
                 }
-                ChatTasksPlace(team: team, limit: 2)
+                ChatTasksPlace(team: team, limit: 2, hiding: hiding)
             }
             VStack(alignment: .leading, spacing: 7) {
                 ForEach(team.seats) { memberRow($0) }
@@ -1189,7 +1360,7 @@ private struct ChatTasksTeamCard: View {
         .overlay { if targeted { shape.strokeBorder(Semantic.ink.opacity(0.55), lineWidth: 1.5).allowsHitTesting(false) } }
         .contentShape(shape)
         .onTapGesture(perform: expand)
-        // An Inbox task dropped here is given to this Team, unassigned.
+        // A to-do dropped here is given to this Team, unassigned.
         .onDrop(of: [.chatTeamTask], isTargeted: $targeted) { providers in
             ChatTasksDrag.receive(providers) { source, task in
                 if source.isEmpty { model?.give(task, to: team.id) }
@@ -1199,7 +1370,7 @@ private struct ChatTasksTeamCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(team.name)
         .accessibilityAction(named: Text("Open the Team")) { expand() }
-        .accessibilityHint("Drop an Inbox task here to give it to this Team.")
+        .accessibilityHint("Drop a to-do here to give it to this Team.")
     }
 
     /// The member, then the task it holds, or why it stopped, or what it
@@ -1477,7 +1648,7 @@ private struct ChatTasksTeamBoard: View {
                 if task.isHeld {
                     Button("Edit…") { open(task) }
                     Button("Send now") { model?.sendNow(team: team.id) }
-                    Button("Take back to the Inbox") { model?.takeBack(task) }
+                    Button("Take back to To do") { model?.takeBack(task) }
                     Divider()
                 }
                 Menu("Assign to") {
@@ -1915,11 +2086,20 @@ private struct ChatTasksPlace: View {
     /// The Team's own folders, which `remove` can take away (team_folders).
     var own: [String] = []
     var remove: ((String) -> Void)?
+    /// Folders already named above it. A card in a worktree names its branch
+    /// instead: the checkout's folder is only the task's id.
+    var hiding: Set<String> = []
 
     var body: some View {
-        let shown = limit.map { Array(team.workspaces.prefix($0)) } ?? team.workspaces
+        let branch = limit == nil ? nil : team.taskWorktree?.branch
+        let folders = Array(team.workspaces.enumerated()).filter { !hiding.contains($0.element) && (branch == nil || $0.offset > 0) }
+        let shown = limit.map { Array(folders.prefix($0)) } ?? folders
         HStack(spacing: 6) {
-            ForEach(Array(shown.enumerated()), id: \.offset) { index, folder in
+            if let branch {
+                Label(branch, systemImage: "arrow.triangle.branch").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+                    .lineLimit(1).truncationMode(.middle).help("Works in its own worktree, on " + branch)
+            }
+            ForEach(shown, id: \.offset) { index, folder in
                 if let remove, index > 0, own.contains(folder) {
                     ChatTasksFolderChip(path: folder, primary: false)
                         .contextMenu { Button("Remove from this Team") { remove(folder) } }
@@ -1928,10 +2108,10 @@ private struct ChatTasksPlace: View {
                     ChatTasksFolderChip(path: folder, primary: index == 0)
                 }
             }
-            if team.workspaces.count > shown.count {
-                Text("+\(team.workspaces.count - shown.count)").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
+            if folders.count > shown.count {
+                Text("+\(folders.count - shown.count)").font(.system(size: 11)).foregroundStyle(Semantic.secondaryInk)
             }
-            if limit != nil { Spacer(minLength: 6) }
+            if limit != nil, branch != nil || !shown.isEmpty { Spacer(minLength: 6) }
             if team.seats.count > 1 { ChatTasksRolesChip(seats: team.seats) }
             ChatTasksApprovalLabel(mode: team.approvalMode).padding(.leading, limit == nil ? 4 : 0)
         }
