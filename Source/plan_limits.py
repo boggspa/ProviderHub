@@ -3,17 +3,17 @@
 A reading is the question behind the client's own status screen
 (``plan_limits`` in claude_cli_agent, codex_cli_agent and vibe_cli_agent): it
 runs no prompt, spends nothing, and no credential passes through the hub.
-Model Usage shows every login's limits this way when Limit Counter, which
-measures more services, is not running.
+Model Usage and the rings above Settings show the hub's own logins this way;
+Limit Counter measures the services whose clients do not say.
 
-The app asks while its window shows. A login is asked at most every ten
-minutes, or hourly while it has nothing to say, and the answers wait in
-``plan-limits.json`` beside the settings: percentages, reset times and the
-account names chosen in the hub.
+The app asks while its window shows, and only the logins the user is shown. A
+login is asked at most every ten minutes, or hourly while it has nothing to
+say, and the answers wait in ``plan-limits.json`` beside the settings: plan
+names, percentages, reset times and the account names chosen in the hub.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import math
 from pathlib import Path
@@ -76,19 +76,35 @@ def logins(settings) -> list[dict]:
     return found
 
 
-def _ask(login) -> list[dict]:
+def _ask(login) -> tuple[str | None, list[dict]] | None:
+    """The login's plan and windows, or None when a busy Mac left its client no time to answer."""
     from cli_routes import adapter_for
+    began = time.monotonic()
     try:
-        return _windows(adapter_for(login["provider"]).plan_limits(config_dir=login["config_dir"], timeout=_ASK_SECONDS))
+        plan, rows = adapter_for(login["provider"]).plan_limits(config_dir=login["config_dir"], timeout=_ASK_SECONDS)
+        windows = _windows(rows)
     except Exception:  # noqa: BLE001 - signed out, not installed or an older client: no reading
-        return []
+        plan, windows = None, []
+    return (plan, windows) if windows or time.monotonic() - began < _ASK_SECONDS else None
 
 
-def refresh(root, settings, *, every=(), now=None) -> dict:
-    """Ask the logins that are due, save each login's last reading and return them.
+def _with_models(windows, last, now) -> list[dict]:
+    """``windows`` with the models' own shares from the ``last`` reading when this one names none.
 
-    A provider's login in use is always wanted; its others only when it is in ``every``.
+    Claude's answer leaves them out for a moment now and then (23 Dec 2026)."""
+    if not windows or any(row["model"] for row in windows):
+        return windows
+    return windows + [row for row in last if row.get("model") and (row.get("resets_at") or 0) > now]
+
+
+def refresh(root, settings, *, every=(), chosen=None, now=None) -> dict:
+    """Ask the logins that are due, and save and return every login with its last reading.
+
+    A provider's login in use is wanted and its others are not, unless
+    ``chosen`` says otherwise ({"claude/work": True}) or the provider is in
+    ``every``.
     """
+    chosen = chosen or {}
     now = time.time() if now is None else now
     path = Path(root) / FILE
     try:
@@ -97,24 +113,42 @@ def refresh(root, settings, *, every=(), now=None) -> dict:
         saved = {}  # unreadable: these are only readings, so start over
     known = {(row.get("provider"), row.get("account")): row for row in saved.get("readings") or () if isinstance(row, dict)}
 
+    def wanted(login):
+        return login["provider"] in every or chosen.get(f"{login['provider']}/{login['account']}", login["active"])
+
     def due(login):
         last = known.get((login["provider"], login["account"])) or {}
         tried, read = last.get("tried_at") or 0, last.get("read_at") or 0
         return not 0 <= now - tried < (FRESH_SECONDS if read == tried else RETRY_SECONDS)
 
     present = logins(settings)
-    asked = [login for login in present if (login["active"] or login["provider"] in every) and due(login)]
+    asked = [login for login in present if wanted(login) and due(login)]
+
+    def save() -> dict:
+        nonlocal saved
+        readings = []
+        for login in present:
+            last = known.get((login["provider"], login["account"])) or {}
+            readings.append({**{field: login[field] for field in ("provider", "account", "label", "active")},
+                             **{field: last.get(field) for field in ("plan", "tried_at", "read_at")}, "windows": last.get("windows") or []})
+        result = {"schema": SCHEMA, "readings": readings}
+        if result != saved:
+            atomic_json(path, result)
+            saved = result
+        return result
+
     if asked:
         with ThreadPoolExecutor(max_workers=min(_AT_ONCE, len(asked))) as pool:
-            for login, windows in zip(asked, pool.map(_ask, asked)):
+            questions = {pool.submit(_ask, login): login for login in asked}
+            for question in as_completed(questions):
+                if (answer := question.result()) is None:
+                    continue  # still due, so it is asked again next time
+                (plan, windows), login = answer, questions[question]
                 key = (login["provider"], login["account"])
                 kept = known.get(key) or {}
+                if plan == kept.get("plan"):
+                    windows = _with_models(windows, kept.get("windows") or [], now)
                 known[key] = {"tried_at": now, "read_at": now if windows else kept.get("read_at"),
-                              "windows": windows or kept.get("windows") or []}
-    readings = [{**{field: login[field] for field in ("provider", "account", "label", "active")},
-                 **{field: known[key].get(field) for field in ("tried_at", "read_at", "windows")}}
-                for login in present if (key := (login["provider"], login["account"])) in known]
-    result = {"schema": SCHEMA, "readings": readings}
-    if result != saved:
-        atomic_json(path, result)
-    return result
+                              "plan": plan or kept.get("plan"), "windows": windows or kept.get("windows") or []}
+                save()  # the app ends a worker that takes too long, and one slow login is no reason to lose the others
+    return save()

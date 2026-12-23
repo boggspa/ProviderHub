@@ -1281,8 +1281,20 @@ def _result(response, *, context):
     raise CodexCliAgentError(f"{context}: the Codex runtime returned a malformed response.")
 
 
-def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> list[tuple]:
-    """The login's own plan windows, from the request behind Codex's status screen.
+#: The plans whose wire name does not read as their own.
+_PLAN_NAMES = {"prolite": "Pro Lite", "promax": "Pro Max", "ent26": "Enterprise", "hc": "Enterprise"}
+
+
+def _plan_name(kind) -> str | None:
+    """A ``planType`` as ChatGPT names the plan: "prolite" is Pro Lite."""
+    if not isinstance(kind, str) or kind in {"", "unknown"}:
+        return None
+    family = next((name for name in ("business", "enterprise") if name in kind), None)
+    return _PLAN_NAMES.get(kind) or (family or kind.replace("_", " ")).title()
+
+
+def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> tuple[str | None, list[tuple]]:
+    """The login's plan and its windows, from the request behind Codex's status screen.
 
     No turn runs and nothing is spent. Rows are plan_limits': ``(minutes, used
     percent, reset, model)``.
@@ -1294,14 +1306,15 @@ def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> list[tuple]:
         argv = _app_server_argv(binary=_pinned_binary(), codex_home=config_dir)
         session = _open_session(argv, workspace, spawner=spawner, timeout=timeout)
         _handshake(session, timeout=timeout)
-        limits = _result(session.request("account/rateLimits/read", {}), context="account/rateLimits/read").get("rateLimits")
+        limits = _result(session.request("account/rateLimits/read", {}), context="account/rateLimits/read").get("rateLimits") or {}
     finally:
         if session is not None:
             session.close()
         workspace.close()
     # Which window is "primary" depends on the plan, so only its length names it.
-    windows = [(limits or {}).get(slot) or {} for slot in ("primary", "secondary")]
-    return [(window.get("windowDurationMins"), window.get("usedPercent"), window.get("resetsAt"), None) for window in windows]
+    windows = [limits.get(slot) or {} for slot in ("primary", "secondary")]
+    return _plan_name(limits.get("planType")), [
+        (window.get("windowDurationMins"), window.get("usedPercent"), window.get("resetsAt"), None) for window in windows]
 
 
 def fetch_models(*, binary=None, spawner=None, timeout=30, codex_home=None):

@@ -60,7 +60,7 @@ struct HubModelUsageRow: Identifiable, Sendable {
     var id: String { "\(providerID)/\(model)" }
 }
 
-struct HubModelUsageQuota: Identifiable, Sendable {
+struct HubModelUsageQuota: Identifiable, Equatable, Sendable {
     let providerID: String
     let account: String
     let label: String
@@ -72,6 +72,9 @@ struct HubModelUsageQuota: Identifiable, Sendable {
     var unit: String? = nil
     var accountID: String? = nil
     var windowID: String? = nil
+    /// The length of a plan's window; nil for one model's share of the plan, a
+    /// balance, and a limit without one.
+    var minutes: Int? = nil
     var id: String { "\(providerID)/\(accountID ?? account)/\(windowID ?? label)" }
 
     /// Limit Counter can issue a fresh UUID each time it samples the same meter.
@@ -100,6 +103,8 @@ struct HubPlanReading: Decodable, Equatable, Sendable {
     let label: String
     /// Whether this is the login the provider's requests run on.
     let active: Bool
+    let plan: String?
+    let triedAt: Date?
     let readAt: Date?
     let windows: [Window]
 
@@ -115,6 +120,15 @@ struct HubPlanReading: Decodable, Equatable, Sendable {
         }
     }
 
+    func account(at now: Date) -> HubPlanAccount {
+        HubPlanAccount(providerID: provider, accountID: "hub/" + account, name: label == "Default" ? nil : label, plan: plan,
+                       inUse: active, suggested: active, triedAt: triedAt, readAt: readAt, meters: windows(at: now).map { window in
+            HubModelUsageQuota(providerID: provider, account: label, label: window.label, usedPercent: window.used,
+                               resetsAt: window.resetsAt, fetchedAt: readAt ?? now, used: window.used, total: 100, unit: "%",
+                               accountID: "hub/" + account, windowID: window.id, minutes: window.model == nil ? window.minutes : nil)
+        })
+    }
+
     static func file(root: URL) -> URL { root.appendingPathComponent("plan-limits.json") }
 
     static func load(root: URL) -> [HubPlanReading] {
@@ -128,7 +142,63 @@ struct HubPlanReading: Decodable, Equatable, Sendable {
     }
 }
 
-struct HubQuotaMeterVisibility {
+/// One account's limits, whoever reads them: a login of the hub's, which its
+/// own client reports, or an account Limit Counter measures.
+struct HubPlanAccount: Identifiable, Equatable, Sendable {
+    let providerID: String
+    /// The hub's login after "hub/", Limit Counter's account after "counter/".
+    let accountID: String
+    /// As the user named it; nil for a provider's first or only one.
+    var name: String?
+    var plan: String?
+    /// The login the provider's requests run on.
+    var inUse = false
+    /// Shown until the user chooses.
+    var suggested = false
+    var triedAt: Date?
+    var readAt: Date?
+    var meters: [HubModelUsageQuota] = []
+    var id: String { "\(providerID)/\(accountID)" }
+    var counted: Bool { accountID.hasPrefix("counter/") }
+}
+
+/// The accounts whose limits the user is shown, in Model Usage and as rings:
+/// the suggested ones until they choose.
+struct HubPlanChoices: Equatable, Sendable {
+    static let key = "hubPlanAccounts"
+    private var shown: [String: Bool]
+
+    init(data: Data) { shown = (try? JSONDecoder().decode([String: Bool].self, from: data)) ?? [:] }
+
+    static var saved: Self { Self(data: UserDefaults.standard.data(forKey: key) ?? Data()) }
+
+    var data: Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return shown.isEmpty ? Data() : (try? encoder.encode(shown)) ?? Data()
+    }
+
+    func shows(_ account: HubPlanAccount) -> Bool { shown[account.id] ?? account.suggested }
+
+    /// Keeps the provider's other accounts that show now, so an account chosen
+    /// beside the login in use does not replace it when another is put in use.
+    mutating func show(_ visible: Bool, _ account: HubPlanAccount, among accounts: [HubPlanAccount]) {
+        for other in accounts where other.providerID == account.providerID && shows(other) { shown[other.id] = true }
+        shown[account.id] = visible
+    }
+
+    /// The hub's own logins among them, as the worker names them ("claude/work").
+    var logins: [String: Bool] {
+        shown.reduce(into: [:]) { logins, choice in
+            guard let hub = choice.key.range(of: "/hub/") else { return }
+            logins[choice.key.replacingCharacters(in: hub, with: "/")] = choice.value
+        }
+    }
+}
+
+struct HubQuotaMeterVisibility: Sendable {
+    static let key = "hubModelUsageHiddenQuotaMeters"
+    static var saved: Self { Self(data: UserDefaults.standard.data(forKey: key) ?? Data()) }
     private var hidden: Set<String>
 
     init(data: Data) {
@@ -154,16 +224,14 @@ struct HubModelUsageSnapshot: Sendable {
     var weeks: [HubModelUsageBucket] = []
     var last90Days: [HubModelUsageBucket] = []
     var rows: [HubModelUsageRow] = []
-    var quotas: [HubModelUsageQuota] = []
-    /// Providers whose plan nothing else measures: their logins are worth asking.
-    var unmeasured: Set<String> = []
+    var accounts: [HubPlanAccount] = []
 
     init() {}
 
-    init(points: [HubModelUsagePoint], quotas: [HubModelUsageQuota], source: String, now: Date) {
+    init(points: [HubModelUsagePoint], accounts: [HubPlanAccount] = [], source: String, now: Date) {
         self.source = source
         refreshedAt = now
-        self.quotas = quotas
+        self.accounts = accounts
 
         // Align the chart with Limit Counter's UTC rollups. The last column is
         // today, including the empty two-hour slots later in the day.
@@ -260,17 +328,17 @@ struct HubModelUsagePoint: Sendable {
 /// reads across Settings, New Thread, split panes and windows in the same process.
 @MainActor final class HubModelUsageStore: ObservableObject {
     @Published private(set) var snapshot = HubModelUsageSnapshot()
-    /// Asks every login of these providers what is left of its plan
-    /// (HubPlanLimits); true when there is something new to read.
-    static var askPlans: ((Set<String>) async -> Bool)?
+    /// Asks the logins that are shown, or every one, what is left of their
+    /// plans (HubPlanLimits); true when there is something new to read.
+    static var askPlans: ((_ all: Bool) async -> Bool)?
 
-    /// `limits` is for a view that shows them, and so wants every login asked.
+    /// `limits` is for a view that shows them.
     func observe(root: URL, limits: Bool = false) async {
         while !Task.isCancelled {
             let next = await HubModelUsageReader.shared.snapshot(root: root)
             guard !Task.isCancelled else { return }
             snapshot = next
-            if limits, !next.unmeasured.isEmpty, await Self.askPlans?(next.unmeasured) == true { continue }
+            if limits, await Self.askPlans?(false) == true { continue }
             try? await Task.sleep(for: .seconds(120))
         }
     }

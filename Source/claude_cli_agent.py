@@ -494,27 +494,35 @@ def auth_state(*, capture=None, config_dir=None) -> dict:
             "detail": "claude auth status did not report a loggedIn field"}
 
 
-def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> list[tuple]:
-    """The login's own plan windows, as the CLI's /usage screen shows them.
+def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> tuple[str | None, list[tuple]]:
+    """The login's plan and its windows, as the CLI's /usage screen shows them.
 
-    The Agent SDK's ``get_usage`` request, which Anthropic marks experimental:
-    no prompt runs and nothing is spent. An API-key login or a CLI without
-    the request has no windows. Rows are plan_limits': ``(minutes, used
-    percent, reset, model)``.
+    The Agent SDK's ``initialize`` names the plan; its ``get_usage`` request,
+    which Anthropic marks experimental, says what is used. No prompt runs and
+    nothing is spent. An API-key login or a CLI without the request has no
+    windows. Rows are plan_limits': ``(minutes, used percent, reset, model)``.
     """
     binary = _resolve_binary()
     if not binary:
-        return []
+        return None, []
     argv = [binary, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             *READ_ONLY_FLAGS, "--tools", ""]
+    questions = {"account": {"subtype": "initialize"}, "usage": {"subtype": "get_usage", "skip_behaviors": True}}
+    answers = {}
     with tempfile.TemporaryDirectory(prefix="provider-hub-limits-") as folder, \
             StdioSession(argv, env=minimal_env(_account_env(config_dir)), cwd=folder, timeout=timeout,
                          spawner=spawner) as session:
-        session.send(json.dumps({"type": "control_request", "request_id": "plan-limits",
-                                 "request": {"subtype": "get_usage", "skip_behaviors": True}}))
-        answer = next((item for item in session.events(timeout=timeout)
-                       if isinstance(item, dict) and item.get("type") == "control_response"), {})
-    limits = ((answer.get("response") or {}).get("response") or {}).get("rate_limits") or {}
+        for name, request in questions.items():
+            session.send(json.dumps({"type": "control_request", "request_id": name, "request": request}))
+        for item in session.events(timeout=timeout):
+            if isinstance(item, dict) and item.get("type") == "control_response":
+                reply = item.get("response") or {}
+                answers[reply.get("request_id")] = reply.get("response") or {}
+                if answers.keys() >= questions.keys():
+                    break
+    account, usage = (answers.get(name) or {} for name in questions)
+    plan = (account.get("account") or {}).get("subscriptionType")
+    limits = usage.get("rate_limits") or {}
     week = limits.get("seven_day") or {}
     # Null between two 5-hour windows: the next one starts with the next message.
     hours = limits.get("five_hour") or ({"utilization": 0} if week else {})
@@ -524,7 +532,7 @@ def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> list[tuple]:
         model = ((limit.get("scope") or {}).get("model") or {}).get("display_name")
         if limit.get("kind") == "weekly_scoped" and model:
             rows.append((10080, limit.get("percent"), limit.get("resets_at"), model))
-    return rows
+    return plan.removeprefix("Claude ") if isinstance(plan, str) else None, rows
 
 
 def catalogue(*, capture=None, timeout=30, config_dir=None) -> tuple[list[dict], list[str]]:

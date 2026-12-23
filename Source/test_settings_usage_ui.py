@@ -161,6 +161,7 @@ struct HubGatewaySettingsView: View { var model: BridgeModel; var body: some Vie
 actor HubModelUsageReader {
     static let shared = HubModelUsageReader()
     func snapshot(root: URL) async -> HubModelUsageSnapshot { HubModelUsageSnapshot() }
+    static func accounts(root: URL, home: URL, now: Date = Date()) -> [HubPlanAccount] { [] }
 }
 '''
         driver = r'''
@@ -181,6 +182,13 @@ import Foundation
         precondition(abs(HubModelUsageFormatting.logIntensity(tokens: 1_000_000, peak: 1_000_000) - 1.0) < 0.001, "peak tile intensity is 1.0")
         let midIntensity = HubModelUsageFormatting.logIntensity(tokens: 1_000, peak: 1_000_000)
         precondition(midIntensity > 0.45 && midIntensity < 0.55, "log10 scaling keeps mid-range usage visible")
+
+        // A meter blends from the provider's colour at 60% used into orange by 90%, then into red.
+        func stops(_ used: Double) -> [Double] { HubPlanSeverity.stops(used, .blue).map { ($0.location * used * 100).rounded() } }
+        precondition(stops(0.4) == [0, 40] && stops(0.6) == [0, 60] && stops(0.75) == [0, 60, 75] && stops(0.9) == [0, 60, 90], "\(stops(0.75))")
+        precondition(stops(0.95) == [0, 60, 90, 95] && stops(1) == [0, 60, 90, 100], "\(stops(0.95))")
+        precondition(HubPlanSeverity.colour(0.6, .blue) == .blue && HubPlanSeverity.colour(0.61, .blue) == HubPlanSeverity.colour(0.9, .blue))
+        precondition(HubPlanSeverity.stops(0.95, .blue).last?.color == HubPlanSeverity.colour(1, .blue) && HubPlanSeverity.colour(1, .blue) != .blue)
 
         let first = HubModelUsageQuota(providerID: "codex", account: "Work", label: "Weekly",
                                        usedPercent: 5, resetsAt: nil, fetchedAt: Date(), accountID: "work", windowID: "old-uuid")
@@ -229,7 +237,7 @@ import Foundation
             estimatedUSD: nil,
             pricedTokens: 0
         )
-        let snapshot = HubModelUsageSnapshot(points: [p1, p2, p3], quotas: [], source: "Test", now: now)
+        let snapshot = HubModelUsageSnapshot(points: [p1, p2, p3], source: "Test", now: now)
         precondition(HubModelUsageFormatting.activeBucketCount(snapshot.days, provider: nil) == 3, "3 active days across all providers")
         precondition(HubModelUsageFormatting.activeBucketCount(snapshot.days, provider: "codex") == 2, "2 active days for codex")
         precondition(abs(HubModelUsageFormatting.bucketTotal(snapshot.days, provider: "claude") - 1_200_000) < 1, "provider bucket total")

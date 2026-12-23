@@ -148,7 +148,7 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
     let slot = floor(now.timeIntervalSince1970 / 7_200) * 7_200 + 60
     let claudeAt = Date(timeIntervalSince1970: slot)
     points.append(HubModelUsagePoint(at: claudeAt, providerID: "claude", model: "opus", tokens: claude))
-    return HubModelUsageSnapshot(points: points, quotas: [], source: "test", now: now)
+    return HubModelUsageSnapshot(points: points, source: "test", now: now)
 }
 
 @main struct Cases {
@@ -320,7 +320,7 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
         let devin = HubModelUsageSnapshot(points: [
             .init(at: now, providerID: "devin", model: "shared", tokens: .init(input: 100), estimatedUSD: 0.2),
             .init(at: now, providerID: "devin-cli", model: "shared", tokens: .init(output: 150), estimatedUSD: 0.3)
-        ], quotas: [], source: "test", now: now)
+        ], source: "test", now: now)
         check(devin.rows.count == 1 && devin.rows[0].windows[.day]?.estimatedUSD == 0.5, "Devin model rows or costs split")
         for figure in ChatUsageElement.allCases {
             let series = ChatUsageSeries.make(figure, snapshot: devin, filter: .provider("devin"), now: now)
@@ -339,7 +339,7 @@ func check(_ condition: Bool, _ message: String) { if !condition { fatalError(me
             var tok = HubModelUsageTokens(); tok.output = Double(100_000 - index * 1_000)
             return HubModelUsagePoint(at: liveNow, providerID: id, model: "m", tokens: tok)
         }
-        let manySnap = HubModelUsageSnapshot(points: manyPoints, quotas: [], source: "test", now: liveNow)
+        let manySnap = HubModelUsageSnapshot(points: manyPoints, source: "test", now: liveNow)
         let manySeries = ChatUsageSeries.make(.heatmapYear, snapshot: manySnap, filter: .all, now: liveNow)
         check(manySeries.availableProviders.count == 14, "all 14 providers were not kept available")
         let manyStore = HubModelUsageStore()

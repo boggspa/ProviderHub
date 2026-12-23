@@ -392,23 +392,25 @@ def _result(response, *, budget=None):
     return result
 
 
-def _acp_budget(session, session_id):
-    """The plan's budget over ACP's account extension, or None."""
+def _acp_account(session, session_id) -> dict:
+    """The login's plan and budget over ACP's account extension, or {}. It also previews the key: never log it."""
     try:
-        return (session.request("_account/read", {"sessionId": session_id}).get("result") or {}).get("budget")
-    except (CliSessionError, OSError, AttributeError):
-        return None
+        return dict(session.request("_account/read", {"sessionId": session_id}).get("result") or {})
+    except (CliSessionError, OSError, AttributeError, ValueError, TypeError):
+        return {}
 
 
-def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> list[tuple]:
-    """The login's Vibe allowance, as Vibe's own /usage screen shows it: the month and any shorter window in it.
+def plan_limits(*, config_dir=None, timeout=20, spawner=None) -> tuple[str | None, list[tuple]]:
+    """The login's plan and its allowance, as Vibe's own /usage screen shows them: the month and any shorter window in it.
 
     No prompt runs. Rows are plan_limits': ``(minutes, used percent, reset, model)``.
     """
     with _session(config_dir, timeout, spawner) as (session, opened, _root):
-        budget = _acp_budget(session, opened["sessionId"]) or {}
+        account = _acp_account(session, opened["sessionId"])
+    budget, plan = account.get("budget") or {}, account.get("plan") or {}
+    name = plan.get("title") or str(plan.get("name") or "").title()
     # Vibe 3.2 adds the shorter ones, under billing's own names ("week").
-    return [(43200, budget.get("usagePercentage"), budget.get("resetAt"), None)] + [
+    return name or None, [(43200, budget.get("usagePercentage"), budget.get("resetAt"), None)] + [
         ({"week": 10080, "day": 1440}.get(row.get("name")), row.get("usagePercentage"), row.get("resetsAt"), None)
         for row in budget.get("windows") or () if isinstance(row, dict)]
 
@@ -719,7 +721,7 @@ def _read_prompt(session, session_id, prompt_id, plan, deadline, *, bridge=None,
                     last_call = time.monotonic()
                 _answer_inbound(session, item, host_calls)
             elif item.get("id") == prompt_id:
-                result = _result(item, budget=lambda: _acp_budget(session, session_id))
+                result = _result(item, budget=lambda: _acp_account(session, session_id).get("budget"))
                 totals = _acp_totals(result.get("usage"), ("inputTokens", "outputTokens", "cachedReadTokens")) or totals
                 yield from used()
                 reason = result.get("stopReason")

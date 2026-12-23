@@ -1,61 +1,95 @@
 # Plan limits
 
-Settings › Model Usage draws a bar for each window of each plan: a 5-hour
-window, a week, a month, or one model's own share of the week.
+Settings › Model Usage draws the limits of each account that shows: a bar for
+each window of its plan (a 5-hour window, a week, a month, or one model's own
+share of the week), beside the plan's name. The sidebar draws the same accounts
+as rings.
+
+## Which accounts show
+
+An account is a login of the hub's, or one that Limit Counter measures. Until
+the user chooses, these show:
+
+- the login each provider's requests run on, when its client answers
+- the accounts of every other provider Limit Counter measures, less the
+  providers hidden in that app
+
+**Choose Accounts…** has a tick for each account, and under a shown one a tick
+for each of its meters. Bars and rings follow the same ticks. Right-click a ring
+to hide its account. Choosing an account beside the login in use keeps both, also
+after another login is put in use. An account that is signed out, removed, or no
+longer measured drops out by itself.
+
+Limit Counter names accounts its own way, so it cannot say which login the hub
+is using. Its accounts of a provider the hub's logins answer for are therefore
+apart, under **Also in Limit Counter**, for what only it reads: Mistral's API
+usage, or a balance.
 
 ## Where a reading comes from
 
-One source is used per provider, in this order:
+1. **The provider's own client.** The hub asks each signed-in Claude, Codex and
+   Vibe login the questions behind the client's own status screen:
 
-1. **Limit Counter**, while it is measuring that provider (a reading less than
-   30 minutes old).
-2. **The provider's own client.** The hub asks each signed-in Claude, Codex and
-   Vibe login the question behind the client's own status screen:
-
-   | Provider | Request |
-   | --- | --- |
-   | Claude | the CLI's `get_usage` control request (marked experimental in the Agent SDK) |
-   | Codex | `account/rateLimits/read` on `codex app-server` |
-   | Mistral | `_account/read` on `vibe-acp` |
+   | Provider | Limits | Plan |
+   | --- | --- | --- |
+   | Claude | the CLI's `get_usage` control request (marked experimental in the Agent SDK) | `initialize` |
+   | Codex | `account/rateLimits/read` on `codex app-server` | the same answer |
+   | Mistral | `_account/read` on `vibe-acp` | the same answer |
 
    No prompt runs, nothing is spent, and no credential passes through the hub.
-3. Limit Counter's old reading, and the limits Codex's session logs mention.
+   Claude leaves the models' own shares out of an answer now and then; the last
+   ones then stand until they reset.
+2. **Limit Counter**, for every other provider, and for one whose login in use
+   has no answer.
+3. The limits Codex's session logs mention, when neither of these has any.
+
+A window without a limit is no meter. One past its reset, or read two days ago
+with no reset to go by, is left out.
 
 ## The rings above Settings
 
-The sidebar of Code, Tasks and Lanes draws a small ring for each provider whose
-client answers, around its mark. A ring is the login the provider's requests run
-on, never Limit Counter's reading: that app names accounts its own way, so it
-cannot say which one the hub is using.
+A ring stands for an account, around its provider's mark.
 
-- The outer ring is the plan's longest window and the inner one its shortest. A
-  plan with a single window has one ring. A model's own share of the week is in
-  the help text only.
-- A ring fills as the plan is used, in the bars' colours: the provider's, amber
-  from 75% and red from 95%. The figure beside it is the window closest to its
-  limit. A spent plan shows when it comes back instead. A sidebar too narrow for
-  the figures shows the rings alone.
+- The outer ring is the plan's longest window and the inner one its shortest;
+  where a plan has several of a length (AntiGravity has one set for Gemini and
+  one for the rest), the fullest. A plan with a single length has one ring. A
+  model's own share of the week is in the help text only.
+- A ring fills as the plan is used, in the bars' colours, which are Limit
+  Counter's: the provider's own up to 60%, then a blend into orange by 90% and
+  red after that. The figure is the window closest to its limit. A spent plan
+  shows when it comes back instead.
+- Two accounts of one provider say which is which: by plan, or by name when they
+  are on the same one.
+- The rings take the flattest layout that fits the sidebar: figures beside them,
+  up to four across, or under them, up to five, in at most three rows. Past
+  fifteen accounts the rest are counted.
 - A click opens Model Usage. **Rings in Sidebar** there, or **Hide from
   Sidebar** in the container's menu, turns them off, and then nothing is asked
   for them.
 
 Nothing about them moves by itself. They are redrawn when a reading changes, and
 each dial is one canvas, so an animation elsewhere in the sidebar passes it as
-one item. In a debug build a still window took the same 2 to 3 ms of processor
-time a second with and without them, a new reading under 1 ms, and a frame of
-the sidebar's working spinner 0.41 ms instead of 0.39.
+one item. Each ring is measured once and the arrangement is worked out from
+that. In a debug build a still window takes the same 3 ms of processor time a
+second with and without them, and a step of dragging the sidebar the same 34 ms.
+A new reading takes about 2 ms, once, with seven rings, and a frame of the
+sidebar's working spinner 0.43 ms with seven and 0.51 with fifteen, instead of
+0.39.
 
 ## When a client is asked
 
 Each question starts a client for about a second, so the app asks only while its
 window shows: every ten minutes while requests are running through the hub,
 hourly otherwise, and at once after a change of settings, which may be another
-login. The rings need only the login in use; every login is asked while Model
-Usage is open. `Source/plan_limits.py` also spaces out each login: ten minutes
-after an answer, an hour after silence (signed out, not installed, or a client
-too old to answer).
+login, or of the accounts that show. Only the logins that show are asked. Every
+one is asked while **Choose Accounts…** is open, so that each says its plan
+there. `Source/plan_limits.py` also spaces out each login: ten minutes after an
+answer, an hour after silence (signed out, not installed, or a client too old to
+answer). A login whose client had no time to answer, on a busy Mac, stays due,
+and each answer is saved as it comes.
 
 Answers are kept in `plan-limits.json` beside the hub's settings, readable only
-by the user: percentages, reset times and the account names chosen in the hub.
+by the user: percentages, reset times, plans and the account names chosen in the
+hub. The choice of accounts is in the app's preferences (`hubPlanAccounts`).
 An answer more than a day old is not shown, and a window past its reset counts
 as empty until the login is asked again.

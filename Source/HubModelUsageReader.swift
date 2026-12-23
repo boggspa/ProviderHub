@@ -24,7 +24,7 @@ actor HubModelUsageReader {
         if var result = cached[root], let refreshed = result.refreshedAt,
            (0..<30).contains(now.timeIntervalSince(refreshed)) {
             if latest != answered[root] {
-                (result.quotas, result.unmeasured, _) = limits(root: root, counter: counter, now: now)
+                result.accounts = Self.accounts(root: root, home: home, logged: logged, now: now)
                 cached[root] = result
             }
             return result
@@ -57,48 +57,42 @@ actor HubModelUsageReader {
         points += recovered
 
         logged = usesArchive ? [] : local.quotas
-        let (quotas, unmeasured, imported) = limits(root: root, counter: counter, now: now)
-        var source = usesArchive || imported ? "Limit Counter + Provider Hub" : "Provider Hub and local logs"
+        let accounts = Self.accounts(root: root, home: home, logged: logged, now: now)
+        var source = usesArchive || accounts.contains(where: \.counted) ? "Limit Counter + Provider Hub" : "Provider Hub and local logs"
         if correctedArchive || !recovered.isEmpty { source += " + Usage reconciliation" }
-        var result = HubModelUsageSnapshot(points: points, quotas: quotas, source: source, now: now)
-        result.unmeasured = unmeasured
+        let result = HubModelUsageSnapshot(points: points, accounts: accounts, source: source, now: now)
         cached[root] = result
         return result
     }
 
-    /// The meters, from one source per provider: Limit Counter while it is
-    /// measuring that provider, else what its own client last answered, else
-    /// Limit Counter's old reading with whatever the local logs mention. Also
-    /// which askable providers Limit Counter is not measuring, and whether it
-    /// has any reading at all.
-    private func limits(root: URL, counter: [URL], now: Date) -> ([HubModelUsageQuota], Set<String>, Bool) {
-        let imported = Self.readQuotas(directories: counter, home: home)
-        let measured = Set(imported.filter { $0.usedPercent != nil && now.timeIntervalSince($0.fetchedAt) < Self.counterLapse }.map(\.providerID))
-        let answers = HubPlanReading.load(root: root).flatMap { reading in
-            reading.windows(at: now).map { window in
-                HubModelUsageQuota(providerID: reading.provider, account: reading.label, label: window.label,
-                                   usedPercent: window.used, resetsAt: window.resetsAt, fetchedAt: reading.readAt ?? now,
-                                   used: window.used, total: 100, unit: "%", accountID: "hub/" + reading.account, windowID: window.id)
-            }
-        }.filter { !measured.contains($0.providerID) }
-        let answering = Set(answers.map(\.providerID))
-        let kept = imported.filter { !answering.contains($0.providerID) }
-        let mentioned = logged.filter { item in
-            !answering.contains(item.providerID) && !kept.contains {
-                $0.providerID == item.providerID && $0.account == item.account && $0.label == item.label
-            }
+    /// Every account whose limits are known: the hub's logins, as their own
+    /// clients last answered, then the accounts Limit Counter measures. Those
+    /// name accounts their own way, so a provider whose login in use answers is
+    /// shown from that unless the user chooses otherwise. `logged` is what the
+    /// local logs mention, for a provider nobody else reads.
+    static func accounts(root: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                         logged: [HubModelUsageQuota] = [], now: Date = Date()) -> [HubPlanAccount] {
+        let logins = HubPlanReading.load(root: root).map { $0.account(at: now) }
+        let answering = Set(logins.filter { $0.inUse && !$0.meters.isEmpty }.map(\.providerID))
+        let counted = counterAccounts(home: home, now: now).map { account in
+            var account = account
+            account.suggested = account.suggested && !answering.contains(account.providerID)
+            return account
         }
-        let quotas = (kept + answers + mentioned).sorted {
-            ($0.providerID, $0.account, $0.label) < ($1.providerID, $1.account, $1.label)
+        // The login in use leads its provider's others.
+        let order = logins.map(\.providerID)
+        var accounts = logins.enumerated().sorted { one, other in
+            (order.firstIndex(of: one.element.providerID)!, one.element.inUse ? 0 : 1, one.offset)
+                < (order.firstIndex(of: other.element.providerID)!, other.element.inUse ? 0 : 1, other.offset)
+        }.map(\.element) + counted
+        let read = Set(accounts.filter { !$0.meters.isEmpty }.map(\.providerID))
+        let mentioned = Dictionary(grouping: logged.filter { !read.contains($0.providerID) }) { [$0.providerID, $0.account] }
+        accounts += mentioned.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map { key, meters in
+            HubPlanAccount(providerID: key[0], accountID: "log/" + key[1], name: key[1] == "Default" ? nil : key[1],
+                           suggested: true, readAt: meters.map(\.fetchedAt).max(), meters: meters.sorted { $0.label < $1.label })
         }
-        return (quotas, Self.askable.subtracting(measured), !imported.isEmpty)
+        return accounts
     }
-
-    /// The providers whose clients say what is left of a plan (plan_limits.py).
-    private static let askable: Set<String> = ["claude", "codex", "mistral"]
-    /// Limit Counter samples every few minutes. A provider it has not read for
-    /// this long, it is not measuring: it was quit, or that login ended there.
-    private static let counterLapse: TimeInterval = 1_800
 
     static func counterDirectories(home: URL) -> [URL] {
         [home.appendingPathComponent("Library/Group Containers/group.com.chrisizatt.LLMUsageCounter", isDirectory: true),
@@ -126,9 +120,11 @@ actor HubModelUsageReader {
         return nil
     }
 
-    private static func readQuotas(directories: [URL], home: URL) -> [HubModelUsageQuota] {
+    /// The accounts Limit Counter measures, without the readings that have
+    /// lapsed. One of a provider the user hides there is not suggested here.
+    private static func counterAccounts(home: URL, now: Date) -> [HubPlanAccount] {
         let name = "group.com.chrisizatt.LLMUsageCounter.plist"
-        let files = directories.map { $0.appendingPathComponent("Library/Preferences/\(name)") }
+        let files = counterDirectories(home: home).map { $0.appendingPathComponent("Library/Preferences/\(name)") }
             + [home.appendingPathComponent("Library/Preferences/\(name)")]
         for file in files {
             guard let data = try? Data(contentsOf: file),
@@ -136,7 +132,10 @@ actor HubModelUsageReader {
                   let snapshots = plist["cachedQuotaSnapshots"] as? Data else { continue }
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            if let values = try? decoder.decode([QuotaSnapshot].self, from: snapshots) { return values.flatMap(\.quotas) }
+            guard let values = try? decoder.decode([CounterSnapshot].self, from: snapshots) else { continue }
+            let hidden = Set(plist["hiddenProviderIDs"] as? [String] ?? [])
+            return values.compactMap { $0.account(hidden: hidden, now: now) }
+                .enumerated().sorted { ($0.element.providerID, $0.offset) < ($1.element.providerID, $1.offset) }.map(\.element)
         }
         return []
     }
@@ -303,31 +302,36 @@ actor HubModelUsageReader {
         }
     }
 
-    private struct QuotaSnapshot: Decodable {
+    private struct CounterSnapshot: Decodable {
         let providerID: String
         let accountSlot: String?
         let accountLabel: String?
+        let planName: String?
         let fetchedAt: Date
         let windows: [Window]?
         let balances: [Balance]?
 
-        var quotas: [HubModelUsageQuota] {
+        /// The limits that still stand: a window until its reset, and what has
+        /// none for two days. A count without a limit is no meter.
+        func account(hidden: Set<String>, now: Date) -> HubPlanAccount? {
             let provider = providerID == "openai" ? "codex" : HubModelUsageReader.providerID(providerID)
-            let account = accountLabel ?? "Default"
-            let meters = (windows ?? []).map { window in
-                let percent = window.total.flatMap { $0 > 0 ? window.used * 100 / $0 : nil }
-                    ?? (window.unit == "%" ? window.used : nil)
-                return HubModelUsageQuota(providerID: provider, account: account, label: window.label,
-                                          usedPercent: percent, resetsAt: window.resetDate, fetchedAt: fetchedAt,
-                                          used: window.used, total: window.total, unit: window.unit,
-                                          accountID: accountSlot ?? "", windowID: window.id)
+            let label = accountLabel ?? "Default", slot = accountSlot ?? ""
+            let recent = now.timeIntervalSince(fetchedAt) < 2 * 86_400
+            let meters = (windows ?? []).compactMap { window -> HubModelUsageQuota? in
+                guard window.resetDate.map({ $0 > now }) ?? recent,
+                      let percent = window.total.flatMap({ $0 > 0 ? window.used * 100 / $0 : nil }) ?? (window.unit == "%" ? window.used : nil)
+                else { return nil }
+                return HubModelUsageQuota(providerID: provider, account: label, label: window.label, usedPercent: percent,
+                                          resetsAt: window.resetDate, fetchedAt: fetchedAt, used: window.used, total: window.total,
+                                          unit: window.unit, accountID: slot, windowID: window.id, minutes: window.minutes)
+            } + (recent ? balances ?? [] : []).map { balance in
+                HubModelUsageQuota(providerID: provider, account: label, label: balance.label, usedPercent: nil,
+                                   resetsAt: balance.resetDate, fetchedAt: fetchedAt, used: balance.amount, unit: balance.unit,
+                                   accountID: slot, windowID: "balance/\(balance.id ?? balance.label)")
             }
-            return meters + (balances ?? []).map { balance in
-                HubModelUsageQuota(providerID: provider, account: account, label: balance.label,
-                                   usedPercent: nil, resetsAt: balance.resetDate, fetchedAt: fetchedAt,
-                                   used: balance.amount, unit: balance.unit, accountID: accountSlot ?? "",
-                                   windowID: "balance/\(balance.id ?? balance.label)")
-            }
+            guard !meters.isEmpty else { return nil }
+            return HubPlanAccount(providerID: provider, accountID: "counter/\(providerID)/\(slot)", name: accountLabel, plan: planName,
+                                  suggested: !hidden.contains(providerID), readAt: fetchedAt, meters: meters)
         }
 
         struct Window: Decodable {
@@ -337,6 +341,13 @@ actor HubModelUsageReader {
             let total: Double?
             let resetDate: Date?
             let unit: String?
+            let windowKind: String?
+
+            /// Limit Counter marks one model's share of a plan with a planet.
+            var minutes: Int? {
+                guard !label.hasPrefix("🪐") else { return nil }
+                return ["session": 300, "sliding": 300, "daily": 1_440, "weekly": 10_080, "monthly": 43_200][windowKind ?? ""]
+            }
         }
 
         struct Balance: Decodable {

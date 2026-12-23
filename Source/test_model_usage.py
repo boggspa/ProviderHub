@@ -97,27 +97,40 @@ class ModelUsageTests(unittest.TestCase):
                                  k={"input": 10}, n=1, c=0.01, p=10, q=1)],
             }))
 
-            # The plans' own answers, for what Limit Counter is not measuring.
-            def reading(provider, label, windows, read=now, active=True):
-                return {"provider": provider, "account": label.lower(), "label": label, "active": active,
+            # The plans' own answers, and what Limit Counter measures.
+            def reading(provider, label, windows, read=now, active=True, plan=None):
+                return {"provider": provider, "account": label.lower(), "label": label, "active": active, "plan": plan,
                         "tried_at": now.timestamp(), "read_at": read.timestamp(), "windows": [
                             {"id": f"{minutes}m", "label": name, "minutes": minutes, "model": None, "used": used,
                              "resets_at": (now + timedelta(hours=reset)).timestamp()} for name, minutes, used, reset in windows]}
 
-            answers = [reading("claude", "Work", [("5-hour", 300, 30, -1), ("Weekly", 10080, 68, 24)]),
+            answers = [reading("claude", "Default", [("Weekly", 10080, 90, 24)], active=False, plan="Ultra"),
+                       reading("claude", "Work", [("5-hour", 300, 30, -1), ("Weekly", 10080, 68, 24)], plan="Pro"),
                        reading("codex", "Default", [("Weekly", 10080, 12, 24)]),
                        reading("mistral", "Default", [("Monthly", 43200, 20, 200)], read=now - timedelta(days=2))]
             write("plans-hub/plan-limits.json", json.dumps({"schema": 1, "readings": answers}))
-            answers[2] = reading("mistral", "Default", [("Monthly", 43200, 21, 200)])
+            answers[3] = reading("mistral", "Default", [("Monthly", 43200, 21, 200)], plan="Max")
             write("plans-next.json", json.dumps({"schema": 1, "readings": answers}))
+
+            def measured_there(provider, windows, read=before, **account):
+                return {"providerID": provider, "fetchedAt": read.isoformat(), **account, "windows": [
+                    {"label": name, "used": used, "total": total, "unit": "%", "windowKind": kind,
+                     **({"resetDate": (now + timedelta(hours=reset)).isoformat()} if reset else {})}
+                    for name, kind, used, total, reset in windows]}
+
             write("counted/Library/Preferences/group.com.chrisizatt.LLMUsageCounter.plist", plistlib.dumps({
-                "cachedQuotaSnapshots": json.dumps([
-                    {"providerID": "anthropic", "fetchedAt": (now - timedelta(days=2)).isoformat(),
-                     "windows": [{"label": "Weekly", "used": 99, "total": 100, "unit": "%"}]},
-                    {"providerID": "openai", "fetchedAt": before.isoformat(),
-                     "windows": [{"label": "Weekly", "used": 50, "total": 100, "unit": "%"}]},
-                    {"providerID": "minimax", "fetchedAt": (now - timedelta(days=9)).isoformat(),
-                     "windows": [{"label": "Weekly", "used": 5, "total": 100, "unit": "%"}]}]).encode()}))
+                "hiddenProviderIDs": ["kimi"], "cachedQuotaSnapshots": json.dumps([
+                    measured_there("openai", [("Weekly", "weekly", 50, 100, 24)]),
+                    # A window past its reset, one without a reset read long ago, a count without a limit.
+                    measured_there("anthropic", [("Weekly", "weekly", 99, 100, -1)]),
+                    measured_there("minimax", [("Weekly", "weekly", 5, 100, None)], read=now - timedelta(days=9)),
+                    measured_there("grok", [("Requests", "custom", 7, None, None)]) | {"windows": [{"label": "Requests", "used": 7, "unit": "requests"}]},
+                    measured_there("mistral", [("API usage", "monthly", 40, 100, 200)], accountSlot="", planName="Pro"),
+                    measured_there("kimi", [("Weekly", "weekly", 9, 100, 24)]),
+                    measured_there("antigravity", [("Gemini 5H", "session", 0, 100, 5), ("Gemini Weekly", "weekly", 100, 100, 24)],
+                                   accountSlot="", planName="Google AI Ultra"),
+                    measured_there("antigravity", [("Gemini Weekly", "weekly", 64, 100, 48), ("🪐 One", "weekly", 80, 100, 48)],
+                                   accountSlot="b", accountLabel="Second", planName="Google AI Pro")]).encode()}))
 
             def codex_count(total, last=None):
                 return {"type": "event_msg", "timestamp": (now - timedelta(days=10)).isoformat(), "payload": {
@@ -174,12 +187,13 @@ import Foundation
             precondition(unpriced.inferredTokens == 30 && unpriced.unpricedTokens == 30 && unpriced.estimatedUSD == nil)
             let m4 = snapshot.rows.first { $0.providerID == "minimax" && $0.model.lowercased() == "minimax-m4" }!.windows[.hour]!
             precondition(abs(m4.estimatedUSD! - 0.0001445) < 0.00000001 && m4.unpricedTokens == 0)
-            let quota = snapshot.quotas.first { $0.usedPercent != nil }!
+            let meters = snapshot.accounts.flatMap(\.meters), quota = meters.first { $0.usedPercent != nil }!
+            precondition(snapshot.accounts.map(\.id) == [source == "imported" ? "codex/counter/openai/" : "codex/log/Work"])
             precondition(quota.account == "Work")
             if source == "imported" {
                 precondition(snapshot.source == "Limit Counter + Provider Hub")
                 precondition(quota.usedPercent == 25)
-                precondition(snapshot.quotas.first { $0.label == "Credits" }?.used == 42)
+                precondition(meters.first { $0.label == "Credits" }?.used == 42)
             } else {
                 precondition(snapshot.source == "Provider Hub and local logs")
                 precondition(quota.usedPercent == 37 && quota.label == "Weekly limit")
@@ -207,50 +221,115 @@ import Foundation
         await asking(directory.appendingPathComponent("plans-hub"), now: now)
     }
 
-    static func meters(_ snapshot: HubModelUsageSnapshot) -> [String] {
-        snapshot.quotas.map { "\($0.providerID) \($0.account) \($0.label) \(Int($0.usedPercent ?? -1))" }
+    static func meters(_ snapshot: HubModelUsageSnapshot, _ choices: HubPlanChoices = HubPlanChoices(data: Data())) -> [String] {
+        snapshot.accounts.filter(choices.shows).flatMap(\.meters).map { "\($0.providerID) \($0.account) \($0.label) \(Int($0.usedPercent ?? -1))" }
     }
 
     static func limits(_ directory: URL, rates: URL, now: Date) async {
         let hub = directory.appendingPathComponent("plans-hub")
         let alone = HubModelUsageReader(home: directory.appendingPathComponent("plans"), ratesURL: rates)
         var snapshot = await alone.snapshot(root: hub, now: now)
-        // A window past its reset is empty again; a two-day-old answer says nothing.
+        // The logins in use show, the others wait to be chosen. A window past
+        // its reset is empty again; a two-day-old answer says nothing.
         precondition(meters(snapshot) == ["claude Work 5-hour 0", "claude Work Weekly 68", "codex Default Weekly 12"], "\(meters(snapshot))")
-        precondition(snapshot.quotas[0].resetsAt == nil && snapshot.quotas[1].resetsAt == now.addingTimeInterval(86_400))
-        precondition(snapshot.unmeasured == ["claude", "codex", "mistral"])
-        // Limit Counter's reading wins while it is measuring a provider, and only then.
+        precondition(snapshot.accounts.map(\.id) == ["claude/hub/work", "claude/hub/default", "codex/hub/default", "mistral/hub/default"])
+        let (work, other) = (snapshot.accounts[0], snapshot.accounts[1])
+        precondition(work.name == "Work" && work.plan == "Pro" && work.inUse && other.name == nil && other.plan == "Ultra" && !other.inUse)
+        precondition(work.meters[0].resetsAt == nil && work.meters[1].resetsAt == now.addingTimeInterval(86_400) && work.meters[1].minutes == 10_080)
+        // Limit Counter adds the providers the hub cannot ask, less those hidden there, and
+        // stands in for a login that has no answer. What has lapsed or has no limit is no meter.
         let counted = HubModelUsageReader(home: directory.appendingPathComponent("counted"), ratesURL: rates)
         let both = await counted.snapshot(root: hub, now: now)
-        precondition(meters(both) == ["claude Work 5-hour 0", "claude Work Weekly 68", "codex Default Weekly 50",
-                                      "minimax Default Weekly 5"], "\(meters(both))")
-        precondition(both.unmeasured == ["claude", "mistral"])
+        precondition(meters(both) == meters(snapshot) + ["antigravity Default Gemini 5H 0", "antigravity Default Gemini Weekly 100",
+                                                         "antigravity Second Gemini Weekly 64", "antigravity Second 🪐 One 80", "mistral Default API usage 40"], "\(meters(both))")
+        precondition(both.accounts.dropFirst(4).map(\.id) == ["antigravity/counter/antigravity/", "antigravity/counter/antigravity/b", "codex/counter/openai/",
+                                                              "kimi/counter/kimi/", "mistral/counter/mistral/"], "\(both.accounts.map(\.id))")
+        rings(both.accounts)
+        choices(both.accounts)
         // New answers show in the snapshot already read.
         let file = HubPlanReading.file(root: hub)
         try! FileManager.default.removeItem(at: file)
         try! FileManager.default.copyItem(at: directory.appendingPathComponent("plans-next.json"), to: file)
         try! FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000)], ofItemAtPath: file.path)
-        snapshot = await alone.snapshot(root: hub, now: now.addingTimeInterval(5))
-        precondition(meters(snapshot).last == "mistral Default Monthly 21" && snapshot.refreshedAt == now)
+        snapshot = await counted.snapshot(root: hub, now: now.addingTimeInterval(5))
+        precondition(meters(snapshot).contains("mistral Default Monthly 21") && !meters(snapshot).contains("mistral Default API usage 40"))
+        precondition(snapshot.refreshedAt == now)
+    }
+
+    /// What is shown is the user's choice, by account.
+    static func choices(_ accounts: [HubPlanAccount]) {
+        func account(_ id: String) -> HubPlanAccount { accounts.first { $0.id == id }! }
+        var choices = HubPlanChoices(data: Data("not a choice".utf8))
+        precondition(choices.data.isEmpty && choices.logins.isEmpty)
+        choices.show(true, account("claude/hub/default"), among: accounts)
+        choices.show(false, account("antigravity/counter/antigravity/"), among: accounts)
+        choices = HubPlanChoices(data: choices.data)
+        precondition(accounts.filter { choices.shows($0) && !$0.meters.isEmpty }.map(\.id) == [
+            "claude/hub/work", "claude/hub/default", "codex/hub/default", "antigravity/counter/antigravity/b", "mistral/counter/mistral/"])
+        precondition(choices.logins == ["claude/work": true, "claude/default": true], "only the hub's logins are asked")
+        // Putting the other login in use replaces neither.
+        var switched = accounts
+        (switched[0].inUse, switched[0].suggested, switched[1].inUse, switched[1].suggested) = (false, false, true, true)
+        precondition(switched.prefix(2).allSatisfy(choices.shows))
+    }
+
+    /// Two rings of one provider say which is which: by plan, else by name.
+    static func rings(_ accounts: [HubPlanAccount]) {
+        let none = HubQuotaMeterVisibility(data: Data())
+        func captions(_ accounts: [HubPlanAccount]) -> [String] {
+            HubPlanRing.shown(accounts, choices: HubPlanChoices(data: Data()), meters: none).map { "\($0.provider) \($0.caption ?? "-")" }
+        }
+        precondition(captions(accounts) == ["claude -", "codex -", "antigravity Ultra", "antigravity Pro", "mistral -"], "\(captions(accounts))")
+        let alike = accounts.map { account in
+            var account = account
+            if account.providerID == "antigravity" { account.plan = "Google AI Pro" }
+            return account
+        }
+        precondition(captions(alike)[2...3] == ["antigravity Default", "antigravity Second"], "\(captions(alike))")
+        // One model's share is told, not drawn; a hidden meter is neither.
+        let second = accounts.first { $0.name == "Second" }!, ring = HubPlanRing(second)!
+        precondition(ring.outer == 64 && ring.inner == nil && ring.tightest == 64 && ring.windows.count == 2)
+        var hidden = none
+        hidden.setVisible(false, for: second.meters[0])
+        precondition(HubPlanRing(second, meters: hidden)?.outer == 80)
+        hidden.setVisible(false, for: second.meters[1])
+        precondition(HubPlanRing(second, meters: hidden) == nil)
+        // The flattest layout first, up to three rows of five, each ring once.
+        for count in 1...HubPlanArrangement.most {
+            let ways = HubPlanArrangement.all(for: count)
+            precondition(ways.allSatisfy { $0.rows.flatMap(Array.init) == Array(0..<count) && $0.rows.count <= 3 && $0.rows[0].count <= ($0.beside ? 4 : 5) })
+            precondition(!ways.isEmpty && ways.map(\.rows.count) == ways.map(\.rows.count).sorted() && Set(ways.map(\.id)).count == ways.count)
+        }
+        precondition(HubPlanArrangement.all(for: 0).isEmpty && HubPlanArrangement.all(for: 3)[0].beside && HubPlanArrangement.all(for: 5)[0] == HubPlanArrangement(beside: false, rows: [0..<5]))
     }
 
     @MainActor static func asking(_ hub: URL, now: Date) async {
         let limits = HubPlanLimits()
         var showing = false, inputs: [String] = [], answer: String?
-        limits.connect(root: hub, showing: { showing }) { input in
+        limits.connect(root: hub, home: hub, showing: { showing }) { input in
             inputs.append(String(decoding: input, as: UTF8.self))
             if let answer { try answer.write(to: HubPlanReading.file(root: hub), atomically: true, encoding: .utf8) }
         }
-        var news = await HubModelUsageStore.askPlans!(["claude"])
+        var news = await HubModelUsageStore.askPlans!(false)
         precondition(!news && inputs.isEmpty, "a hidden window asks nothing")
         showing = true
         answer = "{\"schema\": 1, \"readings\": []}"
-        news = await limits.ask(every: ["mistral", "claude"], now: now)
-        precondition(news && inputs == ["{\"every\":[\"claude\",\"mistral\"]}"], "\(inputs)")
-        news = await limits.ask(every: ["mistral", "claude"], now: now.addingTimeInterval(120))
+        news = await limits.ask(now: now)
+        precondition(news && inputs == ["{\"chosen\":{},\"every\":[]}"], "\(inputs)")
+        news = await limits.ask(now: now.addingTimeInterval(120))
         precondition(!news && inputs.count == 1)
-        news = await limits.ask(every: ["codex", "claude"], now: now.addingTimeInterval(120))
-        precondition(!news && inputs.last == "{\"every\":[\"codex\"]}")
+        // Another choice of accounts is asked for at once; every login only for the chooser.
+        func choose(_ choices: String) {
+            UserDefaults.standard.setVolatileDomain([HubPlanChoices.key: Data(choices.utf8)], forName: UserDefaults.argumentDomain)
+        }
+        choose(#"{"claude\/hub\/work":true,"kimi\/counter\/kimi\/":true}"#)
+        news = await limits.ask(now: now.addingTimeInterval(121))
+        precondition(!news && inputs.last == #"{"chosen":{"claude\/work":true},"every":[]}"#, "\(inputs)")
+        news = await limits.ask(all: true, now: now.addingTimeInterval(122))
+        precondition(!news && inputs.last == #"{"chosen":{"claude\/work":true},"every":["claude","codex","mistral"]}"#, "\(inputs)")
+        choose("{}")
+        news = await limits.ask(all: true, now: now.addingTimeInterval(123))
+        precondition(!news && inputs.count == 3)
         // Every ten minutes while requests run through the hub, else hourly;
         // at once after a change of settings, which may be another login.
         func due(_ age: Double, request: Double? = nil, settings: Double? = nil) -> Bool {
@@ -260,8 +339,8 @@ import Foundation
         precondition(!due(700) && !due(700, request: -5) && due(700, request: 5) && !due(500, request: 5) && due(3_700))
         precondition(!due(20, settings: -5) && due(20, settings: 5))
         try! "{}".write(to: hub.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
-        news = await limits.ask(every: ["codex"], now: Date())
-        precondition(!news && inputs.count == 3, "\(inputs)")
+        news = await limits.ask(all: true, now: Date())
+        precondition(!news && inputs.count == 4, "\(inputs)")
         answer = nil
         await rings(limits, hub, now: now)
     }
@@ -273,7 +352,7 @@ import Foundation
                 #"{"id":"w","label":"\#(minutes)","minutes":\#(minutes),"model":\#(model),"used":\#(used),"resets_at":\#(now.timeIntervalSince1970 + 90_000)}"#
             }
             func reading(_ provider: String, active: Bool, _ windows: [String]) -> String {
-                #"{"provider":"\#(provider)","account":"a","label":"Work","active":\#(active),"read_at":\#(now.timeIntervalSince1970),"windows":[\#(windows.joined(separator: ","))]}"#
+                #"{"provider":"\#(provider)","account":"a","label":"Work","active":\#(active),"plan":"Pro","read_at":\#(now.timeIntervalSince1970),"windows":[\#(windows.joined(separator: ","))]}"#
             }
             let readings = [reading("claude", active: true, [window(10_080, 40), window(300, claude), window(10_080, 100, model: "\"Fable\"")]),
                             reading("codex", active: false, [window(300, 5)]), reading("codex", active: true, [window(10_080, 100)]),
@@ -288,13 +367,13 @@ import Foundation
         precondition(published == 1, "an unchanged reading redraws nothing")
         precondition(limits.rings.map(\.provider) == ["claude", "codex"])
         let (claude, codex) = (limits.rings[0], limits.rings[1])
-        precondition(claude.outer.used == 40 && claude.inner?.used == 10 && claude.tightest.used == 40 && claude.windows.count == 3)
-        precondition(codex.outer.used == 100 && codex.inner == nil && claude.back(now: now) == nil && codex.back(now: now) != nil)
+        precondition(claude.outer == 40 && claude.inner == 10 && claude.tightest == 40 && claude.windows.count == 3)
+        precondition(codex.outer == 100 && codex.inner == nil && claude.back(now: now) == nil && codex.back(now: now) != nil)
         let help = claude.help("Claude", now: now).split(separator: "\n")
-        precondition(help.count == 4 && help[0] == "Claude · Work" && help[2].hasPrefix("300: 10% used, resets "), "\(help)")
+        precondition(help.count == 4 && help[0] == "Claude · Work · Pro" && help[2].hasPrefix("300: 10% used, resets "), "\(help)")
         write(60)
         await limits.updateRings(now: now)
-        precondition(published == 2 && limits.rings[0].tightest.used == 60)
+        precondition(published == 2 && limits.rings[0].tightest == 60)
         // Turned off, nothing is read or asked for them.
         UserDefaults.standard.setVolatileDomain([HubPlanLimits.ringsKey: false], forName: UserDefaults.argumentDomain)
         write(70)

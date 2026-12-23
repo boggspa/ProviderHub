@@ -2390,10 +2390,11 @@ def main():
         settings = validate_settings(json.load(sys.stdin))
         result = {"accounts": cli_routes.account_states(settings, args.provider)}
     elif args.command == "plan-limits":
-        # The app names the providers whose every login it wants: those
-        # Limit Counter is not measuring. The rest are asked for the login in use.
+        # The app says which logins the user is shown, where that differs from
+        # the ones in use, and names the providers whose every login it wants.
         import plan_limits
-        result = plan_limits.refresh(root, load_settings(root), every=json.load(sys.stdin).get("every") or ())
+        wanted = json.load(sys.stdin)
+        result = plan_limits.refresh(root, load_settings(root), every=wanted.get("every") or (), chosen=wanted.get("chosen"))
     elif args.command == "key-accounts":
         # Same contract as cli-accounts: unsaved settings on stdin, one row
         # per key slot saying whether Keychain holds a key for it.

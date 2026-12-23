@@ -284,6 +284,23 @@ struct HubModelUsageBranding {
     }
 }
 
+/// Limit Counter's meter colours: the provider's own up to 60% used, then a
+/// blend into orange by 90% and into red after it.
+enum HubPlanSeverity {
+    private static let orange = Color(red: 0xF5 / 255, green: 0x9E / 255, blue: 0x0B / 255)
+    private static let red = Color(red: 0xDC / 255, green: 0x26 / 255, blue: 0x26 / 255)
+
+    /// The colour a meter filled to `used` (0...1) ends in.
+    static func colour(_ used: Double, _ accent: Color) -> Color { used <= 0.6 ? accent : used <= 0.9 ? orange : red }
+
+    /// Along the filled part, from its start (0) to its end (1).
+    static func stops(_ used: Double, _ accent: Color) -> [Gradient.Stop] {
+        guard used > 0.6 else { return [.init(color: accent, location: 0), .init(color: accent, location: 1)] }
+        let start = [Gradient.Stop(color: accent, location: 0), .init(color: accent, location: 0.6 / used)]
+        return start + (used <= 0.9 ? [.init(color: orange, location: 1)] : [.init(color: orange, location: 0.9 / used), .init(color: red, location: 1)])
+    }
+}
+
 // MARK: - Main Model Usage Settings View
 
 struct HubModelUsageView: View {
@@ -298,8 +315,10 @@ struct HubModelUsageView: View {
     @State private var searchText = ""
     @State private var includeYearColumn = false
     @State private var collapsedProviders: Set<String> = []
-    @State private var choosingQuotaMeters = false
-    @AppStorage("hubModelUsageHiddenQuotaMeters") private var hiddenQuotaMeters = Data()
+    @State private var choosingAccounts = false
+    @State private var showingCounted = false
+    @AppStorage(HubPlanChoices.key) private var chosenAccounts = Data()
+    @AppStorage(HubQuotaMeterVisibility.key) private var hiddenQuotaMeters = Data()
     @AppStorage(HubPlanLimits.ringsKey) private var planRings = true
 
     private var branding: HubModelUsageBranding {
@@ -336,8 +355,8 @@ struct HubModelUsageView: View {
                 loadingCard
             } else {
                 summaryStrip
-                if !usage.snapshot.quotas.isEmpty {
-                    quotasCard
+                if !usage.snapshot.accounts.isEmpty {
+                    limitsCard
                 }
                 activitySection
                 tallyTableCard
@@ -448,94 +467,157 @@ struct HubModelUsageView: View {
         }
     }
 
-    // MARK: - Plan Limits / Quota Meters
+    // MARK: - Plan limits, by account
 
-    private var quotasCard: some View {
-        let quotas = usage.snapshot.quotas
+    private var limitsCard: some View {
+        let accounts = usage.snapshot.accounts, choices = HubPlanChoices(data: chosenAccounts)
         let visibility = HubQuotaMeterVisibility(data: hiddenQuotaMeters)
-        let visible = quotas.filter(visibility.includes)
-        return VStack(alignment: .leading, spacing: 10) {
+        let shown = accounts.filter { choices.shows($0) && $0.meters.contains(where: visibility.includes) }
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("Plan Limits & Quotas")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(UsageSemantic.ink)
                 Spacer()
-                Text("\(visible.count) of \(quotas.count) shown")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(UsageSemantic.secondaryInk)
                 Toggle("Rings in Sidebar", isOn: $planRings)
                     .toggleStyle(.checkbox).controlSize(.small)
-                    .help("Show a ring above Settings for the Claude, Codex and Mistral login in use")
+                    .help("Show a ring above Settings for each of these accounts")
                     .onChange(of: planRings) { _, _ in Task { await HubPlanLimits.shared.updateRings() } }
-                Button("Choose Meters…", systemImage: "eye") { choosingQuotaMeters.toggle() }
+                Button("Choose Accounts…", systemImage: "eye") { choosingAccounts.toggle() }
                     .controlSize(.small)
-                    .popover(isPresented: $choosingQuotaMeters, arrowEdge: .bottom) { quotaMeterPicker }
+                    .popover(isPresented: $choosingAccounts, arrowEdge: .bottom) { accountPicker }
             }
-            if visible.isEmpty {
-                Text("All quota meters are hidden.")
+            if shown.isEmpty {
+                Text("No account's limits are shown.")
                     .font(.system(size: 11.5)).foregroundStyle(UsageSemantic.secondaryInk)
             } else {
-                VStack(spacing: 8) {
-                    ForEach(visible) { quota in quotaRow(quota) }
-                }
+                ForEach(shown) { account in accountLimits(account, meters: account.meters.filter(visibility.includes), among: accounts) }
             }
         }
         .padding(14)
         .hubCard(cornerRadius: HubTheme.Radius.panel)
     }
 
-    private var quotaMeterPicker: some View {
-        let quotas = usage.snapshot.quotas
+    private func accountLimits(_ account: HubPlanAccount, meters: [HubModelUsageQuota], among accounts: [HubPlanAccount]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                providerBadge(for: account.providerID, size: 15)
+                accountName(account, among: accounts)
+                Spacer(minLength: 8)
+                if let read = account.readAt, Date().timeIntervalSince(read) > 7_200 {
+                    Text("Read " + read.formatted(.relative(presentation: .named)))
+                        .font(.system(size: 10.5)).foregroundStyle(UsageSemantic.secondaryInk)
+                }
+            }
+            ForEach(meters) { meter in meterRow(meter) }.padding(.leading, 23)
+        }
+    }
+
+    /// "Claude · Work", its plan, and whether it is the one the hub runs on.
+    private func accountName(_ account: HubPlanAccount, among accounts: [HubPlanAccount]) -> some View {
+        let provider = branding.displayName(for: account.providerID)
+        let several = accounts.filter { $0.providerID == account.providerID && $0.counted == account.counted }.count > 1
+        let name = account.name ?? (several ? "Default" : nil)
+        return HStack(spacing: 6) {
+            Text(name.map { "\(provider) · \($0)" } ?? provider)
+                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(UsageSemantic.ink).lineLimit(1)
+            if let plan = account.plan {
+                Text(plan).font(.system(size: 11)).foregroundStyle(UsageSemantic.secondaryInk).lineLimit(1)
+            }
+            if several, account.inUse {
+                Text("In use")
+                    .font(.system(size: 9.5, weight: .medium)).foregroundStyle(UsageSemantic.secondaryInk)
+                    .padding(.horizontal, 5).padding(.vertical, 1.5)
+                    .background(Capsule().fill(UsageSemantic.raisedSurface))
+                    .help("The login the hub sends \(provider) requests to")
+            }
+        }
+    }
+
+    /// The accounts, ticked when shown, and under each of those its meters.
+    private var accountPicker: some View {
+        let accounts = usage.snapshot.accounts, own = Set(accounts.filter { !$0.counted }.map(\.providerID))
+        // The hub's logins again, as Limit Counter names them.
+        let again = accounts.filter { $0.counted && !$0.suggested && own.contains($0.providerID) }
+        let rows = accounts.filter { account in !again.contains { $0.id == account.id } }
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Quota meters").font(.headline)
+                Text("Accounts to show").font(.headline)
                 Spacer()
-                Button("Show All") { hiddenQuotaMeters = Data() }
+                Button("Reset") { (chosenAccounts, hiddenQuotaMeters) = (Data(), Data()); accountsChanged() }
+                    .disabled(chosenAccounts.isEmpty && hiddenQuotaMeters.isEmpty)
+                    .help("Show the logins in use and what only Limit Counter measures")
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(quotas) { quota in
-                        Toggle(quotaTitle(quota), isOn: Binding(
-                            get: { HubQuotaMeterVisibility(data: hiddenQuotaMeters).includes(quota) },
-                            set: { visible in
-                                var visibility = HubQuotaMeterVisibility(data: hiddenQuotaMeters)
-                                visibility.setVisible(visible, for: quota)
-                                hiddenQuotaMeters = visibility.data
+                VStack(alignment: .leading, spacing: 9) {
+                    ForEach(rows) { account in accountToggle(account, among: accounts) }
+                    if !again.isEmpty {
+                        DisclosureGroup("Also in Limit Counter", isExpanded: $showingCounted) {
+                            VStack(alignment: .leading, spacing: 9) {
+                                ForEach(again) { account in accountToggle(account, among: accounts) }
                             }
-                        ))
-                        .toggleStyle(.checkbox)
+                            .padding(.top, 9)
+                        }
+                        .font(.system(size: 11)).foregroundStyle(UsageSemantic.secondaryInk)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: min(CGFloat(quotas.count) * 26, 320))
+            .frame(maxHeight: 380)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .frame(width: 340)
+        .task {
+            // Every login says its plan here, not only the ones that show.
+            if await HubModelUsageStore.askPlans?(true) == true { refreshNonce += 1 }
+        }
     }
 
-    private func quotaTitle(_ quota: HubModelUsageQuota) -> String {
-        let provider = branding.displayName(for: quota.providerID)
-        return quota.account.isEmpty || quota.account == "Default"
-            ? "\(provider) · \(quota.label)"
-            : "\(provider) · \(quota.account) · \(quota.label)"
+    @ViewBuilder private func accountToggle(_ account: HubPlanAccount, among accounts: [HubPlanAccount]) -> some View {
+        let shows = HubPlanChoices(data: chosenAccounts).shows(account)
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle(isOn: Binding(get: { shows && !account.meters.isEmpty }, set: { visible in
+                var choices = HubPlanChoices(data: chosenAccounts)
+                choices.show(visible, account, among: accounts)
+                chosenAccounts = choices.data
+                accountsChanged()
+            })) {
+                HStack(spacing: 6) {
+                    providerBadge(for: account.providerID, size: 14)
+                    accountName(account, among: accounts)
+                    if account.meters.isEmpty {
+                        Text(account.triedAt == nil ? "Not asked yet" : "No answer").font(.system(size: 11)).foregroundStyle(UsageSemantic.secondaryInk)
+                    }
+                }
+            }
+            .disabled(account.meters.isEmpty)
+            if shows, account.meters.count > 1 {
+                ForEach(account.meters) { meter in
+                    Toggle(meter.label, isOn: Binding(get: { HubQuotaMeterVisibility(data: hiddenQuotaMeters).includes(meter) }, set: { visible in
+                        var visibility = HubQuotaMeterVisibility(data: hiddenQuotaMeters)
+                        visibility.setVisible(visible, for: meter)
+                        hiddenQuotaMeters = visibility.data
+                        accountsChanged()
+                    }))
+                    .controlSize(.small).font(.system(size: 11))
+                }
+                .padding(.leading, 40)
+            }
+        }
+        .toggleStyle(.checkbox)
     }
 
-    private func quotaRow(_ quota: HubModelUsageQuota) -> some View {
+    private func accountsChanged() { Task { await HubPlanLimits.shared.updateRings() } }
+
+    private func meterRow(_ quota: HubModelUsageQuota) -> some View {
         let accent = branding.accent(for: quota.providerID)
-        let pct = quota.usedPercent.map { min(max($0, 0), 100) }
-        let barColor: Color = {
-            guard let pct else { return accent }
-            if pct >= 95 { return Chroma.bad }
-            if pct >= 75 { return Chroma.warn }
-            return accent
-        }()
-        return VStack(alignment: .leading, spacing: 5) {
+        let used = quota.usedPercent.map { min(max($0, 0), 100) / 100 }
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                providerBadge(for: quota.providerID, size: 15)
-                Text(quotaTitle(quota))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(UsageSemantic.ink)
+                Text(quota.label)
+                    .font(.system(size: 11))
+                    .foregroundStyle(UsageSemantic.secondaryInk)
                     .lineLimit(1)
                 Spacer(minLength: 8)
                 if let resets = quota.resetsAt {
@@ -545,20 +627,20 @@ struct HubModelUsageView: View {
                 }
                 Text(quotaValueLabel(quota))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(barColor)
+                    .foregroundStyle(used.map { HubPlanSeverity.colour($0, accent) } ?? accent)
                     .frame(minWidth: 46, alignment: .trailing)
             }
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(UsageSemantic.raisedSurface)
-                    if let pct {
+            if let used {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(UsageSemantic.raisedSurface)
                         Capsule()
-                            .fill(barColor)
-                            .frame(width: max(pct > 0 ? 4 : 0, proxy.size.width * CGFloat(pct / 100.0)))
+                            .fill(LinearGradient(stops: HubPlanSeverity.stops(used, accent), startPoint: .leading, endPoint: .trailing))
+                            .frame(width: max(used > 0 ? 4 : 0, proxy.size.width * CGFloat(used)))
                     }
                 }
+                .frame(height: 5)
             }
-            .frame(height: 5)
         }
     }
 

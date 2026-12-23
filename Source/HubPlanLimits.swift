@@ -1,41 +1,89 @@
 import Combine
 import Foundation
 
-/// One provider's plan: the login its requests run on, with the longest
-/// window outside and the shortest, when there are two, inside.
-struct HubPlanRing: Identifiable, Equatable {
-    let provider: String
-    let account: String
-    let windows: [HubPlanReading.Window]
-    let outer: HubPlanReading.Window
-    let inner: HubPlanReading.Window?
-    var id: String { provider }
+/// One account's plan as a ring: its longest window outside and its shortest,
+/// when there are two, inside. It holds only what is drawn and told, so a
+/// reading that changes neither redraws nothing.
+struct HubPlanRing: Identifiable, Equatable, Sendable {
+    struct Window: Equatable, Sendable {
+        let label: String
+        let minutes: Int?
+        /// Whole percent; 100 only when nothing is left.
+        let used: Int
+        /// To the minute. An unused window's reset moves along with the clock, so it is left out.
+        let resetsAt: Date?
 
-    init?(_ reading: HubPlanReading, now: Date) {
-        windows = reading.windows(at: now)
-        // One model's share of the week is told in the help, not drawn.
-        let plan = windows.filter { $0.model == nil }.sorted { $0.minutes < $1.minutes }
-        guard reading.active, let longest = plan.last else { return nil }
-        provider = reading.provider
-        account = reading.label
-        outer = longest
-        inner = plan.count > 1 ? plan.first : nil
+        /// What the window is about, for an account with several sets of them: "Gemini" of "Gemini Weekly".
+        var family: Substring { label.lastIndex(of: " ").map { label[..<$0] } ?? "" }
+    }
+
+    let id: String
+    let provider: String
+    let account: String?
+    let plan: String?
+    /// Told, and so set, only beside another account of the same provider.
+    var inUse = false
+    var caption: String?
+    let windows: [Window]
+    let outer: Int
+    let inner: Int?
+
+    init?(_ account: HubPlanAccount, meters: HubQuotaMeterVisibility = HubQuotaMeterVisibility(data: Data())) {
+        windows = account.meters.filter(meters.includes).compactMap { meter in
+            guard let percent = meter.usedPercent, percent.isFinite else { return nil }
+            let used = percent >= 100 ? 100 : min(max(Int(percent.rounded()), 0), 99)
+            return Window(label: meter.label, minutes: meter.minutes, used: used, resetsAt: used == 0 ? nil : meter.resetsAt.map {
+                Date(timeIntervalSince1970: ($0.timeIntervalSince1970 / 60).rounded() * 60)
+            })
+        }
+        guard !windows.isEmpty else { return nil }
+        // One model's share of the plan is told in the help, not drawn.
+        let drawn = Self.drawn(windows), lengths = Set(drawn.compactMap(\.minutes))
+        func most(_ minutes: Int?) -> Int { drawn.filter { $0.minutes == minutes }.map(\.used).max() ?? 0 }
+        outer = most(lengths.max())
+        inner = lengths.count > 1 ? most(lengths.min()) : nil
+        id = account.id
+        provider = account.providerID
+        self.account = account.name
+        plan = account.plan
+    }
+
+    private static func drawn(_ windows: [Window]) -> [Window] {
+        let timed = windows.filter { $0.minutes != nil }
+        return timed.isEmpty ? windows : timed
+    }
+
+    /// The rings of the accounts that show. Two of one provider say which is which: by plan, else by name.
+    static func shown(_ accounts: [HubPlanAccount], choices: HubPlanChoices, meters: HubQuotaMeterVisibility) -> [Self] {
+        let shown = accounts.filter(choices.shows)
+        let rings = shown.compactMap { Self($0, meters: meters) }
+        return rings.map { ring in
+            let others = rings.filter { $0.provider == ring.provider && $0.id != ring.id }
+            guard !others.isEmpty else { return ring }
+            var ring = ring
+            ring.inUse = shown.contains { $0.id == ring.id && $0.inUse }
+            ring.caption = ring.plan.flatMap { plan in others.contains { $0.plan == plan } ? nil : plan.replacingOccurrences(of: "Google AI ", with: "") }
+                ?? ring.account ?? "Default"
+            return ring
+        }
     }
 
     /// The window closest to stopping work.
-    var tightest: HubPlanReading.Window { inner.map { $0.used > outer.used ? $0 : outer } ?? outer }
+    var tightest: Int { Self.drawn(windows).map(\.used).max() ?? 0 }
 
-    /// When a spent plan comes back, in a word: a time today, else a day.
+    /// When a spent plan comes back, in a word: a time today, else a day. A
+    /// set of windows is back when the last of its spent ones resets.
     func back(now: Date) -> String? {
-        guard tightest.used >= 100, let reset = tightest.resetsAt else { return nil }
+        let sets = Dictionary(grouping: Self.drawn(windows).filter { $0.used >= 100 && $0.resetsAt != nil }, by: \.family)
+        guard let reset = sets.values.compactMap({ $0.compactMap(\.resetsAt).max() }).min() else { return nil }
         if Calendar.current.isDate(reset, inSameDayAs: now) { return reset.formatted(date: .omitted, time: .shortened) }
         return Self.isNear(reset, now) ? reset.formatted(.dateTime.weekday(.abbreviated)) : reset.formatted(.dateTime.day().month())
     }
 
     func help(_ name: String, now: Date) -> String {
-        let title = account == "Default" ? name : "\(name) · \(account)"
+        let title = [name, account, plan, inUse ? "in use" : nil].compactMap { $0 }.joined(separator: " · ")
         return ([title] + windows.map { window in
-            let used = "\(window.label): \(Int(window.used.rounded()))% used"
+            let used = "\(window.label): \(window.used)% used"
             guard let reset = window.resetsAt else { return used }
             let time = reset.formatted(date: .omitted, time: .shortened)
             if Calendar.current.isDate(reset, inSameDayAs: now) { return "\(used), resets \(time)" }
@@ -48,30 +96,58 @@ struct HubPlanRing: Identifiable, Equatable {
     private static func isNear(_ date: Date, _ now: Date) -> Bool { date.timeIntervalSince(now) < 6 * 86_400 }
 }
 
+/// One way to lay the rings out: how many across, and whether each figure
+/// stands beside its ring or under it.
+struct HubPlanArrangement: Identifiable, Equatable {
+    /// Three rows of five; the rest are counted.
+    static let most = 15
+    var beside: Bool
+    var rows: [Range<Int>]
+    var id: String { "\(beside) \(rows.count)" }
+
+    /// The flattest first; the sidebar takes the first that fits its width.
+    /// None for no rings, which a layout is asked about before it has any.
+    static func all(for count: Int) -> [Self] {
+        guard count > 0 else { return [] }
+        return (1...3).flatMap { rows in
+            [true, false].compactMap { beside -> Self? in
+                let across = (count + rows - 1) / rows
+                let split = stride(from: 0, to: count, by: across).map { $0..<min($0 + across, count) }
+                // Four in three rows would be two rows of two, again.
+                return split.count == rows && across <= (beside ? 4 : 5) ? Self(beside: beside, rows: split) : nil
+            }
+        }
+    }
+}
+
 /// Has the worker ask the signed-in plans what is left of them (plan_limits.py).
 /// Each question starts that plan's own client for a second, so it is asked
 /// only while the window shows: every ten minutes while requests are running
 /// through the hub, hourly otherwise, and at once after a change of settings,
-/// which may be another login. The worker spaces out each login.
+/// which may be another login, or of the accounts shown. The worker spaces out
+/// each login.
 @MainActor final class HubPlanLimits: ObservableObject {
     static let shared = HubPlanLimits()
     /// Whether the sidebar shows the rings; on unless turned off.
     static let ringsKey = "hubPlanRingsShown"
-    /// The plans the hub is running on, for the rings above Settings.
+    /// The accounts that show, for the rings above Settings.
     @Published private(set) var rings: [HubPlanRing] = []
 
     private var root: URL?
+    private var home = FileManager.default.homeDirectoryForCurrentUser
     private var showing: () -> Bool = { false }
     private var run: ((Data) async throws -> Void)?
-    /// When every login of a provider was last asked, and under `inUse` just
-    /// the login each provider runs on.
-    private var asked: [String: Date] = [:]
-    private static let inUse = ""
+    /// When the logins that show were last asked, and when every one was
+    /// (true), with the user's choice of them then.
+    private var asked: [Bool: (at: Date, chosen: [String: Bool])] = [:]
     private var asking: Task<Bool, Never>?
+    /// The providers whose clients say what is left of a plan (plan_limits.py).
+    private static let askable = ["claude", "codex", "mistral"]
 
-    func connect(root: URL, showing: @escaping () -> Bool, run: @escaping (Data) async throws -> Void) {
+    func connect(root: URL, home: URL? = nil, showing: @escaping () -> Bool, run: @escaping (Data) async throws -> Void) {
         (self.root, self.showing, self.run) = (root, showing, run)
-        HubModelUsageStore.askPlans = { [weak self] in await self?.ask(every: $0) ?? false }
+        if let home { self.home = home }
+        HubModelUsageStore.askPlans = { [weak self] in await self?.ask(all: $0) ?? false }
     }
 
     /// Keeps the rings current while they and the window show. The last
@@ -88,34 +164,49 @@ struct HubPlanRing: Identifiable, Equatable {
     func updateRings(now: Date = Date()) async {
         guard let root, showing(), UserDefaults.standard.object(forKey: HubPlanLimits.ringsKey) as? Bool ?? true else { return }
         await readRings(root, now)
-        if await ask(every: [Self.inUse], now: now) { await readRings(root, now) }
+        if await ask(now: now) { await readRings(root, now) }
     }
 
     /// Publishes only a change: an unchanged reading redraws nothing.
     private func readRings(_ root: URL, _ now: Date) async {
-        let read = await Task.detached(priority: .utility) {
-            HubPlanReading.load(root: root).compactMap { HubPlanRing($0, now: now) }
+        let read = await Task.detached(priority: .utility) { [home] in
+            HubPlanRing.shown(HubModelUsageReader.accounts(root: root, home: home, now: now), choices: .saved, meters: .saved)
         }.value
         if read != rings { rings = read }
     }
 
-    /// True when there are new answers to read.
-    func ask(every providers: Set<String>, now: Date = Date()) async -> Bool {
-        if let asking { return await asking.value }
+    /// Leaves one account out, here and in Model Usage.
+    func hide(_ ring: HubPlanRing) async {
+        guard let root else { return }
+        let accounts = await Task.detached(priority: .userInitiated) { [home] in HubModelUsageReader.accounts(root: root, home: home) }.value
+        guard let account = accounts.first(where: { $0.id == ring.id }) else { return }
+        var choices = HubPlanChoices.saved
+        choices.show(false, account, among: accounts)
+        UserDefaults.standard.set(choices.data, forKey: HubPlanChoices.key)
+        await updateRings()
+    }
+
+    /// Asks the logins that show, or every one. True when there are new answers to read.
+    func ask(all: Bool = false, now: Date = Date()) async -> Bool {
+        while let asking { _ = await asking.value }
         guard let root, let run, showing() else { return false }
         let task = Task { () -> Bool in
+            defer { asking = nil }
             let (request, settings) = await Task.detached(priority: .utility) {
                 (Self.newest(in: root.appendingPathComponent("usage-ledger", isDirectory: true)), Self.modified(root.appendingPathComponent("settings.json")))
             }.value
-            let due = providers.filter { Self.isDue(asked: asked[$0], request: request, settings: settings, now: now) }
-            guard !due.isEmpty, let input = try? JSONEncoder().encode(["every": due.filter { $0 != Self.inUse }.sorted()]) else { return false }
+            let chosen = HubPlanChoices.saved.logins, last = asked[all]
+            guard Self.isDue(asked: last?.at, request: request, settings: settings, now: now) || !all && last?.chosen != chosen else { return false }
+            struct Question: Encodable { let chosen: [String: Bool]; let every: [String] }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            guard let input = try? encoder.encode(Question(chosen: chosen, every: all ? Self.askable : [])) else { return false }
             let before = HubPlanReading.load(root: root)
-            for provider in due { asked[provider] = now }
+            asked[all] = (now, chosen)
             try? await run(input)
             return HubPlanReading.load(root: root) != before
         }
         asking = task
-        defer { asking = nil }
         return await task.value
     }
 
