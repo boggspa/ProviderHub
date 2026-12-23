@@ -62,6 +62,57 @@ class PresentationProjectionTests(unittest.TestCase):
         self.assertEqual(second["offset"], len(first["text"]))
         self.assertEqual(second["text"], "")
 
+    def test_each_member_keeps_its_own_live_text_in_a_snapshot(self):
+        chat = "ab" * 16
+        bridge = MacBridge(lambda _: None, "projection")
+        bridge.publish({"event": "snapshot", "chat": chat, "id": chat, "entries": []})
+        for name in ("one", "two"):
+            bridge.publish({"event": "entry", "chat": chat, "entry": {"id": name, "kind": "assistant", "text": "", "recorded": False, "memberID": name}})
+        text = {"one": "", "two": ""}
+        for step in range(40):
+            name = ("one", "two")[step % 2]
+            piece = f"{name}{step} "
+            bridge.publish({"event": "delta", "chat": chat, "id": name, "offset": len(text[name]), "text": piece})
+            text[name] += piece
+        selected = bridge._snapshot()["selected"]
+        self.assertEqual({row["id"]: row["text"] for row in selected["entries"]}, text)
+        self.assertTrue(all(row["isLive"] for row in selected["entries"]))
+        self.assertEqual((selected["liveID"], selected["live"]), ("two", text["two"]))
+        # What was logged as it was sent is not rewritten by what came later.
+        self.assertEqual([event["entry"]["text"] for _, event in bridge.log if event["event"] == "entry"], ["", ""])
+
+    def test_a_snapshot_stays_bounded_as_its_replies_grow(self):
+        chat = "ab" * 16
+        bridge = MacBridge(lambda _: None, "projection")
+        bridge.publish({"event": "snapshot", "chat": chat, "id": chat, "entries": []})
+        for index in range(12):
+            bridge.publish({"event": "entry", "chat": chat, "entry": {"id": f"r{index}", "kind": "assistant", "text": "", "recorded": False}})
+        for index in range(12):
+            bridge.publish({"event": "delta", "chat": chat, "id": f"r{index}", "offset": 0, "text": "é" * 8000})
+        selected = bridge._snapshot()["selected"]
+        self.assertLess(len(json.dumps(selected["entries"], ensure_ascii=False).encode()), 50000)
+        self.assertEqual(selected["entries"][-1]["id"], "r11")
+        self.assertTrue(selected["hasMore"])
+
+    def test_a_piece_of_a_row_past_the_newest_page_is_named_for_it(self):
+        """A client that knows only `delta` finds every one it is sent in its newest 30 rows."""
+        chat = "ab" * 16
+        bridge = MacBridge(lambda _: None, "projection")
+        bridge.publish({"event": "snapshot", "chat": chat, "id": chat, "entries": []})
+        bridge.publish({"event": "entry", "chat": chat, "entry": {"id": "slow", "kind": "assistant", "text": "", "recorded": False}})
+        self.assertEqual(bridge.publish({"event": "delta", "chat": chat, "id": "slow", "offset": 0, "text": "Hello"})["event"], "delta")
+        for index in range(40):
+            bridge.publish({"event": "entry", "chat": chat, "entry": {"id": f"t{index}", "kind": "tool", "detail": "Done"}})
+            bridge.publish({"event": "delta", "chat": chat, "id": "slow", "offset": 5 + index, "text": "!"})
+        kinds = [event["event"] for _, event in bridge.log if event["event"] in {"delta", "older_delta"}]
+        self.assertEqual(kinds, ["delta"] * 30 + ["older_delta"] * 11)
+        # A snapshot leaves the row out, and says nothing of its text.
+        selected = bridge._snapshot()["selected"]
+        self.assertNotIn("slow", [row["id"] for row in selected["entries"]])
+        self.assertNotIn("Hello", json.dumps(selected))
+        bridge.publish({"event": "delta", "chat": chat, "id": "slow", "offset": 45, "text": "!"})
+        self.assertEqual(bridge.log[-1][1], {"event": "older_delta", "chat": chat, "id": "slow", "offset": 45, "text": "!"})
+
     def test_display_metadata_has_no_connection_or_reasoning_fields(self):
         projected = project_event({"event":"chats", "chats":[{
             "id":"ab"*16, "title":"Task", "modelLabel":"Sol", "providerLabel":"Codex", "accent":"#705AFF",

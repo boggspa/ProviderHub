@@ -685,6 +685,8 @@ class MacBridge:
         # Extension 7: the Tasks board (the global tasks panel, its controls,
         # the chat-bound teamTasks panel and fromTasks transcript rows).
         self.view = self._empty_view()
+        # The rows this device holds as its newest page (_place_delta).
+        self._page = []
         # The selected chat's last team_tasks rows, re-projected when its Team
         # or the board changes, since the host event carries neither.
         self._team_tasks = None
@@ -788,6 +790,7 @@ class MacBridge:
         return team_tasks_panel(self._team_tasks, controls.get("team"), controls.get("tasks"))
 
     def _record(self, projected, transmit):
+        projected = self._place_delta(projected)
         self._apply_view(projected)
         self.cursor += 1
         self.log.append((self.cursor, projected))
@@ -795,6 +798,29 @@ class MacBridge:
             self.log = self.log[-self.retain:]
         if transmit and self.established and not (self.peer and self.registry.revoked(self.peer)):
             self._emit("session.delta", {"cursor": self.cursor, "event": projected})
+
+    def _place_delta(self, projected):
+        """Name a piece of a reply for where the device holds its row.
+
+        In a Team one member can still be writing after the others have added
+        a page of rows. Clients before ``older_delta`` look for a delta's row
+        in their newest 30 alone, and at every piece they cannot place they ask
+        for a whole snapshot, which does not hold that row either. They pass
+        over an event they do not know, and the finished row reaches them whole.
+        """
+        kind = projected["event"]
+        if kind in {"selected", "snapshot"}:
+            self._page = [row["id"] for row in projected["entries"]][-30:]
+        elif projected.get("chat") != (self.view["selected"] or {}).get("id"):
+            return projected
+        elif kind == "entry":
+            identifier = projected["entry"]["id"]
+            if identifier == "legacy" or identifier not in self._page:
+                self._page = [*self._page, identifier][-30:]
+        elif kind == "delta" and projected["id"] and projected["id"] not in self._page:
+            if projected["offset"]: return {**projected, "event": "older_delta"}
+            self._page = [*self._page, projected["id"]][-30:]
+        return projected
 
     def _trust(self, peer_raw, code):
         identity = b64e(peer_raw)
@@ -867,18 +893,21 @@ class MacBridge:
                 "liveID": None,
                 "hasMore": projected.get("hasMore", False),
             }
-        elif kind == "delta" and self.view.get("selected") and self.view["selected"].get("id") == projected.get("chat"):
+        elif kind in {"delta", "older_delta"} and self.view.get("selected") and self.view["selected"].get("id") == projected.get("chat"):
+            # Each row keeps its own text, so a snapshot taken while several
+            # members write holds the whole of every reply. `live` repeats the
+            # latest one's, for clients that read it there, and never holds a
+            # part of one.
             selected = self.view["selected"]
             identifier = projected.get("id") or "live"
-            if selected.get("liveID") == identifier:
-                live = selected.get("live") or ""
-            else:
-                live = next((row["text"] for row in selected.get("entries", []) if row.get("id") == identifier), "")
+            rows = selected.setdefault("entries", [])
+            index = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].get("id") == identifier), None)
+            live = rows[index].get("text") or "" if index is not None else selected["live"] if selected["liveID"] == identifier else ""
             offset = projected.get("offset", len(live))
-            addition = projected.get("text", "")
-            overlap = max(0, len(live) - offset)
-            selected["live"] = (live + addition[overlap:])[:DISPLAY_TEXT_LIMIT]
-            selected["liveID"] = identifier
+            if offset > len(live): return
+            live = (live + projected.get("text", "")[len(live) - offset:])[:DISPLAY_TEXT_LIMIT]
+            if index is not None: rows[index] = {**rows[index], "text": live}
+            selected["live"], selected["liveID"] = live, identifier
         elif kind == "entry" and self.view.get("selected") and self.view["selected"].get("id") == projected.get("chat"):
             rows = self.view["selected"].setdefault("entries", [])
             updated = projected["entry"]
@@ -904,8 +933,17 @@ class MacBridge:
         controls = {k: v for k, v in self.view["controls"].items() if k not in {"browserPreview", "blackboard", "options", "turnChanges"}}
         if len(json.dumps(controls, ensure_ascii=False).encode()) > 80000: controls.pop("team", None)
         if len(json.dumps(controls, ensure_ascii=False).encode()) > 100000: controls.pop("teamTasks", None)
+        selected = self.view["selected"]
+        if selected:
+            # Replies have grown since their rows were bounded.
+            rows = selected.get("entries") or []
+            kept = bound_entries(rows)
+            selected = {**selected, "entries": kept, "hasMore": selected.get("hasMore", False) or len(kept) < len(rows)}
+            # Without its row, text says neither whose it is nor where it goes.
+            if kept and selected.get("liveID") not in {None, "live", *(row.get("id") for row in kept)}: selected["live"], selected["liveID"] = "", None
+            self._page = [row.get("id") for row in kept or [{"id": selected.get("liveID")}]][-30:]
         snapshot = {"cursor": self.cursor, "chats": self.view["chats"], "approval": self.view["approval"],
-                    "selected": self.view["selected"], "controls": controls}
+                    "selected": selected, "controls": controls}
         if self.hosts: snapshot["hosts"] = self.hosts
         return snapshot
 
