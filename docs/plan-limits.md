@@ -24,10 +24,11 @@ One source is used per provider, in this order:
 ## When a client is asked
 
 Each question starts a client for about a second, so the app asks only while
-its window shows: every ten minutes while requests are running through the hub,
-and hourly otherwise. `Source/plan_limits.py` also spaces out each login: ten
-minutes after an answer, an hour after silence (signed out, not installed, or a
-client too old to answer).
+Model Usage is open in a window that shows: every ten minutes while requests
+are running through the hub, hourly otherwise, and at once after a change of
+settings, which may be another login. `Source/plan_limits.py` also spaces out
+each login: ten minutes after an answer, an hour after silence (signed out, not
+installed, or a client too old to answer).
 
 Answers are kept in `plan-limits.json` beside the hub's settings, readable only
 by the user: percentages, reset times and the account names chosen in the hub.

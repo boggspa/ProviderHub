@@ -251,15 +251,17 @@ import Foundation
         precondition(!news && inputs.count == 1)
         news = await limits.ask(every: ["codex", "claude"], now: now.addingTimeInterval(120))
         precondition(!news && inputs.last == "{\"every\":[\"codex\"]}")
-        // Every ten minutes while requests run through the hub, else hourly.
-        let asked = now, later = now.addingTimeInterval(700)
-        precondition(!HubPlanLimits.isDue(asked: asked, request: nil, now: later))
-        precondition(!HubPlanLimits.isDue(asked: asked, request: now.addingTimeInterval(-5), now: later))
-        precondition(HubPlanLimits.isDue(asked: asked, request: now.addingTimeInterval(5), now: later))
-        precondition(!HubPlanLimits.isDue(asked: asked, request: now.addingTimeInterval(5), now: now.addingTimeInterval(500)))
-        precondition(HubPlanLimits.isDue(asked: asked, request: nil, now: now.addingTimeInterval(3_700)))
-        precondition(HubPlanLimits.lastRequest(root: hub.deletingLastPathComponent().appendingPathComponent("hub")) != nil)
-        precondition(HubPlanLimits.lastRequest(root: hub) == nil)
+        // Every ten minutes while requests run through the hub, else hourly;
+        // at once after a change of settings, which may be another login.
+        func due(_ age: Double, request: Double? = nil, settings: Double? = nil) -> Bool {
+            HubPlanLimits.isDue(asked: now, request: request.map(now.addingTimeInterval), settings: settings.map(now.addingTimeInterval),
+                                now: now.addingTimeInterval(age))
+        }
+        precondition(!due(700) && !due(700, request: -5) && due(700, request: 5) && !due(500, request: 5) && due(3_700))
+        precondition(!due(20, settings: -5) && due(20, settings: 5))
+        try! "{}".write(to: hub.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
+        news = await limits.ask(every: ["codex"], now: Date())
+        precondition(!news && inputs.count == 3, "\(inputs)")
     }
 }
 ''')

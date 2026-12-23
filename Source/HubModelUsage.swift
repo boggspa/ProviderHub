@@ -264,12 +264,13 @@ struct HubModelUsagePoint: Sendable {
     /// (HubPlanLimits); true when there is something new to read.
     static var askPlans: ((Set<String>) async -> Bool)?
 
-    func observe(root: URL) async {
+    /// `limits` is for a view that shows them, and so wants every login asked.
+    func observe(root: URL, limits: Bool = false) async {
         while !Task.isCancelled {
             let next = await HubModelUsageReader.shared.snapshot(root: root)
             guard !Task.isCancelled else { return }
             snapshot = next
-            if !next.unmeasured.isEmpty, await Self.askPlans?(next.unmeasured) == true { continue }
+            if limits, !next.unmeasured.isEmpty, await Self.askPlans?(next.unmeasured) == true { continue }
             try? await Task.sleep(for: .seconds(120))
         }
     }

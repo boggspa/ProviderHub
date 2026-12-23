@@ -87,7 +87,7 @@ class SettingsSidebarStructureTests(unittest.TestCase):
     def test_model_usage_view_observes_store_and_renders_tally_and_quotas(self):
         usage_view = (SOURCE / "HubModelUsageView.swift").read_text()
         self.assertIn("@StateObject private var usage = HubModelUsageStore()", usage_view)
-        self.assertIn("await usage.observe(root: hubRoot)", usage_view)
+        self.assertIn("await usage.observe(root: hubRoot, limits: true)", usage_view)
         self.assertIn("Usage by provider & model", usage_view)
         self.assertIn("Plan Limits & Quotas", usage_view)
         self.assertIn("Token / cost total", usage_view)

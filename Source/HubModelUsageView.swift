@@ -345,7 +345,7 @@ struct HubModelUsageView: View {
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .task(id: "\(hubRoot.path)|\(refreshNonce)") {
-            await usage.observe(root: hubRoot)
+            await usage.observe(root: hubRoot, limits: true)
         }
     }
 
