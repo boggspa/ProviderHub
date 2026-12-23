@@ -554,13 +554,22 @@ def project_entry(entry, fallback="legacy"):
     return row
 
 
+def recent_entries(entries):
+    """Any older question the user has yet to answer, which a device cannot page back to, and the newest rows."""
+    return [row for row in entries[:-30] if isinstance(row, dict) and (row.get("question") or {}).get("status") == "pending"], entries[-30:]
+
+
 def bound_entries(entries):
-    kept, size = [], 0
-    for row in reversed(entries[-30:]):
-        length = len(json.dumps(row, ensure_ascii=False).encode("utf8"))
-        if size + length > 48000: break
-        kept.append(row); size += length
-    return list(reversed(kept))
+    asked, newest = recent_entries(entries)
+    bounded, size = [], 0
+    for rows, room in ((asked, 24000), (newest, 48000)):
+        kept = []
+        for row in reversed(rows):
+            length = len(json.dumps(row, ensure_ascii=False).encode("utf8"))
+            if size + length > room: break
+            kept.append(row); size += length
+        bounded += reversed(kept)
+    return bounded
 
 
 def project_event(event):
@@ -576,7 +585,8 @@ def project_event(event):
             projected = {
                 "id": row["id"],
                 "title": str(row.get("title") or "Chat")[:120],
-                "status": str(row.get("status") or "")[:80],
+                # What a device's list already words as "Needs your answer".
+                "status": "needs_input" if row.get("pendingQuestions") else str(row.get("status") or "")[:80],
                 "busy": bool(row.get("busy")),
                 "active": bool(row.get("active")),
                 "pendingApproval": bool(row.get("pendingApproval")),
@@ -629,7 +639,8 @@ def project_event(event):
         if kind == "state":
             return projected
         entries = []
-        for index, entry in enumerate((event.get("entries") or [])[-30:]):
+        asked, newest = recent_entries(event.get("entries") or [])
+        for index, entry in enumerate(asked + newest):
             if isinstance(entry, dict):
                 entries.append(project_entry(entry, "snapshot-" + str(index)))
         bounded_entries = bound_entries(entries)

@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 import chat_questions as questions
 from chat_agents import make_child
-from chat_runtime import ChatService, ChatStore
+from chat_remote import bound_entries, project_event
+from chat_runtime import ChatService, ChatStore, slice_entries_tail
 from test_chat_agents import call
 from test_chat_runtime import FakeTransport, response
 import test_chat_team
@@ -114,6 +115,39 @@ class QuestionTests(unittest.TestCase):
         chat = {"entries":[{"question":{"status":"pending", "answers":{}}}]}
         self.assertTrue(questions.recover(chat)); self.assertFalse(questions.recover(chat))
         self.assertEqual(chat["entries"][0]["question"]["status"], "cancelled")
+
+    def test_a_page_reaches_back_to_a_question_still_open(self):
+        def page(status, back, limit=30):
+            rows = [{"id": str(index), "kind": "tool"} for index in range(400)]
+            rows[-back] = {"id": "asked", "kind": "question", "question": {"status": status}}
+            sliced, earlier, total = slice_entries_tail(rows, limit)
+            self.assertEqual((earlier, total), (True, 400))
+            return len(sliced)
+
+        self.assertEqual([page("pending", 75), page("answered", 75), page("pending", 20)], [75, 30, 30])
+        self.assertEqual(page("pending", 121), 30, "four pages at most")
+
+    def test_a_phone_keeps_a_question_still_open_above_the_newest_rows(self):
+        def rows(status):
+            asked = {"id": "asked", "kind": "question", "route": "claude/opus", "text": "Which colour?", "question": {
+                "id": "q", "status": status, "mode": "wait", "asker": "Ada", "answers": {}, "questions": ARGS["questions"]}}
+            return [asked] + [{"id": str(index), "kind": "assistant", "route": "claude/opus", "text": "Row"} for index in range(60)]
+
+        def ids(status):
+            snapshot = project_event({"event": "snapshot", "chat": "c", "id": "c", "entries": rows(status)})
+            self.assertTrue(snapshot["hasMore"])
+            # Rows that arrive later push out the oldest, never the question.
+            later = bound_entries(snapshot["entries"] + [{"id": "new", "role": "assistant", "text": "Row"}])
+            return [[row["id"] for row in found] for found in (snapshot["entries"], later)]
+
+        # Long rows give way to it.
+        long = bound_entries(rows("pending")[:1] + [{"id": str(index), "text": "x" * 6000} for index in range(40)])
+        self.assertEqual([row["id"] for row in long], ["asked", *(str(index) for index in range(33, 40))])
+        newest = [str(index) for index in range(30, 60)]
+        self.assertEqual(ids("pending"), [["asked"] + newest, ["asked"] + newest[1:] + ["new"]])
+        self.assertEqual(ids("answered"), [newest, newest[1:] + ["new"]])
+        row = {"id": "c", "title": "Chat", "status": "working", "busy": True, "pendingQuestions": ["q"]}
+        self.assertEqual(project_event({"event": "chats", "chats": [row]})["chats"][0]["status"], "needs_input")
 
     def test_validation_and_save_failure_leave_pending(self):
         for args in ({"questions":[]}, {"questions":ARGS["questions"]*2}, {"questions":[{"id":"a","question":"", "options":[]}]}):

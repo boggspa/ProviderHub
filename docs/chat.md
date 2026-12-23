@@ -83,13 +83,14 @@ after restart or after deleting their last chat individually. Path
 aliases share one group; different folders with the same name show their
 paths. Disconnected folders stay in the list and their saved chats can still
 be read. The selected row carries a thin bar in its model's provider accent.
-Each row shows one mark at most: a hand for a chat waiting for approval
-(including chats in another folder), a small spinner for a running chat that
-is out of view, or a dot
-in its provider accent for a chat that finished while you were looking
-elsewhere, until you open it; a split glyph marks a chat already open in
-another pane. **New chat** (⌘N) and **Search** (⇧⌘F) sit at
-the top of the sidebar.
+A blue question mark stands on every chat with a question you have not
+answered, open or not, until you answer or dismiss it. A closed project and
+**Show more…** carry it for the chats they hide. Otherwise a row shows one mark
+at most: a hand for a chat waiting for approval (which joins a question mark), a
+small spinner for a running chat that is out of view, or a dot in its provider
+accent for a chat that finished while you were looking elsewhere, until you open
+it; a split glyph marks a chat already open in another pane. **New chat** (⌘N)
+and **Search** (⇧⌘F) sit at the top of the sidebar.
 In a narrow window, the saved-chats button opens the same list in a popover.
 
 Press **⌘F** to search the selected pane's transcript, including messages

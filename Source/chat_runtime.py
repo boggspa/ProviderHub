@@ -184,10 +184,15 @@ def workspace_instructions(workspace: str) -> str:
 
 
 def slice_entries_tail(entries, limit):
-    """Return (tail_slice, has_earlier, total) for optional tail-first paging."""
+    """Return (tail_slice, has_earlier, total) for optional tail-first paging.
+
+    The tail reaches back, by up to three pages more, to a question the user has yet to answer."""
     total = len(entries)
     if type(limit) is int and limit > 0 and total > limit:
-        return entries[-limit:], True, total
+        start = total - limit
+        start = next((index for index in range(max(0, start - 3 * limit), start)
+                      if (entries[index].get("question") or {}).get("status") == "pending"), start)
+        return entries[start:], start > 0, total
     return entries, False, total
 
 

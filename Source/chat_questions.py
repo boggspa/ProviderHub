@@ -83,6 +83,13 @@ def registry(service):
         return root.questions
 
 
+def pending(service) -> list[str]:
+    """This chat's questions that still wait for the user, by ID."""
+    asked = getattr(service, "questions", None)
+    records = [row["entry"]["question"] for row in list(asked.requests.values())] if asked else []
+    return [record["id"] for record in records if record["status"] == "pending"]
+
+
 def result(record):
     value = {key: record[key] for key in ("id", "status", "answers")}
     value["request_id"] = value.pop("id")

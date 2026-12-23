@@ -534,6 +534,21 @@ typealias Row = [String: Any]
         var answered = question("p", 9); var record = answered["question"] as! Row; record["status"] = "answered"; answered["question"] = record
         send(["event": "entry", "chat": "other", "entry": answered]); send(["event": "state", "chat": "other", "busy": false, "status": "Ready", "approval": NSNull()])
         check(model.standing(of: "other") == .idle && model.standing(of: "nobody") == .idle, "answered and over, it is idle: \(model.standing(of: "other"))")
+        var moments: [ChatAttention] = []
+        model.onAttention = { moments.append($0) }
+        send(["event": "entry", "chat": "other", "entry": question("n", 12)])
+        check(moments.map(\.kind) == [.question] && moments[0].chat == "other" && moments[0].detail == "Which n?" && moments[0].notify, "the user is told of it: \(moments)")
+        model.onAttention = nil
+        // The Host's list is the truth of what waits, in any chat.
+        func listed(_ open: [String]) {
+            send(["event": "chats", "chats": chats.map { $0.merging(["pendingQuestions": $0["id"] as? String == "other" ? open : ["q"]]) { $1 } }])
+        }
+        listed(["before"])
+        check(model.openQuestions(in: "other") == 1 && model.standing(of: "other") == .asks("Has a question") && model.hasBackgroundDaemonWork, "asked before this window opened")
+        send(["event": "snapshot", "chat": "other", "id": "other", "entries": [row("late", "assistant", 20, "Later.")], "busy": false, "status": "Ready", "approval": NSNull()])
+        check(model.openQuestions(in: "other") == 1, "rows that start after it do not settle it")
+        listed([])
+        check(model.openQuestions(in: "other") == 0 && model.standing(of: "other") == .idle, "settled out of sight, it is gone")
 
         // Code's focused pane may show another chat; in Lanes the selected one has the keys.
         model.setPaneFocus("other")

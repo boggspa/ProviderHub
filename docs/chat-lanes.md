@@ -104,8 +104,9 @@ stopped on a question, an approval or a failure you have not seen, and
   `ChatModel.resyncComposers` brings the other up to date when it shows.
 - `ChatModel.lanesInFront` makes the selected chat the one that is seen and has
   the keys, whichever of Code's panes had them last.
-- `ChatModel.standing(of:)` says what a chat is doing when no pane shows it. It
-  tracks open questions as they arrive, since those chats keep no rows.
+- `ChatModel.standing(of:)` says what a chat is doing when no pane shows it. Such
+  a chat keeps no rows, so the Host sends its questions all the same, and lists
+  the open ones with each chat (`pendingQuestions` in `chats`).
 - `chat_agents.visible` publishes a helper's `memberID`, which puts it under its
   member. An older Host does not send it, and a Team's helpers are then left out.
 

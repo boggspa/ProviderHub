@@ -29,6 +29,8 @@ struct ChatSummary: Decodable, Identifiable, Equatable {
     var scheduledAfter: Int?
     /// A mid-turn solo model switch waiting for the running tool to finish.
     var pendingChange: ChatPendingSoloChange? = nil
+    /// Its questions that wait for the user, by ID. A Host before the field sends none.
+    var pendingQuestions: [String]?
 
     /// The chat's place in lists, and the age its row shows: its user's last
     /// message, else `updated`. One time for both keeps ages in list order.
@@ -1094,8 +1096,7 @@ final class ChatModel: ObservableObject {
         hasActiveWork
             || unselected.processes.contains { $0.status == "running" }
             || sessions.values.contains { $0.processes.contains { $0.status == "running" } }
-            || unselected.entries.contains { $0.question?.status == "pending" }
-            || sessions.values.contains { $0.entries.contains { $0.question?.status == "pending" } }
+            || sessions.values.contains { !$0.openQuestions.isEmpty }
     }
     var hasUnsentDrafts: Bool { unselected.unsent || sessions.values.contains(where: \.unsent) }
 
@@ -1110,6 +1111,8 @@ final class ChatModel: ObservableObject {
     func isBusy(_ chatID: String) -> Bool { sessions[chatID]?.busy == true }
     func needsApproval(_ chatID: String) -> Bool { sessions[chatID]?.approval != nil }
     func isActive(_ chatID: String) -> Bool { sessions[chatID]?.active == true }
+    /// Questions waiting for the user in a chat, whether or not a pane shows it.
+    func openQuestions(in chatID: String) -> Int { sessions[chatID]?.openQuestions.count ?? 0 }
     /// What a chat is up to, whether or not a pane shows it (Lanes' rail).
     func standing(of chatID: String) -> ChatStanding {
         guard let state = sessions[chatID] else { return .idle }
@@ -2128,6 +2131,12 @@ final class ChatModel: ObservableObject {
             case "chats":
                 let previous = Dictionary(uniqueKeysWithValues: chats.map { ($0.id, $0.workspace) })
                 let listed = (try? payload([ChatSummary].self, "chats")) ?? []
+                // Before the rows are drawn. This covers what no entry said: a
+                // question asked before this window, or settled as a Host restarted.
+                for chat in listed {
+                    guard let open = chat.pendingQuestions.map(Set.init), open != storage.sessions[chat.id]?.openQuestions ?? [] else { continue }
+                    storage.sessions[chat.id, default: ChatSessionState()].openQuestions = open
+                }
                 if listed != chats {
                     chats = listed
                     for pane in paneModels.values { pane.chats = listed }
@@ -2216,8 +2225,10 @@ final class ChatModel: ObservableObject {
         } else {
             let decoded = (try? payload([ChatEntry].self, "entries")) ?? []
             entries = decoded
+            // The list knows of a question older than these rows.
             if let id = stateChatID {
-                storage.sessions[id]?.openQuestions = Set(decoded.compactMap { $0.question?.status == "pending" ? $0.question?.id : nil })
+                storage.sessions[id]?.openQuestions = Set(chats.first { $0.id == id }?.pendingQuestions
+                    ?? decoded.compactMap { $0.question?.status == "pending" ? $0.question?.id : nil })
             }
             let total = event["totalEntries"] as? Int ?? decoded.count
             let earlier = event["hasEarlier"] as? Bool ?? false

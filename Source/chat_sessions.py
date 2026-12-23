@@ -18,6 +18,7 @@ import uuid
 from chat_runtime import ChatService, GatewayClient, live_configure_allowed, workspace_owner
 from chat_processes import ProcessRegistry
 import chat_execution
+import chat_questions
 import chat_schedule
 import chat_tasks
 from chat_team import live_editable as live_team_edit, resume_header
@@ -550,6 +551,7 @@ class ChatHost:
             row["busy"] = bool(service and service.busy)
             row["active"] = bool(service and self.active(service))
             row["pendingApproval"] = bool(service and service.approval)
+            row["pendingQuestions"] = chat_questions.pending(service)
             pending = service.pending_solo_change() if service else None
             if pending:
                 row["pendingChange"] = pending
@@ -655,7 +657,8 @@ class ChatHost:
                     event["turnStartedAt"] = service.turn_started_at if event.get("busy") else None
                 if identifier != self.view_id and identifier not in self.watched_chats():
                     if kind in {"delta", "agent_delta", "side_delta"}: return
-                    if kind == "entry" and event.get("entry", {}).get("kind") != "user": return
+                    # The user's own rows set the list's order, and a question waits for the user.
+                    if kind == "entry" and event.get("entry", {}).get("kind") not in {"user", "question"}: return
                     if kind == "agents":
                         event = {**event, "agents": [{**agent, "entries": []} for agent in event["agents"]]}
                     if kind == "side" and event.get("side"):
@@ -672,7 +675,8 @@ class ChatHost:
                     row.get("entryID") == event.get("id") and row.get("streaming")
                     for row in previous.get("rows", []))
                 if not same_reply: self.publish_remote_activity(service)
-        if kind in {"state", "approval", "branch_state", "side", "agents"}: self.publish_summaries()
+        if (kind in {"state", "approval", "branch_state", "side", "agents"}
+                or kind == "entry" and event.get("entry", {}).get("kind") == "question"): self.publish_summaries()
         if kind in {"todos", "team_tasks"} and service.chat: self.board.task_event(service.chat, kind)
 
     def new_session(self, chat=None):

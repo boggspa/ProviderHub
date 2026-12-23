@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from chat_runtime import ChatStore
 from chat_sessions import MAX_ACTIVE_REQUESTS, ChatHost
+from test_chat_agents import call
+from test_chat_questions import ARGS
 from test_chat_runtime import FakeTransport, response
 
 
@@ -351,6 +353,31 @@ class ConcurrentChatTests(unittest.TestCase):
         snapshot = [e for e in self.events if e["event"] == "selected"][-1]
         self.assertFalse(snapshot["busy"]); self.assertIsNone(snapshot["approval"])
         self.assertEqual(snapshot["entries"][-1]["text"], "Partial")
+
+    def test_a_question_reaches_the_user_from_a_chat_nobody_has_open(self):
+        asking, front = self.create("asking"), self.create("front")
+        self.events.clear()
+        service = self.send(asking, [call("request_user_input", ARGS), response("Blue it is")])
+        self.assertEqual(self.host.view_id, front)
+
+        def rows():
+            return [e["entry"] for e in self.events if e["event"] == "entry" and e["chat"] == asking]
+
+        def listed(chat):
+            return next(row for e in reversed(self.events) if e["event"] == "chats" for row in e["chats"] if row["id"] == chat)
+
+        self.wait(lambda: listed(asking)["pendingQuestions"])
+        question = rows()[-1]["question"]["id"]
+        self.assertEqual((listed(asking)["pendingQuestions"], listed(front)["pendingQuestions"]), ([question], []))
+        self.assertEqual([(row["kind"], row.get("question", {}).get("status")) for row in rows()], [("user", None), ("question", "pending")])
+        # A window that attaches later learns of it too.
+        self.events.clear(); self.host.welcome()
+        self.assertEqual(listed(asking)["pendingQuestions"], [question])
+        self.host.handle({"command": "answer_question", "chat": asking, "question_id": question, "answers": {"colour": ["Blue"]}})
+        self.wait(lambda: not service.busy)
+        self.assertEqual(listed(asking)["pendingQuestions"], [])
+        self.assertEqual([row["question"]["status"] for row in rows() if row["kind"] == "question"], ["answered"])
+        self.assertEqual({row["kind"] for row in rows()}, {"question"}, "its other rows stay unsent")
 
     def test_background_helper_keeps_idle_session_and_workspace_owned(self):
         identifier = self.create("helper-workspace")

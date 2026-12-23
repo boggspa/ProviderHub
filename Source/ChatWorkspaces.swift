@@ -387,6 +387,7 @@ struct ChatWorkspaceRail: View {
                         if duplicate { Text(group.primary).font(.system(size: 10)).foregroundStyle(Semantic.secondaryInk).lineLimit(1).truncationMode(.middle) }
                     }
                     Spacer(minLength: 0)
+                    if !open { ChatRailQuestionMark(count: openQuestions(group.chats)) }
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help(group.primary)
                 .accessibilityLabel(label).accessibilityValue(open ? "Expanded" : "Collapsed")
@@ -437,23 +438,43 @@ struct ChatWorkspaceRail: View {
             .id(place)
     }
 
+    /// In threads the rail does not show, for what stands in their place.
+    private func openQuestions(_ hidden: some Sequence<ChatSummary>) -> Int { hidden.reduce(0) { $0 + model.openQuestions(in: $1.id) } }
+
     private func showMoreRow(_ group: ChatWorkspaceGroup, place: String) -> some View {
         let label = group.name
         return Button {
             expansion.showMore(group.id)
         } label: {
-            Text("Show more…")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Semantic.secondaryInk)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 36).padding(.trailing, 8).padding(.vertical, 6)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Text("Show more…")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Semantic.secondaryInk)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                ChatRailQuestionMark(count: openQuestions(group.chats.dropFirst(ChatWorkspaceGroup.threadPageSize)))
+            }
+            .padding(.leading, 36).padding(.trailing, 6).padding(.vertical, 6)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .modifier(ChatRailBacking())
         .accessibilityLabel("Show more chats in \(label)")
         .id(place)
+    }
+}
+
+/// Marks a thread that waits for the user's answer, or a place that hides one.
+private struct ChatRailQuestionMark: View {
+    var count: Int
+
+    var body: some View {
+        if count > 0 {
+            let label = count == 1 ? "Has a question for you" : "Has \(count) questions for you"
+            Image(systemName: "questionmark.circle.fill").font(.system(size: 14, weight: .semibold))
+                .symbolRenderingMode(.palette).foregroundStyle(.white, Semantic.approvalManual)
+                .frame(width: 16, height: 16).help(label).accessibilityLabel(label)
+        }
     }
 }
 
@@ -498,7 +519,9 @@ private struct ChatRailRow: View {
                 return provider
             }
             if let count = chat.scheduledCount, count > 0 { scheduleButton(count, route: route) }
-            ZStack { status(route) }.frame(width: 16, height: 16).padding(.top, 1)
+            let questions = model.openQuestions(in: chat.id)
+            ChatRailQuestionMark(count: questions).padding(.top, 1)
+            if questions == 0 || model.needsApproval(chat.id) { ZStack { status(route) }.frame(width: 16, height: 16).padding(.top, 1) }
         }
         .padding(Self.insets)
         .modifier(ChatRailBacking(selected: selected))
@@ -592,7 +615,7 @@ private struct ChatRailRow: View {
     }
 
     /// Exactly one mark: waiting on the user, working, finished unseen, or on
-    /// screen in another pane.
+    /// screen in another pane. A question has its own, in place of these.
     @ViewBuilder private func status(_ route: ChatRoute?) -> some View {
         if model.needsApproval(chat.id) || standing?.asks == true {
             Image(systemName: "hand.raised.fill").font(.system(size: 11))
