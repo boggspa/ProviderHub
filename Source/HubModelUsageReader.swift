@@ -72,9 +72,10 @@ actor HubModelUsageReader {
     /// local logs mention, for a provider nobody else reads.
     static func accounts(root: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser,
                          logged: [HubModelUsageQuota] = [], now: Date = Date()) -> [HubPlanAccount] {
-        let logins = HubPlanReading.load(root: root).map { $0.account(at: now) }
+        let measured = counterAccounts(home: home, now: now)
+        let logins = HubPlanReading.load(root: root).map { withAPIAllowance($0.account(at: now), from: measured, now: now) }
         let answering = Set(logins.filter { $0.inUse && !$0.meters.isEmpty }.map(\.providerID))
-        let counted = counterAccounts(home: home, now: now).map { account in
+        let counted = measured.map { account in
             var account = account
             account.suggested = account.suggested && !answering.contains(account.providerID)
             return account
@@ -92,6 +93,32 @@ actor HubModelUsageReader {
                            suggested: true, readAt: meters.map(\.fetchedAt).max(), meters: meters.sorted { $0.label < $1.label })
         }
         return accounts
+    }
+
+    /// A Mistral plan has two allowances a month, the API's and Vibe Code's,
+    /// and Vibe's client tells only its own. Limit Counter reads both, so the
+    /// login takes the API's from the account there with the same Vibe figure.
+    /// Both apps read one field of Mistral's, so between two readings it moves
+    /// only by what was used; no other account's allowance is ever taken.
+    private static func withAPIAllowance(_ login: HubPlanAccount, from counted: [HubPlanAccount], now: Date) -> HubPlanAccount {
+        guard login.providerID == "mistral", let month = login.meters.first(where: { $0.minutes == 43_200 }),
+              let used = month.usedPercent, let reset = month.resetsAt else { return login }
+        func apart(_ account: HubPlanAccount) -> Double? {
+            guard account.providerID == "mistral", let read = account.readAt, now.timeIntervalSince(read) < 86_400,
+                  let vibe = account.meters.first(where: { $0.label.hasPrefix("Vibe ") && $0.minutes == 43_200 }),
+                  let theirs = vibe.usedPercent, let theirReset = vibe.resetsAt, abs(theirReset.timeIntervalSince(reset)) < 86_400 else { return nil }
+            let difference = abs(theirs - used)
+            return difference <= max(1, 0.15 * max(theirs, used)) ? difference : nil
+        }
+        let same = counted.compactMap { account in apart(account).map { (account, $0) } }.min { $0.1 < $1.1 }?.0
+        let api = (same?.meters ?? []).filter { $0.label.hasPrefix("API ") && $0.minutes != nil }.map { meter in
+            HubModelUsageQuota(providerID: login.providerID, account: month.account, label: meter.label, usedPercent: meter.usedPercent,
+                               resetsAt: meter.resetsAt, fetchedAt: meter.fetchedAt, used: meter.used, total: meter.total, unit: meter.unit,
+                               accountID: login.accountID, windowID: meter.label, minutes: meter.minutes)
+        }
+        var login = login
+        login.meters = api + login.meters
+        return login
     }
 
     static func counterDirectories(home: URL) -> [URL] {
@@ -315,13 +342,19 @@ actor HubModelUsageReader {
         /// none for two days. A count without a limit is no meter.
         func account(hidden: Set<String>, now: Date) -> HubPlanAccount? {
             let provider = providerID == "openai" ? "codex" : HubModelUsageReader.providerID(providerID)
+            // Limit Counter calls Mistral's months "API usage" and "Vibe Code
+            // usage", or "API and Vibe usage" on a plan with one for both.
+            func name(_ window: Window) -> String {
+                guard provider == "mistral", window.minutes != nil else { return window.label }
+                return window.label.replacingOccurrences(of: "Vibe Code", with: "Vibe").replacingOccurrences(of: " usage", with: " Monthly")
+            }
             let label = accountLabel ?? "Default", slot = accountSlot ?? ""
             let recent = now.timeIntervalSince(fetchedAt) < 2 * 86_400
             let meters = (windows ?? []).compactMap { window -> HubModelUsageQuota? in
                 guard window.resetDate.map({ $0 > now }) ?? recent,
                       let percent = window.total.flatMap({ $0 > 0 ? window.used * 100 / $0 : nil }) ?? (window.unit == "%" ? window.used : nil)
                 else { return nil }
-                return HubModelUsageQuota(providerID: provider, account: label, label: window.label, usedPercent: percent,
+                return HubModelUsageQuota(providerID: provider, account: label, label: name(window), usedPercent: percent,
                                           resetsAt: window.resetDate, fetchedAt: fetchedAt, used: window.used, total: window.total,
                                           unit: window.unit, accountID: slot, windowID: window.id, minutes: window.minutes)
             } + (recent ? balances ?? [] : []).map { balance in

@@ -107,11 +107,11 @@ class ReaderTests(unittest.TestCase):
                 patch.object(vibe_cli_agent, "_binary", return_value="/bin/vibe-acp"), \
                 patch.object(vibe_cli_agent, "cleanup_after_exit", side_effect=lambda session, clean: clean()), \
                 patch.dict("os.environ", {"VIBE_HOME": home}):
-            for windows, expected in (([], [("Monthly", 20.5)]),
-                                      ([{"name": "week", "usagePercentage": 90, "resetsAt": None}], [("Monthly", 20.5), ("Weekly", 90)])):
+            for windows, expected in (([], [("Vibe Monthly", 20.5)]),
+                                      ([{"name": "week", "usagePercentage": 90, "resetsAt": None}], [("Vibe Monthly", 20.5), ("Vibe Weekly", 90)])):
                 budget["windows"] = windows
                 plan, rows = vibe_cli_agent.plan_limits()
-                self.assertEqual((plan, [(row["label"], row["used"]) for row in plan_limits._windows(rows)]), ("Max", expected))
+                self.assertEqual((plan, [(row["label"], row["used"]) for row in plan_limits._windows(rows, "mistral")]), ("Max", expected))
             client.replies["_account/read"] = {"error": {"code": -32601}}
             plan, rows = vibe_cli_agent.plan_limits()
             self.assertEqual((plan, plan_limits._windows(rows)), (None, []))

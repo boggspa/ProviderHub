@@ -107,9 +107,9 @@ class ModelUsageTests(unittest.TestCase):
             answers = [reading("claude", "Default", [("Weekly", 10080, 90, 24)], active=False, plan="Ultra"),
                        reading("claude", "Work", [("5-hour", 300, 30, -1), ("Weekly", 10080, 68, 24)], plan="Pro"),
                        reading("codex", "Default", [("Weekly", 10080, 12, 24)]),
-                       reading("mistral", "Default", [("Monthly", 43200, 20, 200)], read=now - timedelta(days=2))]
+                       reading("mistral", "Default", [("Vibe Monthly", 43200, 20, 200)], read=now - timedelta(days=2))]
             write("plans-hub/plan-limits.json", json.dumps({"schema": 1, "readings": answers}))
-            answers[3] = reading("mistral", "Default", [("Monthly", 43200, 21, 200)], plan="Max")
+            answers[3] = reading("mistral", "Default", [("Vibe Monthly", 43200, 21, 200)], plan="Max")
             write("plans-next.json", json.dumps({"schema": 1, "readings": answers}))
 
             def measured_there(provider, windows, read=before, **account):
@@ -125,7 +125,8 @@ class ModelUsageTests(unittest.TestCase):
                     measured_there("anthropic", [("Weekly", "weekly", 99, 100, -1)]),
                     measured_there("minimax", [("Weekly", "weekly", 5, 100, None)], read=now - timedelta(days=9)),
                     measured_there("grok", [("Requests", "custom", 7, None, None)]) | {"windows": [{"label": "Requests", "used": 7, "unit": "requests"}]},
-                    measured_there("mistral", [("API usage", "monthly", 40, 100, 200)], accountSlot="", planName="Pro"),
+                    measured_there("mistral", [("API usage", "monthly", 40, 100, 200), ("Vibe Code usage", "monthly", 20, 100, 200)],
+                                   accountSlot="", planName="Pro"),
                     measured_there("kimi", [("Weekly", "weekly", 9, 100, 24)]),
                     measured_there("antigravity", [("Gemini 5H", "session", 0, 100, 5), ("Gemini Weekly", "weekly", 100, 100, 24)],
                                    accountSlot="", planName="Google AI Ultra"),
@@ -241,7 +242,8 @@ import Foundation
         let counted = HubModelUsageReader(home: directory.appendingPathComponent("counted"), ratesURL: rates)
         let both = await counted.snapshot(root: hub, now: now)
         precondition(meters(both) == meters(snapshot) + ["antigravity Default Gemini 5H 0", "antigravity Default Gemini Weekly 100",
-                                                         "antigravity Second Gemini Weekly 64", "antigravity Second 🪐 One 80", "mistral Default API usage 40"], "\(meters(both))")
+                                                         "antigravity Second Gemini Weekly 64", "antigravity Second 🪐 One 80",
+                                                         "mistral Default API Monthly 40", "mistral Default Vibe Monthly 20"], "\(meters(both))")
         precondition(both.accounts.dropFirst(4).map(\.id) == ["antigravity/counter/antigravity/", "antigravity/counter/antigravity/b", "codex/counter/openai/",
                                                               "kimi/counter/kimi/", "mistral/counter/mistral/"], "\(both.accounts.map(\.id))")
         rings(both.accounts)
@@ -252,8 +254,54 @@ import Foundation
         try! FileManager.default.copyItem(at: directory.appendingPathComponent("plans-next.json"), to: file)
         try! FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000)], ofItemAtPath: file.path)
         snapshot = await counted.snapshot(root: hub, now: now.addingTimeInterval(5))
-        precondition(meters(snapshot).contains("mistral Default Monthly 21") && !meters(snapshot).contains("mistral Default API usage 40"))
+        // Vibe answers now, and the API's month still comes from the same account in Limit Counter.
+        precondition(!meters(snapshot).contains("mistral Default Vibe Monthly 20"), "\(meters(snapshot))")
+        precondition(snapshot.accounts.first { $0.id == "mistral/hub/default" }!.meters.map { "\($0.label) \(Int($0.usedPercent!))" } == ["API Monthly 40", "Vibe Monthly 21"])
+        allowances(directory, now: now)
         precondition(snapshot.refreshedAt == now)
+    }
+
+    /// Vibe's client says nothing of the API's month. It comes from the account
+    /// in Limit Counter with the same Vibe figure, and never from another.
+    static func allowances(_ directory: URL, now: Date) {
+        let hub = directory.appendingPathComponent("mistral-hub"), home = directory.appendingPathComponent("mistral-home")
+        let file = HubModelUsageReader.counterDirectories(home: home)[0].appendingPathComponent("Library/Preferences/group.com.chrisizatt.LLMUsageCounter.plist")
+        for folder in [hub, file.deletingLastPathComponent()] { try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let dates = ISO8601DateFormatter(), month = now.addingTimeInterval(200 * 3_600)
+        func login(_ vibe: Double, _ counted: [[(String, String, Double)]], reset: Date? = nil, read: Date? = nil) -> HubPlanAccount {
+            let window: [String: Any] = ["id": "43200m", "label": "Vibe Monthly", "minutes": 43_200, "used": vibe, "resets_at": month.timeIntervalSince1970]
+            let answer: [String: Any] = ["provider": "mistral", "account": "default", "label": "Default", "active": true, "plan": "Max",
+                                         "tried_at": now.timeIntervalSince1970, "read_at": now.timeIntervalSince1970, "windows": [window]]
+            try! JSONSerialization.data(withJSONObject: ["schema": 1, "readings": [answer]]).write(to: HubPlanReading.file(root: hub))
+            let accounts = counted.enumerated().map { slot, windows -> [String: Any] in
+                ["providerID": "mistral", "accountSlot": "\(slot)", "fetchedAt": dates.string(from: read ?? now), "windows": windows.map { label, kind, used in
+                    ["label": label, "windowKind": kind, "used": used, "total": 100, "unit": "%", "resetDate": dates.string(from: reset ?? month)] as [String: Any]
+                }]
+            }
+            let snapshots = try! JSONSerialization.data(withJSONObject: accounts)
+            try! PropertyListSerialization.data(fromPropertyList: ["cachedQuotaSnapshots": snapshots], format: .binary, options: 0).write(to: file)
+            return HubModelUsageReader.accounts(root: hub, home: home, now: now)[0]
+        }
+        func shown(_ account: HubPlanAccount) -> [String] { account.meters.map { "\($0.label) \(Int($0.usedPercent!))" } }
+        func measured(_ api: Double, _ vibe: Double) -> [(String, String, Double)] { [("API usage", "monthly", api), ("Vibe Code usage", "monthly", vibe)] }
+
+        let whole = login(20.004, [measured(40, 20.004)]), ring = HubPlanRing(whole)!
+        precondition(shown(whole) == ["API Monthly 40", "Vibe Monthly 20"] && Set(whole.meters.map(\.accountID)) == ["hub/default"], "\(shown(whole))")
+        // The API outside and Vibe Code inside, whichever is fuller.
+        precondition(ring.outer == 40 && ring.inner == 20 && ring.tightest == 40)
+        let turned = HubPlanRing(login(70, [measured(40, 70.5)]))!
+        precondition(turned.outer == 40 && turned.inner == 70 && turned.tightest == 70)
+        precondition(ring.help("Mistral", now: now).components(separatedBy: "\n").map { $0.components(separatedBy: " used").first! }
+                        == ["Mistral · Max", "API Monthly: 40%", "Vibe Monthly: 20%"], ring.help("Mistral", now: now))
+        // Another account, another month, or an old reading gives nothing; of two that could be it, the nearer does.
+        precondition(shown(login(20, [measured(90, 55)])) == ["Vibe Monthly 20"])
+        precondition(shown(login(20, [measured(90, 20)], reset: month.addingTimeInterval(5 * 86_400))) == ["Vibe Monthly 20"])
+        precondition(shown(login(20, [measured(90, 20)], read: now.addingTimeInterval(-90_000))) == ["Vibe Monthly 20"])
+        precondition(shown(login(20, [measured(90, 22), measured(40, 20.1)])) == ["API Monthly 40", "Vibe Monthly 20"])
+        // A plan with one allowance for both has nothing to add, and a week inside a month counts towards its ring.
+        precondition(shown(login(20, [[("API and Vibe usage", "monthly", 20)]])) == ["Vibe Monthly 20"])
+        let weekly = login(20, [measured(40, 20) + [("API Weekly", "weekly", 65), ("Vibe Code Weekly", "weekly", 30)]])
+        precondition(shown(weekly) == ["API Monthly 40", "API Weekly 65", "Vibe Monthly 20"] && HubPlanRing(weekly)!.outer == 65)
     }
 
     /// What is shown is the user's choice, by account.
@@ -286,6 +334,8 @@ import Foundation
             return account
         }
         precondition(captions(alike)[2...3] == ["antigravity Default", "antigravity Second"], "\(captions(alike))")
+        let mistral = HubPlanRing(accounts.first { $0.id == "mistral/counter/mistral/" }!)!
+        precondition(mistral.outer == 40 && mistral.inner == 20, "Limit Counter's own account has both, too")
         // One model's share is told, not drawn; a hidden meter is neither.
         let second = accounts.first { $0.name == "Second" }!, ring = HubPlanRing(second)!
         precondition(ring.outer == 64 && ring.inner == nil && ring.tightest == 64 && ring.windows.count == 2)

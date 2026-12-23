@@ -26,6 +26,9 @@ FILE = "plan-limits.json"
 SCHEMA = 1
 #: The providers whose client answers, and the credential source that uses its login.
 SOURCES = {"claude": "cli", "codex": "cli", "mistral": "vibe"}
+#: What a client's windows are of, where its plan has another allowance beside
+#: them: Vibe says nothing of the API's, which the app takes from Limit Counter.
+ALLOWANCES = {"mistral": "Vibe"}
 FRESH_SECONDS, RETRY_SECONDS = 600, 3600
 #: Each question starts a client, so only a few run at a time.
 _ASK_SECONDS, _AT_ONCE = 20, 3
@@ -52,11 +55,12 @@ def _moment(value):
     return float(value) if type(value) in {int, float} and math.isfinite(value) and value > 0 else None
 
 
-def _windows(rows) -> list[dict]:
+def _windows(rows, provider=None) -> list[dict]:
     """A client's ``(minutes, used percent, reset, model)`` rows, without any it did not measure.
 
     ``model`` names the model a window is for; None for the whole plan's."""
-    return [{"id": f"{minutes}m" + (f"/{model}" if model else ""), "label": model or window_label(minutes),
+    allowance = ALLOWANCES[provider] + " " if provider in ALLOWANCES else ""
+    return [{"id": f"{minutes}m" + (f"/{model}" if model else ""), "label": model or allowance + window_label(minutes),
              "minutes": minutes, "model": model, "used": float(used), "resets_at": _moment(reset)}
             for minutes, used, reset, model in rows or ()
             if type(minutes) is int and minutes > 0 and type(used) in {int, float} and math.isfinite(used) and used >= 0]
@@ -82,7 +86,7 @@ def _ask(login) -> tuple[str | None, list[dict]] | None:
     began = time.monotonic()
     try:
         plan, rows = adapter_for(login["provider"]).plan_limits(config_dir=login["config_dir"], timeout=_ASK_SECONDS)
-        windows = _windows(rows)
+        windows = _windows(rows, login["provider"])
     except Exception:  # noqa: BLE001 - signed out, not installed or an older client: no reading
         plan, windows = None, []
     return (plan, windows) if windows or time.monotonic() - began < _ASK_SECONDS else None

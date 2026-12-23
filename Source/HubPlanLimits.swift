@@ -2,7 +2,8 @@ import Combine
 import Foundation
 
 /// One account's plan as a ring: its longest window outside and its shortest,
-/// when there are two, inside. It holds only what is drawn and told, so a
+/// when there are two, inside; or, for a plan with two allowances, one of them
+/// outside and the other inside. It holds only what is drawn and told, so a
 /// reading that changes neither redraws nothing.
 struct HubPlanRing: Identifiable, Equatable, Sendable {
     struct Window: Equatable, Sendable {
@@ -13,7 +14,7 @@ struct HubPlanRing: Identifiable, Equatable, Sendable {
         /// To the minute. An unused window's reset moves along with the clock, so it is left out.
         let resetsAt: Date?
 
-        /// What the window is about, for an account with several sets of them: "Gemini" of "Gemini Weekly".
+        /// What the window is about, for an account with several sets of them: "Gemini" of "Gemini Weekly", "API" of "API Monthly".
         var family: Substring { label.lastIndex(of: " ").map { label[..<$0] } ?? "" }
     }
 
@@ -40,8 +41,15 @@ struct HubPlanRing: Identifiable, Equatable, Sendable {
         // One model's share of the plan is told in the help, not drawn.
         let drawn = Self.drawn(windows), lengths = Set(drawn.compactMap(\.minutes))
         func most(_ minutes: Int?) -> Int { drawn.filter { $0.minutes == minutes }.map(\.used).max() ?? 0 }
-        outer = most(lengths.max())
-        inner = lengths.count > 1 ? most(lengths.min()) : nil
+        // Mistral's API and Vibe Code each have a month of their own. They run
+        // out apart, so each keeps its ring, at its fullest window.
+        let sets = drawn.reduce(into: [Substring]()) { if !$0.contains($1.family) { $0.append($1.family) } }
+        if account.providerID == "mistral", sets.count > 1 {
+            func fullest(_ family: Substring) -> Int { drawn.filter { $0.family == family }.map(\.used).max() ?? 0 }
+            (outer, inner) = (fullest(sets[0]), fullest(sets[1]))
+        } else {
+            (outer, inner) = (most(lengths.max()), lengths.count > 1 ? most(lengths.min()) : nil)
+        }
         id = account.id
         provider = account.providerID
         self.account = account.name
