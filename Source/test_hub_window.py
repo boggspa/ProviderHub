@@ -232,7 +232,8 @@ class SwitchAndTitleRowTests(unittest.TestCase):
         # own list, then Settings at its foot.
         column = between(self.sidebar, "struct HubSidebar<Content: View>: View {", "\n}\n")
         self.assertLess(column.index("if let tabs { HubModeSwitchBand(tabs: tabs) }"), column.index("content.frame("))
-        self.assertLess(column.index("content.frame("), column.index("HubSidebarSettingsButton()"))
+        self.assertLess(column.index("content.frame("), column.index("HubPlanRings()"))
+        self.assertLess(column.index("HubPlanRings()"), column.index("HubSidebarSettingsButton()"))
         rail = between(self.chat, "if panes.rail > 0 {", ".hubGlassPane(.sidebar)")
         self.assertLess(rail.index("HubSidebar(tabs: hubWindow?.tabs) {"), rail.index("ChatWorkspaceRail(model: model)"))
         self.assertIn("if panes.rail == 0, let hubWindow { HubModeSwitchBand(tabs: hubWindow.tabs) }", self.chat)

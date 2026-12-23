@@ -262,6 +262,45 @@ import Foundation
         try! "{}".write(to: hub.appendingPathComponent("settings.json"), atomically: true, encoding: .utf8)
         news = await limits.ask(every: ["codex"], now: Date())
         precondition(!news && inputs.count == 3, "\(inputs)")
+        answer = nil
+        await rings(limits, hub, now: now)
+    }
+
+    /// The login in use, one ring a window: the longest outside, the shortest inside.
+    @MainActor static func rings(_ limits: HubPlanLimits, _ hub: URL, now: Date) async {
+        func write(_ claude: Double) {
+            func window(_ minutes: Int, _ used: Double, model: String = "null") -> String {
+                #"{"id":"w","label":"\#(minutes)","minutes":\#(minutes),"model":\#(model),"used":\#(used),"resets_at":\#(now.timeIntervalSince1970 + 90_000)}"#
+            }
+            func reading(_ provider: String, active: Bool, _ windows: [String]) -> String {
+                #"{"provider":"\#(provider)","account":"a","label":"Work","active":\#(active),"read_at":\#(now.timeIntervalSince1970),"windows":[\#(windows.joined(separator: ","))]}"#
+            }
+            let readings = [reading("claude", active: true, [window(10_080, 40), window(300, claude), window(10_080, 100, model: "\"Fable\"")]),
+                            reading("codex", active: false, [window(300, 5)]), reading("codex", active: true, [window(10_080, 100)]),
+                            reading("mistral", active: true, [])]
+            try! #"{"schema":1,"readings":[\#(readings.joined(separator: ","))]}"#.write(to: HubPlanReading.file(root: hub), atomically: true, encoding: .utf8)
+        }
+        var published = 0
+        let watch = limits.$rings.dropFirst().sink { _ in published += 1 }
+        write(10)
+        await limits.updateRings(now: now)
+        await limits.updateRings(now: now)
+        precondition(published == 1, "an unchanged reading redraws nothing")
+        precondition(limits.rings.map(\.provider) == ["claude", "codex"])
+        let (claude, codex) = (limits.rings[0], limits.rings[1])
+        precondition(claude.outer.used == 40 && claude.inner?.used == 10 && claude.tightest.used == 40 && claude.windows.count == 3)
+        precondition(codex.outer.used == 100 && codex.inner == nil && claude.back(now: now) == nil && codex.back(now: now) != nil)
+        let help = claude.help("Claude", now: now).split(separator: "\n")
+        precondition(help.count == 4 && help[0] == "Claude · Work" && help[2].hasPrefix("300: 10% used, resets "), "\(help)")
+        write(60)
+        await limits.updateRings(now: now)
+        precondition(published == 2 && limits.rings[0].tightest.used == 60)
+        // Turned off, nothing is read or asked for them.
+        UserDefaults.standard.setVolatileDomain([HubPlanLimits.ringsKey: false], forName: UserDefaults.argumentDomain)
+        write(70)
+        await limits.updateRings(now: now.addingTimeInterval(9_000))
+        precondition(published == 2)
+        watch.cancel()
     }
 }
 ''')

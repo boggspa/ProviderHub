@@ -273,6 +273,7 @@ import Foundation
                 str(SOURCE / "ChatHues.swift"),
                 str(SOURCE / "HubGlass.swift"),
                 str(SOURCE / "HubModelUsage.swift"),
+                str(SOURCE / "HubPlanLimits.swift"),
                 str(SOURCE / "HubModelUsageView.swift"),
                 str(SOURCE / "HubSettingsView.swift"),
                 str(tmp / "Stubs.swift"),

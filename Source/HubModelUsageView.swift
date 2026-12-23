@@ -300,6 +300,7 @@ struct HubModelUsageView: View {
     @State private var collapsedProviders: Set<String> = []
     @State private var choosingQuotaMeters = false
     @AppStorage("hubModelUsageHiddenQuotaMeters") private var hiddenQuotaMeters = Data()
+    @AppStorage(HubPlanLimits.ringsKey) private var planRings = true
 
     private var branding: HubModelUsageBranding {
         HubModelUsageBranding(providers: providers, routes: routes)
@@ -462,6 +463,10 @@ struct HubModelUsageView: View {
                 Text("\(visible.count) of \(quotas.count) shown")
                     .font(.system(size: 10.5))
                     .foregroundStyle(UsageSemantic.secondaryInk)
+                Toggle("Rings in Sidebar", isOn: $planRings)
+                    .toggleStyle(.checkbox).controlSize(.small)
+                    .help("Show a ring above Settings for the Claude, Codex and Mistral login in use")
+                    .onChange(of: planRings) { _, _ in Task { await HubPlanLimits.shared.updateRings() } }
                 Button("Choose Meters…", systemImage: "eye") { choosingQuotaMeters.toggle() }
                     .controlSize(.small)
                     .popover(isPresented: $choosingQuotaMeters, arrowEdge: .bottom) { quotaMeterPicker }

@@ -2046,6 +2046,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         HubPlanLimits.shared.connect(root: model.root, showing: { [weak self] in
             self?.window?.occlusionState.contains(.visible) == true
         }, run: { [weak self] input in _ = try await self?.model.command("plan-limits", input: input) })
+        Task { await HubPlanLimits.shared.follow() }
         HubUpdater.shared.start(python: model.python, worker: model.helper.deletingLastPathComponent(), root: model.root) { [weak self] in
             guard let self else { return "Provider Hub is closing." }
             return self.updateRestartBlocker()

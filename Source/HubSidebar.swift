@@ -16,7 +16,8 @@ enum HubSidebarMetrics {
     static let widthKey = "chatRailWidth"
 }
 
-/// The column itself: the switch band, the part's content, then Settings.
+/// The column itself: the switch band, the part's content, the plans' limits,
+/// then Settings.
 struct HubSidebar<Content: View>: View {
     var tabs: HubWindowTabs?
     @ViewBuilder var content: Content
@@ -27,6 +28,7 @@ struct HubSidebar<Content: View>: View {
             if let tabs { HubModeSwitchBand(tabs: tabs) }
             content.frame(maxHeight: .infinity, alignment: .top)
             Divider()
+            HubPlanRings()
             HubSidebarSettingsButton().padding(.horizontal, 6).padding(.vertical, 8)
         }
     }
