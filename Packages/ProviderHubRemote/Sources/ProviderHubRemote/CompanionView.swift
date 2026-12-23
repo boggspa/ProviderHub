@@ -360,9 +360,15 @@ public struct CompanionView: View {
         let hasChats = model.store.hasChats, chatOpen = model.hasSelectedChat, phase = model.connectionPhase
         let outdated = model.isConnected && !model.extendedControlsAvailable, host = hostName
         GeometryReader { geometry in
-            let wide = geometry.size.width >= 800
+            let wide = geometry.size.width >= 800, rail = wide && railVisible && hasChats
+            let inspecting = !horizontalInspectorIsSheet && inspector && chatOpen, inspectorWidth = min(370, geometry.size.width * 0.32)
+            // With a pane beside it, the middle one is told what is left. Left to
+            // find that out, the stack asks it for its size with no width and with
+            // endless width too, and every row of the transcript is laid out for each.
+            let beside = rail || inspecting
+            let middle = max(0, geometry.size.width - (rail ? 251 : 0) - (inspecting ? inspectorWidth + 1 : 0))
             HStack(spacing: 0) {
-                if wide && railVisible && hasChats {
+                if rail {
                     sidebar.frame(width: 250)
                     CompanionTheme.hairline.frame(width: 1)
                 }
@@ -399,9 +405,10 @@ public struct CompanionView: View {
                     }
                     .background(CompanionTheme.pane(.transcript, surfaceStyle: surfaceStyle).ignoresSafeArea(edges: .bottom))
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                if !horizontalInspectorIsSheet && inspector, chatOpen {
+                    .frame(width: beside ? middle : nil, height: beside ? geometry.size.height : nil)
+                if inspecting {
                     CompanionTheme.hairline.frame(width: 1)
-                    CompanionInspector(model: model, tab: $inspectorTab, viewInTasks: viewInTasks).frame(width: min(370, geometry.size.width * 0.32))
+                    CompanionInspector(model: model, tab: $inspectorTab, viewInTasks: viewInTasks).frame(width: inspectorWidth)
                 }
             }
             .onChange(of: geometry.size.width, initial: true) { _, width in viewWidth = width }

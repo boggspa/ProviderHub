@@ -125,22 +125,34 @@ final class RedrawTests: XCTestCase {
 
     /// Drawn whole once, the screen then draws only what changed. A Team of
     /// ten and eighty rows once cost three times a whole drawing for each key.
+    func testAKeyAndAPieceDrawASmallPartOfThePhonesScreen() {
+        assertSmallParts(of: CGSize(width: 390, height: 844), under: 1 / 6)
+    }
+
+    /// With the chat list beside it, every row of the transcript was once laid
+    /// out for widths nobody sees, so a piece cost a tenth of a whole drawing.
+    func testAKeyAndAPieceDrawASmallPartOfTheIPadsScreen() {
+        assertSmallParts(of: CGSize(width: 1180, height: 820), under: 1 / 15)
+    }
+
     /// The main thread's own time is compared with itself, so it does not
     /// matter how busy or quick the computer is.
-    func testAKeyAndAPieceDrawASmallPartOfTheScreen() {
+    private func assertSmallParts(of size: CGSize, under share: Double, file: StaticString = #filePath, line: UInt = #line) {
         let routes = ["claude/claude-opus-5", "codex/gpt-6-sol", "mistral/large", "grok/grok-4", "gemini/pro"]
         let members = (0..<10).map { ["id": "m\($0)", "name": "Member \($0)", "route": routes[$0 % 5], "label": "Model \($0)", "status": "working"] as [String: Any] }
         let model = open(controls: ["version": 1, "extensionVersion": 11, "team": ["enabled": true, "status": "working", "members": members],
             "configuration": ["choice": "claude/claude-opus-5|", "workspace": "/tmp", "approvalMode": "manual", "runBusy": true],
             "activity": ["busy": true, "rows": members.prefix(3).map { ["id": $0["id"]!, "name": $0["name"]!, "route": $0["route"]!, "status": "working", "entryID": "", "streaming": true] }]])
+        // A table and some code are what a row costs most to lay out.
+        let rich = "\n\n| Part | Before | After |\n| --- | :---: | ---: |\n| Writes | access first | refresh first |\n| Reads | twice | once |\n\n```swift\nlet session = try await store.restore()\n```"
         for index in 0..<80 {
             let who = members[index % 10], tool = index % 4 == 3
             model.receiveRemote(event(1 + index, ["event": "entry", "entry": ["id": "row\(index)", "role": tool ? "tool" : "assistant", "tool": tool ? "read_file" : "",
-                "text": tool ? "" : "Some **words** about `part \(index)`, enough of them to fill a line or two on a phone.", "summary": "Read a file", "detail": "Done",
+                "text": tool ? "" : "Some **words** about `part \(index)`, enough of them to fill a line or two on a phone." + (index % 4 == 0 ? rich : ""), "summary": "Read a file", "detail": "Done",
                 "memberID": who["id"]!, "memberName": who["name"]!, "route": who["route"]!]]))
         }
         model.receiveRemote(event(81, ["event": "entry", "entry": ["id": "live", "role": "assistant", "text": "", "isLive": true, "memberID": "m0", "memberName": "Member 0"]]))
-        let window = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 390, height: 844), styleMask: [.titled], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -9000, y: -9000), size: size), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         let host = NSHostingView(rootView: AnyView(EmptyView()))
         window.contentView = host
@@ -154,7 +166,7 @@ final class RedrawTests: XCTestCase {
             return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6
         }
         func middle(_ change: () -> Void) -> Double { (0..<7).map { _ in cost(change) }.sorted()[3] }
-        let whole = cost { host.rootView = AnyView(CompanionView(model: model).frame(width: 390, height: 844)) }
+        let whole = cost { host.rootView = AnyView(CompanionView(model: model).frame(width: size.width, height: size.height)) }
         for _ in 0..<10 { _ = cost {} }
         model.draft = "A draft"
         _ = cost {}
@@ -165,8 +177,9 @@ final class RedrawTests: XCTestCase {
             model.receiveRemote(event(cursor, ["event": "delta", "id": "live", "offset": offset, "text": "a few more words "])); offset += 17
         }
         window.close()
-        XCTAssertLessThan(key, whole / 3, "a key took \(key) ms, the whole screen \(whole) ms")
-        XCTAssertLessThan(piece, whole / 3, "a piece took \(piece) ms, the whole screen \(whole) ms")
-        print("whole screen \(whole) ms, a key \(key) ms, a piece \(piece) ms")
+        let figures = "whole screen \(whole) ms, a key \(key) ms, a piece \(piece) ms"
+        XCTAssertLessThan(key, whole * share, figures, file: file, line: line)
+        XCTAssertLessThan(piece, whole * share, figures, file: file, line: line)
+        if ProcessInfo.processInfo.environment["REDRAW_FIGURES"] != nil { print("FIGURES \(Int(size.width)):", figures) }
     }
 }
